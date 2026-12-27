@@ -102,7 +102,7 @@ def collect():
     for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
-                   "elf32pie", "elf32exec",
+                   "elf32pie", "elf32exec", "stackattrstest", "stackattrs32",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it
@@ -212,5 +212,6 @@ if __name__ == "__main__":
     files = collect()
     if len(sys.argv) > 1:
         from native_disk import write_image
-        size = write_image(Path(sys.argv[1]), files)
+        noexec = ["/opt/audit/steam.elf"] if os.getenv("USHERB_ELF_AUDIT") else []
+        size = write_image(Path(sys.argv[1]), files, noexec=noexec)
         print("Native disk", size >> 20, "MiB")

@@ -31,6 +31,8 @@ int runtime_exec_room(unsigned long bytes);
 #define ELF32_APP_END      (152UL << 20)
 #define ELF32_HEAP_END     (172UL << 20)
 #define ELF32_STACK_BOTTOM (180UL << 20)
+long runtime_getrlimit32(unsigned long resource, unsigned long addr, int legacy);
+int runtime_stack_map(unsigned long *start, unsigned long *end);
 void runtime_init32(void);
 void runtime_finish32(unsigned long heap_start, int direct_loader);
 #else

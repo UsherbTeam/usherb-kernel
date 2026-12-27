@@ -95,11 +95,21 @@ static int proc_dir(const char *p)
     return proc_lookup(p, &v) && proc_is_dir(&v);
 }
 
+#ifdef NATIVE_DESKTOP
+static int proc_own_maps(const struct proc_view *v)
+{
+    return !v->task && v->pid == process_id() && v->state != 'Z';
+}
+#endif
+
 static int proc_kind(const char *p)
 {
     struct proc_view v;
     if (!proc_lookup(p, &v)) return -ENOENT;
     if (proc_is_dir(&v)) return DIR_NODE;
+#ifdef NATIVE_DESKTOP
+    if (EQ(v.leaf, "/maps") && proc_own_maps(&v)) return PROC_NODE;
+#endif
     if (EQ(v.leaf, "/stat") || EQ(v.leaf, "/status") || EQ(v.leaf, "/comm"))
         return PROC_NODE;
     if (EQ(v.leaf, "/exe")) return LINK_NODE;
@@ -213,6 +223,9 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
         if (EQ(p, "/proc/self")) emit("fd", 1);
         if (!v.task) emit("task", 1);
         emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
+#ifdef NATIVE_DESKTOP
+        if (proc_own_maps(&v)) emit("maps", 0);
+#endif
     }
     return 1;
 }
@@ -284,10 +297,71 @@ static int proc_can_name(const char *p)
     return proc_lookup(p, &v) && v.pid == process_id() && EQ(v.leaf, "/comm");
 }
 
+#ifdef NATIVE_DESKTOP
+/* For its initial thread glibc's pthread_getattr_np searches /proc/self/maps
+ * for the range containing __libc_stack_end. Only the main stack is exported.
+ * The runtime walks the current VM in ascending order, including lazy pages. */
+extern int runtime_stack_map(unsigned long *start, unsigned long *end);
+
+static char *proc_hex(char *out, unsigned long value)
+{
+    char digits[2 * sizeof value];
+    unsigned n = 0;
+    do {
+        digits[n++] = "0123456789abcdef"[value & 15];
+        value >>= 4;
+    } while (value || n < 8);
+    while (n) *out++ = digits[--n];
+    return out;
+}
+
+static long proc_maps(struct file *f, char *buf, size_t count)
+{
+    size_t skip = f->pos, done = 0;
+    unsigned long cursor = 0;
+    while (done < count) {
+        unsigned long start = cursor, end;
+        int prot = runtime_stack_map(&start, &end);
+        if (prot < 0) break;
+        if (start < cursor || end <= start) return -EIO;
+        cursor = end;
+        char line[96], *p = proc_hex(line, start);
+        *p++ = '-';
+        p = proc_hex(p, end);
+        *p++ = ' ';
+        *p++ = prot & 1 ? 'r' : '-';
+        *p++ = prot & 2 ? 'w' : '-';
+        *p++ = prot & 4 ? 'x' : '-';
+        p = proc_text(p, "p 00000000 00:00 0 ");
+        while (p - line < 73) *p++ = ' ';
+        p = proc_text(p, "[stack]\n");
+        size_t n = p - line;
+        if (skip >= n) {
+            skip -= n;
+            continue;
+        }
+        n -= skip;
+        if (n > count - done) n = count - done;
+        memcpy(buf + done, line + skip, n);
+        done += n;
+        skip = 0;
+    }
+    f->pos += done;
+    return done;
+}
+#endif
+
 static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
     struct proc_view v;
     if (!proc_lookup(f->path, &v) || generation[v.slot] != f->proc_tag) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+    if (EQ(v.leaf, "/maps")) {
+        /* fork and SCM_RIGHTS can transfer an open description to a new PID. */
+        if (writing || !proc_own_maps(&v)) return -EACCES;
+        return proc_maps(f, buf, count);
+    }
+#endif
     if (writing) {
         /* pthread_setname_np writes the target thread's comm file. Recheck
          * ownership after SCM_RIGHTS or fork, not only at open time. */

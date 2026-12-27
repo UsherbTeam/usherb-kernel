@@ -5,11 +5,12 @@ set -euo pipefail
 make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
     test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
 readelf -Wl build/usherb.elf
-for test in pty home resources lock memfd pair wake urandom fdcookie sigchld spawn; do
+for test in pty home resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \
     tests/memops.c -o build/memopstest
+gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/stackattrs.c -o build/stackattrs32
 as --32 tests/elf32.S -o build/elf32.o
 ld -m elf_i386 -nostdlib -static -z noexecstack --build-id=none -o build/elf32test build/elf32.o
 python3 tests/elf32.py build/elf32test

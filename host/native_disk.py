@@ -38,7 +38,7 @@ def _name(path):
     return name
 
 
-def write_image(path, files):
+def write_image(path, files, *, noexec=()):
     """Write {absolute_guest_path: bytes} to a fresh raw image. Return byte size."""
     nodes, objects = {}, {}
     for key in sorted(files):
@@ -69,9 +69,12 @@ def write_image(path, files):
         index[names:names + len(name)] = name
         names += len(name) + 1
 
+    # The executable bit is stored per deduplicated object. Protect all
+    # aliases of data-only ELF inputs to the dependency probe.
+    data_only = {nodes[_name(name)] for name in noexec}
     sector = 1 + len(index) // SECTOR
     for i, data in enumerate(objects):
-        executable = int(data.startswith((b"\x7fELF", b"#!")))
+        executable = int(i + 1 not in data_only and data.startswith((b"\x7fELF", b"#!")))
         OBJECT.pack_into(index, len(nodes) * NODE.size + i * OBJECT.size,
                          sector, len(data), zlib.crc32(data), executable, 0)
         sector += _sectors(len(data))

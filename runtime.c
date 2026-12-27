@@ -1415,7 +1415,7 @@ static long set_group(int pid, int group)
     return 0;
 }
 
-static long limits(int pid, word resource, word next, word old)
+static word resource_maximum(unsigned resource)
 {
     static const word maximum[16] = {
 #ifdef NATIVE_DESKTOP
@@ -1426,12 +1426,30 @@ static long limits(int pid, word resource, word next, word old)
         RUNTIME_SLOTS, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
 #endif
     };
+#ifdef NATIVE_DESKTOP
+    if (resource == 5) return total_frames * PAGE;
+#endif
+    return maximum[resource];
+}
+
+#ifdef NATIVE_DESKTOP
+long runtime_getrlimit32(word resource, word addr, int legacy)
+{
+    if (resource >= 16) return -EINVAL;
+    word value = resource_maximum(resource);
+    word ceiling = legacy ? 0x7fffffffu : 0xffffffffu;
+    if (value > ceiling) value = ceiling;
+    uint32_t pair[2] = {value, value};
+    return put(addr, pair, sizeof pair);
+}
+#endif
+
+static long limits(int pid, word resource, word next, word old)
+{
     if (!process_state(pid)) return -ESRCH;
     if (resource >= 16) return -EINVAL;
-    word pair[2] = {maximum[resource], maximum[resource]};
-#ifdef NATIVE_DESKTOP
-    if (resource == 5) pair[0] = pair[1] = total_frames * PAGE;
-#endif
+    word value = resource_maximum(resource);
+    word pair[2] = {value, value};
     if (next) {
         if (!user_ok(next, sizeof pair)) return -EFAULT;
         if (memcmp((void *)next, pair, sizeof pair)) return -EPERM;
@@ -1769,6 +1787,29 @@ void runtime_init(void)
 }
 
 #ifdef NATIVE_DESKTOP
+/* glibc's pthread_getattr_np uses /proc/self/maps for the initial
+   thread. Include reserved pages even before their first demand fault. */
+int runtime_stack_map(word *start, word *end)
+{
+    word p = *start < MAP_END ? MAP_END : *start;
+    if (p % PAGE) return -1;
+    while (p < LAST) {
+        unsigned mode = MODE(ptes[(p - FIRST) / PAGE]);
+        if (mode & ALLOCATED) {
+            unsigned access = mode & (READ | WRITE | EXEC);
+            *start = p;
+            do {
+                p += PAGE;
+            } while (p < LAST && (MODE(ptes[(p - FIRST) / PAGE]) &
+                     (ALLOCATED | READ | WRITE | EXEC)) == (ALLOCATED | access));
+            *end = p;
+            return (int)access;
+        }
+        p += PAGE;
+    }
+    return -1;
+}
+
 /* i386 ET_EXECs commonly start at 0x08048000 in the low mmap
    arena. Reserve low pages lazily as RW for loading, including the 16 MiB
    non-executable stack. The loader seals all image pages and denies the

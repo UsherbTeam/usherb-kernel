@@ -56,19 +56,54 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     return 0;
 }
 
-static int home_stats(const char *path, unsigned long dst)
+/* x86-64 statfs, i386 statfs and i386 statfs64 have different layouts.
+ * Keep block counts in filesystem units until user space multiplies by
+ * f_bsize, even when the number of free bytes exceeds UINT32_MAX. */
+static int home_stats(int by_fd, unsigned long source, unsigned long dst, int width)
 {
+    char path[PATH];
+    if (by_fd) {
+        struct file *file = get((int)source);
+        if (!file) return -EBADF;
+        strcpy(path, file->path);
+    } else {
+        TRY(user_path(CWD, source, 0, path, 0));
+    }
     if (!home_path(path)) return -EOPNOTSUPP;
     unsigned long bytes;
     TRY(home_stat(path, &bytes));
     unsigned long block_size = home_block_size();
     unsigned long avail = home_free() / block_size;
-    /* x86-64 statfs. File slots remaining are not maintained as a counter. */
+    /* File slots remaining are not maintained as a counter. */
     unsigned long result[15] = {0x55534842, block_size, 64512, avail, avail,
                                 9216, ~0UL, 8, 255, block_size, 0x26};
-    if (!user_writable(dst, sizeof result)) return -EFAULT;
-    memcpy((void *)dst, result, sizeof result);
+    if (width) {
+        /* f_type, f_bsize, five counters, two-word fsid, f_namelen,
+         * f_frsize, f_flags, four spare words. */
+        uint32_t compat[21] = { result[0], result[1] };
+        unsigned n = 2;
+        for (unsigned i = 2; i < 7; ++i) {
+            compat[n++] = result[i];
+            if (width == 64) compat[n++] = result[i] >> 32;
+        }
+        compat[n++] = result[7];
+        compat[n++] = result[7] >> 32;
+        for (unsigned i = 8; i <= 10; ++i) compat[n++] = result[i];
+        size_t length = (n + 4) * sizeof compat[0];
+        if (!user_writable(dst, length)) return -EFAULT;
+        memcpy((void *)dst, compat, length);
+    } else {
+        if (!user_writable(dst, sizeof result)) return -EFAULT;
+        memcpy((void *)dst, result, sizeof result);
+    }
     return 0;
+}
+
+long vfs_compat_statfs(unsigned nr, unsigned long a, unsigned long b, unsigned long c)
+{
+    if (nr == 99 || nr == 100) return home_stats(nr == 100, a, b, 32);
+    if (b != 84) return -EINVAL; /* sizeof(struct compat_statfs64) */
+    return home_stats(nr == 269, a, c, 64);
 }
 
 /* Linux x86-64 POSIX process locks. An open home file cannot be unlinked

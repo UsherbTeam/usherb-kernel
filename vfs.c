@@ -1515,16 +1515,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 73: return file_lock(file, b);
     case 82: case 264: case 316: /* rename, renameat, renameat2 */
         return home_move(nr, a, b, c, d, e);
-    case 137: case 138: { /* statfs, fstatfs */
-        char path[PATH];
-        if (nr == 137) {
-            TRY(user_path(CWD, a, 0, path, 0));
-        } else {
-            if (!file) return -EBADF;
-            strcpy(path, file->path);
-        }
-        return home_stats(path, b);
-    }
+    case 137: case 138: /* statfs, fstatfs */
+        return home_stats(nr == 138, a, b, 0);
     case 84: case 263: case 87: {
         char path[PATH];
         TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, 0));

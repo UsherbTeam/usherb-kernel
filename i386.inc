@@ -2,6 +2,7 @@
 /* Included by process.c, for compatibility mode int $0x80 only. A 32-bit
  * pointer is zero-extended, a signed fd or offset is interpreted separately.
  * Never dispatch an unrecognized number through the amd64 table. */
+extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
 extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
 
@@ -90,6 +91,7 @@ static long invoke32(struct regs *r)
     case 243: case 244: return thread_area32(a, nr == 243);
     case 258: return runtime_call(218, a, 0, 0, 0, 0, 0);
     case 318: return runtime_call(309, a, b, 0, 0, 0, 0);
+    case 76: case 191: return runtime_getrlimit32(a, b, nr == 76);
     case 340: return runtime_call(302, a, b, c, d, 0, 0); /* prlimit64 */
     case 355: return runtime_call(318, a, b, c, 0, 0, 0);
     case 403: case 406: return runtime_call(nr == 403 ? 228 : 229, a, b, 0, 0, 0, 0);
@@ -119,6 +121,7 @@ static long invoke32(struct regs *r)
         return pos > INT32_MAX ? -75 : pos;
     }
     case 33: return vfs_call(21, a, b, 0, 0, 0, 0);
+    case 38: return vfs_call(82, a, b, 0, 0, 0, 0);
     case 39: return vfs_call(83, a, b, 0, 0, 0, 0);
     case 40: return vfs_call(84, a, 0, 0, 0, 0, 0);
     case 41: return vfs_call(32, a, 0, 0, 0, 0, 0);
@@ -133,6 +136,7 @@ static long invoke32(struct regs *r)
     case 63: return vfs_call(33, a, b, 0, 0, 0, 0);
     case 85: return vfs_call(89, a, b, c, 0, 0, 0);
     case 93: return vfs_call(77, a, (int)b, 0, 0, 0, 0);
+    case 99: case 100: case 268: case 269: return vfs_compat_statfs(nr, a, b, c);
     case 118: case 148: return vfs_call(nr == 118 ? 74 : 75, a, 0, 0, 0, 0, 0);
     case 133: return vfs_call(81, a, 0, 0, 0, 0, 0);
     case 140: { /* _llseek(fd, high, low, result, whence) */
@@ -143,6 +147,7 @@ static long invoke32(struct regs *r)
         return 0;
     }
     case 183: return vfs_call(79, a, b, 0, 0, 0, 0);
+    case 193: return vfs_call(76, a, (c << 32) | b, 0, 0, 0, 0);
     case 194: return vfs_call(77, a, (c << 32) | b, 0, 0, 0, 0);
     case 195: case 196: return vfs_compat_stat(-100, a, b, nr == 196 ? 0x100 : 0);
     case 197: return (int)a < 0 ? -9 : vfs_compat_stat(a, 0, b, 0x1000);
@@ -151,10 +156,12 @@ static long invoke32(struct regs *r)
     case 296: return vfs_call(258, a, b, c, 0, 0, 0);
     case 300: return vfs_compat_stat((int)a, b, c, d);
     case 301: return vfs_call(263, a, b, c, 0, 0, 0);
+    case 302: return vfs_call(264, a, b, c, d, 0, 0);
     case 305: return vfs_call(267, a, b, c, d, 0, 0);
     case 307: return vfs_call(269, a, b, c, 0, 0, 0);
     case 330: return vfs_call(292, a, b, c, 0, 0, 0);
     case 331: return vfs_call(293, a, b, 0, 0, 0, 0);
+    case 353: return vfs_call(316, a, b, c, d, e, 0);
     case 356: return vfs_call(319, a, b, 0, 0, 0, 0);
     case 383: return vfs_call(332, a, b, c, d, e, 0); /* statx */
     case 439: return vfs_call(439, a, b, c, d, 0, 0);

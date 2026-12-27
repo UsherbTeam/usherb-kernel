@@ -44,6 +44,8 @@ def session(home=None, video="vmware", expect_home=True):
                 import struct
                 events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
                 from collections import Counter
+                if hasattr(vm, "fault_pid"):
+                    print("Faulting thread tail", [e[1:] for e in events if e[0] == vm.fault_pid][-60:])
                 print("Syscall counts", Counter(events).most_common(10))
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
                 print("Mapping and IPC", [e for e in events if e[1] in (25,42,49,50,53,54,55,77,288,319) and e[2] != -4096][-35:])
@@ -78,6 +80,7 @@ def resources():
         vm.run("elf32test", "elf32test OK", timeout=35)
         vm.run("elf32check", "elf32check OK", timeout=45)
         vm.run("echo bash64-restored", "bash64-restored")
+        vm.run("stackattrstest", "stackattrs OK", timeout=40)
         vm.run("wlsession", "wlsession OK", timeout=60)
         vm.run("memopstest", "memopstest OK", timeout=50)
         vm.run("spawntest", "spawntest OK", timeout=50)
@@ -99,8 +102,11 @@ def multilib():
             with session() as vm:
                 output = vm.run(f"LC_ALL=C LD_LIBRARY_PATH=/lib32 {name}; echo rc=$?",
                                 "elf32dynamic OK", timeout=60)
+                if "i386 Home capacity 8064 MiB" not in output.splitlines():
+                    raise AssertionError("i386 Home statfs capacity mismatch")
                 if "rc=0" not in output.splitlines():
                     raise AssertionError("Unexpected i386 process exit")
+                vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 stackattrs32", "stackattrs OK", timeout=45)
                 vm.run("echo bash64-restored", "bash64-restored")
         except (RuntimeError, TimeoutError, AssertionError) as exc:
             print(repr(exc), flush=True)
@@ -113,6 +119,8 @@ def multilib():
 def check_valve_libraries():
     """The dynamic linker only traces dependencies. Do not start Steam."""
     with session() as vm:
+        vm.run("test -r /opt/audit/steam.elf && test ! -x /opt/audit/steam.elf && echo data-only",
+               "data-only")
         out = vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 /lib/ld-linux.so.2 "
                      "--list /opt/audit/steam.elf; echo trace-rc=$?", "trace-rc=0", timeout=90)
         for soname in ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1"):
@@ -212,7 +220,12 @@ def application(name):
                 if any(marker in log and b"\n" in log[log.index(marker):]
                        for marker in (b"first frame", b"User fault", b"native exit")):
                     break
-        print(log[-3400:].decode(errors="replace"), flush=True)
+        if b"User fault" in log:
+            import re
+            match = re.search(rb"User fault [^\n]*? pid=(0x[0-9a-fA-F]+)", log)
+            if match:
+                vm.fault_pid = int(match.group(1), 16)
+        print(log[-5200:].decode(errors="replace"), flush=True)
         if b"first frame" not in log:
             scheduler_snapshot(vm)
         else:
