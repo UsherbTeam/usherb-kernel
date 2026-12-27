@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/sem.h>
@@ -120,12 +122,66 @@ static void fifo(void)
     CHECK(!close(rd) && !unlink(path));
 }
 
+static void links(void)
+{
+    char dir[96], alias[96], root[96], data[112], text[128];
+    int pid = getpid();
+    snprintf(dir, sizeof dir, "/tmp/guest/data-%d", pid);
+    snprintf(alias, sizeof alias, "/home/guest/link-%d", pid);
+    snprintf(root, sizeof root, "/home/guest/root-%d", pid);
+    snprintf(data, sizeof data, "%s/file", alias);
+    int home = open("/home/guest", O_RDONLY | O_DIRECTORY);
+    CHECK(home >= 0);
+    const char *leaf = strrchr(root, '/') + 1;
+    CHECK(!mkdir(dir, 0700));
+    CHECK(!syscall(83, dir, alias)); /* symlink */
+    CHECK(!symlinkat(alias, home, leaf));
+    CHECK(symlink(dir, root) == -1 && errno == EEXIST);
+    CHECK(readlinkat(home, leaf, text, sizeof text) == (ssize_t)strlen(alias));
+    CHECK(!memcmp(text, alias, strlen(alias)));
+    CHECK(readlink(alias, text, 4) == 4 && !memcmp(text, "/tmp", 4));
+    struct stat64 st;
+    CHECK(!lstat64(root, &st) && S_ISLNK(st.st_mode) && st.st_uid == getuid());
+    CHECK(st.st_size == (off64_t)strlen(alias));
+    CHECK(!stat64(root, &st) && S_ISDIR(st.st_mode));
+    uint32_t old[16]; /* Linux i386 stat/lstat */
+    CHECK(!syscall(107, root, old) && S_ISLNK(old[2]));
+    CHECK(!syscall(106, root, old) && S_ISDIR(old[2]));
+    CHECK(open(root, O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    CHECK(open(root, O_CREAT | O_EXCL | O_RDWR, 0600) == -1 && errno == EEXIST);
+    CHECK(!chdir(root) && getcwd(text, sizeof text) && !strcmp(text, dir));
+    int fd = open(data, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "ok", 2) == 2);
+    int other = open("file", O_RDONLY);
+    CHECK(other >= 0 && read(other, text, 2) == 2 && !memcmp(text, "ok", 2));
+    CHECK(!flock(fd, LOCK_EX | LOCK_NB));
+    CHECK(flock(other, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN);
+    CHECK(!close(fd) && !flock(other, LOCK_EX | LOCK_NB) && !close(other));
+    CHECK(!unlink("file"));
+    snprintf(text, sizeof text, "%s/pipe", root);
+    CHECK(!syscall(297, AT_FDCWD, text, S_IFIFO | 0600, 0));
+    CHECK(!stat64("pipe", &st) && S_ISFIFO(st.st_mode) && !unlink("pipe"));
+    CHECK(!chdir("/home/guest"));
+    snprintf(text, sizeof text, "%s/../../etc", root);
+    CHECK(chdir(text) == -1 && errno == EACCES);
+    CHECK(!unlink(alias) && !stat64(dir, &st) && S_ISDIR(st.st_mode));
+    CHECK(stat64(root, &st) == -1 && errno == ENOENT); /* now dangling */
+    CHECK(symlink("/etc", alias) == -1 && errno == EACCES);
+    CHECK(symlink("/tmp/guest/../other", alias) == -1 && errno == EACCES);
+    CHECK(symlink(dir, "/tmp/valve32-link") == -1 && errno == EACCES);
+    CHECK(!symlink(root, alias));
+    CHECK(stat64(root, &st) == -1 && errno == ELOOP);
+    CHECK(!unlinkat(home, leaf, 0) && !unlink(alias));
+    CHECK(!close(home) && !rmdir(dir));
+}
+
 int main(void)
 {
     CHECK(getuid() == 1000);
     semaphores();
     events();
     fifo();
+    links();
     puts("valve32 OK");
     return 0;
 }

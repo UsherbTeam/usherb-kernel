@@ -410,6 +410,44 @@ static int shm_resize(struct file *f, size_t length)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+#include "sha256.h"
+/* The UID 1000 session can execute only a release-pinned i386 binary from
+ * its own home directory. No setuid bits, fallback scripts or mutable
+ * executable mapping. Copy and hash the exact bytes that launch will use. */
+int vfs_installed32(const char *path)
+{
+    if (process_uid() != DESKTOP_UID || !runtime_has_nx() ||
+        !beneath(path, DESKTOP_HOME) || !desktop_tree(path)) return 0;
+    int id = home_ino(path);
+    return id > 0 && (home_mode(id) & 06100u) == 0100u;
+}
+
+int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes)
+{
+    if (!vfs_installed32(path) || home_stat(path, bytes)) return -EACCES;
+    if (!*bytes || *bytes > SHM_MAX) return -ENOEXEC;
+    for (unsigned id = 0; id < SHM_COUNT; ++id) {
+        struct shared_file *m = &ipc->shared[id];
+        if (m->open || m->maps) continue;
+        *m = (struct shared_file){0};
+        struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
+        TRY(shm_resize(&temp, *bytes));
+        unsigned char *copy = (void *)shm_address(id);
+        if (home_read(path, 0, copy, *bytes) != (long)*bytes) return -EIO;
+        SHA256_HASH hash;
+        Sha256Calculate(copy, *bytes, &hash);
+        if (!pkg_approved32(hash.bytes)) return -EACCES;
+        /* No descriptor exposes this slot. Caller immediately pins it
+           before the first operation that can allocate another object. */
+        m->seals = 15;
+        *image = copy;
+        return id;
+    }
+    return -ENOSPC;
+}
+#endif
+
 static int shm_allocate(struct file *f, unsigned mode, long offset, long length)
 {
     if (!f) return -EBADF;

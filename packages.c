@@ -326,6 +326,20 @@ static const unsigned char *archive_data(const char *path, unsigned long *size)
     return e ? e->data : NULL;
 }
 
+#ifdef NATIVE_DESKTOP
+int pkg_approved32(const unsigned char digest[32])
+{
+    /* Never take policy from an imported package or a writable volume. */
+    const struct native_node *n = native_find("/usr/share/usherb/approved-i386");
+    unsigned long bytes;
+    const unsigned char *p = n ? native_load(n, &bytes) : NULL;
+    if (!p || bytes > 4096 || bytes % 32) return 0;
+    for (unsigned i = 0; i < bytes; i += 32)
+        if (!memcmp(p + i, digest, 32)) return 1;
+    return 0;
+}
+#endif
+
 const unsigned char *pkg_lookup(const char *path, unsigned long *size)
 {
 #ifdef NATIVE_DESKTOP

@@ -119,7 +119,14 @@ def collect():
             volume.add(source, "/lib/" + name)
     volume.dependencies(BUILD / "webcheck")
     volume.dependencies(BUILD / "steam-probe")
-    volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
+    manifest = volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
+    digest = bytes.fromhex(manifest.decode("ascii").splitlines()[4])
+    if len(digest) != 32:
+        raise ValueError("Invalid installer executable hash")
+    # Binary SHA-256 allowlist for immutable snapshots of installed i386
+    # programs. Only the signed bootstrap and our own test ELF are eligible.
+    volume.files["/usr/share/usherb/approved-i386"] = (
+        digest + hashlib.sha256((BUILD / "elf32pie").read_bytes()).digest())
     # Use only the Mozilla root certificates from the distribution package.
     # Do not import the runner's locally installed trust anchors.
     roots = sorted(Path("/usr/share/ca-certificates/mozilla").glob("*.crt"))

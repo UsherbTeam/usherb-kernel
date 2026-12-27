@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Optional diagnostic, not a Steam client. No runner-provided binaries,
- * account or persistent installation. The VM only contains release hashes. */
+ * account or bundled Steam files. The VM only contains release hashes. */
 #define _GNU_SOURCE
 #include <archive.h>
 #include <archive_entry.h>
@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define HOST "repo.steampowered.com"
@@ -160,6 +160,73 @@ static struct bytes member(struct bytes input, const char *name)
     return out;
 }
 
+#define USERHOME "/home/guest"
+#define ROOT USERHOME "/.local/share/Steam"
+#define EXECUTABLE ROOT "/ubuntu12_32/steam"
+
+static void layout(void)
+{
+    static const char *dirs[] = { USERHOME "/.local", USERHOME "/.local/share", ROOT,
+        ROOT "/ubuntu12_32", ROOT "/logs", USERHOME "/.steam" };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
+        struct stat st;
+        CHECK(mkdir(dirs[i], 0700) == 0 || errno == EEXIST);
+        CHECK(!lstat(dirs[i], &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid());
+    }
+    const char *links[] = { USERHOME "/.steam/steam", USERHOME "/.steam/root" };
+    for (size_t i = 0; i < 2; ++i) {
+        char buf[256];
+        CHECK(!symlink(ROOT, links[i]) || errno == EEXIST);
+        CHECK(readlink(links[i], buf, sizeof buf) == (ssize_t)sizeof(ROOT) - 1 &&
+              !memcmp(buf, ROOT, sizeof(ROOT) - 1));
+    }
+}
+
+static void install(struct bytes image)
+{
+    const char *temp = ROOT "/ubuntu12_32/.new-bootstrap";
+    int fd = open(temp, O_CREAT | O_WRONLY | O_CLOEXEC | O_EXCL | O_NOFOLLOW, 0700);
+    CHECK(fd >= 0);
+    size_t pos = 0;
+    while (pos < image.n) {
+        ssize_t n = write(fd, image.p + pos, image.n - pos);
+        if (n <= 0) break;
+        pos += n;
+    }
+    if (close(fd) || pos != image.n ||
+        renameat2(AT_FDCWD, temp, AT_FDCWD, EXECUTABLE, RENAME_NOREPLACE)) {
+        int error = errno;
+        unlink(temp);
+        errno = error;
+        perror("steam-probe: installing bootstrap without replacing existing files");
+        exit(1);
+    }
+}
+
+/* Valve uses the physical executable's parent to locate the installation.
+   The kernel rechecks the digest of the bytes it actually executes. */
+static void start(size_t size, const char *digest)
+{
+    int fd = open(EXECUTABLE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    CHECK(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+          (size_t)st.st_size == size && (st.st_mode & 0100));
+    struct bytes data = { malloc(size), size };
+    CHECK(data.p && read(fd, data.p, size) == (ssize_t)size);
+    CHECK(!close(fd));
+    verify(data, size, digest);
+    free(data.p);
+    CHECK(!chdir(ROOT));
+    char *args[] = { EXECUTABLE, NULL };
+    char *env[] = {"PATH=/usr/bin:/bin", "HOME=" USERHOME, "TMPDIR=/tmp/guest",
+                   "USER=desktop", "LOGNAME=desktop", "LANG=C", "LD_LIBRARY_PATH=/lib32",
+                   "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT, NULL};
+    puts("Starting Valve bootstrap on Usherb (no X11 session)");
+    execve(EXECUTABLE, args, env);
+    perror("steam-probe: execve");
+    exit(126);
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
@@ -183,6 +250,12 @@ int main(int argc, char **argv)
     CHECK(!strncmp(path, "/steam/pool/", 12) && size && size <= LIMIT &&
           elf_size && elf_size <= (16u << 20));
     puts("Steam bootstrap diagnostic (UID 1000). No login or game support.");
+    if (!strcmp(argv[1], "--run")) {
+        layout();
+        struct stat st;
+        if (!lstat(EXECUTABLE, &st)) start(elf_size, elf_digest);
+        CHECK(errno == ENOENT);
+    }
     printf("Downloading %zu bytes from https://" HOST "%s\n", size, path);
     struct bytes deb = fetch(path, size);
     verify(deb, size, digest);
@@ -207,14 +280,13 @@ int main(int argc, char **argv)
         pos += n;
     }
     verify(elf, elf_size, elf_digest);
-    free(elf.p);
+    CHECK(!close(fd));
     puts("Steam sealed i386 ELF SHA256 OK");
-    if (!strcmp(argv[1], "--check")) return 0;
-    char *args[] = { "steam", NULL };
-    char *env[] = {"PATH=/usr/bin:/bin", "HOME=/home/guest", "TMPDIR=/tmp/guest",
-                   "USER=desktop", "LOGNAME=desktop", "LANG=C", "LD_LIBRARY_PATH=/lib32", NULL};
-    puts("Starting Valve bootstrap on Usherb (no X11 session)");
-    syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
-    perror("steam-probe: execveat");
-    return 126;
+    if (!strcmp(argv[1], "--run")) {
+        install(elf);
+        free(elf.p);
+        start(elf_size, elf_digest);
+    }
+    free(elf.p);
+    return 0;
 }

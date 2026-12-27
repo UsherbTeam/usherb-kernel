@@ -189,6 +189,7 @@ def check_valve_libraries():
             raise AssertionError("Some libraries were not resolved")
         print("Valve bootstrap dependencies resolved in Usherb.")
         vm.run("desktopuser --test", "desktopuser OK", timeout=60)
+        vm.run("desktopuser --exec-test", "installed ELF integrity OK", timeout=90)
         vm.run("desktopuser --lib32 /usr/bin/elf32pie && echo guest32-ok", "guest32-ok", timeout=40)
         observe_steam(vm)
 
@@ -512,7 +513,11 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["windows"]:
             from windows import run_windows
             with session() as vm:
-                run_windows(vm)
+                try:
+                    run_windows(vm)
+                except (AssertionError, TimeoutError):
+                    scheduler_snapshot(vm)
+                    raise
             (MACHINE.parent / "windows-ok").touch()
         elif sys.argv[1:] == ["network"]:
             from internet import test_network

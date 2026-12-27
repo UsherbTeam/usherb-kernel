@@ -6,7 +6,9 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QMimeData>
+#include <QPointer>
 #include <QSocketNotifier>
+#include <QThread>
 #include <QWindow>
 #include <QtEventDispatcherSupport/private/qunixeventdispatcher_qpa_p.h>
 #include <QtFbSupport/private/qfbbackingstore_p.h>
@@ -43,7 +45,7 @@ using Events = QWindowSystemInterface;
 // from a stalled event loop or empty backing store. Never log window data.
 enum class Stage {
     Fonts, FontsReady, Window, Show, Loop, Redraw, Flush,
-    FirstKey, DialogShow, DialogInput, DialogHide, Count
+    FirstKey, DialogShow, DialogInput, DialogHide, QuitRequest, AboutToQuit, ScreenRemoved, Count
 };
 
 void stage(Stage id)
@@ -51,7 +53,8 @@ void stage(Stage id)
     static const char *const labels[] = {
         "reading fonts", "font scan done", "platform window created",
         "window visible", "event loop entered", "compositor running", "backing store flushed",
-        "first key", "dialog shown", "dialog input", "dialog hidden"
+        "first key", "dialog shown", "dialog input", "dialog hidden",
+        "requesting application quit", "about to quit", "screen removed"
     };
     static_assert(sizeof labels / sizeof *labels == int(Stage::Count), "QPA stage labels");
     static bool seen[int(Stage::Count)] = {};
@@ -187,6 +190,7 @@ class UsherbScreen final : public QFbScreen
     QPoint pointer;
     Qt::MouseButtons buttons;
     bool moved = false;
+    bool closePending = false, finalClose = false;
 
     bool mapScreen(int fd)
     {
@@ -252,6 +256,56 @@ class UsherbScreen final : public QFbScreen
         return nullptr;
     }
 
+    void requestClose(QWindow *window)
+    {
+        if (!window) return;
+        // A popup or confirmation dialog owns this request. Other programs
+        // (including editors) retain their own background/quit-lock policy.
+        if (!surface || window->type() != Qt::Window || window->isModal() ||
+            window->transientParent() || QCoreApplication::applicationName() != QStringLiteral("dolphin")) {
+            Events::handleCloseEvent(window);
+            return;
+        }
+        if (closePending) return;
+        closePending = true;
+        // Leave the socket notifier before invoking a synchronous close. A
+        // nested confirmation dialog must still be able to read this pipe.
+        QMetaObject::invokeMethod(this, [this, target = QPointer<QWindow>(window)] {
+            if (!target || !target->isVisible() || popup() || QGuiApplication::modalWindow()) {
+                closePending = false;
+                return;
+            }
+            bool last = false;
+            const auto closure = connect(qGuiApp, &QGuiApplication::lastWindowClosed,
+                                         this, [&last] { last = true; }, Qt::DirectConnection);
+            const bool accepted = Events::handleCloseEvent<Events::SynchronousDelivery>(target.data());
+            disconnect(closure);
+            closePending = false;
+            if (std::getenv("USHERB_QPA_TRACE"))
+                std::fprintf(stderr, "Usherb QPA: close accepted=%d last=%d locks=%d\n",
+                             int(accepted), int(last), QGuiApplicationPrivate::instance()->quitLockRef.loadRelaxed());
+            if (!accepted || !last || (target && target->isVisible())) return;
+            finalClose = true;
+
+            // Let Qt process deferred deletes and its normal implicit Quit
+            // first. A KIO job can hold a QEventLoopLocker past the last
+            // window. In that case request Quit through QApplication, which
+            // still runs event filters, close checks and normal teardown.
+            QMetaObject::invokeMethod(this, [this] {
+                auto *app = QGuiApplicationPrivate::instance();
+                if (!finalClose || !app || !app->quitLockRef.loadRelaxed() ||
+                    !QGuiApplication::quitOnLastWindowClosed() ||
+                    QThread::currentThread()->loopLevel() != 1 || QGuiApplication::modalWindow() ||
+                    !app->shouldQuit()) return;
+                for (auto *w : QGuiApplication::topLevelWindows())
+                    if (w->isVisible()) return;
+                stage(Stage::QuitRequest);
+                if (!Events::handleApplicationTermination<Events::SynchronousDelivery>())
+                    finalClose = false;
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
+    }
+
     void key(unsigned code, int value)
     {
         if (code >= KEY_CNT || (!down[code] && value != 1)) return;
@@ -261,7 +315,7 @@ class UsherbScreen final : public QFbScreen
         if (code == KEY_F4 && value == 1 && modifiers().testFlag(Qt::AltModifier)) {
             // Close a menu before its dialog, and a dialog before its owner.
             if (QWindow *menu = popup()) Events::handleCloseEvent(menu);
-            else if (target) Events::handleCloseEvent(target);
+            else requestClose(target);
             return;
         }
         auto before = modifiers();
@@ -364,7 +418,7 @@ class UsherbScreen final : public QFbScreen
                 QWindow *w = popup();
                 if (!w) w = activationTarget(QGuiApplication::focusWindow());
                 if (!w) w = activationTarget(topWindow());
-                if (w) Events::handleCloseEvent(w);
+                requestClose(w);
             } else if (device == 1 || (surface && (e.type != EV_KEY || e.code >= BTN_MISC)))
                 mouse(e);
             else if (e.type == EV_KEY) key(e.code, e.value);
@@ -398,6 +452,8 @@ public:
 
     void start()
     {
+        if (surface)
+            connect(qGuiApp, &QCoreApplication::aboutToQuit, this, [] { stage(Stage::AboutToQuit); });
         initializeCompositor();
         if (mScreenImage.isNull()) qFatal("Usherb QPA: no memory for the compositor");
         mScreenImage.fill(Qt::black);
@@ -429,7 +485,10 @@ public:
             if (devices[n] >= 0) close(devices[n]);
         }
         delete mCursor;
-        if (surface) munmap(surface, sizeof *surface);
+        if (surface) {
+            stage(Stage::ScreenRemoved);
+            munmap(surface, sizeof *surface);
+        }
         if (mapped) munmap(fb, mapped);
     }
 
@@ -440,6 +499,10 @@ protected:
         // cross the screen edge. Copy only clipped spans to uncached VRAM.
         stage(Stage::Redraw);
         const QRegion damage = QFbScreen::doRedraw().intersected(mGeometry);
+        // Keep the last frame until waitpid retires the desktop window,
+        // unless the application puts up another window during shutdown.
+        if (finalClose && mWindowStack.isEmpty()) return damage;
+        finalClose = false;
         if (surface && !damage.isEmpty()) desktop_begin(surface);
         for (const QRect &rect : damage)
             for (int y = rect.top(); y <= rect.bottom(); ++y)

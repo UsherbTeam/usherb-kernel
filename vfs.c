@@ -21,7 +21,7 @@
 #include "runtime.h"
 
 enum {
-    EPERM = 1, ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
+    EPERM = 1, ENOENT = 2, EIO = 5, ENOEXEC = 8, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
     ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
     EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EROFS = 30, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
@@ -104,12 +104,14 @@ struct fifo {
     unsigned mode, readers, writers;
     char path[PATH];
 };
+struct guest_link { char path[PATH], target[PATH]; uint32_t ino; };
 struct fifo_wait { struct file *file; int cloexec; unsigned epoch; };
 static void fifo_cancel(unsigned slot);
 struct desktop_files {
     struct context tasks[VFS_SLOTS];
     struct file open[NOPEN];
     struct fifo fifos[NPIPE];
+    struct guest_link links[64];
     struct fifo_wait fifo_waits[VFS_SLOTS];
     unsigned nlocks;
     struct record_lock locks[NLOCK], staged[NLOCK + 2];
@@ -185,6 +187,7 @@ static int may_change(const char *p) { (void)p; return 1; }
 #include "inet_vfs.inc"
 #include "pty.inc"
 #include "fifo.inc"
+#include "guest_links.inc"
 #endif
 #include "proc.inc"
 
@@ -624,7 +627,11 @@ static int is_directory(const char *p)
 
 const char *vfs_cwd(void) { return current.cwd; }
 
-static int resolve(int at, const char *p, char *out, int creating_dir)
+/* A directory-entry mutation must not follow the leaf, even when the
+ * supplied name ends in a slash. A normal lstat("symlink/") follows it. */
+enum { RES_MKDIR = 1, RES_ENTRY = 2, RES_NOFOLLOW = 4 };
+
+static int resolve(int at, const char *p, char *out, int how)
 {
     const char *base = current.cwd;
     if (*p == '/') base = "/";
@@ -637,13 +644,27 @@ static int resolve(int at, const char *p, char *out, int creating_dir)
     } else if (current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
     strcpy(out, base);
     size_t used = strlen(out);
+#ifdef NATIVE_DESKTOP
+    char scratch[PATH];
+    unsigned followed = 0;
+#endif
     while (*p) {
         if (*p == '/') { ++p; continue; }
         const char *start = p;
         while (*p && *p != '/') ++p;
         size_t n = p - start;
+#ifdef NATIVE_DESKTOP
+        if (followed && (how & RES_ENTRY) && *start == '.' && (n == 1 || (n == 2 && start[1] == '.'))) {
+            const char *q = p;
+            while (*q == '/') ++q;
+            if (!*q) return -EINVAL;
+        }
+#endif
         if (n == 1 && *start == '.') continue;
         if (n == 2 && !memcmp(start, "..", 2)) {
+#ifdef NATIVE_DESKTOP
+            if (followed && (EQ(out, DESKTOP_HOME) || EQ(out, DESKTOP_TMP))) return -EACCES;
+#endif
             while (used > 1 && out[used - 1] != '/') --used;
             if (used > 1) --used;
         } else {
@@ -653,12 +674,25 @@ static int resolve(int at, const char *p, char *out, int creating_dir)
             used += n;
         }
         out[used] = 0;
+#ifdef NATIVE_DESKTOP
+        struct guest_link *link = guest_link_find(out);
+        if (link) {
+            if (process_uid() != DESKTOP_UID) return -EACCES;
+            const char *q = p;
+            while (*q == '/') ++q;
+            if (!*q && (how & RES_ENTRY)) return *p ? -ENOTDIR : 0;
+            if (!*p && (how & RES_NOFOLLOW)) return 0;
+            if (++followed > 40) return -ELOOP;
+            TRY(guest_link_expand(link, scratch, &p, out, &used));
+            continue;
+        }
+#endif
         if (*p) {
             const char *next = p;
             while (*next == '/') ++next;
             /* mkdir may create a missing leaf even with a trailing slash. */
             int rc = is_directory(out);
-            if (rc < 0 && !(creating_dir && !*next && rc == -ENOENT)) return rc;
+            if (rc < 0 && !((how & RES_MKDIR) && !*next && rc == -ENOENT)) return rc;
         }
     }
 #ifdef NATIVE_DESKTOP
@@ -669,12 +703,13 @@ static int resolve(int at, const char *p, char *out, int creating_dir)
 
 int vfs_resolve(const char *arg, char *out) { return resolve(CWD, arg, out, 0); }
 
-static int user_path(int at, unsigned long addr, int flags, char *path, int creating_dir)
+static int user_path(int at, unsigned long addr, int flags, char *path, int how)
 {
     if (!addr && !(flags & EMPTY_PATH)) return -EFAULT;
     if (addr && !user_str(addr, PATH)) return -EFAULT;
     const char *p = addr ? (const char *)addr : "";
-    if (*p) return resolve(at, p, path, creating_dir);
+    if (flags & 0x100) how |= RES_NOFOLLOW; /* AT_SYMLINK_NOFOLLOW */
+    if (*p) return resolve(at, p, path, how);
     if (!(flags & EMPTY_PATH)) return -ENOENT;
     if (at != CWD && !get(at)) return -EBADF;
     if (at == CWD ? current.cwd_tag != proc_tag(current.cwd) : proc_stale(get(at)))
@@ -702,6 +737,12 @@ static int inspect(const char *path, size_t *size)
         return process_wants_reboot() ? COMMAND : -ENOENT;
 #ifdef NATIVE_DESKTOP
     if (!desktop_visible(path)) return -EACCES;
+    struct guest_link *link = guest_link_find(path);
+    if (link) {
+        if (process_uid() != DESKTOP_UID) return -EACCES;
+        *size = strlen(link->target);
+        return LINK_NODE;
+    }
 #endif
     if (pipe_target(path)) return PIPE_NODE;
     if (*path != '/') {
@@ -773,6 +814,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     size_t size;
     int type = inspect(p, &size);
 #ifdef NATIVE_DESKTOP
+    if (type == LINK_NODE) return (flags & CREATE) && (flags & EXCL) ? -EEXIST : -ELOOP;
     if (process_uid()) {
         if (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE) return -EACCES;
         if (type == FILE_NODE && !desktop_tree(p) && !EQ(p, "/etc/os-release") &&
@@ -1224,7 +1266,15 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         s.mode = pkg_exec(p) ? 0100555 : 0100444;
         s.blksize = 4096;
         break;
-    case LINK_NODE: s.mode = 0120777; break;
+    case LINK_NODE:
+        s.mode = 0120777;
+#ifdef NATIVE_DESKTOP
+        {
+            const struct guest_link *link = guest_link_find(p);
+            if (link) s.ino = link->ino;
+        }
+#endif
+        break;
     default: s.mode = 0100644; break;
     }
     s.blocks = (type == PACKAGE_NODE || type == SHM_NODE) ? (s.size + 511) / 512 : (s.size ? 2 : 0);
@@ -1332,6 +1382,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (home_path(p)) {
         TRY(home_list(p, emit));
         fifo_list(p, emit);
+        guest_link_list(p, emit);
         list_sockets(p, emit);
         return 0;
     }
@@ -1410,6 +1461,7 @@ static void emit_entry(const char *name, int is_dir)
 #ifdef NATIVE_DESKTOP
     if (listing.in_dev && EQ(name, "pts")) ino = file_id(PTS_DIR);
     if (listing_fifo) ino = listing_fifo->ino;
+    if (listing_link) ino = listing_link->ino;
 #endif
     if (listing.proc_dir && name[0] != '.') {
         char full[64]; /* proc task entries and short /proc/self/fd or /dev/fd links */
@@ -1430,6 +1482,7 @@ static void emit_entry(const char *name, int is_dir)
     if (socket_entry) p[18] = 12; /* DT_SOCK */
 #ifdef NATIVE_DESKTOP
     if (listing_fifo) p[18] = 1; /* DT_FIFO */
+    if (listing_link) p[18] = 10; /* DT_LNK */
 #endif
     memcpy(p + 19, name, n);
     listing.used += span;
@@ -1708,9 +1761,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 65: case 66: return sem_op(nr, a, b, c, d);
     case 220: /* glibc routes semop through semtimedop with NULL timeout. */
         return d ? -EOPNOTSUPP : sem_op(65, a, b, c, 0);
+    case 88: case 266: { /* symlink / symlinkat */
+        char path[PATH];
+        TRY(user_path(nr == 88 ? CWD : (int)b, nr == 88 ? b : c, 0, path, RES_ENTRY));
+        return guest_link_create(path, a);
+    }
     case 133: case 259: { /* mknod / mknodat: desktop FIFO only */
         char path[PATH];
-        TRY(user_path(nr == 133 ? CWD : fd, nr == 133 ? a : b, 0, path, 0));
+        TRY(user_path(nr == 133 ? CWD : fd, nr == 133 ? a : b, 0, path, RES_ENTRY));
         return fifo_create(path, nr == 133 ? b : c);
     }
     case 90: case 91: case 268: case 452: { /* chmod family */
@@ -1732,6 +1790,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (nr == 452 && (d & ~0x1100UL)) return -EINVAL;
         TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
                       nr == 452 ? d : 0, path, 0));
+        if (guest_link_find(path)) return -EOPNOTSUPP;
         if (!may_change(path)) return -EACCES;
         struct channel *q = fifo_find(path);
         if (q) {
@@ -1755,8 +1814,15 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return home_stats(nr == 138, a, b, 0);
     case 84: case 263: case 87: {
         char path[PATH];
-        TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, 0));
+        TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, RES_ENTRY));
         if (!may_change(path)) return -EACCES;
+        struct guest_link *link = guest_link_find(path);
+        if (link) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+            memset(link, 0, sizeof *link);
+            return 0;
+        }
         struct channel *q = fifo_find(path);
         if (q) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
@@ -1837,7 +1903,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         a = b; b = c; c = d;
     }
     unsigned flags = nr == 332 ? b : (nr == 262 || nr == 439 ? c : 0);
-    TRY(user_path(at, a, flags, path, nr == 83 || nr == 258));
+    int how = 0;
+    if (nr == 83 || nr == 258) how = RES_MKDIR | RES_ENTRY;
+    if (nr == 6 || nr == 89 || nr == 267) how = RES_NOFOLLOW;
+    if (nr == 2 || nr == 257) {
+        if ((b & (CREATE | EXCL)) == (CREATE | EXCL)) how = RES_ENTRY;
+        else if (b & NOFOLLOW) how = RES_NOFOLLOW;
+    }
+    TRY(user_path(at, a, flags, path, how));
     if (nr == 332) return stat_extended(path, b, c, e);
     const char *target = link_target(path);
     switch (nr) {
@@ -1860,7 +1933,15 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             kind != PIPE_NODE && kind != SHM_NODE && !proc_can_name(p)) return -EACCES;
 #endif
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
-            !(kind == PACKAGE_NODE && pkg_exec(p))) return -EACCES;
+            !(kind == PACKAGE_NODE && pkg_exec(p))) {
+#ifdef NATIVE_DESKTOP
+            const unsigned char *image;
+            unsigned long bytes;
+            if (kind != FILE_NODE || vfs_snapshot32(p, &image, &bytes) < 0) return -EACCES;
+#else
+            return -EACCES;
+#endif
+        }
         if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE || kind == URANDOM_NODE))
             return -EACCES;
         if ((b & 2) && (EQ(p, INPUT_DIR) || (proc_tree(p) && !proc_can_name(p)))) return -EROFS;
@@ -1880,7 +1961,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (bound_name(path)) return -EEXIST;
         if (input_child(path)) return input_device(path) >= 0 ? -EEXIST : -EROFS;
 #ifdef NATIVE_DESKTOP
-        if (fifo_find(path)) return -EEXIST;
+        if (fifo_find(path) || guest_link_find(path)) return -EEXIST;
         if (pt_child(path)) return pt_device(path) ? -EEXIST : -EROFS;
 #endif
         if (target || tty_device(path) || framebuffer(path) || urandom(path) || command(path) ||
@@ -1912,6 +1993,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return status(fs_remove(path));
     }
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
+#ifdef NATIVE_DESKTOP
+        const struct guest_link *link = guest_link_find(path);
+        if (link) target = link->target;
+#endif
         char self[32];
         if (!target) target = proc_self_link(path, self);
         if (!target) {

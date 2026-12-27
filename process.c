@@ -748,6 +748,10 @@ static long exec_tool(struct regs *r)
     char path[512];
     if (!user_str(r->rdi, sizeof path)) return -14;
     if (vfs_resolve((const char *)r->rdi, path)) return -2;
+#ifdef NATIVE_DESKTOP
+    if (vfs_installed32(path))
+        return exec_image(path, 0, -1, r->rsi, r->rdx, width);
+#endif
     const char *cmd;
     if (!strncmp(path, "/bin/", 5)) cmd = path + 5;
     else if (!strncmp(path, "/usr/bin/", 9)) cmd = path + 9;

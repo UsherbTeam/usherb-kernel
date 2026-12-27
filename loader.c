@@ -462,10 +462,7 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
         }
     }
     if (!runtime_exec_room(need)) return -12;
-    /* All fallible checks are complete. No scheduling inside exec: the fd
-       held the source through validation. Pin it across unmapping and the
-       close-on-exec sweep until its last segment has been copied. */
-    if (shm_id >= 0) vfs_shm_ref(shm_id);
+    /* A snapshot is pinned by launch_snapshot until copy_segments. */
     if (compat) runtime_init32();
     else
 #endif
@@ -526,6 +523,15 @@ int launch_bash(unsigned argc, const char *const argv[], const char *const env[]
 }
 
 #ifdef NATIVE_DESKTOP
+static int launch_snapshot(const char *path, const uint8_t *image, unsigned long bytes,
+                           int id, unsigned argc, const char *const argv[], const char *const env[])
+{
+    vfs_shm_ref(id);
+    int rc = launch(path, image, bytes, id, argc, argv, env);
+    vfs_shm_put(id); /* only on validation failure */
+    return rc;
+}
+
 int launch_memfd(int fd, unsigned argc, const char *const argv[], const char *const env[])
 {
     unsigned long bytes;
@@ -540,13 +546,21 @@ int launch_memfd(int fd, unsigned argc, const char *const argv[], const char *co
     char *p = path + 8;
     while (n) *p++ = digits[--n];
     *p = 0;
-    return launch(path, image, bytes, id, argc, argv, env);
+    return launch_snapshot(path, image, bytes, id, argc, argv, env);
 }
 #endif
 
 int launch_program(const char *path, unsigned argc, const char *const argv[],
                    const char *const env[]) {
     unsigned long bytes;
+#ifdef NATIVE_DESKTOP
+    if (vfs_installed32(path)) {
+        const uint8_t *copy;
+        int id = vfs_snapshot32(path, &copy, &bytes);
+        if (id < 0) return id;
+        return launch_snapshot(path, copy, bytes, id, argc, argv, env);
+    }
+#endif
     const uint8_t *image = pkg_lookup(path, &bytes);
     if (!image) return -ENOENT;
     return launch(path, image, bytes, -1, argc, argv, env);

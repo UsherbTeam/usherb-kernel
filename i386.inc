@@ -6,6 +6,7 @@ extern long runtime_clock32(unsigned nr, word a, word b, word c);
 extern long runtime_sigaction32(word sig, word action, word old, word size);
 extern long runtime_robust32(unsigned nr, word a, word b, word c);
 extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
+extern long vfs_legacy_stat(unsigned nr, word arg, word dst);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
 extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
 extern long vfs_compat_msg(int fd, word addr, unsigned flags, int writing);
@@ -307,9 +308,11 @@ static long invoke32(struct regs *r)
         if (b > 4 && b != 1030 && b != 1033 && b != 1034) return -38;
         return vfs_call(72, a, b, c, 0, 0, 0);
     case 63: return vfs_call(33, a, b, 0, 0, 0, 0);
+    case 83: return vfs_call(88, a, b, 0, 0, 0, 0);
     case 85: return vfs_call(89, a, b, c, 0, 0, 0);
     case 93: return vfs_call(77, a, (int)b, 0, 0, 0, 0);
     case 99: case 100: case 268: case 269: return vfs_compat_statfs(nr, a, b, c);
+    case 106: case 107: case 108: return vfs_legacy_stat(nr, a, b);
     case 118: case 148: return vfs_call(nr == 118 ? 74 : 75, a, 0, 0, 0, 0, 0);
     case 133: return vfs_call(81, a, 0, 0, 0, 0, 0);
     case 140: { /* _llseek(fd, high, low, result, whence) */
@@ -319,6 +322,7 @@ static long invoke32(struct regs *r)
         memcpy((void *)d, &pos, sizeof pos);
         return 0;
     }
+    case 143: return file_result32(a, vfs_call(73, a, b, 0, 0, 0, 0));
     case 183: return vfs_call(79, a, b, 0, 0, 0, 0);
     case 193: return vfs_call(76, a, (c << 32) | b, 0, 0, 0, 0);
     case 194: return vfs_call(77, a, (c << 32) | b, 0, 0, 0, 0);
@@ -331,6 +335,7 @@ static long invoke32(struct regs *r)
     case 300: return vfs_compat_stat((int)a, b, c, d);
     case 301: return vfs_call(263, a, b, c, 0, 0, 0);
     case 302: return vfs_call(264, a, b, c, d, 0, 0);
+    case 304: return vfs_call(266, a, b, c, 0, 0, 0);
     case 305: return vfs_call(267, a, b, c, d, 0, 0);
     case 307: return vfs_call(269, a, b, c, 0, 0, 0);
     case 330: return vfs_call(292, a, b, c, 0, 0, 0);

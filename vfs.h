@@ -17,6 +17,8 @@ int vfs_is_home(int fd);
 int vfs_memfd_noexec(int fd);
 /* Borrowed until close. Pin the returned SHM ID before replacing the VM. */
 int vfs_exec_memfd(int fd, const unsigned char **image, unsigned long *bytes);
+int vfs_installed32(const char *path);
+int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes);
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
 #else
 #define VFS_SLOTS 8
