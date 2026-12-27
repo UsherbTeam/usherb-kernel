@@ -42,14 +42,14 @@ static void hex(char *out, const uint8_t *p, unsigned n)
 
 static int challenge(char *out)
 {
-    uint32_t features;
-    __asm__ volatile ("cpuid" : "=c"(features) : "a"(1) : "ebx", "edx");
+    uint32_t features, leaf = 1;
+    __asm__ volatile ("cpuid" : "=c"(features), "+a"(leaf) : : "ebx", "edx");
     if (!(features & (1u << 30))) return -1;
     for (unsigned i = 0; i < 2; ++i) {
         uint64_t word;
         unsigned char ok;
         for (unsigned j = 0; ; ++j) {
-            __asm__ volatile ("rdrand %0; setc %1" : "=r"(word), "=qm"(ok) :: "cc");
+            __asm__ volatile ("rdrand %0; setc %1" : "=&r"(word), "=qm"(ok) :: "cc");
             if (ok) break;
             if (j >= 9) return -1;
         }
@@ -85,7 +85,7 @@ int bridge_fetch(const char *host, const char *path, unsigned char *data,
         if (diff) n = 0;
     } else if (n >= 0) n = 0;
     memset(key, 0, sizeof key);
-    if (n < 0) *error = "VMnet8 package bridge unreachable. Start vmware-packages.py on the host";
+    if (n < 0) *error = net_error();
     if (!n) *error = "Package bridge authentication failed. Disk unchanged";
     return n > 0 ? n : -1;
 }

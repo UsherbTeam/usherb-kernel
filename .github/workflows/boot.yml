@@ -64,7 +64,10 @@ jobs:
       - name: Test E1000 DHCP, external DNS, paired VMnet8 packages and rejection of changed responses
         id: core
         run: |
-          for f in build/qt-repo/*.pkg.tar.zst; do pacman -Qip "$f"; done
+          mkdir -p "$RUNNER_TEMP/qt-db"
+          for f in build/qt-repo/*.pkg.tar.zst; do
+            pacman --dbpath "$RUNNER_TEMP/qt-db" -Qip "$f"
+          done
           make test-vmnet
       - name: Test xdg-shell windows and Qt 5 pixels in QEMU
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the VMware installer in QEMU using only a disposable IDE disk."""
 import hashlib
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -225,8 +226,9 @@ def test():
 
     for first in (True, False):
         # No CD-ROM attached. Force two separate cold starts from IDE.
-        with boot(disk, packages, video="vmware", iso=None, memory="2048M",
-                  network=network_args() if first else None) as vm:
+        listener = network_args() if first else nullcontext()
+        with listener as args, boot(disk, packages, video="vmware", iso=None,
+                                    memory="2048M", network=args) as vm:
             banner = vm.expect(timeout=60)
             if BANNER not in banner or "Filesystem unavailable" in banner:
                 raise AssertionError("HDD boot or ext2 mount failed")

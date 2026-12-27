@@ -203,6 +203,11 @@ static int reset(void) {
     unsigned long start = net_millis();
     for (unsigned i = 0; i < 250000; ++i) {
         if (!(get(CTRL) & RESET)) {
+            /* The 82545 can finish resetting before its EEPROM has
+               reloaded the MAC. Wait for autoload, including on retries. */
+            unsigned long ready = net_millis();
+            for (unsigned j = 0; j < 500000 && net_millis() - ready < 5; ++j)
+                __asm__ volatile ("pause");
             put(IMC, ~0u);
             (void)get(ICR);
             /* Let the virtual PHY negotiate speed and duplex. */
@@ -285,6 +290,10 @@ static int start_card(void) {
 fail:
     command(dev, old & ~MASTER);
     return 0;
+}
+
+int e1000_connected(void) {
+    return running && link_up();
 }
 
 int e1000_init(unsigned char mac[6]) {

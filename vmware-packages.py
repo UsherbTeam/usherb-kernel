@@ -95,7 +95,7 @@ def worker(path):
     sys.stdout.buffer.write(data)
 
 
-def respond(src, dst, key):
+def respond(src, dst, key, connection=None):
     line = src.readline(256)
     m = HEADER.fullmatch(line)
     if not m:
@@ -114,6 +114,10 @@ def respond(src, dst, key):
             return
     else:
         return
+    if connection is not None:
+        # Keep the short read deadline for request headers, but allow a
+        # large authenticated reply to drain through the guest's TCP window.
+        connection.settimeout(120)
     body = fetch(path)
     auth = hmac.new(key, b"response:" + req, hashlib.sha256)
     auth.update(body)
@@ -129,7 +133,7 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         if ipaddress.IPv4Address(self.client_address[0]) in self.server.network:
-            respond(self.rfile, self.wfile, self.server.key)
+            respond(self.rfile, self.wfile, self.server.key, self.connection)
 
 
 def main():

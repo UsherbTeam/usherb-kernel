@@ -312,6 +312,10 @@ static int configure_dhcp(void)
 int net_init(void)
 {
     /* No background worker. Reacquire on the next operation after expiry. */
+    if (online && !nic_connected()) {
+        online = 0;
+        return fail("Network link down");
+    }
     if (!online || lease_expired()) {
         if (!online) {
             if (nic_init(mac) < 0) return fail("Ethernet adapter or link unavailable");

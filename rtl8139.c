@@ -169,6 +169,10 @@ static int rtl_init(unsigned char mac[6]) {
    live behind a PCI bridge on VMware Workstation. */
 static int intel;
 
+int nic_connected(void) {
+    return intel ? e1000_connected() : port && !(in8(port + MEDIA) & LINK_DOWN);
+}
+
 int nic_is_e1000(void) { return intel; }
 
 int nic_init(unsigned char mac[6]) {

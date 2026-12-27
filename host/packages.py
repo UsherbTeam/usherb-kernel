@@ -88,7 +88,11 @@ class PacmanArchive(os.PathLike):
 def project_package(name, work):
     """Check a local Usherb repository record before parsing any executable."""
     repo = ROOT / "qt-repo"
+    if not repo.is_dir():
+        repo = BUILD / "qt-repo"
+    reserved = name in ("qtclock", "qtcalc", "qtpaint")
     if not (repo / "index").is_file():
+        require(not reserved, "Missing Usherb Qt package index")
         return None
     for line in (repo / "index").read_text(encoding="ascii").splitlines():
         pkg, version, digest = line.split()
@@ -104,6 +108,7 @@ def project_package(name, work):
         path = Path(tempfile.mkdtemp(dir=work)) / "package.pkg.tar.zst"
         path.write_bytes(raw)
         return PacmanArchive(path, pkg, version, "x86_64")
+    require(not reserved, "Missing Usherb Qt package record")
     return None
 
 

@@ -60,12 +60,17 @@ static int fetch_package(unsigned long op, const char *name)
     } else {
         if (net_init()) return error("Network offline. Check NAT and DHCP");
         vfs_output(2, deb ? "Downloading via host APT...\n" :
-                            "Downloading Arch package (SHA-256)...\n");
+                   !strcmp(name, "qtpaint") ? "Downloading Usherb Qt package (SHA-256)...\n" :
+                                              "Downloading Arch package (SHA-256)...\n");
         char host[16];
         if (net_vm_host(host) == 0) {
             const char *failure;
             n = bridge_fetch(host, path, data, limit, &failure);
-            if (n < 0) return error(failure);
+            if (n < 0) {
+                if (failure == net_error())
+                    vfs_output(2, "Check vmware-packages.py on the VMnet8 host. ");
+                return error(failure);
+            }
         } else {
             n = net_http("10.0.2.100", 8080, path, data, limit);
         }

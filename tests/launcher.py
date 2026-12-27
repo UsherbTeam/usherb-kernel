@@ -97,6 +97,7 @@ def start(folder, expected=None, *flags):
                 terminal.run("type -P which || echo cache-only", "cache-only")
                 if any(name in terminal.run("pkg list") for name in ("apt tree ", "pacman which ")):
                     raise AssertionError("Download must not count as installed")
+                terminal.run("pacman -S qtpaint", "Installed: qtpaint", timeout=150)
                 terminal.run("apt install tree", "Installed: tree", timeout=160)
                 terminal.run("pacman -S neofetch", "Installed: neofetch", timeout=160)
                 terminal.run("pacman -S which", "Installed: which", timeout=160)
@@ -108,6 +109,7 @@ def start(folder, expected=None, *flags):
             terminal.run("pacman -Sw which", "Already downloaded: /var/cache/usherb/which.pkg.tar.zst")
             terminal.run("ls /var/cache/usherb", "tree.deb")
             terminal.run("ls /var/cache/usherb", "which.pkg.tar.zst")
+            terminal.run("type -P qtpaint", "/usr/bin/qtpaint")
             check_neofetch(terminal)
             terminal.run("apt install tree", "Already installed: tree")
             terminal.run("hello", "Hello, world!")
@@ -169,6 +171,8 @@ with tempfile.TemporaryDirectory() as work:
                  "host/dependencies.py", "host/ports.py", "host/providers.py",
                  "host/archmirror.py", "host/zstd_stream.py", "host/python_runtime.py", "build/usherb.iso", "build/empty.img"):
         shutil.copyfile(ROOT / name, folder / name)
+    qt_repo = ROOT / "qt-repo"
+    shutil.copytree(qt_repo if qt_repo.is_dir() else ROOT / "build/qt-repo", folder / "qt-repo")
     disk = folder / "data.img"
     start(folder)
     cache = folder / "packages.img"

@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Test a VMnet8-like subnet, the actual paired package service and guest UI."""
 import hashlib
+import hmac
+import ipaddress
+import socket
+import socketserver
+import threading
+import tarfile
 import importlib.util
 import io
 import os
@@ -8,7 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
+from contextlib import contextmanager
 import tempfile
 
 from boot import boot, ROOT, RELEASE
@@ -41,30 +47,79 @@ def pair_disk(template):
     if not any(key_bytes) or bridge.pair(template) != key_bytes:
         raise AssertionError("Pairing not stable")
     Path("test.key").write_bytes(key_bytes)
-    # Pass a fixed, space-free command name to slirp, including from a
-    # checkout with spaces in its absolute path.
-    Path("answer.py").write_text(
-        f"import sys\nsys.path.insert(0, {str(ROOT / 'tests')!r})\n"
-        "from vmnet import answer\nanswer()\n")
 
 
-def answer():
-    data = io.BytesIO()
-    bridge.respond(sys.stdin.buffer, data, Path("test.key").read_bytes())
-    raw = data.getvalue()
-    if raw and Path("tamper").exists():
-        raw = raw[:-1] + bytes([raw[-1] ^ 1])
-    sys.stdout.buffer.write(raw)
+def check_listener():
+    """Check the packaged TCP handler independently of the guest."""
+    with socketserver.TCPServer(("127.0.0.1", 0), bridge.Handler) as server:
+        server.network = ipaddress.ip_network("127.0.0.0/8")
+        server.key = Path("test.key").read_bytes()
+        req = os.urandom(16).hex().encode() + b"/v1/pacman/qtpaint"
+        tag = hmac.new(server.key, b"request:" + req, "sha256").hexdigest().encode()
+
+        def request(mac):
+            with socket.create_connection(server.server_address, timeout=15) as client:
+                worker = threading.Thread(target=server.handle_request, daemon=True)
+                worker.start()
+                client.sendall(b"GET /v2/" + mac + b"/" + req + b" HTTP/1.0\r\n\r\n")
+                with client.makefile("rb") as stream:
+                    response = stream.read()
+                worker.join(10)
+                if worker.is_alive():
+                    raise AssertionError("Package listener did not finish")
+                return response
+
+        if request(b"0" * 64):
+            raise AssertionError("Unauthenticated client received a response")
+        response = request(tag)
+        header, payload = response.split(b"\r\n\r\n", 1)
+        if b"Content-Length: " + str(len(payload)).encode() not in header:
+            raise AssertionError("Incorrect package length")
+        delta, auth = payload[:-32], payload[-32:]
+        if not hmac.compare_digest(auth, hmac.digest(server.key, b"response:" + req + delta, "sha256")):
+            raise AssertionError("Incorrect response authentication")
+        with tarfile.open(fileobj=io.BytesIO(delta), mode="r:") as package:
+            if "usr/bin/qtpaint.qtapp" not in package.getnames():
+                raise AssertionError("Package has no Qt launcher")
+        print("VMnet8 TCP handler, local repository and authenticated response passed.")
 
 
+class TamperHandler(bridge.Handler):
+    def handle(self):
+        if not Path("tamper").exists():
+            return super().handle()
+        data = io.BytesIO()
+        bridge.respond(self.rfile, data, self.server.key)
+        raw = data.getvalue()
+        if not raw:
+            raise AssertionError("Package service refused the request")
+        self.wfile.write(raw[:-1] + bytes([raw[-1] ^ 1]))
+
+
+class LoopbackServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+@contextmanager
 def network_args(model="e1000"):
-    return ["-netdev", "user,id=nat,net=192.168.76.0/24,dhcpstart=192.168.76.128,"
-            "guestfwd=tcp:192.168.76.1:18080-cmd:python3 -B answer.py",
-            "-device", model + ",netdev=nat"]
+    # Give the slirp host the same .1 address that VMnet8 uses. The guest
+    # connects to a real, loopback-only TCP server. No stdio guestfwd here.
+    with LoopbackServer(("127.0.0.1", 18080), TamperHandler) as server:
+        server.network = ipaddress.ip_network("127.0.0.0/8")
+        server.key = Path("test.key").read_bytes()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield ["-netdev", "user,id=nat,net=192.168.76.0/24,host=192.168.76.1,"
+                   "dns=192.168.76.3,dhcpstart=192.168.76.128",
+                   "-device", model + ",netdev=nat,id=intel"]
+        finally:
+            server.shutdown()
+            thread.join(10)
 
 
 def check_network(vm):
-    vm.run("net status", "e1000 192.168.76.128/24 gateway 192.168.76.2 dns 192.168.76.3 DHCP",
+    vm.run("net status", "e1000 192.168.76.128/24 gateway 192.168.76.1 dns 192.168.76.3 DHCP",
            timeout=30)
     answer = vm.run("net dns example.com", timeout=35)
     if not re.search(r"\n(?:\d{1,3}\.){3}\d{1,3}\n", answer):
@@ -101,10 +156,16 @@ def test():
     disk = Path("Packages-flat.vmdk")
     shutil.copyfile(BUNDLE / disk, disk)
     pair_disk(Path("."))
+    check_listener()
     subprocess.run(["sh", ROOT / "mkfs.sh", "data.img"], check=True)
-    with boot("data.img", disk, video="vmware", network=network_args(model)) as vm:
+    with network_args(model) as args, boot("data.img", disk, video="vmware", network=args) as vm:
         vm.expect(timeout=60)
         check_network(vm)
+        vm.qmp("set_link", name="intel", up=False)
+        vm.run("net status", "Network offline", timeout=15)
+        vm.qmp("set_link", name="intel", up=True)
+        vm.run("net status", "e1000 192.168.76.128/24 gateway 192.168.76.1 dns 192.168.76.3 DHCP",
+               timeout=30)
         before = hashlib.sha256(disk.read_bytes()).digest()
         Path("tamper").touch()
         vm.run("pacman -S qtpaint", "Package bridge authentication failed. Disk unchanged", timeout=150)
