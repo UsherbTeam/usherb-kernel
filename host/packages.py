@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
@@ -32,6 +32,31 @@ def command(*args, cwd=None):
     return sp.check_output(args, cwd=cwd, text=True, env={**os.environ, "LC_ALL": "C"}).strip()
 
 
+def pacman_record(opts, repo, name, version, url):
+    """Pacman 6.0 doesn't expose arch or sha256 in --print-format.
+    Read its matching local sync record without updating the host database.
+    """
+    require(SAFE.fullmatch(repo) and repo not in (".", ".."), "Invalid Pacman repo")
+    root = Path(command("pacman-conf", *opts, "DBPath"))
+    database = root / "sync" / (repo + ".db")
+    filename = unquote(urlparse(url).path.rsplit("/", 1)[-1])
+    with tarfile.open(database, "r:*") as db:
+        for member in db:
+            if not (member.isfile() and member.name.endswith("/desc") and
+                    member.name.startswith(name + "-") and member.size < 1024 * 1024):
+                continue
+            text = db.extractfile(member).read().decode()
+            fields = {}
+            for block in text.strip().split("\n\n"):
+                lines = block.splitlines()
+                if len(lines) >= 2:
+                    fields[lines[0]] = lines[1]
+            if (fields.get("%NAME%") == name and fields.get("%VERSION%") == version
+                    and fields.get("%FILENAME%") == filename):
+                return fields.get("%ARCH%", ""), fields.get("%SHA256SUM%", "")
+    raise ValueError(f"No matching {repo}/{name} in the local Pacman sync database")
+
+
 def fetch(manager, name, work):
     require(NAME.fullmatch(name) and manager in ("apt", "pacman"), "Invalid package request")
     folder = Path(tempfile.mkdtemp(dir=work))
@@ -45,10 +70,13 @@ def fetch(manager, name, work):
     # or upgrading any host packages. Accept HTTPS and verify the database hash.
     config = os.environ.get("USHERB_PACMAN_CONFIG")
     opts = ["--config", config] if config else []
-    info = command("pacman", *opts, "-Spdd", "--print-format", "%n|%v|%a|%l|%h", "--", name)
-    pkg, version, arch, url, digest = info.split("|")
-    require(pkg == name and arch == "x86_64" and urlparse(url).scheme == "https"
-            and re.fullmatch("[a-f0-9]{64}", digest), "Need an HTTPS x86_64 Pacman mirror with SHA-256")
+    info = command("pacman", *opts, "-Spdd", "--print-format", "%n|%v|%r|%l|%a|%h", "--", name)
+    pkg, version, repo, url, arch, digest = info.split("|")
+    require(pkg == name and urlparse(url).scheme == "https", "Select an HTTPS Pacman mirror")
+    if not re.fullmatch("[a-f0-9]{64}", digest) or arch == "%a":
+        arch, digest = pacman_record(opts, repo, name, version, url)
+    require(arch == "x86_64" and re.fullmatch("[a-f0-9]{64}", digest),
+            "Need an x86_64 package with a SHA-256 entry in the Pacman database")
     target = folder / "package.pkg.tar.zst"
     sp.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
             "--max-time", "120", "--max-filesize", str(128 * 1024 * 1024),
