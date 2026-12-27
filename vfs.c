@@ -794,6 +794,7 @@ static long fb_transfer(struct file *f, unsigned char *buf, size_t count, int wr
     pixels += f->pos;
     if (writing) {
         for (size_t i = 0; i < count; ++i) pixels[i] = buf[i];
+        display_written(f->pos, count);
     } else {
         for (size_t i = 0; i < count; ++i) buf[i] = pixels[i];
     }

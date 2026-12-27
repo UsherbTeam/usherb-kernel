@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """PS/2 tests of the real KDE programs launched from YDE on a disposable disk."""
+import os
+import select
 import time
 
 from boot import BANNER, ROOT
@@ -47,37 +49,78 @@ def changed(vm, before, stage):
     raise AssertionError("No visible response to " + stage)
 
 
+def dialog(vm, state):
+    """Wait for the guest QPA event before sending any more keystrokes."""
+    expected = ("Usherb QPA: dialog " + state).encode()
+    log = bytearray()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if not select.select([vm.process.stdout], [], [], .25)[0]:
+            continue
+        chunk = os.read(vm.process.stdout.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError("VM exited with an open file dialog")
+        log.extend(chunk)
+        if expected in log or b"User fault" in log or len(log) > 160000:
+            break
+    print(log[-1600:].decode(errors="replace"), flush=True)
+    if expected not in log:
+        raise AssertionError("Missed " + expected.decode())
+
+
+def click_save(vm):
+    # At 800x600 this Qt5 toolbar has a text-only Save button at (131,38).
+    # QPA starts the pointer at (400,300). Keep each PS/2 delta below 127.
+    for dx, dy in ((-90, -90), (-90, -90), (-89, -82)):
+        vm.qmp("input-send-event", events=[
+            {"type": "rel", "data": {"axis": "x", "value": dx}},
+            {"type": "rel", "data": {"axis": "y", "value": dy}}])
+        time.sleep(.15)
+    for pressed in (True, False):
+        vm.qmp("input-send-event", events=[
+            {"type": "btn", "data": {"button": "left", "down": pressed}}])
+        time.sleep(.15)
+
+
 def exercise(vm, name, frame):
     """Confirm real file operations by reading the same snapshot after reset."""
     path = FILES[name]
     try:
         # Keep serial input idle for the full lifetime of the GUI. Only the
-        # emulated keyboard can change the document, directory or terminal.
+        # emulated keyboard and mouse can change the document, directory or terminal.
         if name == "kate":
             key(vm, "o", "ctrl")
-            dialog = changed(vm, frame, "Kate Ctrl+O")
+            dialog(vm, "shown")
+            opened = changed(vm, frame, "Kate Ctrl+O")
             time.sleep(1)
             type_text(vm, path)
+            time.sleep(1.5)
             key(vm, "ret")
-            changed(vm, dialog, "Kate open")
+            dialog(vm, "hidden")
+            changed(vm, opened, "Kate open")
             time.sleep(3)
             key(vm, "home", "ctrl")
             type_text(vm, "blue")
-            key(vm, "s", "ctrl")
+            time.sleep(1)
+            click_save(vm)
         elif name == "dolphin":
-            key(vm, "l", "ctrl")
-            key(vm, "a", "ctrl")
-            type_text(vm, path)
-            changed(vm, frame, "Dolphin Ctrl+L")
+            # Start in HOME, with a single visible child named visit.
+            # The compact Dolphin toolbar has no editable location widget.
+            time.sleep(2)
+            key(vm, "home")
+            changed(vm, frame, "Dolphin Home")
             key(vm, "ret")
             time.sleep(4)
             before = vm.screenshot()[2]
             key(vm, "f10")  # KDE Create Folder
+            dialog(vm, "shown")
             changed(vm, before, "Dolphin F10")
             time.sleep(.6)
             key(vm, "a", "ctrl")
             type_text(vm, "blue")
+            time.sleep(1.5)
             key(vm, "ret")
+            dialog(vm, "hidden")
         else:
             type_text(vm, "echo cobalt42 > " + path)
             key(vm, "ret")
@@ -95,7 +138,7 @@ def exercise(vm, name, frame):
     vm.run("ls /home/desktop")
     if name == "dolphin":
         vm.run(f"[[ -d {path}/blue ]] && echo folder-found", "folder-found")
-        result = "Ctrl+L navigation and F10 created " + path + "/blue"
+        result = "Home, Enter and F10 created " + path + "/blue"
     else:
         expected = "bluepaper" if name == "kate" else "cobalt42"
         vm.run(f'printf "%s\\n" "$(<{path})"', expected)

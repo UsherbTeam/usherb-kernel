@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "display.h"
+#include "runtime.h"
 #include "svga.h"
 #include "rtl8139.h"  /* monotonic net_millis() also works without a NIC */
 
@@ -239,6 +240,40 @@ static void restore_text(void) {
     attribute_index(text.attr);
 }
 
+/* A single half-open bounding box fits the FIFO's one outstanding command.
+   Only touch this state in the serialized kernel, never in the IRQ handler. */
+static struct damage_box { unsigned left, top, right, bottom; } damage;
+
+void display_damage(unsigned x, unsigned y, unsigned w, unsigned h) {
+    if (!vmware || !w || !h || x >= (unsigned)mode_width || y >= (unsigned)mode_height)
+        return;
+    if (w > mode_width - x) w = mode_width - x;
+    if (h > mode_height - y) h = mode_height - y;
+    if (!damage.bottom || x < damage.left) damage.left = x;
+    if (!damage.bottom || y < damage.top) damage.top = y;
+    if (x + w > damage.right) damage.right = x + w;
+    if (y + h > damage.bottom) damage.bottom = y + h;
+}
+
+/* Clamp partial last pages to scanout. A contiguous byte range spanning
+   multiple rows always touches both horizontal edges. */
+void display_written(unsigned offset, unsigned bytes) {
+    if (!vmware || !bytes || offset >= display_bytes()) return;
+    if (bytes > display_bytes() - offset) bytes = display_bytes() - offset;
+    unsigned first = offset / 4, last = (offset + bytes - 1) / 4;
+    unsigned top = first / mode_width, bottom = last / mode_width;
+    if (top == bottom)
+        display_damage(first % mode_width, top, last - first + 1, 1);
+    else
+        display_damage(0, top, mode_width, bottom - top + 1);
+}
+
+static void submit_damage(void) {
+    if (damage.bottom && svga_update(damage.left, damage.top, damage.right - damage.left,
+                                     damage.bottom - damage.top))
+        damage = (struct damage_box){0};
+}
+
 /* Only pass validated dimensions here. A failed switch leaves the saved
    VGA text snapshot untouched so we can restore the previous scanout. */
 static int program_mode(unsigned width, unsigned height, int clear) {
@@ -266,7 +301,8 @@ static int program_mode(unsigned width, unsigned height, int clear) {
         for (unsigned i = 0; i < bytes / 4; ++i) vram[i] = 0;
     }
     if (vmware) {
-        svga_update();
+        damage = (struct damage_box){0, 0, width, height};
+        submit_damage();
         last_update = net_millis();
     } else {
         attribute_index(text.attr | VIDEO_ON);
@@ -314,6 +350,7 @@ int display_acquire(void) {
 
 void display_release(void) {
     if (!references || --references) return;
+    damage = (struct damage_box){0};
     if (!lost) {
         if (vmware) svga_leave();
         restore_text();
@@ -324,13 +361,14 @@ void display_release(void) {
 }
 
 /* Direct writes through /dev/fb0 and mmap need no userspace flush ioctl.
-   Throttle full-screen notifications, including across rapid task switches. */
+   Batch writes across tasks, and never poll the FIFO on idle ticks. */
 void display_refresh(void) {
     if (!vmware || !display_active()) return;
     unsigned long now = net_millis();
     if (now - last_update < 20) return;
     last_update = now;
-    svga_update();
+    runtime_fb_damage();
+    submit_damage();
 }
 
 int display_vmware(void) { return vmware; }

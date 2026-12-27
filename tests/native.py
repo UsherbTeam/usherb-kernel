@@ -43,6 +43,7 @@ def session(home=None, video="vmware"):
                 from collections import Counter
                 print("Syscall counts", Counter(events).most_common(10))
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
+                print("File changes", [e for e in events if e[1] in (74,75,76,77,82,83,84,86,87,258,263,264,316) and e[0] > 4][-40:])
                 print("Process setup", [e for e in events if e[1] in (56,57,59,80,293,290) and e[2] != -4096][-60:])
                 print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
                       e[2] != -2})[:50], flush=True)
@@ -55,6 +56,8 @@ def resources():
         with session(disk) as vm:
             vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
     with session() as vm:
+        vm.run("memopstest", "memopstest OK", timeout=50)
+        vm.run("spawntest", "spawntest OK", timeout=50)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -90,6 +93,32 @@ def scheduler_snapshot(vm):
     print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows)
 
 
+def check_firefox_page(vm):
+    """Navigate from about:blank using the guest keyboard, with no network."""
+    from kde import type_text
+    time.sleep(3)
+    key(vm, "l", "ctrl")
+    time.sleep(.5)
+    type_text(vm, "/home/desktop/colour.html")
+    key(vm, "ret")
+    deadline = time.monotonic() + 40
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(.5)
+            width, height, rgb = vm.screenshot()
+            # The HTML document paints two large swatches. A blank window,
+            # browser error page or the uShell wallpaper cannot pass.
+            if width == 800 and height == 600 and all(
+                    rgb.count(bytes.fromhex(color) * 32) > 300
+                    for color in ("1bba98", "aa3d6c")):
+                print("Firefox opened a local page via Ctrl+L and rendered both CSS colours")
+                (MACHINE.parent / "firefox.input-ok").touch()
+                return
+        raise AssertionError("Firefox did not render the test document")
+    finally:
+        save_frame(vm, "native-firefox-input")
+
+
 def application(name):
     with session() as vm:
         print("Opening", name, "from YDE", flush=True)
@@ -97,6 +126,10 @@ def application(name):
             from kde import prepare, exercise
             prepare(vm, name)
         else:
+            html = ('<!doctype html><title>Usherb</title>'
+                    '<body style="margin:0;background:#1bba98">'
+                    '<div style="background:#aa3d6c;height:50vh"></div>')
+            vm.run(f"echo '{html}' > /home/desktop/colour.html && echo seeded", "seeded")
             vm.run("export MOZ_LOG=timestamp,sync,Widget:4,WidgetWayland:4,nsAppRunner:4")
         vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 800x600\n")
         vm.process.stdin.flush()
@@ -105,6 +138,7 @@ def application(name):
         key(vm, "f3")
         for _ in range(("dolphin", "kate", "konsole", "firefox").index(name)):
             key(vm, "down")
+        launched = time.monotonic()
         key(vm, "ret")
         log = bytearray()
         end = time.monotonic() + (120 if name == "firefox" else 80)
@@ -124,6 +158,8 @@ def application(name):
         print(log[-3400:].decode(errors="replace"), flush=True)
         if b"first frame" not in log:
             scheduler_snapshot(vm)
+        else:
+            print(name, "cold launch to first frame, seconds", round(time.monotonic()-launched, 2))
         time.sleep(2)
         w, h, frame = vm.screenshot()
         save_frame(vm, "native-" + name)
@@ -136,6 +172,7 @@ def application(name):
         if name != "firefox":
             exercise(vm, name, frame)
         else:
+            check_firefox_page(vm)
             key(vm, "f4", "alt")
 
 

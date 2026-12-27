@@ -197,16 +197,17 @@ int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height) {
     return 0;
 }
 
-void svga_update(void) {
-    const uint32_t update[] = { CMD_UPDATE, 0, 0, mode_width, mode_height };
-    if (!running) return;
+int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
+    if (!running || !width || !height || x >= mode_width || y >= mode_height ||
+        width > mode_width - x || height > mode_height - y) return 0;
+    const uint32_t update[] = { CMD_UPDATE, x, y, width, height };
     /* The VMware renderer can consume commands asynchronously. Never wait
        in the scheduler or submit twice when a frame is still in flight. */
-    if (pending && reg(BUSY)) return;
+    if (pending && reg(BUSY)) return 0;
     pending = 0;
     if (!empty()) {
         running = 0;
-        return;
+        return 0;
     }
     __asm__ volatile ("sfence" ::: "memory");
     if (reserve) queue[Q_RESERVED] = sizeof update;
@@ -225,4 +226,5 @@ void svga_update(void) {
     __asm__ volatile ("mfence" ::: "memory");
     set(SYNC, 1);
     pending = 1;
+    return 1;
 }

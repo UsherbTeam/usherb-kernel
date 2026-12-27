@@ -33,6 +33,7 @@ void framebuffer_clear(uint32_t color) {
     int count = display_width() * display_height();
     for (int i = 0; i < count; i++)
         pixels[i] = color;
+    display_damage(0, 0, display_width(), display_height());
 }
 
 void framebuffer_pixel(int x, int y, uint32_t color) {
@@ -44,6 +45,7 @@ void framebuffer_pixel(int x, int y, uint32_t color) {
         return;
 
     pixels[y * stride + x] = color;
+    display_damage(x, y, 1, 1);
 }
 
 void framebuffer_rect(int x, int y, int width, int height, uint32_t color) {
@@ -58,7 +60,9 @@ void framebuffer_rect(int x, int y, int width, int height, uint32_t color) {
     if (bottom > rows) bottom = rows;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
+    if (right <= x || bottom <= y) return;
     for (int py = y; py < bottom; ++py)
         for (int px = x; px < right; ++px)
             pixels[py * stride + px] = color;
+    display_damage(x, y, right - x, bottom - y);
 }

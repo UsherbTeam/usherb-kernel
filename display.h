@@ -26,6 +26,9 @@ static inline unsigned display_bytes(void) { return display_stride() * display_h
 int display_init(void);
 int display_ready(void);
 int display_vmware(void);
+/* Kernel writers use the same damage accumulator as user mappings. */
+void display_written(unsigned offset, unsigned bytes);
+void display_damage(unsigned x, unsigned y, unsigned width, unsigned height);
 void display_refresh(void);
 int display_acquire(void);
 void display_release(void);

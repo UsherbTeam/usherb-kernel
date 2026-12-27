@@ -4,6 +4,13 @@
 
 void *memset(void *dst, int value, size_t count) {
     unsigned char *d = dst;
+    if (count >= 32) {
+        size_t words = count / 8;
+        uint64_t pattern = UINT64_C(0x0101010101010101) * (unsigned char)value;
+        __asm__ volatile ("cld; rep stosq" : "+D"(d), "+c"(words)
+                          : "a"(pattern) : "memory", "cc");
+        count %= 8;
+    }
     while (count--) *d++ = (unsigned char)value;
     return dst;
 }
@@ -11,12 +18,19 @@ void *memset(void *dst, int value, size_t count) {
 void *memcpy(void *dst, const void *src, size_t count) {
     unsigned char *d = dst;
     const unsigned char *s = src;
+    if (count >= 32) {
+        size_t words = count / 8;
+        __asm__ volatile ("cld; rep movsq" : "+D"(d), "+S"(s), "+c"(words)
+                          :: "memory", "cc");
+        count %= 8;
+    }
     while (count--) *d++ = *s++;
     return dst;
 }
 
 void *memmove(void *dst, const void *src, size_t count) {
-    if ((uintptr_t)dst <= (uintptr_t)src)
+    if (dst == src || !count) return dst;
+    if ((uintptr_t)dst < (uintptr_t)src || (uintptr_t)dst - (uintptr_t)src >= count)
         return memcpy(dst, src, count);
     unsigned char *d = dst;
     const unsigned char *s = src;

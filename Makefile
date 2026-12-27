@@ -139,6 +139,13 @@ run-serial: all
 CHECKS := test-version test-boot test-abi test-wayland test-qt test-yde
 .PHONY: $(CHECKS)
 test: $(CHECKS)
+.PHONY: test-display
+test-abi: test-display
+test-display: | build
+	$(CC) -std=c11 -O2 -Wall -Wextra tests/display.c -o build/display-test
+	./build/display-test
+	$(CC) -std=c11 -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/display.c -o build/display-test-native
+	./build/display-test-native
 $(CHECKS): test-%: build/usherb.iso
 	python3 tests/$*.py
 

@@ -523,7 +523,11 @@ static int socket_path(unsigned long addr, unsigned len, char *out)
     memcpy(&un, (const void *)addr, len);
     if (un.family != 1) return -EAFNOSUPPORT;
     if (!un.path[0]) return -EOPNOTSUPP; /* abstract names */
-    if (un.path[UNIX_PATH - 1]) return -ENAMETOOLONG;
+    /* Qt passes a full sockaddr_un with unspecified padding after the
+       pathname. A short addrlen is already zero-extended by the copy. */
+    size_t n = 0;
+    while (n < sizeof un.path && un.path[n]) ++n;
+    if (n == sizeof un.path) return -ENAMETOOLONG;
     TRY(vfs_resolve(un.path, out));
     if (strlen(out) >= UNIX_PATH) return -ENAMETOOLONG;
     return 0;

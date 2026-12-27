@@ -193,6 +193,20 @@ void _start(void)
     CHECK(sys(__NR_pread64, fd, (long)&sample, 4, 0, 0, 0) == 4 && sample == pixels[0]);
     CHECK(!call(close, fd, 0, 0));
     CHECK(pixels[0] == 0x346789);
+    /* Both mappings outlive the last fd. A fork has separate pixel PTEs,
+       and the child drops its own before the parent updates the same page. */
+    long child = call(fork, 0, 0, 0);
+    CHECK(child >= 0);
+    if (!child) {
+        pixels[800 * 300] = 0x246ace;
+        CHECK(!call(munmap, ptr, bytes, 0));
+        call(exit, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    int status = -1;
+    CHECK(call(wait4, child, &status, 0) == child && !status);
+    CHECK(pixels[800 * 300] == 0x246ace);
+    pixels[800 * 300] = 0x13579b;
     CHECK(!call(munmap, ptr, bytes, 0));
     fd = call(open, "/dev/fb0", O_RDONLY, 0);
     CHECK(fd >= 0 && call(write, fd, &pixel, 4) < 0);

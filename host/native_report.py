@@ -16,7 +16,9 @@ def report():
                    else "UNCONFIRMED" for step in ("version", "frame", "input")]
         lines.append(f"{name:13} {results[0]:12} {results[1]:12} {results[2]}")
     lines += ["", "PASS only covers the tested operation. It does not certify full application functionality.",
-              "UNCONFIRMED means the operation failed or did not complete during the probe."]
+              "UNCONFIRMED means the operation failed or did not complete during the probe.",
+              "Input tests use the guest keyboard and mouse. Kate saves a file, Dolphin creates a directory,",
+              "Konsole runs a Bash command and Firefox loads a local two-colour HTML document."]
     if (BUILD / "qt6pad.png").exists():
         shutil.copyfile(BUILD / "qt6pad.png", BUILD / "native/qt6pad.png")
     for item in BUILD.glob("ushell2*.p*"):

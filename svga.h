@@ -17,7 +17,8 @@ int svga_probe(struct svga_info *out);
    publish a frame after clearing the pixels and restore text on exit. */
 int svga_supports(unsigned width, unsigned height);
 int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height);
-void svga_update(void);
+/* A busy FIFO returns zero. Retain all damage until a later submission. */
+int svga_update(unsigned x, unsigned y, unsigned width, unsigned height);
 void svga_leave(void);
 
 #endif

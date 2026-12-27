@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "kptytest"):
+    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "spawntest", "memopstest", "kptytest"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     volume.dependencies(BUILD / "kptytest")
     # KPtyProcess registers Konsole sessions before exec'ing Bash.
@@ -119,6 +119,9 @@ def collect():
         desktop = Path("/usr/share/applications") / f"org.kde.{name}.desktop"
         if desktop.is_file():
             volume.add(desktop)
+    # GTK constructs a client-side xkb context in addition to the keymap
+    # supplied by wl_keyboard. Include the distribution's layout rules.
+    volume.tree("/usr/share/X11/xkb")
     volume.tree(MOZ)
     for name in ("firefox-bin", "plugin-container"):
         path = MOZ / name

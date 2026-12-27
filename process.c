@@ -164,24 +164,27 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     return t;
 }
 
-static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_exec)
+static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_exec,
+                       word child_sp)
 {
 #ifdef NATIVE_DESKTOP
-    /* The scheduler runs one task at a time and a syscall cannot be
-       preempted. Copy the calling thread's registers and its group's
-       address space and descriptors. Only the caller survives in the child. */
-    if (wait_exec && (active != current.leader || has_siblings())) return -11;
+    /* Only the calling thread sleeps. Its siblings can keep using the
+       original VM while the child runs with private process/FD state. */
+    int share_vm = wait_exec;
+    if (child_sp && (child_sp < 8 || !user_writable(child_sp - 8, 8))) return -14;
 #else
+    int share_vm = 0;
     if (active != current.leader || has_siblings()) return -11;
 #endif
     unsigned slot = free_slot();
     if (slot == SLOTS) return -11;
     int id = new_pid();
-    int rc = runtime_fork(slot, id, clear_tid);
+    int rc = runtime_fork(slot, id, clear_tid, share_vm);
     if (rc < 0) return rc;
     vfs_fork(slot);
     struct task *t = start_child(slot, slot, id, r);
     t->parent = current.leader;
+    if (child_sp) t->frame.rsp = child_sp;
     strcpy(t->path, executable);
     if (set_tid) {
         runtime_switch(slot);
@@ -196,8 +199,8 @@ static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_ex
 }
 
 /* Linux x86-64 clone(flags, child_sp, parent_tid, child_tid, tls).
-   Only the coherent pthread sharing model is supported. A thread consumes
-   one scheduler slot but no private memory image or new file table. */
+   For CLONE_THREAD support the coherent pthread sharing model. A thread
+   consumes one scheduler slot but no private memory image or file table. */
 static long clone_thread(const struct regs *r, word flags, word stack,
                          word parent_tid, word child_tid, word tls)
 {
@@ -296,6 +299,13 @@ static void finish(int status)
 #endif
     vfs_close_all();
     runtime_drop(owner.parent);
+#ifdef NATIVE_DESKTOP
+    /* Drop any held slot before SIG_IGN or a different waiting thread can
+       reap this child. A recycled PID slot must never delay vfork. */
+    for (unsigned i = 0; i < SLOTS; ++i)
+        if (tasks[i].state == VFORK && tasks[i].held == leader)
+            tasks[i].state = RUN;
+#endif
     owner.state = runtime_no_zombie(owner.parent) ? FREE : ZOMBIE;
 }
 
@@ -784,14 +794,21 @@ static long invoke(struct regs *r)
     case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
     case 56: {
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
+#ifdef NATIVE_DESKTOP
+        /* glibc posix_spawn falls back here when clone3 is unavailable.
+           Its supplied child stack and the parent's errno record must both
+           remain live in the same VM until execve or _exit. */
+        if (a == (0x100 | 0x4000 | 17)) /* CLONE_VM | CLONE_VFORK | SIGCHLD */
+            return fork_child(r, 0, 0, 1, b);
+#endif
         /* glibc fork uses clone with SIGCHLD. Both independent flags
          * refer to child_tid (r10), in the child's private address space. */
         const word set = 0x01000000, clear = 0x00200000;
         if ((a & ~(set | clear)) != 17 || b) return -22;
         if ((a & (set | clear)) && !user_writable(d, sizeof(int))) return -14;
-        return fork_child(r, (a & set) ? d : 0, (a & clear) ? d : 0, 0);
+        return fork_child(r, (a & set) ? d : 0, (a & clear) ? d : 0, 0, 0);
     }
-    case 57: case 58: return fork_child(r, 0, 0, nr == 58);
+    case 57: case 58: return fork_child(r, 0, 0, nr == 58, 0);
     case 59:
         if (active != current.leader || has_siblings()) return -16; /* EBUSY */
         return exec_tool(r);

@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -231,8 +232,40 @@ static void credentials(int type)
     close(p[1]);
 }
 
+/* QLocalServer and QLocalSocket pass a full sockaddr_un, with only the
+   pathname initialized. Different padding must still name the same socket. */
+static void local_paths(void)
+{
+    int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int client = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    CHECK(server >= 0 && client >= 0);
+    struct sockaddr_un address, observed;
+    memset(&address, 'x', sizeof address);
+    address.sun_family = AF_UNIX;
+    CHECK(bind(server, (struct sockaddr *)&address, sizeof address) == -1 &&
+          errno == ENAMETOOLONG);
+    snprintf(address.sun_path, sizeof address.sun_path, "/tmp/pairtest-%d.sock", (int)getpid());
+    address.sun_path[sizeof address.sun_path - 1] = 'x';
+    CHECK(bind(server, (struct sockaddr *)&address, sizeof address) == 0);
+    socklen_t len = sizeof observed;
+    CHECK(getsockname(server, (struct sockaddr *)&observed, &len) == 0);
+    CHECK(len == sizeof observed.sun_family + strlen(address.sun_path) + 1 &&
+          !memcmp(observed.sun_path, address.sun_path, strlen(address.sun_path) + 1));
+    CHECK(listen(server, 4) == 0);
+    address.sun_path[sizeof address.sun_path - 1] = 'y';
+    CHECK(connect(client, (struct sockaddr *)&address, sizeof address) == 0);
+    CHECK(readable(server));
+    int peer = accept4(server, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    CHECK(peer >= 0);
+    char c;
+    CHECK(write(client, "k", 1) == 1 && read(peer, &c, 1) == 1 && c == 'k');
+    CHECK(unlink(address.sun_path) == 0);
+    CHECK(close(peer) == 0 && close(client) == 0 && close(server) == 0);
+}
+
 int main(void)
 {
+    local_paths();
     credentials(SOCK_SEQPACKET);
     credentials(SOCK_DGRAM);
     credentials(SOCK_STREAM);
