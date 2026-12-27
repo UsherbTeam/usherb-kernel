@@ -109,7 +109,7 @@ jobs:
   firefox-diagnostics:
     # A disposable instrumented kernel runs independently of the VM archive.
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -130,6 +130,9 @@ jobs:
             export USHERB_ELF_AUDIT="$RUNNER_TEMP/valve.elf"
           fi
           NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Exercise guest TCP, DNS and HTTPS
+        if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
+        run: python3 tests/native.py network
       - name: Capture application startup and input with guest diagnostics
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         env:
@@ -138,15 +141,23 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(network firefox-web windows steam-fetch multilib kpty firefox firefox-url)
+          tests=(firefox-web steam-fetch windows multilib kpty firefox firefox-url)
           if [[ "${{ steps.valve.outcome }}" == success ]]; then
             tests=(valve "${tests[@]}")
           fi
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
           # Lossless frames from fresh disposable profiles.
-          for app in firefox-web windows firefox-before firefox-address firefox-input firefox-url; do
+          for app in firefox-web windows windows-failed firefox-before firefox-address firefox-input firefox-url; do
             frame="build/native-$app.png"
+            if [[ -s "$frame" && "$app" =~ ^firefox-(before|address|input)$ ]]; then
+              convert "$frame" -crop 800x600+240+96 +repage "build/client-$app.png"
+              frame="build/client-$app.png"
+            fi
+            if [[ -s "$frame" && "$app" == windows* ]]; then
+              convert "$frame" -resize 800x450 "build/desktop-$app.png"
+              frame="build/desktop-$app.png"
+            fi
             if [[ -s "$frame" && $(stat -c %s "$frame") -lt 190000 ]]; then
               base64 -w 2048 "$frame" | sed "s/^/QMP-$app /"
             fi

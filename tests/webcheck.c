@@ -118,6 +118,14 @@ static void tls_wait(SSL *ssl, int rc)
 
 static void https(void)
 {
+    int udp = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
+    CHECK(udp >= 0 && !setsockopt(udp, IPPROTO_IP, IP_RECVERR, &on, sizeof on));
+    int value = 0;
+    socklen_t len = sizeof value;
+    CHECK(!getsockopt(udp, IPPROTO_IP, IP_RECVERR, &value, &len) && value);
+    struct msghdr m = {0};
+    CHECK(recvmsg(udp, &m, MSG_ERRQUEUE | MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    close(udp);
     const char *name = "example.com";
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
     int rc = getaddrinfo(name, "443", &hints, &list);

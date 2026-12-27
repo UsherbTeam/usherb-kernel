@@ -150,6 +150,41 @@ static long ip_vectors(struct file *f, const struct vector *v, size_t count,
     return flags & MSG_TRUNC ? (long)rc : (long)take;
 }
 
+/* The UDP ICMP path keeps the original destination and offender.
+ * Linux sock_extended_err is 16 bytes on both ABIs. The control header
+ * differs, so pack it using the same ABI as the requesting process. */
+static long ip_receive_error(struct file *f, struct message_io *io)
+{
+    struct inet_report r;
+    inet_pump();
+    TRY(inet_report(f->inet.id, &r));
+    struct message *m = &io->hdr;
+    struct ip_address dst = { .family = 2, .port = { r.port >> 8, r.port } };
+    memcpy(dst.ip, r.destination, 4);
+    if (m->name && m->namelen)
+        memcpy((void *)m->name, &dst, m->namelen < sizeof dst ? m->namelen : sizeof dst);
+    m->namelen = m->name ? sizeof dst : 0;
+    m->flags |= 0x2000;
+    struct {
+        unsigned error;
+        unsigned char origin, type, code, pad;
+        unsigned info, data;
+        struct ip_address offender;
+    } body = { .error = r.error, .origin = 2, .type = 3, .code = r.code,
+               .info = r.mtu, .offender.family = 2 };
+    memcpy(body.offender.ip, r.offender, 4);
+    size_t header = control_size(io->compat), n = header + sizeof body;
+    if (m->controllen < n) m->flags |= MSG_CTRUNC;
+    if (m->controllen < header) { m->controllen = 0; return 0; }
+    if (n > m->controllen) n = m->controllen;
+    struct control_header h = { n, 0, 11 };
+    struct control32 h32 = { n, 0, 11 };
+    memcpy((void *)m->control, io->compat ? (void *)&h32 : (void *)&h, header);
+    memcpy((void *)(m->control + header), &body, n - header);
+    m->controllen = n;
+    return 0; /* The ICMP quote may contain only the original UDP header. */
+}
+
 static int ip_option(struct file *f, int set, int level, int opt, unsigned long value,
                      unsigned long len)
 {
@@ -162,6 +197,10 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
         memcpy(&result, (const void *)value, sizeof result);
         /* Segments are always sent immediately. The transport uses fixed
            buffers, so accept only requests satisfiable by those buffers. */
+        if (!level && opt == 11) { /* IP_RECVERR, requested by glibc's DNS resolver */
+            TRY(inet_recverr(f->inet.id, !!result));
+            return 0;
+        }
         if (level == 6 && opt == 1 && result && f->inet.type == SOCK_STREAM) return 0;
         if (level == 1 && (opt == 7 || opt == 8) && result > 0 && result <= 65536) return 0;
         return -ENOPROTOOPT;
@@ -171,7 +210,10 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
     if ((int)cap < 0) return -EINVAL;
     if (cap > sizeof result) cap = sizeof result;
     if (cap && !user_writable(value, cap)) return -EFAULT;
-    if (level == 6 && opt == 1 && f->inet.type == SOCK_STREAM) result = 1;
+    if (!level && opt == 11) {
+        result = inet_recverr(f->inet.id, -1);
+        if (result < 0) return result;
+    } else if (level == 6 && opt == 1 && f->inet.type == SOCK_STREAM) result = 1;
     else if (level == 1) {
         switch (opt) {
         case 3: result = f->inet.type; break;

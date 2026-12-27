@@ -32,7 +32,11 @@ struct client {
     int error, bound_ip, detached, rd, wr;
     unsigned long until;
     union {
-        struct { struct packets in, out; } udp;
+        struct {
+            struct packets in, out;
+            struct inet_report errors[QUEUE];
+            unsigned recverr, first_error, nerrors;
+        } udp;
         struct {
             /* output contains the unacknowledged prefix and then unsent
                bytes. FIN consumes a sequence number but no buffer space. */
@@ -572,7 +576,7 @@ static struct client *find_client(unsigned type, unsigned port,
 
 /* ICMP destination unreachable: only act on a matching connected flow.
    For TCP, only reject a pending SYN with its exact quoted sequence. */
-static void unreachable(const byte *p, unsigned len)
+static void unreachable(const byte *p, unsigned len, const byte *offender)
 {
     if (len < 8 + IP + 8 || p[0] != 3 || checksum(p, len, 0)) return;
     const byte *ip = p + 8;
@@ -582,12 +586,23 @@ static void unreachable(const byte *p, unsigned len)
     const byte *q = ip + IP;
     struct client *s = find_client(ip[9] == TCP ? STREAM : DGRAM,
                                    read16(q), ip + 16, read16(q + 2));
-    if (!s || !s->remote) return;
+    if (!s || s->detached) return;
     if (s->type == STREAM && (s->phase != SYN_SENT || read32(q + 4) != s->tcp.una)) return;
-    if (p[1] == 3) broken(s, 111);
-    else if (p[1] == 0) broken(s, 101);
-    else if (p[1] == 1) broken(s, 113);
-    else if (p[1] == 4) broken(s, 90);
+    int err = p[1] == 3 ? 111 : p[1] == 0 ? 101 : p[1] == 1 ? 113 : p[1] == 4 ? 90 : 0;
+    if (!err) return;
+    if (s->type == DGRAM && s->udp.recverr) {
+        if (s->udp.nerrors < QUEUE) {
+            unsigned k = (s->udp.first_error + s->udp.nerrors++) % QUEUE;
+            struct inet_report *r = &s->udp.errors[k];
+            r->error = err;
+            r->code = p[1];
+            r->mtu = p[1] == 4 ? read16(p + 6) : 0;
+            r->port = read16(q + 2);
+            memcpy(r->destination, ip + 16, 4);
+            memcpy(r->offender, offender, 4);
+        }
+        s->error = err;
+    } else if (s->remote) broken(s, err);
 }
 
 static void inet_input(unsigned n)
@@ -603,7 +618,7 @@ static void inet_input(unsigned n)
         memcmp(ip + 16, local, 4) || !unicast(read32(ip + 12))) return;
     const byte *p = ip + h;
     unsigned length = total - h;
-    if (ip[9] == 1) { unreachable(p, length); return; }
+    if (ip[9] == 1) { unreachable(p, length, ip + 12); return; }
     if (ip[9] != TCP && ip[9] != UDP) return;
     int tcp = ip[9] == TCP;
     if (length < (tcp ? 20u : 8u)) return;
@@ -719,6 +734,27 @@ int inet_error(int id)
     int err = s->error;
     s->error = 0;
     return err;
+}
+
+int inet_recverr(int id, int value)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->type != DGRAM) return -92;
+    if (!value) s->udp.nerrors = 0;
+    if (value >= 0) s->udp.recverr = !!value;
+    return s->udp.recverr;
+}
+
+int inet_report(int id, struct inet_report *r)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->type != DGRAM || !s->udp.nerrors) return -11;
+    *r = s->udp.errors[s->udp.first_error];
+    s->udp.first_error = (s->udp.first_error + 1) % QUEUE;
+    s->error = --s->udp.nerrors ? s->udp.errors[s->udp.first_error].error : 0;
+    return 0;
 }
 
 int inet_connect(int id, const byte ip[4], unsigned port)
@@ -858,6 +894,7 @@ int inet_events(int id)
     int events = s->error ? ERR : 0;
     if (s->rd) events |= IN | RDHUP;
     if (s->type == DGRAM) {
+        if (s->udp.nerrors) events |= ERR;
         if (s->udp.in.size) events |= IN;
         if (s->udp.out.size < QUEUE) events |= OUT;
         return events;

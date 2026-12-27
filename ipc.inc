@@ -1116,6 +1116,7 @@ static int message_vectors32(const struct message *m, int writing, size_t *bytes
 /* Validate all output ranges and snapshot the iovecs before stream_io
  * can consume bytes, install rights or write over overlapping user data. */
 #ifdef NATIVE_DESKTOP
+static long ip_receive_error(struct file *, struct message_io *);
 static long ip_vectors(struct file *, const struct vector *, size_t, size_t, int, unsigned, struct message *);
 #endif
 static long message_transfer(struct file *f, struct message_io *io, unsigned flags,
@@ -1136,6 +1137,8 @@ static long message_transfer(struct file *f, struct message_io *io, unsigned fla
 #endif
         TRY(vectors_copy(m->iov, m->iovlen, writing, &total));
 #ifdef NATIVE_DESKTOP
+    if (f->kind == INET_NODE && !writing && (flags & 0x2000)) /* MSG_ERRQUEUE */
+        return ip_receive_error(f, io);
     if (f->kind == INET_NODE)
         return ip_vectors(f, ipc->vectors, m->iovlen, total, writing, flags, m);
 #endif

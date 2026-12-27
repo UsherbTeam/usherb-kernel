@@ -19,7 +19,7 @@ done
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/crossmsg.c -o build/crossmsg32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/crossmsg.c -o build/crossmsg
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
-gcc -std=gnu11 -O2 -Wall -Wextra -pthread -I. -fno-pie -no-pie tests/desktopuser.c -o build/desktopuser
+gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/desktopuser.c -o build/desktopuser
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/webcheck.c -o build/webcheck -lssl -lcrypto
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/sockscale.c -o build/sockscale
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/threadscale.c -o build/threadscale

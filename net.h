@@ -27,6 +27,13 @@ int inet_send(int id, const void *data, unsigned len, const unsigned char *ip, u
 int inet_recv(int id, void *data, unsigned len, unsigned char *ip, unsigned *port, unsigned flags);
 int inet_name(int id, int peer, unsigned char ip[4], unsigned *port);
 int inet_error(int id); /* SO_ERROR: positive errno, read and clear */
+/* The error queue is separate from pending SO_ERROR. */
+struct inet_report {
+    unsigned error, code, mtu, port;
+    unsigned char destination[4], offender[4];
+};
+int inet_recverr(int id, int value);
+int inet_report(int id, struct inet_report *report);
 int inet_shutdown(int id, unsigned how);
 int inet_events(int id);
 int inet_available(int id);

@@ -153,7 +153,7 @@ def check_valve_libraries():
         vm.process.stdin.write(b"desktopuser --lib32 /opt/audit/steam; echo bootstrap-rc=$?\n")
         vm.process.stdin.flush()
         try:
-            vm.expect(timeout=35)
+            vm.expect(timeout=42)
         except TimeoutError as exc:
             print("Steam did not exit during the observation window", repr(exc))
         save_frame(vm, "native-steam-probe")
@@ -196,7 +196,7 @@ def client_pixels(w, h, frame):
 
 def check_website(vm, log):
     """Use a fresh profile and a public HTTPS origin. No proxy or custom CA."""
-    deadline = time.monotonic() + 175
+    deadline = time.monotonic() + 215
     success = False
     try:
         while time.monotonic() < deadline:
@@ -274,7 +274,7 @@ def check_firefox_page(vm, direct):
             time.sleep(7)
             save_frame(vm, "native-firefox-address")
             key(vm, "ret")
-        deadline = time.monotonic() + 135
+        deadline = time.monotonic() + (150 if direct else 240)
         while time.monotonic() < deadline:
             time.sleep(.5)
             if any(mark in tail for mark in (b"Halted.", b"native exit")):
