@@ -22,6 +22,8 @@ def start(folder, expected=None, *flags):
             terminal.run("apt install git", "Already installed: git")
             if expected == "debian":
                 terminal.run("apt install python3 sqlite3", "Installed: sqlite3", timeout=360)
+                terminal.run("pacman -S jq", "Installed: jq", timeout=180)
+                terminal.run("jq -n '6 * 7'", "42")
                 terminal.run("sqlite3 :memory: 'select 21*2;'", "42")
                 terminal.run("python3 -c 'import math; print(math.factorial(6))'", "720", timeout=45)
                 return
@@ -54,6 +56,18 @@ def start(folder, expected=None, *flags):
                 raise AssertionError("Python did not start")
             terminal.run("python -c 'print(6 * 7)'", "42", timeout=45)
             terminal.run("python3 /tmp/calc.py", "42", timeout=45)
+            if not expected:
+                # A session at the real CPython prompt, then back to Bash.
+                vm.stdin.write(b"python -q\n")
+                vm.stdin.flush()
+                terminal.expect(b">>> ", timeout=45)
+                vm.stdin.write(b"6 * 7\n")
+                vm.stdin.flush()
+                if "42" not in terminal.expect(b">>> ", timeout=20).splitlines()[1:-1]:
+                    raise AssertionError("Interactive calculation failed")
+                vm.stdin.write(b"exit()\n")
+                vm.stdin.flush()
+                terminal.expect(timeout=25)
             terminal.run("python -c 'import json; print(json.dumps([2, 3]))'", "[2, 3]", timeout=45)
             terminal.run("pacman -S python", "Already installed: python")
             terminal.run("jq -n '6 * 7'", "42")
