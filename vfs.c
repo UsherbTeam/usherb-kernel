@@ -674,18 +674,25 @@ static int terminal(int fd, unsigned request, unsigned long arg)
     static const struct {
         unsigned input, output, control, local;
         unsigned char line, cc[19];
-    } termios = {0x500, 5, 0xbf, 0x8a3b, 0, {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26}};
+        unsigned ispeed, ospeed;
+    } termios = {0x500, 5, 0xbf, 0x8a3b, 0,
+                 {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26}, 38400, 38400};
+    _Static_assert(sizeof termios == 44, "x86-64 termios2 layout");
+    enum { LEGACY_TERMIOS = 36 };
     static const uint16_t winsize[] = {25, 80, 0, 0};
     static const int group = 1;
     const void *value;
     size_t n;
     switch (request) {
-    case 0x5401: value = &termios; n = sizeof termios; break; /* TCGETS */
+    /* glibc >= 2.42 uses TCGETS2 in isatty(). Keep the original
+       TCGETS copy size for older callers, including the static shell. */
+    case 0x5401: value = &termios; n = LEGACY_TERMIOS; break;
+    case 0x802c542a: value = &termios; n = sizeof termios; break;
     case 0x540f: value = &group; n = sizeof group; break;     /* TIOCGPGRP */
     case 0x5413: value = winsize; n = sizeof winsize; break; /* TIOCGWINSZ */
     case 0x5410: return user_ok(arg, sizeof group) ? 0 : -EFAULT;
     case 0x5402: case 0x5403: case 0x5404:
-        return user_ok(arg, sizeof termios) ? 0 : -EFAULT;
+        return user_ok(arg, LEGACY_TERMIOS) ? 0 : -EFAULT;
     default: return -ENOTTY;
     }
     if (!user_writable(arg, n)) return -EFAULT;
