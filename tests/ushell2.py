@@ -23,7 +23,15 @@ def pixel(frame, x, y):
 def samples(vm, label, expected):
     def matches(frame):
         return all(pixel(frame, x, y) == color for x, y, color in expected)
-    return until(vm, label, matches, MODE)
+    try:
+        return until(vm, label, matches, MODE)
+    except AssertionError:
+        w, h, frame = vm.screenshot()
+        save_frame(vm, "ushell2-error")
+        if (w, h) == MODE:
+            print(label, [(x, y, hex(pixel(frame, x, y)), hex(c))
+                          for x, y, c in expected if pixel(frame, x, y) != c][:20])
+        raise
 
 
 def launch(vm, command):

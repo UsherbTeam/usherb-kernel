@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -48,9 +49,52 @@ static void shared(void)
     puts("SysV segment, semaphore and exit undo passed.");
 }
 
+static _Thread_local int marker;
+static int control[2];
+
+static void fork_bash(int tag)
+{
+    marker = tag;
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        if (marker != tag || getppid() != parent) _exit(33);
+        marker = 0;
+        execl("/bin/bash", "bash", "-c", "exit 42", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 42 && marker == tag);
+}
+
+static void *worker(void *unused)
+{
+    (void)unused;
+    char c;
+    CHECK(read(control[0], &c, 1) == 1 && c == '!');
+    fork_bash(75);
+    return NULL;
+}
+
+static void fork_threads(void)
+{
+    pthread_t thread;
+    CHECK(pipe(control) == 0);
+    CHECK(pthread_create(&thread, NULL, worker, NULL) == 0);
+    fork_bash(54);
+    CHECK(write(control[1], "!", 1) == 1);
+    CHECK(pthread_join(thread, NULL) == 0);
+    close(control[0]);
+    close(control[1]);
+    puts("Bash exec from group leader and worker passed.");
+}
+
 int main(void)
 {
     shared();
+    fork_threads();
     struct sysinfo info;
     CHECK(sysinfo(&info) == 0);
     size_t total = info.totalram * info.mem_unit;

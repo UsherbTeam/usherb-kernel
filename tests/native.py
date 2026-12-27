@@ -29,6 +29,8 @@ def session(home=None):
     with boot(None, video="vmware", iso=None, network=args,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         banner = vm.expect(timeout=70)
+        if "recovery console" in banner or "Package archive is invalid" in banner:
+            raise AssertionError("Guest could not start runit and Bash")
         if "Native desktop disk mounted." not in banner:
             raise AssertionError("Native application volume unavailable")
         try:
@@ -38,6 +40,8 @@ def session(home=None):
             if trace:
                 import struct
                 events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
+                from collections import Counter
+                print("Syscall counts", Counter(events).most_common(10))
                 print("Syscall tail (pid, nr, status, option)", events[-30:])
                 print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
                       e[2] != -2})[:50], flush=True)

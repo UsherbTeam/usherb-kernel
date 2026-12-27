@@ -43,6 +43,8 @@ struct volume {
     uint16_t names[NAME_BUCKETS], sibling[FILES + 1];
     uint16_t maps[MAP_BUCKETS], next[BLOCKS];
     uint32_t crc_table[256];
+    /* Last verified data block, shared by successive 4 KiB mmap reads. */
+    unsigned cached;
     uint8_t buf[BLOCK];
 };
 _Static_assert(sizeof(struct selector) == 512 && sizeof(struct page) == 1024 &&
@@ -50,7 +52,8 @@ _Static_assert(sizeof(struct selector) == 512 && sizeof(struct page) == 1024 &&
                "home disk layout");
 _Static_assert(FIRST_DATA + BLOCKS * (BLOCK / 512) == 4194304 &&
                4 + 4 * PAGES <= FIRST_DATA, "home disk capacity");
-_Static_assert(sizeof(struct volume) <= (6u << 20), "home scratch space");
+/* [310,315) MiB here; [315,316) MiB belongs to the ext2 cache in fs.c. */
+_Static_assert(sizeof(struct volume) <= (5u << 20), "home scratch space");
 
 static struct volume *const vol = (void *)(310UL << 20);
 static int mounted;
@@ -352,6 +355,7 @@ static void retire(unsigned b)
     memset(m, 0, sizeof *m);
     touch_block(b);
     vol->pending[vol->retired++] = b;
+    if (vol->cached == b + 1) vol->cached = 0;
 }
 
 static void discard(unsigned id, unsigned first)
@@ -419,12 +423,15 @@ int home_rename(const char *old, const char *to)
 
 static int read_block(unsigned b)
 {
+    if (vol->cached == b + 1) return 0;
+    vol->cached = 0;
     if (b == NONE) {
         memset(vol->buf, 0, BLOCK);
         return 0;
     }
     if (ide_home_transfer(FIRST_DATA + b * (BLOCK / 512), BLOCK / 512, vol->buf, 0) ||
         checksum(vol->buf, BLOCK) != block(b)->crc) return failed();
+    vol->cached = b + 1;
     return 0;
 }
 
@@ -444,6 +451,7 @@ static int write_block(unsigned id, unsigned logical, unsigned old)
     *find_block(id, logical) = b;
     vol->next[b] = NONE;
     touch_block(b);
+    vol->cached = b + 1;
     return 0;
 }
 
@@ -461,6 +469,7 @@ int home_truncate(const char *p, unsigned long size)
             unsigned old = *find_block(id, logical);
             if (old != NONE) {
                 if (read_block(old)) return -5;
+                vol->cached = 0;
                 memset(vol->buf + size % BLOCK, 0, BLOCK - size % BLOCK);
                 int r = write_block(id, logical, old);
                 if (r) return r;
@@ -485,8 +494,12 @@ long home_read(const char *p, unsigned long offset, void *data, unsigned long by
     while (done < bytes) {
         unsigned pos = offset % BLOCK, len = BLOCK - pos;
         if (len > bytes - done) len = bytes - done;
-        if (read_block(*find_block(id, offset / BLOCK))) return done ? (long)done : -5;
-        memcpy((uint8_t *)data + done, vol->buf + pos, len);
+        unsigned b = *find_block(id, offset / BLOCK);
+        if (b == NONE) memset((uint8_t *)data + done, 0, len);
+        else {
+            if (read_block(b)) return done ? (long)done : -5;
+            memcpy((uint8_t *)data + done, vol->buf + pos, len);
+        }
         offset += len;
         done += len;
     }
@@ -512,6 +525,7 @@ long home_write(const char *p, unsigned long offset, const void *data, unsigned 
         }
         if (old == NONE && vol->available <= 1) break;
         if (len != BLOCK && read_block(old)) return durable ? (long)durable : -5;
+        vol->cached = 0;
         memcpy(vol->buf + pos, (const uint8_t *)data + done, len);
         int r = write_block(id, logical, old);
         if (r) return durable ? (long)durable : r;

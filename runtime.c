@@ -63,8 +63,10 @@ struct runtime {
    page tables, so switching tasks never copies the user image. */
 struct space {
     struct runtime state;
+#ifndef NATIVE_DESKTOP
     _Alignas(PAGE) volatile word user[PAGES];
-    word pixels[FB_WINDOW / PAGE];
+#endif
+    _Alignas(PAGE) word pixels[FB_WINDOW / PAGE];
     word shared[SHM_SLOTS][WINDOW / PAGE];
 #ifdef NATIVE_DESKTOP
     _Alignas(PAGE) word directory[DIRECTORIES];
@@ -95,7 +97,17 @@ static struct thread_state {
 static unsigned running, active;
 #define local (threads[running])
 #define current (spaces[active].state)
+#ifdef NATIVE_DESKTOP
+/* The fixed low ELF/stack PTE array is the largest part of an address
+   space. Reserve whole pages at the end of the supervisor-only low pool.
+   Thread slots always use their leader's tables. */
+typedef volatile word low_ptes[PAGES];
+#define LOW_PTES_START ((2016UL << 20) - RUNTIME_SLOTS * sizeof(low_ptes))
+static low_ptes *const low_tables = (low_ptes *)LOW_PTES_START;
+#define ptes (low_tables[active])
+#else
 #define ptes (spaces[active].user)
+#endif
 static int initialized;
 static word nx, timer_start, wall_origin;
 
@@ -157,7 +169,8 @@ static void update(word i, word dirty)
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
 #define FRAME_FIRST (512UL << 20)
-#define FRAME_END   (2016UL << 20)
+#define FRAME_END   LOW_PTES_START
+_Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame pool");
 #define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
 #define BLOCK (512UL * PAGE)
 #define ANONYMOUS 32u
@@ -362,9 +375,11 @@ static void copy_leaves(volatile word *target, const volatile word *source, word
     }
 }
 
-static void copy_private(struct space *child, const struct space *parent)
+static void copy_private(unsigned slot)
 {
-    copy_leaves(child->user, parent->user, PAGES);
+    struct space *child = &spaces[slot];
+    const struct space *parent = &spaces[active];
+    copy_leaves(low_tables[slot], ptes, PAGES);
     for (word i = 0; i < DIRECTORIES; ++i) {
         word source = parent->directory[i] & PHYSICAL;
         if (!source) {
@@ -408,7 +423,7 @@ static void install_space(void)
         l3[(HIGH >> 30) + i / 512] = (word)&s->directory[i] | 7;
 #endif
     for (word i = 0; i < PAGES; i += 512)
-        l2[(FIRST >> 21) + i / 512] = (word)&s->user[i] | 7;
+        l2[(FIRST >> 21) + i / 512] = (word)&ptes[i] | 7;
     for (word i = 0; i < FB_WINDOW / PAGE; i += 512)
         video[((FB_USER >> 21) & 511) + i / 512] = i * PAGE < current.fb_length ?
             ((word)&s->pixels[i] | 7) : 0;
@@ -857,13 +872,13 @@ static long change_pages(word addr, word length, word prot, int unmap)
     return 0;
 }
 
-/* Linux MADV_DONTNEED on private anonymous mappings is a useful way for
-   allocators to return physical pages without giving up a virtual arena. */
+/* Private anonymous memory may be reclaimed immediately on MADV_FREE.
+   Like MADV_DONTNEED, it keeps the mapping and zero-fills the next fault. */
 static long advise(word addr, word length, word how)
 {
     if (addr % PAGE || !native_range(addr, length)) return -EINVAL;
     if (how <= 3 || how == 14 || how == 15 || how == 16 || how == 17) return 0;
-    if (how != 4) return -EINVAL;
+    if (how != 4 && how != 8) return -EINVAL;
     for (word a = addr; a < addr + length; a += PAGE) {
         volatile word *p = leaf(a);
         if (!p || !(MODE(*p) & ANONYMOUS)) return -EINVAL;
@@ -1317,6 +1332,9 @@ void runtime_init(void)
            cannot leak to a new task. Unused slots consume no boot time. */
 #ifdef NATIVE_DESKTOP
         nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
+        /* Only the first owner needs an explicit clear. fork replaces
+           every entry of its target before that slot can be scheduled. */
+        clear_bytes((word)ptes, sizeof(low_ptes));
         extend_memory();
         char digits[24];
         unsigned n = sizeof digits;
@@ -1422,7 +1440,7 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid)
     }
 
 #ifdef NATIVE_DESKTOP
-    copy_private(child, parent);
+    copy_private(slot);
     word copied = current.resident;
 #else
     /* Every initialized private PTE is present, even for supervisor-only

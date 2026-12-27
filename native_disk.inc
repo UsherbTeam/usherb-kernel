@@ -53,8 +53,19 @@ static unsigned native_lower(const char *path, unsigned limit)
 
 static const struct native_node *native_find(const char *path)
 {
+    if (!native_count) return NULL;
+    /* A walk under /usr/share/icons or a plugin directory revisits every
+       parent for each stat/access/open. The mounted index never changes. */
+    static unsigned hot[256];
+    unsigned h = 0;
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
+        h = h * 33u + *p;
+    unsigned *slot = &hot[h & 255];
+    if (*slot && !strcmp(path, native_name(*slot - 1))) return &native_nodes[*slot - 1];
     unsigned i = native_lower(path, native_count);
-    return i < native_count && !strcmp(path, native_name(i)) ? &native_nodes[i] : NULL;
+    if (i == native_count || strcmp(path, native_name(i))) return NULL;
+    *slot = i + 1;
+    return &native_nodes[i];
 }
 
 static int native_index_valid(const struct native_header *h, unsigned padded)
@@ -74,7 +85,7 @@ static int native_index_valid(const struct native_header *h, unsigned padded)
     }
     if (((next + 2047u) & ~2047u) != h->sectors) return 0;
 
-    unsigned files = 0;
+    unsigned files = 0, last_parent = UINT32_MAX;
     for (unsigned i = 0; i < h->nodes; ++i) {
         const struct native_node *e = &native_nodes[i];
         if (e->name != pos || pos >= h->bytes || e->id > h->objects) return 0;
@@ -97,8 +108,11 @@ static int native_index_valid(const struct native_header *h, unsigned padded)
             char parent[512];
             memcpy(parent, path, start - 1);
             parent[start - 1] = 0;
-            unsigned j = native_lower(parent, i);
-            if (j == i || native_nodes[j].id || strcmp(native_name(j), parent)) return 0;
+            if (last_parent >= i || strcmp(native_name(last_parent), parent)) {
+                unsigned j = native_lower(parent, i);
+                if (j == i || native_nodes[j].id || strcmp(native_name(j), parent)) return 0;
+                last_parent = j;
+            }
         }
         /* Never replace the init stages or package database from this disk. */
         if (!strcmp(path, INIT_PATH) || !strcmp(path, MANIFEST) ||
@@ -176,7 +190,19 @@ static void native_list(const char *dir, void (*emit)(const char *, int))
     for (; i < native_count; ++i) {
         const char *path = native_name(i);
         if (strncmp(path, prefix, n)) break;
-        if (strchr(path + n, '/')) continue;
+        const char *slash = strchr(path + n, '/');
+        if (slash) {
+            /* Only direct children are visible. All descendants beginning
+               with "name/" precede "name0". Skip the entire sorted range
+               without losing sibling names like "name.png" or "name0". */
+            char after[512];
+            size_t len = slash - path;
+            memcpy(after, path, len);
+            after[len] = '/' + 1;
+            after[len + 1] = 0;
+            i = native_lower(after, native_count) - 1;
+            continue;
+        }
         if (!strcmp(path, "/bin") || !strcmp(path, "/usr") ||
             !strcmp(path, "/usr/bin") || !strcmp(path, "/dev") ||
             !strcmp(path, "/proc") || (on_disk && fs_ino(path) > 0)) continue;

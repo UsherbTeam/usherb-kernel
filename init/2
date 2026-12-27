@@ -11,6 +11,10 @@ if [[ -f /usr/share/usherb/native-versions ]]; then
     export QT_QPA_PLATFORM=usherb QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/usherb-qt5/platforms
     export QT_QPA_FONTDIR=/usr/lib/usherb-qt5/fonts QT_NO_GLIB=1 QT_STYLE_OVERRIDE=Fusion
     export QT_QUICK_BACKEND=software QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins
+    # Use local Unix addresses. Do not autolaunch a host X11 bus.
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+    export KATE_SKIP_DBUS=1
     export SHELL=/bin/bash USER=root LOGNAME=root LANG=C.UTF-8
     for d in "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; do
         [[ -d "$d" ]] || mkdir "$d"

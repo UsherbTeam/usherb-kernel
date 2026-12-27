@@ -86,17 +86,50 @@ static union page super_page, group_page, block_map, inode_map;
 #define SB (super_page.super)
 #define GD (group_page.group)
 
+#ifdef NATIVE_DESKTOP
+/* A negative lookup in the package index still needs to check ext2.
+   Reuse hot directory and inode blocks instead of issuing PIO requests
+   for every failed theme, locale or plugin probe. No deferred writes. */
+enum { CACHE_BLOCKS = 512 };
+struct block_cache {
+    uint16_t tag[CACHE_BLOCKS];  /* zero is not a valid data block */
+    union page page[CACHE_BLOCKS];
+};
+_Static_assert(sizeof(struct block_cache) <= (1UL << 20), "ext2 cache");
+static struct block_cache *const cache = (void *)(315UL << 20);
+
+static void clear_cache(void)
+{
+    memset(cache->tag, 0, sizeof cache->tag);
+}
+#endif
+
 static int disk_error(void)
 {
     if (mounted) console_write("IDE error. Data disk taken offline.\n");
     mounted = 0;
+#ifdef NATIVE_DESKTOP
+    clear_cache();
+#endif
     return IO;
 }
 
 static int transfer(unsigned block, union page *page, int write)
 {
     if (!block || block >= BLOCKS || (write && !mounted)) return FORMAT;
-    return ide_transfer(0, 2 * block, 2, page->data, write) < 0 ? disk_error() : 0;
+#ifdef NATIVE_DESKTOP
+    unsigned index = block % CACHE_BLOCKS;
+    if (!write && cache->tag[index] == block) {
+        *page = cache->page[index];
+        return 0;
+    }
+#endif
+    if (ide_transfer(0, 2 * block, 2, page->data, write) < 0) return disk_error();
+#ifdef NATIVE_DESKTOP
+    cache->page[index] = *page;
+    cache->tag[index] = block;
+#endif
+    return 0;
 }
 
 /* Block 1 is the first bit of the block bitmap. Inodes also start at 1. */
@@ -132,6 +165,9 @@ static int save_inode(unsigned ino, const struct inode *node)
 int fs_mount(void)
 {
     mounted = 0;
+#ifdef NATIVE_DESKTOP
+    clear_cache();
+#endif
     TRY(transfer(1, &super_page, 0));
     if (SB.magic != 0xef53 || SB.state != 1 || SB.first != 1 || SB.log_block ||
         SB.blocks != BLOCKS || SB.bpg < BLOCKS || SB.inodes != INODES ||

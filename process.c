@@ -165,7 +165,14 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
 
 static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_exec)
 {
+#ifdef NATIVE_DESKTOP
+    /* The scheduler runs one task at a time and a syscall cannot be
+       preempted. Copy the calling thread's registers and its group's
+       address space and descriptors. Only the caller survives in the child. */
+    if (wait_exec && (active != current.leader || has_siblings())) return -11;
+#else
     if (active != current.leader || has_siblings()) return -11;
+#endif
     unsigned slot = free_slot();
     if (slot == SLOTS) return -11;
     int id = new_pid();
@@ -173,7 +180,7 @@ static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_ex
     if (rc < 0) return rc;
     vfs_fork(slot);
     struct task *t = start_child(slot, slot, id, r);
-    t->parent = active;
+    t->parent = current.leader;
     strcpy(t->path, executable);
     if (set_tid) {
         runtime_switch(slot);

@@ -3,7 +3,7 @@
 #define USHERB_RUNTIME_H
 
 #ifdef NATIVE_DESKTOP
-#define RUNTIME_SLOTS 32
+#define RUNTIME_SLOTS 88
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);
 int runtime_exec_room(unsigned long bytes);

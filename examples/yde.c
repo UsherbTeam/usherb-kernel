@@ -1500,7 +1500,7 @@ static int launch(char *const argv[])
         perror(argv[0]);
         _exit(127);
     }
-    const char *app = argv[1] ? argv[1] : argv[0];
+    const char *app = !strcmp(argv[0], "/usr/bin/wlrun") && argv[1] ? argv[1] : argv[0];
     char problem[192] = "";
     if (pid < 0) {
         snprintf(problem, sizeof problem, "Не удалось запустить %s: %s", app, strerror(errno));
@@ -1662,8 +1662,21 @@ int main(int argc, char **argv)
             else {
                 char *const *argv = action == ACT_WINDOWS ? windows : action == ACT_PLOT ? plot : qt;
 #ifdef NATIVE_DESKTOP
-                char *const local[] = {native_path, NULL};
-                if (action == ACT_NATIVE) argv = local;
+                /* Keep the application attached to this session until it
+                   releases the display, including Kate which normally forks. */
+                char *local[] = {native_path, NULL, NULL, NULL};
+                if (action == ACT_NATIVE) {
+                    if (!strcmp(native_path, "/usr/bin/kate")) {
+                        local[1] = "--block";
+                        local[2] = "--new";
+                    } else if (!strcmp(native_path, "/usr/bin/dolphin")) {
+                        local[1] = "--new-window";
+                        local[2] = getenv("HOME");
+                    } else if (!strcmp(native_path, "/usr/bin/konsole")) {
+                        local[1] = "--separate";
+                    }
+                    argv = local;
+                }
 #endif
                 if (launch(argv)) running = 0, result = 1;
             }

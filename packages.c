@@ -146,6 +146,8 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
                          (!e->executable && (!strcmp(e->path, "/usr/lib/usherb-calc/lib/python312.zip") ||
                                              !strcmp(e->path, "/usr/share/usherb/hrghuiet.py")))))
                 file = "calculator"; /* exact immutable paths allowed only at boot */
+            else if (boot && !e->executable && !strcmp(e->path, "/usr/share/usherb/ushell2.png"))
+                file = "ushell2.png";
             else if (boot && e->executable && !strcmp(e->path, INIT_PATH))
                 file = e->path + 6;
             else if (boot && e->executable && (!strcmp(e->path, "/etc/runit/1") ||
@@ -202,11 +204,46 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
     return -1;
 }
 
+#ifdef NATIVE_DESKTOP
+/* The desktop index misses many speculative theme and plugin paths.
+   Keep the much smaller USTAR fallback searchable without moving its
+   entries, since BusyBox and other users retain pointers into items. */
+static uint16_t order[MAX_FILES];
+static unsigned sorted;
+
+static unsigned lower(const char *path, unsigned end)
+{
+    unsigned lo = 0;
+    while (lo < end) {
+        unsigned mid = lo + (end - lo) / 2;
+        if (strcmp(items[order[mid]].path, path) < 0) lo = mid + 1;
+        else end = mid;
+    }
+    return lo;
+}
+
+static struct entry *successor(const char *path)
+{
+    while (sorted < count) {
+        unsigned pos = lower(items[sorted].path, sorted);
+        memmove(order + pos + 1, order + pos, (sorted - pos) * sizeof *order);
+        order[pos] = sorted++;
+    }
+    unsigned i = lower(path, sorted);
+    return i == sorted ? NULL : &items[order[i]];
+}
+#endif
+
 static struct entry *find(const char *path)
 {
+#ifdef NATIVE_DESKTOP
+    struct entry *e = successor(path);
+    return e && !strcmp(path, e->path) ? e : NULL;
+#else
     for (unsigned i = 0; i < count; ++i)
         if (!strcmp(items[i].path, path)) return &items[i];
     return NULL;
+#endif
 }
 
 static int cache_filename(const char *path)
@@ -282,15 +319,20 @@ static const struct entry *lookup(const char *path)
 #include "native_disk.inc"
 #endif
 
+static const unsigned char *archive_data(const char *path, unsigned long *size)
+{
+    const struct entry *e = lookup(path);
+    if (size) *size = !e ? 0 : e->data == manifest ? manifest_size : e->size;
+    return e ? e->data : NULL;
+}
+
 const unsigned char *pkg_lookup(const char *path, unsigned long *size)
 {
 #ifdef NATIVE_DESKTOP
     const struct native_node *node = native_find(path);
     if (node) return native_load(node, size);
 #endif
-    const struct entry *e = lookup(path);
-    if (size) *size = !e ? 0 : e->data == manifest ? manifest_size : e->size;
-    return e ? e->data : NULL;
+    return archive_data(path, size);
 }
 
 int pkg_stat(const char *path, unsigned long *size)
@@ -302,7 +344,7 @@ int pkg_stat(const char *path, unsigned long *size)
         return node->id != 0;
     }
 #endif
-    return pkg_lookup(path, size) != NULL;
+    return archive_data(path, size) != NULL;
 }
 
 int pkg_exec(const char *path)
@@ -327,11 +369,21 @@ int pkg_is_dir(const char *path)
 #ifdef NATIVE_DESKTOP
     const struct native_node *node = native_find(path);
     if (node) return !node->id;
-#endif
+    size_t n = strlen(path);
+    char prefix[sizeof items[0].path];
+    if (n == 1 && *path == '/') return count != 0;
+    if (n + 1 >= sizeof prefix) return 0;
+    memcpy(prefix, path, n);
+    prefix[n++] = '/';
+    prefix[n] = 0;
+    const struct entry *e = successor(prefix);
+    return e && !strncmp(e->path, prefix, n);
+#else
     size_t n = strlen(path);
     for (unsigned i = 0; i < count; ++i)
         if (relative(path, n, items[i].path)) return 1;
     return 0;
+#endif
 }
 
 void pkg_list(const char *dir, void (*emit)(const char *, int))
@@ -518,6 +570,9 @@ static int store(unsigned length, const char *expected, int cache)
         writable = 0;
     }
     count = old_count;
+#ifdef NATIVE_DESKTOP
+    if (sorted > count) sorted = 0;
+#endif
     manifest_size = old_size;
     manifest[old_size] = 0;
     return writable ? -1 : -2;
