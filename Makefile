@@ -10,6 +10,10 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pic \
           -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none \
           -I. -MMD -MP
+ifeq ($(NATIVE_DESKTOP),1)
+CPPFLAGS += -DNATIVE_DESKTOP
+CFLAGS += $(CPPFLAGS)
+endif
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
            build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
            build/ide.o build/rtl8139.o build/e1000.o build/net.o build/bridge.o build/sha256.o build/online.o build/display.o build/svga.o build/framebuffer.o build/input.o
@@ -32,7 +36,7 @@ build/%.o: %.c Makefile | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/boot.o: boot.S Makefile | build
-	$(CC) -m64 -c $< -o $@
+	$(CC) $(CPPFLAGS) -m64 -c $< -o $@
 
 # Separate freestanding ring-3 utility image at a fixed user address.
 build/tools.o: user/tools.c Makefile build/usherb_version.h | build
@@ -89,7 +93,7 @@ build/wlrun: examples/wlrun.c Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
 build/yde: examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
-	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none examples/yde.c -o $@ -lz
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lz
 
 build/packages.tar: build/yde
 

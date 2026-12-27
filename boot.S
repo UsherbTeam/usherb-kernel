@@ -5,7 +5,11 @@
 .set MAX_MODULE, 8*1024*1024
 .set PACKAGE_COPY, 352*1024*1024
 .set MAX_PACKAGE, 128*1024*1024
-.set MEM_MIB, 2016                /* eight private address spaces + shared arena */
+#ifdef NATIVE_DESKTOP
+.set MEM_MIB, 2880                /* includes supervisor app disk at 2048..2880 MiB */
+#else
+.set MEM_MIB, 2016
+#endif
 
 .section .multiboot,"a",@progbits
 .balign 4
@@ -57,10 +61,14 @@ _start:
     hlt
     jmp .Lram_halt
 .Lram_msg:
+#ifdef NATIVE_DESKTOP
+    .asciz "Usherb native desktop needs 3 GiB RAM. Set VM memory to 3072 MiB."
+#else
     .asciz "Usherb needs 2 GiB RAM. Use run.sh or set the VM memory to 2048 MiB."
+#endif
 .Lram_ok:
     addl $1024, %eax
-    shll $10, %eax                /* end of contiguous RAM on our 2 GiB PC */
+    shll $10, %eax                /* end of contiguous RAM below the PCI hole */
     cmpl $1, 20(%ebx)
     jb .Lbad
     cmpl $2, 20(%ebx)
@@ -135,8 +143,18 @@ _start:
     movl $(pdpt+7), pml4
     movl $(pd+7), pdpt
     movl $(pd+4096+7), pdpt+8
+#ifdef NATIVE_DESKTOP
+    movl $(pd+8192+3), pdpt+16
+#endif
     xorl %ecx, %ecx
 .Lpage:
+#ifdef NATIVE_DESKTOP
+    /* Both framebuffer aliases must remain unmapped until video init. */
+    cmpl $1024, %ecx
+    jae .Lidentity
+    cmpl $1008, %ecx
+    jae .Lnext
+#endif
     cmpl $160, %ecx
     jb .Lidentity
     cmpl $176, %ecx
@@ -383,6 +401,9 @@ gdt_pointer:
 pml4: .skip 4096
 pdpt: .skip 4096
 pd:   .skip 8192
+#ifdef NATIVE_DESKTOP
+      .skip 4096
+#endif
 tss:  .skip 104
 user_rsp: .skip 8
 .global bash_bytes

@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Collect signed Ubuntu and Mozilla applications for the read-only IDE volume."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build"
+LIB = Path("/usr/lib/x86_64-linux-gnu")
+MOZ = Path("/usr/lib/firefox")
+QPA = BUILD / "qpa/libqusherb.so"
+KDE = ("dolphin", "kate", "konsole")
+PROGRAMS = (*KDE, "firefox")
+
+
+def installed(name):
+    return sp.check_output(["dpkg-query", "-W", "-f=${Version}", name], text=True)
+
+
+class Volume:
+    def __init__(self):
+        self.files = {}
+        self.source = set()
+
+    def add(self, path, dest=None):
+        path = Path(path)
+        real = path.resolve(strict=True)
+        if not (real.is_relative_to("/usr") or real.is_relative_to(BUILD)
+                or real.is_relative_to("/etc/fonts")):
+            raise ValueError(f"Outside the package tree: {path} -> {real}")
+        dest = dest or str(path)
+        if dest not in self.files:
+            self.files[dest] = real.read_bytes()
+            if real.is_relative_to("/usr"):
+                self.source.add(str(real))
+        return self.files[dest]
+
+    def tree(self, directory, pattern="**/*"):
+        for path in sorted(Path(directory).glob(pattern)):
+            if path.is_file():
+                self.add(path)
+
+    def dependencies(self, program):
+        # Only signed distribution executables and the plugin built in this job.
+        env = dict(os.environ, LC_ALL="C")
+        if program.is_relative_to(MOZ):
+            env["LD_LIBRARY_PATH"] = str(MOZ)
+        results = sp.check_output(["ldd", program], text=True, env=env)
+        for line in results.splitlines():
+            if "not found" in line:
+                raise ValueError(f"{program}: {line}")
+            fields = line.split()
+            if len(fields) < 3 or fields[1] != "=>":
+                continue
+            name, path = fields[0], Path(fields[2])
+            if not path.is_relative_to(MOZ):
+                self.add(path, "/lib/x86_64-linux-gnu/" + name)
+
+    def versions(self):
+        packages = set(PROGRAMS)
+        pending = set(self.source)
+        for listing in sorted(Path("/var/lib/dpkg/info").glob("*.list")):
+            if not pending:
+                break
+            for line in listing.read_text(errors="replace").splitlines():
+                if line.startswith(("/lib/", "/bin/")):
+                    line = "/usr" + line
+                if line in pending:
+                    pending.remove(line)
+                    packages.add(listing.stem)
+        # Shared MIME caches are generated from the packaged XML files.
+        pending.discard("/usr/share/mime/mime.cache")
+        if pending:
+            print("Generated resources or unowned paths:", sorted(pending)[:10])
+        packages.add("shared-mime-info")
+        fmt = r"${binary:Package} ${Version} ${source:Package}=${source:Version}\n"
+        rows = sp.check_output(["dpkg-query", "-W", "-f=" + fmt, *sorted(packages)], text=True)
+        (BUILD / "native-versions").write_text(rows)
+        for name in packages:
+            name = name.split(":")[0]
+            notice = Path("/usr/share/doc") / name / "copyright"
+            if notice.is_file():
+                self.add(notice)
+        self.files["/usr/share/usherb/native-versions"] = rows.encode()
+
+
+def collect():
+    volume = Volume()
+    for name in PROGRAMS:
+        path = MOZ / name if name == "firefox" else Path("/usr/bin") / name
+        blob = volume.add(path)
+        if not blob.startswith(b"\x7fELF\x02\x01") or blob[18:20] != b">\x00":
+            raise ValueError(f"Expected an x86-64 ELF at {path}")
+        print("Native ELF", name, installed(name), hashlib.sha256(blob).hexdigest())
+        volume.dependencies(path)
+    volume.tree(MOZ)
+    volume.dependencies(MOZ / "libxul.so")
+    for lib in ("libgtk-3.so.0", "libdbus-glib-1.so.2", "libasound.so.2", "libXt.so.6"):
+        path = LIB / lib
+        if path.is_file():
+            volume.add(path, "/lib/x86_64-linux-gnu/" + lib)
+            volume.dependencies(path)
+    volume.files["/usr/bin/firefox"] = (
+        b'#!/bin/bash\nexport LD_LIBRARY_PATH=/usr/lib/firefox\n'
+        b'exec /usr/lib/firefox/firefox "$@"\n')
+    for folder in ("kate", "katepart", "konsole", "dolphin", "katexmltools",
+                   "org.kde.syntax-highlighting", "kservices5", "kservicetypes5",
+                   "kxmlgui5", "kf5", "mime"):
+        if folder == "mime":
+            volume.tree("/usr/share/mime", "*")
+        else:
+            volume.tree(Path("/usr/share") / folder)
+    for folder in ("platforminputcontexts", "imageformats", "iconengines",
+                   "styles", "kf5/parts", "kf5/kio", "ktexteditor"):
+        for plugin in sorted((LIB / "qt5/plugins" / folder).glob("*.so")):
+            volume.add(plugin)
+            volume.dependencies(plugin)
+    for name in ("DejaVuSans.ttf", "DejaVuSansMono.ttf", "DejaVuSans-Bold.ttf"):
+        volume.add(Path("/usr/share/fonts/truetype/dejavu") / name,
+                   "/usr/lib/usherb-qt5/fonts/" + name)
+    if QPA.is_file():
+        volume.add(QPA, "/usr/lib/usherb-qt5/platforms/libqusherb.so")
+        volume.dependencies(QPA)
+    volume.add("/usr/share/icons/hicolor/index.theme")
+    volume.tree("/usr/share/terminfo/x", "xterm*")
+    volume.tree("/usr/lib/terminfo/x", "xterm*")
+    volume.files["/etc/passwd"] = b"root:x:0:0:root:/root:/bin/bash\n"
+    volume.files["/etc/group"] = b"root:x:0:\n"
+    volume.files["/etc/nsswitch.conf"] = b"passwd: files\ngroup: files\nhosts: files dns\n"
+    volume.files["/etc/hosts"] = b"127.0.0.1 localhost usherb\n"
+    volume.files["/etc/fonts/fonts.conf"] = (
+        b'<?xml version="1.0"?><fontconfig><dir>/usr/lib/usherb-qt5/fonts</dir>'
+        b'<cachedir>/tmp/fonts</cachedir></fontconfig>\n')
+    volume.versions()
+    print("Native payload", len(volume.files), "files,",
+          sum(map(len, volume.files.values())) >> 20, "MiB")
+    return volume.files
+
+
+if __name__ == "__main__":
+    BUILD.mkdir(exist_ok=True)
+    files = collect()
+    if len(sys.argv) > 1:
+        from native_disk import write_image
+        size = write_image(Path(sys.argv[1]), files)
+        print("Native disk", size >> 20, "MiB")

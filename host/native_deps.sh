@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Used on the disposable Ubuntu 24.04 image builder, never on a user's PC.
+set -euo pipefail
+key=$(mktemp)
+trap 'rm -f "$key"' EXIT
+curl -fsSL --retry 3 https://packages.mozilla.org/apt/repo-signing-key.gpg > "$key"
+fingerprint=35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
+test "$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="pub"{nextkey=1} nextkey && $1=="fpr"{print $10; nextkey=0}')" = "$fingerprint"
+gpg --dearmor < "$key" | sudo tee /etc/apt/keyrings/usherb-mozilla.gpg >/dev/null
+echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/usherb-mozilla.gpg] https://packages.mozilla.org/apt mozilla main' |
+  sudo tee /etc/apt/sources.list.d/usherb-mozilla.list
+printf 'Package: firefox\nPin: origin packages.mozilla.org\nPin-Priority: 1001\n' |
+  sudo tee /etc/apt/preferences.d/usherb-mozilla
+sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update -qq
+apt-cache policy firefox
+sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-private-dev qt5-qmake \
+  qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libwayland-dev libwayland-bin wayland-protocols \
+  xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
+  libfreetype-dev fonts-dejavu-core dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2
+test -x /usr/lib/firefox/firefox
+dpkg-query -W firefox kate dolphin konsole

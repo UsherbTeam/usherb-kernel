@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Native desktop on Usherb
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install distribution binaries on the disposable image builder
+        run: bash host/native_deps.sh
+      - name: Resolve KDE and Firefox libraries and data
+        run: python3 host/native_packages.py
