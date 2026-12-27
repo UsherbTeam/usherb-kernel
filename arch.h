@@ -3,15 +3,16 @@
 #define USHERB_ARCH_H
 #include <stdint.h>
 
-/* Order matches the stack frame in syscall_entry. rcx is userspace RIP,
-   r11 is the saved flags word. The handler may replace the whole frame. */
+/* Same layout for SYSCALL, preemption and return from a fault. */
 struct regs {
-    unsigned long rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11, rsp;
+    unsigned long rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11;
     unsigned long rbx, rbp, r12, r13, r14, r15;
+    unsigned long rip, cs, flags, rsp, ss;
 };
+void task_tick(struct regs *r);
 
 void process_fault(unsigned vector);
-_Noreturn void resume_parent(const struct regs *frame);
+_Noreturn void resume_task(const struct regs *frame);
 void syscall_dispatch(struct regs *r);
 #define INIT_PATH "/sbin/runit"
 int start_init(void);

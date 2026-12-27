@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* A single foreground chain. Each parent resumes only after its child
- * finishes. PID 1 and every nested shell retain independent snapshots. */
+/* Single CPU. Preempt only on a user timer frame. Blocking kernel calls
+ * suspend a saved syscall, never a kernel stack or a borrowed user pointer. */
 #include "arch.h"
 #include "packages.h"
 #include "online.h"
@@ -15,173 +15,318 @@
 #define TOOL_ARG (TOOLS + 0x10000)
 #define TOOL_TOP (83 * MIB)
 #define MAX_ARGS 64
+#define SLOTS RUNTIME_SLOTS
+#define BLOCKED VFS_RETRY
+#define FOREVER (~0UL)
 
-_Static_assert(VFS_MAX_PARENTS == RUNTIME_MAX_PARENTS, "fork stack sizes");
-static struct suspended {
+typedef unsigned long word;
+enum state { FREE, RUN, RETRY, SLEEP, FUTEX, VFORK, ZOMBIE };
+struct task {
     struct regs frame;
     unsigned char fx[512] __attribute__((aligned(16)));
     char path[512];
-    int pid;
-} parents[RUNTIME_MAX_PARENTS];
-static unsigned depth;
-static int pid = 1, next_pid = 2;
-/* A shell may fork every member of a pipeline before waiting for any.
- * Keep completed children separate from live address-space snapshots. */
-enum { MAX_EXITED = 32 };
-struct result { int pid, group, status; };
-static struct exits {
-    unsigned count;
-    struct result item[MAX_EXITED];
-} exited[RUNTIME_MAX_PARENTS + 1];
-static int restarting;
-static char executable[512] = INIT_PATH;
+    int pid, group, status, execed, stopped, changed, fatal;
+    unsigned parent, held;
+    enum state state;
+    word start, timeout, key;
+    unsigned mask;
+    int timed;
+};
+
+_Static_assert(SLOTS == VFS_SLOTS, "one file table per address space");
+static struct task tasks[SLOTS] = {
+    [0] = { .pid = 1, .path = INIT_PATH, .state = RUN }
+};
+static unsigned active;
+#define current (tasks[active])
+#define executable (current.path)
+static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
 
-int process_id(void) { return pid; }
-int process_parent_id(void) { return depth ? parents[depth - 1].pid : 0; }
+static int live(unsigned s)
+{
+    return tasks[s].state != FREE && tasks[s].state != ZOMBIE;
+}
+
+int process_id(void) { return current.pid; }
+int process_parent_id(void) { return active ? tasks[current.parent].pid : 0; }
 const char *process_path(void) { return executable; }
-const char *process_init_path(void) { return depth ? parents[0].path : executable; }
+const char *process_init_path(void) { return tasks[0].path; }
 int process_wants_reboot(void) { return restarting; }
+/* /proc enumerates a bounded table. The pointer is borrowed for this
+ * syscall only. A zombie retains its PID and path until wait4 consumes it. */
+int process_query(unsigned slot, int *ppid, char *state, const char **path)
+{
+    if (slot >= SLOTS || tasks[slot].state == FREE) return 0;
+    const struct task *t = &tasks[slot];
+    *ppid = slot ? tasks[t->parent].pid : 0;
+    *state = t->state == ZOMBIE ? 'Z' : t->stopped ? 'T' : t->state == RUN ? 'R' : 'S';
+    *path = t->path;
+    return t->pid;
+}
+
+int process_child(int pid)
+{
+    for (unsigned i = 1; i < SLOTS; ++i)
+        if (live(i) && tasks[i].parent == active && tasks[i].pid == pid)
+            return tasks[i].execed ? -13 : 1;
+    return 0;
+}
 
 static int new_pid(void)
 {
     for (;;) {
         int candidate = next_pid++;
         if (next_pid > 32767) next_pid = 2;
-        if (candidate == pid) continue;
-        unsigned i = 0;
-        while (i < depth && parents[i].pid != candidate) ++i;
-        if (i < depth) continue;
-        int taken = 0;
-        for (i = 0; i <= depth; ++i)
-            for (unsigned j = 0; j < exited[i].count; ++j)
-                if (exited[i].item[j].pid == candidate) taken = 1;
-        if (!taken) return candidate;
+        unsigned i;
+        for (i = 0; i < SLOTS; ++i)
+            if (tasks[i].state != FREE && tasks[i].pid == candidate) break;
+        if (i == SLOTS) return candidate;
     }
 }
 
-static long fork_child(struct regs *r)
+static void save_fx(struct task *t)
 {
-    if (depth == RUNTIME_MAX_PARENTS || exited[depth].count == MAX_EXITED) return -11;
-    int rc = runtime_save();
-    if (rc < 0) return rc;
-    vfs_save();
-    struct suspended *p = &parents[depth];
-    p->frame = *r;
-    __asm__ volatile ("fxsave64 %0" : "=m"(p->fx));
-    strcpy(p->path, executable);
-    p->pid = pid;
-    pid = new_pid();
-    exited[++depth].count = 0;
-    return 0;
+    __asm__ volatile ("fxsave64 %0" : "=m"(t->fx));
 }
 
-static void finish(struct regs *r, int status)
+static long fork_child(struct regs *r, word child_tid, int wait_exec)
 {
-    if (!depth) {
-        runtime_unmap_fb();
+    unsigned slot;
+    for (slot = 1; slot < SLOTS && tasks[slot].state != FREE; ++slot) {}
+    if (slot == SLOTS) return -11;
+    int id = new_pid();
+    int rc = runtime_fork(slot, id);
+    if (rc < 0) return rc;
+    vfs_fork(slot);
+    struct task *t = &tasks[slot];
+    memset(t, 0, sizeof *t);
+    t->pid = id;
+    t->parent = active;
+    t->state = RUN;
+    t->frame = *r;
+    t->frame.rax = 0;
+    save_fx(t);
+    strcpy(t->path, current.path);
+    /* CLONE_CHILD_SETTID is a write to the child's private memory only. */
+    if (child_tid) {
+        runtime_switch(slot);
+        *(int *)child_tid = id;
+        runtime_switch(active);
+    }
+    if (wait_exec) {
+        current.state = VFORK;
+        current.held = slot;
+    }
+    return id;
+}
+
+static void activate(unsigned slot)
+{
+    if (slot == active) return;
+    runtime_switch(slot);
+    vfs_switch(slot);
+    active = slot;
+}
+
+static void finish(int status)
+{
+    if (!active) {
+        runtime_unmap_shared();
         vfs_close_all();
         console_write("\nPID 1 exited. Usherb recovery console.\n");
         shell_run();
         machine_halt();
     }
-    int group = runtime_pgid();
-    runtime_restore();
-    vfs_restore();
-    struct suspended *p = &parents[--depth];
-    strcpy(executable, p->path);
-    __asm__ volatile ("fxrstor64 %0" :: "m"(p->fx) : "memory");
-    *r = p->frame;
-    struct exits *q = &exited[depth];
-    q->item[q->count++] = (struct result){ pid, group, status };
-    r->rax = pid;
-    pid = p->pid;
+    for (unsigned i = 1; i < SLOTS; ++i)
+        if (tasks[i].state != FREE && tasks[i].parent == active) tasks[i].parent = 0;
+    current.group = runtime_pgid();
+    current.status = status;
+    current.stopped = current.changed = current.fatal = 0;
+    vfs_close_all();
+    runtime_drop(current.parent);
+    current.state = ZOMBIE;
 }
 
-/* Only a failed user child can be discarded. The saved parent syscall
- * frame, address space and file table are restored exactly as on exit. */
-void process_fault(unsigned vector)
+static int child_event(void)
 {
-    if (!depth) return;
-    unsigned signal;
-    switch (vector) {
-    case 0: case 16: case 19: signal = 8; break; /* SIGFPE */
-    case 6: signal = 4; break;                   /* SIGILL */
-    case 12: case 13: case 14: signal = 11; break;
-    case 17: signal = 7; break;
-    default: return;
-    }
-    struct regs saved;
-    console_write("\nUser program stopped: ");
-    console_write(executable);
-    console_write("\n");
-    finish(&saved, signal);
-    resume_parent(&saved);
+    for (unsigned i = 1; i < SLOTS; ++i)
+        if (tasks[i].parent == active && tasks[i].state == ZOMBIE) return 1;
+    return 0;
 }
 
-static long wait_child(long pid, unsigned long status, unsigned long usage)
+static long wait_child(int target, word status, unsigned options, word usage)
 {
-    struct exits *q = &exited[depth];
-    for (unsigned i = 0; i < q->count; ++i) {
-        struct result child = q->item[i];
-        if ((pid > 0 && child.pid != pid) ||
-            (!pid && child.group != runtime_pgid()) ||
-            (pid < -1 && child.group != -pid)) continue;
-        if ((status && !user_writable(status, sizeof(int))) ||
-            (usage && !user_writable(usage, 144))) return -14;
-        if (status) *(int *)status = child.status;
+    if (options & ~(1u | 2u | 8u)) return -22;
+    if ((status && !user_writable(status, 4)) ||
+        (usage && !user_writable(usage, 144))) return -14;
+    int found = 0;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        struct task *t = &tasks[i];
+        if (t->state == FREE || t->parent != active) continue;
+        if (target > 0 && target != t->pid) continue;
+        if (target <= 0 && target != -1) {
+            long pgid = t->state == ZOMBIE ? t->group :
+                runtime_call(121, t->pid, 0, 0, 0, 0, 0);
+            if (pgid != (target ? -(long)target : runtime_pgid())) continue;
+        }
+        found = 1;
+        int code;
+        if (t->state == ZOMBIE) {
+            code = t->status;
+            t->state = FREE;
+        } else if (t->changed && (options & (t->stopped ? 2 : 8))) {
+            code = t->stopped ? (19 << 8) | 127 : 0xffff;
+            t->changed = 0;
+        } else continue;
+        if (status) *(int *)status = code;
         if (usage) memset((void *)usage, 0, 144);
-        for (++i; i < q->count; ++i) q->item[i - 1] = q->item[i];
-        --q->count;
-        return child.pid;
+        return t->pid;
     }
-    return -10; /* ECHILD */
+    return !found ? -10 : (options & 1) ? 0 : BLOCKED;
 }
 
-/* runit polls a nonblocking self-pipe before waitpid(WNOHANG). A child
- * that has already exited interrupts the wait, without a 14 second delay.
- * No general sleeping scheduler or asynchronous signal injection yet. */
-static long poll_read(unsigned long addr, unsigned long n, unsigned long timeout)
+static long send_signal(int target, unsigned sig)
+{
+    if (!sig || sig > 64) return runtime_call(62, target, sig, 0, 0, 0, 0);
+    if (sig != 9 && sig != 19 && sig != 18) return -38;
+    if (target == 1) return -1; /* PID 1 owns system shutdown. */
+    unsigned hits = 0;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        struct task *t = &tasks[i];
+        if (!live(i) || (target > 0 && t->pid != target)) continue;
+        if (target == -1 && active == i) continue;
+        if (target <= 0 && target != -1) {
+            long group = runtime_call(121, t->pid, 0, 0, 0, 0, 0);
+            if (group != (target ? -(long)target : runtime_pgid())) continue;
+        }
+        if (sig == 9) t->fatal = sig;
+        else if (t->stopped != (sig == 19)) {
+            t->stopped = sig == 19;
+            t->changed = 1;
+        }
+        ++hits;
+    }
+    return hits ? 0 : -3;
+}
+
+/* A retry must keep its original deadline across unrelated input and ticks.
+ * Millisecond time is rounded down by the clock, so allow one partial tick. */
+static void timer(word delay)
+{
+    if (current.timed) return;
+    current.timed = 1;
+    current.start = net_millis();
+    current.timeout = delay;
+}
+
+static int expired(const struct task *t)
+{
+    return t->timed && t->timeout != FOREVER &&
+           (!t->timeout || net_millis() - t->start > t->timeout);
+}
+
+long task_sleep(word ms)
+{
+    if (!ms) return 0;
+    timer(ms);
+    current.state = SLEEP;
+    return BLOCKED;
+}
+
+long task_futex_wait(word key, unsigned mask, word ms)
+{
+    if (!ms) return -110;
+    timer(ms);
+    current.key = key;
+    current.mask = mask;
+    current.state = FUTEX;
+    return BLOCKED;
+}
+
+long task_futex_wake(word key, unsigned mask, unsigned limit)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < SLOTS && count < limit; ++i) {
+        struct task *t = &tasks[i];
+        if (t->state != FUTEX || t->key != key || !(t->mask & mask) || expired(t))
+            continue;
+        t->state = RUN;
+        t->frame.rax = 0;
+        t->timed = 0;
+        ++count;
+    }
+    return count;
+}
+
+static long poll_result(int ready, word timeout)
+{
+    if (ready || !timeout) return ready;
+    /* In particular, wake runit for waitpid even when its self-pipe is empty. */
+    if (child_event()) return -4;
+    timer(timeout);
+    return expired(&current) ? 0 : BLOCKED;
+}
+
+static long poll_read(word addr, word n, word timeout)
 {
     struct poll_fd { int fd; short events, revents; } *fds = (void *)addr;
     if (n > 256) return -22;
     if (n && !user_writable(addr, n * sizeof(*fds))) return -14;
-    unsigned long start = timeout ? net_millis() : 0;
-    for (;;) {
-        int ready = 0;
-        for (unsigned i = 0; i < n; ++i) {
-            struct poll_fd *p = &fds[i];
-            p->revents = p->fd < 0 ? 0 : vfs_poll(p->fd, p->events);
-            if (p->revents) ++ready;
-        }
-        if (ready || !timeout) return ready;
-        if (exited[depth].count) return -4; /* EINTR */
-        /* One extra tick accounts for the fractional first millisecond. */
-        unsigned long elapsed = net_millis() - start;
-        if (elapsed > timeout) return 0;
-        if (timeout - elapsed > 55)
-            __asm__ volatile ("sti; hlt; cli" ::: "memory");
-        else
-            __asm__ volatile ("pause");
+    int ready = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        struct poll_fd *p = &fds[i];
+        p->revents = p->fd < 0 ? 0 : vfs_poll(p->fd, p->events);
+        if (p->revents) ++ready;
     }
+    return poll_result(ready, timeout);
 }
 
-static long ppoll_read(unsigned long addr, unsigned long n, unsigned long ts,
-                       unsigned long mask, unsigned long mask_size)
+static long read_timeout(word addr, word units, word *ms)
 {
-    if (mask) {
-        if (mask_size != sizeof(unsigned long)) return -22;
-        if (!user_ok(mask, mask_size)) return -14;
-        /* Cannot atomically replace a signal mask in the synchronous runtime. */
-        return -38;
+    *ms = FOREVER;
+    if (!addr) return 0;
+    long ts[2];
+    if (!user_ok(addr, sizeof ts)) return -14;
+    memcpy(ts, (const void *)addr, sizeof ts);
+    if (ts[0] < 0 || (word)ts[1] >= units) return -22;
+    if ((word)ts[0] > (~0UL - 1000) / 1000) return -75;
+    *ms = ts[0]*1000UL + (ts[1]*1000UL + units - 1) / units;
+    return 0;
+}
+
+static long select_read(word n, word rd, word wr, word ex, word time, int nano)
+{
+    if (n > 256) return -22;
+    word bytes = ((n+63)/64) * sizeof(word), timeout;
+    int rc = read_timeout(time, nano ? 1000000000 : 1000000, &timeout);
+    if (rc) return rc;
+    word addr[3] = {rd, wr, ex}, result[3][4] = {{0}};
+    int masks[] = {1,4,2};
+    for (int j = 0; j < 3; ++j)
+        if (addr[j] && bytes && !user_writable(addr[j], bytes)) return -14;
+    int ready = 0;
+    for (unsigned fd = 0; fd < n; ++fd) {
+        word bit = 1UL << (fd % 64);
+        int events = 0;
+        for (int j = 0; j < 3; ++j)
+            if (addr[j] && (((word *)addr[j])[fd/64] & bit)) events |= masks[j];
+        if (!events) continue;
+        int state = vfs_poll(fd, events);
+        if (state & 32) return -9;
+        if (state & 16) state |= 1;
+        if (state & 8) state |= 5;
+        for (int j = 0; j < 3; ++j)
+            if (state & events & masks[j]) {
+                result[j][fd/64] |= bit;
+                ++ready;
+            }
     }
-    if (!ts) return poll_read(addr, n, ~0UL);
-    long time[2];
-    if (!user_ok(ts, sizeof time)) return -14;
-    memcpy(time, (const void *)ts, sizeof time);
-    if (time[0] < 0 || (unsigned long)time[1] >= 1000000000) return -22;
-    if ((unsigned long)time[0] > (~0UL - 1000) / 1000) return -75;
-    return poll_read(addr, n, time[0] * 1000UL + (time[1] + 999999) / 1000000);
+    long status = poll_result(ready, timeout);
+    if (status >= 0)
+        for (int j = 0; j < 3; ++j)
+            if (addr[j] && bytes) memcpy((void *)addr[j], result[j], bytes);
+    return status;
 }
 
 /* Linux-style argv insertion for the two interpreters in this image.
@@ -255,8 +400,11 @@ static long exec_tool(struct regs *r)
         char previous[512];
         strcpy(previous, executable);
         strcpy(executable, interpreter ? "/bin/bash" : path);
+        int was_execed = current.execed;
+        current.execed = 1;
         int rc = shell ? launch_bash(argc, vec[0], vec[1]) :
                         launch_program(path, argc, vec[0], vec[1]);
+        current.execed = was_execed;
         strcpy(executable, previous); /* exec only returns on failure */
         return rc;
     }
@@ -283,7 +431,9 @@ static long exec_tool(struct regs *r)
     size_t length = (unsigned long)_binary_applets_bin_end -
                     (unsigned long)_binary_applets_bin_start;
     if (length > TOOL_ARG - TOOLS) return -8;
-    runtime_unmap_fb();
+    runtime_init();
+    runtime_clear_user();
+    current.execed = 1;
     vfs_exec();
     strcpy(executable, path);
     memcpy((void *)TOOLS, _binary_applets_bin_start, length);
@@ -292,48 +442,78 @@ static long exec_tool(struct regs *r)
     memcpy(text, strings, used);
     for (unsigned i = 0; i < argc; ++i) args[i] = text + offsets[i];
     args[argc] = NULL;
-    *r = (struct regs){.rdi = argc, .rsi = TOOL_ARG, .rcx = TOOLS,
-                       .rsp = TOOL_TOP - 8, .r11 = 2};
+    *r = (struct regs){.rdi = argc, .rsi = TOOL_ARG, .rip = TOOLS,
+                       .rsp = TOOL_TOP - 8, .flags = 0x202, .cs = 0x23, .ss = 0x1b};
     return 0;
 }
 
-void syscall_dispatch(struct regs *r)
+/* Let PID 1 observe the completion of its stage and execute stage 3.
+ * Drop the remaining sessions first, including orphaned background jobs. */
+static void request_shutdown(int reboot)
+{
+    restarting = reboot;
+    unsigned stage = active;
+    while (tasks[stage].parent) stage = tasks[stage].parent;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        if (i == stage) continue;
+        if (live(i)) {
+            activate(i);
+            finish(9);
+        }
+        tasks[i].state = FREE;
+    }
+    activate(stage);
+    finish(0);
+}
+
+static long invoke(struct regs *r)
 {
     long nr = r->rax;
-    unsigned long a = r->rdi, b = r->rsi, c = r->rdx;
-    unsigned long d = r->r10, e = r->r8, f = r->r9;
+    word a = r->rdi, b = r->rsi, c = r->rdx;
+    word d = r->r10, e = r->r8, f = r->r9;
     long rc;
     switch (nr) {
-    case SYS_ONLINE: rc = online_call(a, b, c); break;
-    case 7: rc = poll_read(a, b, (int)c < 0 ? ~0UL : (unsigned)c); break;
-    case 271: rc = ppoll_read(a, b, c, d, e); break;
+    case SYS_ONLINE: return online_call(a, b, c);
+    case 7: return poll_read(a, b, (int)c < 0 ? FOREVER : (unsigned)c);
+    case 23: return select_read(a, b, c, d, e, 0);
+    case 24: return 0;
+    case 270: /* pselect6 */
+        if (f && !user_ok(f, 16)) return -14;
+        if (f && *(word *)f) return -38;
+        return select_read(a, b, c, d, e, 1);
+    case 271: { /* ppoll */
+        if (d) return e != 8 ? -22 : !user_ok(d, 8) ? -14 : -38;
+        word timeout;
+        rc = read_timeout(c, 1000000000, &timeout);
+        return rc ? rc : poll_read(a, b, timeout);
+    }
+    case 232: case 281: case 441: { /* epoll_wait, epoll_pwait, epoll_pwait2 */
+        if (nr != 232 && e) return f != 8 ? -22 : !user_ok(e, 8) ? -14 : -38;
+        word timeout = (int)d < 0 ? FOREVER : (unsigned)d;
+        if (nr == 441 && (rc = read_timeout(d, 1000000000, &timeout))) return rc;
+        return poll_result(vfs_epoll((int)a, b, (int)c), timeout);
+    }
     case 56: /* glibc fork uses clone with SIGCHLD and child TID flags */
-        if ((a & ~0x01200000UL) != 17 || b) { rc = -22; break; }
-        if ((a & 0x01000000) && !user_writable(d, 4)) { rc = -14; break; }
-        rc = fork_child(r);
-        if (!rc && (a & 0x01000000)) *(int *)d = pid;
-        break;
-    case 57: case 58: rc = fork_child(r); break;
-    case 59: rc = exec_tool(r); break;
-    case 60: case 231: finish(r, (a & 255) << 8); return;
-    case 61: rc = wait_child((int)a, b, d); break;
-    case 162: rc = 0; break; /* sync: block writes already flushed */
+        if ((a & ~0x01200000UL) != 17 || b) return -22;
+        if ((a & 0x01000000) && !user_writable(d, 4)) return -14;
+        return fork_child(r, (a & 0x01000000) ? d : 0, 0);
+    case 57: case 58: return fork_child(r, 0, nr == 58);
+    case 59: return exec_tool(r);
+    case 60: case 231: finish((a & 255) << 8); return 0;
+    case 61: return wait_child((int)a, b, (unsigned)c, d);
+    case 62: return send_signal((int)a, (unsigned)b);
+    case 162: return 0; /* sync: block writes already flushed */
     case 169: { /* Linux reboot, including runit's startup CAD_OFF */
         if ((unsigned)a != 0xfee1dead || ((unsigned)b != 672274793 &&
             (unsigned)b != 85072278 && (unsigned)b != 369367448 &&
-            (unsigned)b != 537993216)) { rc = -22; break; }
+            (unsigned)b != 537993216)) return -22;
         unsigned op = (unsigned)c;
-        if (!op) { rc = 0; break; }
-        if (op != 0x01234567 && op != 0xcdef0123 && op != 0x4321fedc) {
-            rc = -22; break;
-        }
-        if (depth && strcmp(executable, INIT_PATH)) {
-            /* With synchronous fork the only running subtree is the
-               foreground stage. Return its completion to PID 1 so that
-               runit executes stage 3 before its final reboot syscall. */
-            restarting = op == 0x01234567;
-            while (depth) finish(r, 0);
-            return;
+        if (!op) return 0;
+        if (op != 0x01234567 && op != 0xcdef0123 && op != 0x4321fedc)
+            return -22;
+        if (active) {
+            request_shutdown(op == 0x01234567);
+            return 0;
         }
         if (op == 0x01234567 || restarting) machine_reboot();
         console_write("Usherb halted.\n");
@@ -341,7 +521,99 @@ void syscall_dispatch(struct regs *r)
     }
     default:
         rc = vfs_call(nr, a, b, c, d, e, f);
-        if (rc == -38) rc = runtime_call(nr, a, b, c, d, e, f);
+        return rc == -38 ? runtime_call(nr, a, b, c, d, e, f) : rc;
     }
-    r->rax = (unsigned long)rc;
+}
+
+/* Only side-effect-free would-block results are retried. A short transfer
+ * or delivered descriptor completes a syscall even if more data is due.
+ * The saved frame belongs to the task, not to the scheduler's C stack. */
+static int ready(unsigned slot)
+{
+    struct task *t = &tasks[slot];
+    if (!live(slot)) return 0;
+    if (t->fatal) {
+        activate(slot);
+        finish(t->fatal);
+        return 0;
+    }
+    if (t->stopped) return 0;
+    if (t->state == VFORK) {
+        if (live(t->held) && !tasks[t->held].execed) return 0;
+        t->state = RUN;
+    }
+    if (t->state == SLEEP || t->state == FUTEX) {
+        if (!expired(t)) return 0;
+        t->frame.rax = t->state == SLEEP ? 0 : (word)-110;
+        t->state = RUN;
+    }
+    activate(slot);
+    if (t->state == RETRY) {
+        long rc = invoke(&t->frame);
+        if (rc == BLOCKED) return 0;
+        t->frame.rax = rc;
+        t->state = RUN;
+    }
+    t->timed = 0;
+    return 1;
+}
+
+static void schedule(struct regs *r)
+{
+    unsigned previous = active;
+    if (live(active)) {
+        current.frame = *r;
+        save_fx(&current);
+    }
+    for (;;) {
+        for (unsigned n = 1; n <= SLOTS; ++n) {
+            unsigned next = (previous + n) % SLOTS;
+            if (!ready(next)) continue;
+            *r = current.frame;
+            __asm__ volatile ("fxrstor64 %0" :: "m"(current.fx) : "memory");
+            return;
+        }
+        /* Every process is blocked. An IRQ only wakes this loop in ring 0. */
+        __asm__ volatile ("sti; hlt; cli" ::: "memory");
+    }
+}
+
+void task_tick(struct regs *r)
+{
+    schedule(r);
+}
+
+void syscall_dispatch(struct regs *r)
+{
+    long nr = r->rax;
+    current.timed = 0;
+    long rc = invoke(r);
+    if (rc == BLOCKED) {
+        if (current.state == RUN) current.state = RETRY;
+    } else {
+        r->rax = rc;
+        current.timed = 0;
+    }
+    if (current.state != RUN || current.stopped || current.fatal || nr == 24 || nr == 62)
+        schedule(r);
+}
+
+void process_fault(unsigned vector)
+{
+    if (!active) return;
+    unsigned signal;
+    switch (vector) {
+    case 0: case 16: case 19: signal = 8; break;
+    case 6: signal = 4; break;
+    case 12: case 13: case 14: signal = 11; break;
+    case 17: signal = 7; break;
+    default: return;
+    }
+    console_write("\nUser program stopped: ");
+    console_write(executable);
+    console_write("\n");
+    finish(signal);
+    struct regs saved;
+    schedule(&saved);
+    resume_task(&saved);
 }

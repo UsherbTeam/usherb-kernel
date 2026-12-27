@@ -12,7 +12,7 @@ EXTENSIONS = frozenset("""
     _datetime _contextvars _opcode _typing _queue _elementtree _posixsubprocess
     _pickle _interpreters _interpqueues _interpchannels _blake2 _sha2 _sha3
     _md5 _sha1 _zoneinfo _multibytecodec binascii zlib
-    unicodedata _string fcntl termios select mmap errno
+    unicodedata _string fcntl termios select _socket mmap errno
 """.split())
 OMIT = {"test", "tests", "ensurepip", "idlelib", "tkinter", "turtledemo",
         "site-packages", "dist-packages", "__pycache__", "venv"}

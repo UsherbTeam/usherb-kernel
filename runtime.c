@@ -9,14 +9,19 @@
 typedef unsigned long word;
 extern int process_id(void);
 extern int process_parent_id(void);
+extern int process_child(int pid);
+extern long task_sleep(word milliseconds);
+extern long task_futex_wait(word key, unsigned mask, word timeout_ms);
+extern long task_futex_wake(word key, unsigned mask, unsigned limit);
 
 enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
     EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38, EOVERFLOW = 75,
     PAGE = 4096, FIRST = 4 << 20, LAST = 96 << 20,
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 80 << 20,
-    PAGES = (LAST - FIRST) / PAGE, SNAPSHOT = 128 << 20,
-    POOL_PAGES = ((220 << 20) - SNAPSHOT) / PAGE, PTE_DIRTY = 1 << 6,
+    PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
+    FB_USER = 322 << 20, SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
+    SHM_END = 304 << 20, SHM_SLOTS = 4, WINDOW = 4 << 20,
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
 };
 
@@ -25,31 +30,35 @@ enum {
 
 struct action { word handler, flags, restorer, mask; };
 struct usage { word peak_pages, switches; };
+struct mapping { word physical, length, prot; int id; };
 struct runtime {
+    struct mapping shared[SHM_SLOTS];
     struct usage self, children;
     word fs, heap, mask, umask;
-    int pgid, sid;
+    int pid, pgid, sid;
     word fb_length, fb_prot;
     struct action actions[64];
     unsigned char pages[PAGES];
 };
 
-/* Packed data pages live in the supervisor-only 128..220 MiB pool. Reuse
-   a spare bit in each suspended page's mode byte for its dirty flag. */
-_Static_assert(POOL_PAGES == PAGES, "one full address space must fit");
-_Static_assert(!(PTE_DIRTY & (READ | WRITE | EXEC | ALLOCATED)), "page flags overlap");
-struct snapshot {
+/* boot.S clears this supervisor-only region. Each slot owns its lower
+   page tables, so switching tasks never copies the 92 MiB user image. */
+struct space {
     struct runtime state;
-    word first;
-    int pid, baseline;
+    _Alignas(PAGE) volatile word user[PAGES];
+    word pixels[512];
+    word shared[SHM_SLOTS][WINDOW / PAGE];
 };
-static struct runtime current;
-static struct snapshot parents[RUNTIME_MAX_PARENTS];
-static unsigned depth;
-static word used_pages;
-/* The CPU updates dirty bits even when Usherb itself writes guest memory. */
-static volatile word ptes[PAGES] __attribute__((aligned(PAGE)));
-static int zero_baseline, initialized;
+#define spaces ((struct space *)(304UL << 20))
+_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (12UL << 20), "page table reserve");
+_Static_assert(FB_BYTES <= (2UL << 20), "one L2 slot for the display");
+_Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
+_Static_assert((352UL << 20) + (RUNTIME_SLOTS - 1) * (LAST - FIRST) <= (1000UL << 20),
+               "supervisor identity map");
+static unsigned active;
+#define current (spaces[active].state)
+#define ptes (spaces[active].user)
+static int initialized;
 static word nx, timer_start, wall_origin;
 
 static word msr(unsigned number)
@@ -77,46 +86,81 @@ static void flush(void)
     __asm__ volatile ("mov %0,%%cr3" :: "r"(cr3()) : "memory");
 }
 
-/* Supervisor can still snapshot the whole guest, including PROT_NONE,
-   with CR0.WP clear. User access is controlled independently for each page. */
-static void update(word i, word dirty)
+static word backing(unsigned slot)
 {
-    unsigned mode = current.pages[i];
+    return slot ? (352UL << 20) + (slot - 1) * (LAST - FIRST) : 128UL << 20;
+}
+
+/* Linux tasks have identical virtual ranges but different physical frames.
+   Keep supervisor writes possible even to read-only pages (CR0.WP clear). */
+static word private_entry(word physical, unsigned mode, word dirty)
+{
     word flags = 1;
     if (mode & (READ | WRITE | EXEC)) flags |= 4;
     if (mode & WRITE) flags |= 2;
     if (!(mode & EXEC)) flags |= nx;
-    ptes[i] = (FIRST + i * PAGE) | flags | (dirty & PTE_DIRTY);
+    return physical | flags | (dirty & PTE_DIRTY);
 }
 
-/* Dedicated virtual aperture outside guest RAM and fork snapshots. Only
-   actual pixel pages are user-accessible, never the entire PCI BAR. */
-enum { FB_USER = 322UL << 20 };
-_Static_assert(FB_BYTES <= (2UL << 20), "one L2 slot for the display");
-static volatile word pixel_pt[512] __attribute__((aligned(PAGE)));
+static void update(word i, word dirty)
+{
+    ptes[i] = private_entry(backing(active) + i * PAGE, current.pages[i], dirty);
+}
 
-static void install_fb_pages(void)
+/* No user instruction or interrupt-driven switch occurs while the directory
+   is being replaced. The kernel, GRUB modules and physical aliases stay put. */
+static void install_space(void)
 {
     const word mask = 0x000ffffffffff000UL;
     word *l4 = (word *)(cr3() & mask);
     word *l3 = (word *)(l4[0] & mask);
     word *l2 = (word *)(l3[0] & mask);
+    struct space *s = &spaces[active];
+    for (word i = 0; i < PAGES; i += 512)
+        l2[(FIRST >> 21) + i / 512] = (word)&s->user[i] | 7;
+    l2[FB_USER >> 21] = current.fb_length ? ((word)s->pixels | 7) : 0;
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+        word index = (SHM_USER + i * WINDOW) >> 21;
+        for (unsigned j = 0; j < WINDOW / PAGE / 512; ++j)
+            l2[index + j] = current.shared[i].length ?
+                ((word)&s->shared[i][j * 512] | 7) : 0;
+    }
+    flush();
+}
+
+static void install_fb_pages(void)
+{
     word pages = (current.fb_length + PAGE - 1) / PAGE;
     word flags = 0x1d | nx; /* present, user, uncached, never executable */
     if (current.fb_prot & WRITE) flags |= 2;
     word base = display_physical();
     for (unsigned i = 0; i < 512; ++i)
-        pixel_pt[i] = i < pages ? ((base + i * PAGE) | flags) : 0;
-    l2[FB_USER >> 21] = pages ? ((word)pixel_pt | 7) : 0;
-    flush();
+        spaces[active].pixels[i] = i < pages ? ((base + i * PAGE) | flags) : 0;
+    install_space();
 }
 
 void runtime_unmap_fb(void)
 {
     if (!current.fb_length) return;
     current.fb_length = current.fb_prot = 0;
-    install_fb_pages();
+    install_space();
     display_release();
+}
+
+static void unmap_shm(unsigned i)
+{
+    struct mapping *m = &current.shared[i];
+    if (!m->length) return;
+    int id = m->id;
+    *m = (struct mapping){0};
+    install_space();
+    vfs_shm_put(id);
+}
+
+void runtime_unmap_shared(void)
+{
+    runtime_unmap_fb();
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) unmap_shm(i);
 }
 
 static long map_fb(word length, word prot, word flags, int fd, word offset)
@@ -134,23 +178,93 @@ static long map_fb(word length, word prot, word flags, int fd, word offset)
     return FB_USER;
 }
 
-int user_ok(word addr, word size)
+static void install_shm_pages(unsigned i)
 {
+    const struct mapping *m = &current.shared[i];
+    word *table = spaces[active].shared[i];
+    word flags = 1 | nx;
+    if (m->prot) flags |= 4;
+    if (m->prot & WRITE) flags |= 2;
+    for (unsigned j = 0; j < WINDOW / PAGE; ++j)
+        table[j] = j * PAGE < m->length ? ((m->physical + j * PAGE) | flags) : 0;
+    install_space();
+}
+
+/* One retained object reference per mmap, independent of the originating
+   descriptor. The VFS keeps mapped objects at a fixed physical address. */
+static long map_shared(word length, word prot, word flags, int fd, word offset)
+{
+    word physical, bytes;
+    int id = vfs_shm_get(fd, &physical, &bytes);
+    if (id < 0) return map_fb(length, prot, flags, fd, offset);
+    if (flags != 1 || !length || offset % PAGE || length > WINDOW ||
+        offset > bytes || length > bytes - offset) return -EINVAL;
+    if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
+    if (physical < SHM_BASE || physical >= SHM_END || physical % PAGE ||
+        bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+        if (current.shared[i].length) continue;
+        vfs_shm_ref(id);
+        current.shared[i] = (struct mapping){physical + offset, length, prot, id};
+        install_shm_pages(i);
+        return SHM_USER + i * WINDOW;
+    }
+    return -ENOMEM;
+}
+
+static long change_shm(word addr, word length, word prot, int unmap)
+{
+    word i = (addr - SHM_USER) / WINDOW;
+    if (i >= SHM_SLOTS || (addr - SHM_USER) % WINDOW) return -EINVAL;
+    struct mapping *m = &current.shared[i];
+    if (!m->length || (length != m->length &&
+        length != ((m->length + PAGE - 1) & ~(word)(PAGE - 1)))) return -EINVAL;
+    if (unmap) unmap_shm(i);
+    else {
+        if (prot & ~(word)(READ | WRITE)) return -13;
+        m->prot = prot;
+        install_shm_pages(i);
+    }
+    return 0;
+}
+
+static const struct mapping *shared_range(word addr, word size)
+{
+    if (addr < SHM_USER) return NULL;
+    word i = (addr - SHM_USER) / WINDOW;
+    if (i >= SHM_SLOTS) return NULL;
+    const struct mapping *m = &current.shared[i];
+    word off = (addr - SHM_USER) % WINDOW;
+    return off < m->length && size <= m->length - off ? m : NULL;
+}
+
+static int user_access(word addr, word size, unsigned mask)
+{
+    if (addr >= SHM_USER) {
+        const struct mapping *m = shared_range(addr, size);
+        return m && (m->prot & mask);
+    }
     if (addr >= FB_USER) {
         word offset = addr - FB_USER;
-        return offset < current.fb_length && size <= current.fb_length - offset;
+        return offset < current.fb_length && size <= current.fb_length - offset &&
+               (current.fb_prot & mask);
     }
     if (addr < FIRST || addr >= LAST || size > LAST - addr) return 0;
     if (!size) return 1;
     for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
-        if (!(current.pages[i] & 7)) return 0;
+        if (!(current.pages[i] & mask)) return 0;
     return 1;
+}
+
+int user_ok(word addr, word size)
+{
+    return user_access(addr, size, READ | WRITE | EXEC);
 }
 
 int user_str(word addr, word max)
 {
     for (word n = 0; n < max; ++n, ++addr) {
-        if ((!n || !(addr % PAGE)) && !user_ok(addr, 1)) return 0;
+        if ((!n || addr >= FB_USER || !(addr % PAGE)) && !user_ok(addr, 1)) return 0;
         if (!*(const char *)addr) return 1;
     }
     return 0;
@@ -158,12 +272,7 @@ int user_str(word addr, word max)
 
 int user_writable(word addr, word size)
 {
-    if (!user_ok(addr, size)) return 0;
-    if (addr >= FB_USER) return (current.fb_prot & WRITE) != 0;
-    if (!size) return 1;
-    for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
-        if (!(current.pages[i] & WRITE)) return 0;
-    return 1;
+    return user_access(addr, size, WRITE);
 }
 
 static long put(word addr, const void *value, word size)
@@ -178,7 +287,6 @@ static long put(word addr, const void *value, word size)
    dirty bits (exec, munmap, fixed overlays), on fork, exit and on request. */
 static word private_pages(void)
 {
-    if (!zero_baseline) return PAGES;
     word n = 0;
     for (word i = 0; i < PAGES; ++i)
         if (ptes[i] & PTE_DIRTY) ++n;
@@ -308,9 +416,12 @@ static long change_pages(word addr, word length, word prot, int unmap)
     if (!unmap)
         for (word i = start; i < end; ++i)
             if (!current.pages[i]) return -ENOMEM;
+    word base = backing(active);
     for (word i = start; i < end; ++i) {
+        word dirty = ptes[i] & PTE_DIRTY;
+        if (unmap && dirty) clear_bytes(base + i * PAGE, PAGE);
         current.pages[i] = unmap ? 0 : ALLOCATED | prot;
-        update(i, ptes[i]);
+        update(i, unmap ? 0 : dirty);
     }
     flush();
     return 0;
@@ -351,23 +462,39 @@ static long signal_mask(word how, word set, word old, word size)
 int runtime_pgid(void) { return current.pgid; }
 int runtime_sid(void) { return current.sid; }
 
-/* All live processes other than the caller are suspended ancestors. */
-static const struct runtime *process_state(int pid)
+static struct runtime *process_state(int pid)
 {
-    if (!pid || pid == process_id()) return &current;
-    for (unsigned i = 0; i < depth; ++i)
-        if (parents[i].pid == pid) return &parents[i].state;
+    if (!pid) return &current;
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (spaces[i].state.pid == pid) return &spaces[i].state;
     return NULL;
 }
 
 static int group_exists(long group, int same_session)
 {
-    if (current.pgid == group) return 1;
-    for (unsigned i = 0; i < depth; ++i) {
-        const struct runtime *p = &parents[i].state;
-        if (p->pgid == group && (!same_session || p->sid == current.sid))
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i) {
+        const struct runtime *p = &spaces[i].state;
+        if (p->pid && p->pgid == group && (!same_session || p->sid == current.sid))
             return 1;
     }
+    return 0;
+}
+
+static long set_group(int pid, int group)
+{
+    if (group < 0) return -EINVAL;
+    if (!pid) pid = current.pid;
+    if (!group) group = pid;
+    if (pid != current.pid) {
+        int child = process_child(pid);
+        if (child < 0) return child;
+        if (!child) return -ESRCH;
+    }
+    struct runtime *p = process_state(pid);
+    if (!p) return -ESRCH;
+    if (p->sid != current.sid || p->sid == pid ||
+        (group != pid && !group_exists(group, 1))) return -EPERM;
+    p->pgid = group;
     return 0;
 }
 
@@ -375,7 +502,7 @@ static long limits(int pid, word resource, word next, word old)
 {
     static const word maximum[16] = {
         ~0UL, ~0UL, MAP_START - HEAP, LAST - MAP_END, 0, LAST - FIRST,
-        RUNTIME_MAX_PARENTS + 1, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
+        RUNTIME_SLOTS, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
     };
     if (!process_state(pid)) return -ESRCH;
     if (resource >= 16) return -EINVAL;
@@ -458,39 +585,69 @@ static long clock_value(int id, word addr, int resolution, int timeval)
     return put(addr, pair, sizeof pair);
 }
 
-static long sleep_until(int id, unsigned flags, word request)
+/* Copy and validate all user arguments before the scheduler may change
+   the active address space. Relative durations round past a partial tick. */
+static long delay_ms(int id, int absolute, word request, word *delay)
 {
-    if (id != 0 && id != 1 && id != 7) return -EINVAL;
-    if (flags & ~1u) return -EINVAL; /* TIMER_ABSTIME */
     long ts[2];
     if (!user_ok(request, sizeof ts)) return -EFAULT;
     memcpy(ts, (const void *)request, sizeof ts);
     if (ts[0] < 0 || (word)ts[1] >= 1000000000) return -EINVAL;
     if ((word)ts[0] > (~0UL - 1000) / 1000) return -EOVERFLOW;
-    word delay = (word)ts[0] * 1000 + (ts[1] + 999999) / 1000000;
-    if (!delay) return 0;
-
-    /* For relative waits, allow one extra tick for the unknown fraction
-       of the first millisecond. Absolute deadlines are rounded up once. */
-    if (flags) {
+    word ms = (word)ts[0] * 1000 + (ts[1] + 999999) / 1000000;
+    if (absolute) {
         word now;
         if (read_clock(id, &now)) return -EIO;
-        if (delay <= now) return 0;
-        delay -= now;
-    } else {
-        ++delay;
+        ms = ms > now ? ms - now : 0;
+    } else if (ms) {
+        ++ms;
     }
-    word begin = uptime_ms();
-    for (;;) {
-        word passed = uptime_ms() - begin;
-        if (passed >= delay) return 0;
-        /* Same wakeups as console_getc: IRQ0 at ~18 Hz, keyboard, UART.
-           No asynchronous signals, so remaining-time pointers are unused. */
-        if (delay - passed > 55)
-            __asm__ volatile ("sti; hlt; cli" ::: "memory");
-        else
-            __asm__ volatile ("pause");
+    *delay = ms;
+    return 0;
+}
+
+static long sleep_until(int id, unsigned flags, word request)
+{
+    if (id != 0 && id != 1 && id != 7) return -EINVAL;
+    if (flags & ~1u) return -EINVAL; /* TIMER_ABSTIME */
+    word delay;
+    long err = delay_ms(id, flags, request, &delay);
+    if (err || !delay) return err;
+    ++current.self.switches;
+    return task_sleep(delay);
+}
+
+static long futex(word addr, unsigned op, unsigned val, word timeout, unsigned mask)
+{
+    enum { WAIT = 0, WAKE = 1, WAIT_BITSET = 9, WAKE_BITSET = 10,
+           PRIVATE = 128, REALTIME = 256 };
+    unsigned cmd = op & ~(PRIVATE | REALTIME);
+    if (cmd != WAIT && cmd != WAKE && cmd != WAIT_BITSET && cmd != WAKE_BITSET)
+        return -ENOSYS;
+    if ((op & REALTIME) && cmd != WAIT_BITSET) return -ENOSYS;
+    if (cmd == WAIT || cmd == WAKE) mask = ~0u;
+    if (!mask || (addr & 3)) return -EINVAL;
+    if (!user_ok(addr, 4)) return -EFAULT;
+
+    /* Only memfd pages can have peers: fork copies private user memory
+       and this kernel does not yet support multiple threads per task.
+       Different virtual addresses/offsets can name the same physical word. */
+    const struct mapping *m = (op & PRIVATE) ? NULL : shared_range(addr, 4);
+    word key = m ? m->physical + (addr - SHM_USER) % WINDOW : 0;
+    if (cmd == WAKE || cmd == WAKE_BITSET) {
+        if ((int)val < 0) return -EINVAL;
+        return key && val ? task_futex_wake(key, mask, val) : 0;
     }
+    if (*(const volatile unsigned *)addr != val) return -EAGAIN;
+    word delay = ~0UL;
+    if (timeout) {
+        long err = delay_ms((op & REALTIME) ? 0 : 1, cmd == WAIT_BITSET, timeout, &delay);
+        if (err) return err;
+        if (!delay) return -110; /* ETIMEDOUT */
+    }
+    if (!key) return -ENOSYS;
+    ++current.self.switches;
+    return task_futex_wait(key, mask, delay);
 }
 
 static long sys_info(word addr)
@@ -502,7 +659,8 @@ static long sys_info(word addr)
     info[5] = MAP_START - current.heap;
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
         if (!current.pages[i]) info[5] += PAGE;
-    info[10] = depth + 1;
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (spaces[i].state.pid) ++info[10];
     info[13] = 1;
     return put(addr, info, sizeof info);
 }
@@ -535,11 +693,15 @@ static long random_bytes(word addr, word count, word flags)
 
 void runtime_init(void)
 {
-    runtime_unmap_fb();
+    runtime_unmap_shared();
     /* PID 1 starts in the bootstrap group (0) and calls setsid(). exec
        preserves group, session, umask and signal mask. Discard old user
        handler addresses, keeping only ignored dispositions (SIG_IGN). */
     if (!initialized) {
+        /* First use, also on a warm reboot: GRUB scratch and old images
+           cannot leak to a new task. Unused slots consume no boot time. */
+        clear_bytes(backing(0), LAST - FIRST);
+        current.pid = process_id();
         current.umask = 0022;
         timer_start = net_millis();
         wall_origin = rtc() * 1000;
@@ -562,15 +724,7 @@ void runtime_init(void)
             current.pages[i] = ALLOCATED | READ | WRITE | EXEC;
         update(i, ptes[i]);
     }
-    /* Boot has already set U/S in the two upper levels. All table pages
-       and this array are identity-mapped, below the guest region. */
-    const word address = 0x000ffffffffff000UL;
-    word *l4 = (word *)(cr3() & address);
-    word *l3 = (word *)(l4[0] & address);
-    word *l2 = (word *)(l3[0] & address);
-    for (word i = 0; i < PAGES; i += 512)
-        l2[(FIRST >> 21) + i / 512] = (word)&ptes[i] | 7;
-    flush();
+    install_space();
 }
 
 /* A clean PTE denotes a page known to contain only zeroes. A dirty page
@@ -581,88 +735,86 @@ void runtime_user_zeroed(void)
 {
     for (word i = 0; i < PAGES; ++i) ptes[i] &= ~(word)PTE_DIRTY;
     flush();
-    zero_baseline = 1;
 }
 
 void runtime_clear_user(void)
 {
-    if (!zero_baseline) {
-        clear_bytes(FIRST, LAST - FIRST);
-    } else {
-        for (word i = 0; i < PAGES; ++i)
-            if (ptes[i] & PTE_DIRTY) clear_bytes(FIRST + i * PAGE, PAGE);
+    word base = backing(active);
+    for (word i = 0; i < PAGES; ++i) {
+        if (!(ptes[i] & PTE_DIRTY)) continue;
+        clear_bytes(base + i * PAGE, PAGE);
+        ptes[i] &= ~(word)PTE_DIRTY;
     }
-    runtime_user_zeroed();
+    flush();
 }
 
-/* The guest is stopped on the only CPU. No user pages can become dirty
-   between the capacity check and the copy. Neither pass clears child PTEs:
-   a subsequent exec still has to zero every byte inherited from the parent. */
-int runtime_save(void)
+int runtime_fork(unsigned slot, int child_pid)
 {
-    if (depth == RUNTIME_MAX_PARENTS) return -EAGAIN;
-    word needed = private_pages();
-    if (needed > POOL_PAGES - used_pages) return -ENOMEM;
-
-    /* The child and suspended parent each own a mapping reference. */
+    if (slot == active || slot >= RUNTIME_SLOTS || spaces[slot].state.pid || child_pid <= 0 ||
+        process_state(child_pid)) return -EAGAIN;
     if (current.fb_length && display_acquire() < 0) return -EIO;
-    struct snapshot *saved = &parents[depth];
-    saved->pid = process_id();
-    saved->first = used_pages;
-    saved->baseline = zero_baseline;
-    record_peak(needed);
-    ++current.self.switches; /* Parent yields to the synchronous child. */
-    saved->state = current;
-    current.self = (struct usage){ .peak_pages = needed };
-    current.children = (struct usage){0};
-    saved->state.fs = msr(FS_BASE);
-    for (word i = 0; i < PAGES; ++i) {
-        if (zero_baseline && !(ptes[i] & PTE_DIRTY)) continue;
-        saved->state.pages[i] |= PTE_DIRTY;
-        copy_bytes(SNAPSHOT + used_pages * PAGE, FIRST + i * PAGE, PAGE);
-        ++used_pages;
+
+    struct space *child = &spaces[slot];
+    const struct space *parent = &spaces[active];
+    child->state = current;
+    child->state.pid = child_pid;
+    child->state.fs = msr(FS_BASE);
+    child->state.children = (struct usage){0};
+    if (current.fb_length) memcpy(child->pixels, parent->pixels, sizeof child->pixels);
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+        if (!current.shared[i].length) continue;
+        vfs_shm_ref(current.shared[i].id);
+        memcpy(child->shared[i], parent->shared[i], sizeof child->shared[i]);
     }
-    ++depth;
+
+    /* Every initialized private PTE is present, even for supervisor-only
+       holes. Scrub a slot once, then only its previous dirty pages need
+       clearing when the new parent has zeroes in those positions. */
+    word base = backing(slot), source = backing(active), copied = 0;
+    if (!child->user[0]) clear_bytes(base, LAST - FIRST);
+    for (word i = 0; i < PAGES; ++i) {
+        word addr = base + i * PAGE;
+        word dirty = ptes[i] & PTE_DIRTY;
+        if (dirty) {
+            copy_bytes(addr, source + i * PAGE, PAGE);
+            ++copied;
+        } else if (child->user[i] & PTE_DIRTY) {
+            clear_bytes(addr, PAGE);
+        }
+        child->user[i] = private_entry(addr, current.pages[i], dirty);
+    }
+    record_peak(copied);
+    child->state.self = (struct usage){ .peak_pages = copied };
     return 0;
 }
 
-void runtime_restore(void)
+void runtime_switch(unsigned slot)
 {
-    if (!depth) return;
-    runtime_unmap_fb();
-    const struct snapshot *saved = &parents[depth - 1];
-    record_peak(private_pages());
-    /* Account completed children here, including pending wait statuses. */
-    struct usage child = current.self;
-    merge_usage(&child, &current.children);
-    current = saved->state;
-    merge_usage(&current.children, &child);
-    if (current.fb_length) install_fb_pages();
+    if (slot == active || slot >= RUNTIME_SLOTS || !spaces[slot].state.pid) return;
+    if (current.pid) current.fs = msr(FS_BASE);
+    active = slot;
+    install_space();
     set_fs(current.fs);
-
-    /* Replay packed pages in virtual address order. Pages that were
-       clean in the parent but dirtied by its child must become zero again. */
-    word next = saved->first;
-    for (word i = 0; i < PAGES; ++i) {
-        word addr = FIRST + i * PAGE;
-        unsigned dirty = current.pages[i] & PTE_DIRTY;
-        current.pages[i] &= ~PTE_DIRTY;
-        if (dirty) {
-            copy_bytes(addr, SNAPSHOT + next * PAGE, PAGE);
-            ++next;
-        } else if (ptes[i] & PTE_DIRTY) {
-            clear_bytes(addr, PAGE);
-        }
-        update(i, dirty);
-    }
-    flush();
-    zero_baseline = saved->baseline;
-    used_pages = saved->first;
-    --depth;
 }
 
-/* Signal dispositions/masks support libc queries and inheritance. There is
-   no asynchronous delivery, so kill only supports existence tests. */
+void runtime_drop(unsigned parent_slot)
+{
+    runtime_unmap_shared();
+    if (parent_slot < RUNTIME_SLOTS && parent_slot != active) {
+        struct runtime *parent = &spaces[parent_slot].state;
+        if (parent->pid) {
+            record_peak(private_pages());
+            merge_usage(&parent->children, &current.self);
+            merge_usage(&parent->children, &current.children);
+        }
+    }
+    /* Leave PTE dirty history intact for the next occupant. The scheduler
+       must switch to a live slot before returning to user mode. */
+    current.pid = 0;
+}
+
+/* Signal dispositions and masks support libc queries and inheritance.
+   The process layer handles signal delivery and scheduling. */
 long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 {
     int pid = process_id();
@@ -671,10 +823,13 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     switch (nr) {
     case 9:
         if ((d & 1) && !(d & MAP_ANONYMOUS))
-            return map_fb(b, c, d, (int)e, f);
+            return map_shared(b, c, d, (int)e, f);
         return map_private(a, b, c, d, (int)e, f);
-    case 10: return change_pages(a, b, c, 0);
+    case 10:
+        if (a >= SHM_USER) return change_shm(a, b, c, 0);
+        return change_pages(a, b, c, 0);
     case 11:
+        if (a >= SHM_USER) return change_shm(a, b, 0, 1);
         if (a == FB_USER && current.fb_length) {
             if (b != current.fb_length &&
                 b != ((current.fb_length + PAGE - 1) & ~(word)(PAGE - 1))) return -EINVAL;
@@ -691,7 +846,6 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return current.heap;
     case 13: return signal_action(a, b, c, d);
     case 14: return signal_mask(a, b, c, d);
-    case 24: return 0; /* sched_yield: no other runnable thread */
     case 35: return sleep_until(1, 0, a); /* nanosleep */
     case 39: case 186: return pid; /* getpid, gettid */
     case 62: /* kill */
@@ -721,15 +875,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return put_usage(b, &current.self);
     case 99: return sys_info(a);
     case 102: case 104: case 107: case 108: return 0; /* root */
-    case 109: { /* setpgid: the only runnable process has no live children */
-        int group = (int)b ? (int)b : pid;
-        if (group < 0) return -EINVAL;
-        if ((int)a && (int)a != pid) return -ESRCH;
-        if (current.sid == pid || (group != pid && !group_exists(group, 1)))
-            return -EPERM;
-        current.pgid = group;
-        return 0;
-    }
+    case 109: return set_group((int)a, (int)b);
     case 110: return process_parent_id();
     case 111: return runtime_pgid();
     case 112: /* setsid */
@@ -765,21 +911,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a && put(a, &now, 8)) return -EFAULT;
         return now;
     }
-    case 202: { /* futex: single runnable thread, no sleeping peers */
-        unsigned op = (unsigned)b & ~128u; /* FUTEX_PRIVATE_FLAG */
-        if (op != 0 && op != 1 && op != 9 && op != 10) return -ENOSYS;
-        if ((a & 3) || ((op == 9 || op == 10) && !(unsigned)f)) return -EINVAL;
-        if (!user_ok(a, 4)) return -EFAULT;
-        if (op == 1 || op == 10) return 0; /* WAKE / WAKE_BITSET */
-        if (*(const unsigned *)a != (unsigned)c) return -EAGAIN;
-        if (d) {
-            if (!user_ok(d, 16)) return -EFAULT;
-            const long *ts = (const long *)d;
-            if (ts[0] < 0 || (word)ts[1] >= 1000000000) return -EINVAL;
-            if (!ts[0] && !ts[1]) return -110; /* ETIMEDOUT */
-        }
-        return -ENOSYS; /* no scheduler for blocking waits yet */
-    }
+    case 202: return futex(a, (unsigned)b, (unsigned)c, d, (unsigned)f);
     case 204: { /* sched_getaffinity: raw syscall returns mask byte count */
         if (b < sizeof(word) || b % sizeof(word)) return -EINVAL;
         if (!process_state((int)a)) return -ESRCH;

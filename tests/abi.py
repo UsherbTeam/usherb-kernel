@@ -14,7 +14,7 @@ from boot import boot, ROOT
 def make_disk(path, extras=()):
     subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none",
                     str(ROOT / "tests/abi.S"), "-o", "abi"], check=True)
-    for probe in ("fbabi", "inputabi"):
+    for probe in ("fbabi", "inputabi", "taskabi", "ipcabi"):
         subprocess.run(["gcc", "-Os", "-nostdlib", "-static", "-fno-stack-protector",
                         "-ffreestanding", "-no-pie", "-mgeneral-regs-only", "-mno-red-zone",
                         "-Wl,--build-id=none", str(ROOT / f"tests/{probe}.c"), "-o", probe],
@@ -24,7 +24,9 @@ def make_disk(path, extras=()):
         for name, body, mode in (("etc/usherb.packages", b"test abi 1\n", 0o444),
                                  ("usr/bin/abi", Path("abi").read_bytes(), 0o555),
                                  ("usr/bin/fbabi", Path("fbabi").read_bytes(), 0o555),
-                                 ("usr/bin/inputabi", Path("inputabi").read_bytes(), 0o555), *extras):
+                                 ("usr/bin/inputabi", Path("inputabi").read_bytes(), 0o555),
+                                 ("usr/bin/taskabi", Path("taskabi").read_bytes(), 0o555),
+                                 ("usr/bin/ipcabi", Path("ipcabi").read_bytes(), 0o555), *extras):
             item = tarfile.TarInfo(name)
             item.size, item.mode = len(body), mode
             tar.addfile(item, io.BytesIO(body))
@@ -53,6 +55,8 @@ with tempfile.TemporaryDirectory() as work:
         # Each probe exits with both event nodes open. Check release on exit.
         for _ in range(2):
             vm.run("inputabi; echo input-status=$?", "input-status=0")
+        vm.run("taskabi; echo task-status=$?", "task-status=0", timeout=40)
+        vm.run("ipcabi; echo ipc-status=$?", "ipc-status=0", timeout=40)
         vm.run("fbabi; echo status=$?", "status=132")
         vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("abi; echo status=$?", "status=132")

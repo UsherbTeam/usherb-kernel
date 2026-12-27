@@ -243,7 +243,7 @@ class Console:
 @contextmanager
 def boot(disk, package_disk=None, video="std"):
     args = [
-        "qemu-system-x86_64", "-machine", "pc", "-vga", video, "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", "320M",
+        "qemu-system-x86_64", "-machine", "pc", "-vga", video, "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", "1024M",
         "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
         "-monitor", "none", "-serial", "stdio",
         "-qmp", "unix:monitor.sock,server=on,wait=off",
@@ -343,6 +343,9 @@ def test():
         vm.run("awk 'BEGIN{print 6*7}'", "42")
         vm.run("nproc", "1")
         vm.run("sleep 0.01 && echo slept", "slept")
+        vm.run("sleep 0.1 & job=$!; echo foreground; wait $job && echo joined", "joined")
+        vm.run("busybox seq 1 20000 | busybox wc -l | awk '{print $1+0}'", "20000",
+               timeout=45)
         vm.run("hello", "Hello, world!")
         vm.run('hello --greeting="dynamic-ok"', "dynamic-ok")
         vm.run("write /usr/bin/hello BAD 2>/dev/null || echo read-only", "read-only")

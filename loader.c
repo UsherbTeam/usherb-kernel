@@ -37,7 +37,8 @@ struct __attribute__((packed)) program_header {
 
 _Static_assert(sizeof(struct elf_header) == 64, "ELF64 header size");
 _Static_assert(sizeof(struct program_header) == 56, "ELF64 phdr size");
-_Static_assert(sizeof(struct regs) == 128 && offsetof(struct regs, rsp) == 72,
+_Static_assert(sizeof(struct regs) == 160 && offsetof(struct regs, rsp) == 144 &&
+               offsetof(struct regs, flags) == 136 && offsetof(struct regs, rip) == 120,
                "syscall stack layout");
 
 enum {
@@ -274,7 +275,7 @@ static int launch(const char *path, const uint8_t *image, size_t size,
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
     if (!bash_bytes) {
         console_write("Bash ELF: expected a Bash module <= 8 MiB, optional archive "
-                      "<= 24 MiB and a 320 MiB VM\n");
+                      "<= 24 MiB and a 1024 MiB VM\n");
         return -1;
     }
     launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, argc, argv, env);

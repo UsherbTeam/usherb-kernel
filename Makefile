@@ -53,14 +53,21 @@ build/usherb.elf: build/kernel.elf
 build/wmtest: examples/wmtest.c examples/wmfont.h Makefile | build
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,--build-id=none $< -o $@
 
+# Normal Linux userspace ELF linked to the distro's Wayland library.
+build/wltest: examples/wltest.c examples/wmfont.h Makefile | build
+	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@ -lwayland-client
+
+build/wlserver: examples/wlserver.c Makefile | build
+	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@ -lwayland-server
+
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
+build/packages.tar: build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
 	cd build/debs && git_version=$$(LC_ALL=C apt-cache madison git:amd64 | \
 	    awk '$$NF == "Packages" && $$(NF-1) == "amd64" { print $$3; exit }') && \
-	    test -n "$$git_version" && apt-get download runit:amd64 python3.12-minimal:amd64 \
+	    test -n "$$git_version" && apt-get download libwayland-client0:amd64 libwayland-server0:amd64 libffi8:amd64 runit:amd64 python3.12-minimal:amd64 \
 	    libpython3.12-minimal:amd64 libexpat1:amd64 hello:amd64 busybox-static:amd64 libc6:amd64 \
 	    git:amd64="$$git_version" libpcre2-8-0:amd64 zlib1g:amd64
 	python3 host/boot_image.py $@ build/debs/*.deb
@@ -89,6 +96,7 @@ test: build/usherb.iso
 	python3 tests/version.py
 	python3 tests/boot.py
 	python3 tests/abi.py
+	python3 tests/wayland.py
 
 clean:
 	rm -rf build

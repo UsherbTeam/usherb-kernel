@@ -1,0 +1,839 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by vfs.c so pipe ends, sockets, and SCM_RIGHTS use the same
+ * open-file descriptions. Kernel operations run to completion or return
+ * VFS_RETRY before changing any descriptor, queue, or user buffer. */
+
+enum {
+    SHM_COUNT = 4, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
+    NSOCK = 24, BACKLOG = 8, MAX_RIGHTS = 16, MAX_BATCH = 16,
+    IOV_MAX = 1024, UNIX_PATH = 108
+};
+enum {
+    ENOTSOCK = 88, EMSGSIZE = 90, ENOPROTOOPT = 92, EPROTONOSUPPORT = 93,
+    EAFNOSUPPORT = 97, EADDRINUSE = 98, EISCONN = 106, ENOTCONN = 107,
+    ECONNREFUSED = 111
+};
+enum {
+    MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 64, MSG_WAITALL = 256,
+    MSG_NOSIGNAL = 0x4000, MSG_MORE = 0x8000, MSG_CMSG_CLOEXEC = 0x40000000
+};
+
+struct vector { unsigned long base, len; };
+struct message {
+    unsigned long name;
+    unsigned namelen, pad;
+    unsigned long iov, iovlen, control, controllen;
+    unsigned flags, reserved;
+};
+struct control_header { size_t length; int level, type; };
+struct unix_address { uint16_t family; char path[UNIX_PATH]; };
+_Static_assert(sizeof(struct message) == 56 && sizeof(struct control_header) == 16 &&
+               sizeof(struct unix_address) == 110, "x86-64 socket ABI");
+
+/* Each batch owns its references from the first byte sent until that byte
+ * is received or discarded. Distances are relative to the queue head. */
+struct rights {
+    size_t skip;
+    unsigned count;
+    struct file *files[MAX_RIGHTS];
+};
+struct endpoint {
+    enum { UNUSED, FRESH, LISTENER, CONNECTED } state;
+    struct endpoint *peer, *pending[BACKLOG];
+    unsigned waiting, backlog, batches;
+    int no_read, no_write, peer_pid, listener_pid;
+    char name[UNIX_PATH], peer_name[UNIX_PATH];
+    struct rights rights[MAX_BATCH];
+    struct channel rx;
+};
+struct binding { char path[UNIX_PATH]; struct endpoint *owner; };
+struct shared_file { unsigned open, maps, seals; size_t length; };
+
+enum { NSETS = 8, NWATCH = 64 };
+struct poll_event { unsigned events; uint64_t data; } __attribute__((packed));
+_Static_assert(sizeof(struct poll_event) == 12, "x86-64 epoll_event");
+struct watch { struct file *file; int fd; struct poll_event event; };
+struct pollset { unsigned used, cursor; struct watch watch[NWATCH]; };
+
+/* Identity mapped, supervisor-only. No scheduler switch occurs during a
+ * VFS call. Copy iovec metadata out of userspace before writing any data. */
+struct ipc_pool {
+    struct pollset sets[NSETS];
+    struct channel pipes[NPIPE];
+    struct endpoint endpoints[NSOCK];
+    struct binding bindings[NSOCK];
+    struct shared_file shared[SHM_COUNT];
+    struct vector vectors[IOV_MAX];
+};
+_Static_assert(sizeof(struct ipc_pool) <= (3UL << 20), "reserved IPC space");
+static struct ipc_pool *const ipc = (void *)(316UL << 20);
+
+static int free_fd(int start);
+static struct file *free_file(void);
+static void drop(int fd);
+static void release_file(struct file *f);
+static int inspect(const char *path, size_t *size);
+static int special(const char *path);
+extern int process_id(void);
+
+static int would_block(struct file *f, unsigned flags)
+{
+    return ((f->flags & NONBLOCK) || (flags & MSG_DONTWAIT)) ? -EAGAIN : VFS_RETRY;
+}
+
+/* eventfd(2) uses one unsigned 64-bit counter per open description. */
+static int event_open(unsigned initial, unsigned flags)
+{
+    if (flags & ~(CLOEXEC | NONBLOCK | 1u)) return -EINVAL;
+    int fd = free_fd(0);
+    struct file *f = free_file();
+    if (fd < 0 || !f) return -EMFILE;
+    *f = (struct file){ .kind = EVENT_NODE, .refs = 1, .flags = 2 | (flags & NONBLOCK),
+                        .semaphore = flags & 1, .counter = initial };
+    strcpy(f->path, "anon_inode:[eventfd]");
+    current.fd[fd] = (struct descriptor){ f, !!(flags & CLOEXEC) };
+    return fd;
+}
+
+static long event_io(struct file *f, char *buf, size_t count, int writing)
+{
+    uint64_t value;
+    if (count < sizeof value) return -EINVAL;
+    if (writing) {
+        memcpy(&value, buf, sizeof value);
+        if (value == UINT64_MAX) return -EINVAL;
+        if (value >= UINT64_MAX - f->counter) return would_block(f, 0);
+        f->counter += value;
+    } else {
+        if (!f->counter) return would_block(f, 0);
+        value = f->semaphore ? 1 : f->counter;
+        f->counter -= value;
+        memcpy(buf, &value, sizeof value);
+    }
+    return sizeof value;
+}
+
+static long event_vectors(struct file *f, size_t count, size_t bytes, int writing)
+{
+    char value[8];
+    if (bytes < sizeof value) return -EINVAL;
+    if (!writing) TRY(event_io(f, value, sizeof value, 0));
+    size_t done = 0;
+    for (size_t i = 0; i < count && done < sizeof value; ++i) {
+        struct vector v = ipc->vectors[i];
+        if (!v.len) continue;
+        if (v.len > sizeof value - done) v.len = sizeof value - done;
+        if (writing) memcpy(value + done, (const void *)v.base, v.len);
+        else memcpy((void *)v.base, value + done, v.len);
+        done += v.len;
+    }
+    return writing ? event_io(f, value, sizeof value, 1) : 8;
+}
+
+static unsigned long shm_address(unsigned id)
+{
+    return SHM_BASE + (unsigned long)id * SHM_MAX;
+}
+
+int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
+{
+    struct file *f = get(fd);
+    if (!f || f->kind != SHM_NODE) return -1;
+    if (physical) *physical = shm_address(f->shm);
+    if (length) *length = ipc->shared[f->shm].length;
+    return f->shm;
+}
+
+void vfs_shm_ref(int id)
+{
+    if ((unsigned)id < SHM_COUNT) ++ipc->shared[id].maps;
+}
+
+void vfs_shm_put(int id)
+{
+    if ((unsigned)id < SHM_COUNT && ipc->shared[id].maps) --ipc->shared[id].maps;
+}
+
+static int memfd_create(unsigned long name, unsigned flags)
+{
+    if (flags & ~3u) return -EINVAL; /* MFD_CLOEXEC, MFD_ALLOW_SEALING */
+    if (!user_str(name, 250)) return -EFAULT;
+    int fd = free_fd(0);
+    struct file *f = free_file();
+    if (fd < 0 || !f) return -EMFILE;
+    for (unsigned id = 0; id < SHM_COUNT; ++id) {
+        struct shared_file *m = &ipc->shared[id];
+        if (m->open || m->maps) continue;
+        memset((void *)shm_address(id), 0, SHM_MAX);
+        *m = (struct shared_file){ .open = 1, .seals = (flags & 2) ? 0u : 1u };
+        *f = (struct file){ .kind = SHM_NODE, .refs = 1, .flags = 2, .shm = id };
+        strcpy(f->path, "memfd:[0]");
+        f->path[7] += id;
+        current.fd[fd] = (struct descriptor){ f, flags & 1 };
+        return fd;
+    }
+    return -ENOSPC;
+}
+
+static int shm_resize(struct file *f, size_t length)
+{
+    if (!f) return -EBADF;
+    if (f->kind != SHM_NODE || (long)length < 0) return -EINVAL;
+    if (length > SHM_MAX) return -EFBIG;
+    struct shared_file *m = &ipc->shared[f->shm];
+    if (m->length == length) return 0;
+    /* A mapping pins the entire extent. Never expose a truncated range
+     * via an existing PTE, even in a different process. */
+    if (m->maps) return -EBUSY;
+    if (m->seals & (length < m->length ? 2 : 4)) return -EPERM;
+    size_t lo = length < m->length ? length : m->length;
+    size_t hi = length > m->length ? length : m->length;
+    memset((void *)(shm_address(f->shm) + lo), 0, hi - lo);
+    m->length = length;
+    return 0;
+}
+
+static long shm_io(struct file *f, char *buf, size_t count, int writing)
+{
+    struct shared_file *m = &ipc->shared[f->shm];
+    size_t pos = writing && (f->flags & APPEND) ? m->length : f->pos;
+    char *data = (char *)shm_address(f->shm);
+    if (writing) {
+        if (pos >= SHM_MAX) return -EFBIG;
+        if (count > SHM_MAX - pos) count = SHM_MAX - pos;
+        if (pos + count > m->length) TRY(shm_resize(f, pos + count));
+        memmove(data + pos, buf, count);
+    } else {
+        if (pos >= m->length) return 0;
+        if (count > m->length - pos) count = m->length - pos;
+        memmove(buf, data + pos, count);
+    }
+    f->pos = pos + count;
+    return count;
+}
+
+static int shm_control(struct file *f, int cmd, unsigned bits)
+{
+    if (f->kind != SHM_NODE) return -EINVAL;
+    struct shared_file *m = &ipc->shared[f->shm];
+    if (cmd == 1034) return m->seals; /* F_GET_SEALS */
+    if (m->seals & 1) return -EPERM;
+    /* F_SEAL_SEAL, F_SEAL_SHRINK and F_SEAL_GROW. No write sealing
+     * until mmap can distinguish read-only and writable aliases. */
+    if (bits & ~7u) return -EINVAL;
+    m->seals |= bits;
+    return 0;
+}
+
+/* Ring position and length are committed only after all copies finish.
+ * This handles both a wraparound and iovecs shorter than the wrap. */
+static void queue_copy(struct channel *q, char *buf, size_t n, size_t offset, int writing)
+{
+    size_t pos = (q->head + offset) % PIPE_SIZE;
+    size_t first = PIPE_SIZE - pos;
+    if (first > n) first = n;
+    if (writing) {
+        memcpy(q->data + pos, buf, first);
+        memcpy(q->data, buf + first, n - first);
+    } else {
+        memcpy(buf, q->data + pos, first);
+        memcpy(buf + first, q->data, n - first);
+    }
+}
+
+static void queue_vectors(struct channel *q, const struct vector *iov, size_t iovlen,
+                          size_t total, int writing)
+{
+    size_t done = 0;
+    for (size_t i = 0; i < iovlen && done < total; ++i) {
+        size_t n = iov[i].len;
+        if (!n) continue;
+        if (n > total - done) n = total - done;
+        queue_copy(q, (char *)iov[i].base, n, done + (writing ? q->length : 0), writing);
+        done += n;
+    }
+}
+
+static void queue_consume(struct channel *q, size_t n)
+{
+    q->head = (q->head + n) % PIPE_SIZE;
+    q->length -= n;
+}
+
+static int vectors_copy(unsigned long addr, size_t count, int writing, size_t *bytes)
+{
+    if (count > IOV_MAX) return -EINVAL;
+    size_t n = count * sizeof(struct vector);
+    if (n && !user_ok(addr, n)) return -EFAULT;
+    if (n) memcpy(ipc->vectors, (const void *)addr, n);
+    *bytes = 0;
+    for (size_t i = 0; i < count; ++i) {
+        struct vector v = ipc->vectors[i];
+        if (v.len && !(writing ? user_ok : user_writable)(v.base, v.len)) return -EFAULT;
+        if (v.len > (SIZE_MAX >> 1) - *bytes) return -EINVAL;
+        *bytes += v.len;
+    }
+    return 0;
+}
+
+static struct binding *bound_name(const char *p)
+{
+    if (*p != '/') return NULL;
+    for (unsigned i = 0; i < NSOCK; ++i)
+        if (EQ(ipc->bindings[i].path, p)) return &ipc->bindings[i];
+    return NULL;
+}
+
+/* Linux pathname sockets leave a directory entry until unlink. A new
+ * listener may reuse an unlinked name without disturbing the old peers. */
+static const char *socket_entry;
+static void list_sockets(const char *dir, void (*emit)(const char *, int))
+{
+    size_t n = strlen(dir);
+    for (unsigned i = 0; i < NSOCK; ++i) {
+        const char *path = ipc->bindings[i].path;
+        if (!*path || strncmp(path, dir, n)) continue;
+        if (n > 1 && path[n] != '/') continue;
+        const char *name = path + n + (n > 1);
+        if (*name && !strchr(name, '/')) {
+            socket_entry = path;
+            emit(name, 0);
+            socket_entry = NULL;
+        }
+    }
+}
+
+static struct endpoint *new_endpoint(void)
+{
+    for (unsigned i = 0; i < NSOCK; ++i) {
+        struct endpoint *s = &ipc->endpoints[i];
+        if (s->state == UNUSED) {
+            memset(s, 0, sizeof *s);
+            s->state = FRESH;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void clear_rx(struct endpoint *s)
+{
+    for (unsigned b = 0; b < s->batches; ++b)
+        for (unsigned i = 0; i < s->rights[b].count; ++i)
+            release_file(s->rights[b].files[i]);
+    s->batches = 0;
+    s->rx.head = s->rx.length = 0;
+}
+
+static void close_endpoint(struct endpoint *s)
+{
+    /* A pending server endpoint can only be CONNECTED, never a listener.
+     * Socket descriptors cannot be queued as rights, so teardown is acyclic. */
+    while (s->waiting) close_endpoint(s->pending[--s->waiting]);
+    for (unsigned i = 0; i < NSOCK; ++i)
+        if (ipc->bindings[i].owner == s) ipc->bindings[i].owner = NULL;
+    if (s->peer) s->peer->peer = NULL;
+    clear_rx(s);
+    s->state = UNUSED;
+}
+
+static int install_socket(struct endpoint *s, unsigned flags)
+{
+    int fd = free_fd(0);
+    struct file *f = free_file();
+    if (fd < 0 || !f) return -EMFILE;
+    *f = (struct file){ .kind = SOCKET_NODE, .refs = 1, .socket = s,
+                        .flags = 2 | (flags & NONBLOCK) };
+    unsigned index = s - ipc->endpoints;
+    strcpy(f->path, "socket:[00]");
+    f->path[8] += index / 10;
+    f->path[9] += index % 10;
+    current.fd[fd] = (struct descriptor){ f, !!(flags & CLOEXEC) };
+    return fd;
+}
+
+static void link_endpoints(struct endpoint *a, struct endpoint *b, int peer_pid)
+{
+    a->state = b->state = CONNECTED;
+    a->peer = b;
+    b->peer = a;
+    a->peer_pid = peer_pid;
+    b->peer_pid = process_id();
+    strcpy(a->peer_name, b->name);
+    strcpy(b->peer_name, a->name);
+}
+
+static int create_socket(int pair, int family, unsigned type, int protocol, unsigned long dst)
+{
+    if (family != 1) return -EAFNOSUPPORT; /* AF_UNIX */
+    if ((type & ~(NONBLOCK | CLOEXEC)) != 1) return -EOPNOTSUPP; /* SOCK_STREAM */
+    if (protocol) return -EPROTONOSUPPORT;
+    int fd[2];
+    if (pair && !user_writable(dst, sizeof fd)) return -EFAULT;
+    struct endpoint *s = new_endpoint();
+    if (!s) return -ENOSPC;
+    fd[0] = install_socket(s, type);
+    if (fd[0] < 0) { close_endpoint(s); return fd[0]; }
+    if (!pair) return fd[0];
+    struct endpoint *t = new_endpoint();
+    fd[1] = t ? install_socket(t, type) : -ENOSPC;
+    if (fd[1] < 0) {
+        if (t) close_endpoint(t);
+        drop(fd[0]);
+        return fd[1];
+    }
+    link_endpoints(s, t, process_id());
+    memcpy((void *)dst, fd, sizeof fd);
+    return 0;
+}
+
+static int socket_path(unsigned long addr, unsigned len, char *out)
+{
+    struct unix_address un = {0};
+    if (len <= sizeof un.family || len > sizeof un) return -EINVAL;
+    if (!user_ok(addr, len)) return -EFAULT;
+    memcpy(&un, (const void *)addr, len);
+    if (un.family != 1) return -EAFNOSUPPORT;
+    if (!un.path[0]) return -EOPNOTSUPP; /* abstract names */
+    if (un.path[UNIX_PATH - 1]) return -ENAMETOOLONG;
+    TRY(vfs_resolve(un.path, out));
+    if (strlen(out) >= UNIX_PATH) return -ENAMETOOLONG;
+    return 0;
+}
+
+static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
+{
+    if (s->state != FRESH || *s->name) return -EINVAL;
+    char path[PATH];
+    TRY(socket_path(addr, len, path));
+    if (special(path) || EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
+        return -EACCES;
+    size_t size;
+    int kind = inspect(path, &size);
+    if (kind >= 0) return -EADDRINUSE;
+    if (kind != -ENOENT) return kind;
+    for (unsigned i = 0; i < NSOCK; ++i) {
+        struct binding *b = &ipc->bindings[i];
+        if (b->path[0]) continue;
+        strcpy(b->path, path);
+        strcpy(s->name, path);
+        b->owner = s;
+        return 0;
+    }
+    return -ENOSPC;
+}
+
+static int socket_listen(struct endpoint *s, unsigned backlog)
+{
+    if (s->state == CONNECTED || !s->name[0]) return -EINVAL;
+    s->state = LISTENER;
+    s->listener_pid = process_id();
+    s->backlog = backlog > BACKLOG ? BACKLOG : (backlog ? backlog : 1);
+    return 0;
+}
+
+static int socket_connect(struct file *f, unsigned long addr, unsigned len)
+{
+    struct endpoint *s = f->socket;
+    if (s->state != FRESH) return -EISCONN;
+    char path[PATH];
+    TRY(socket_path(addr, len, path));
+    struct binding *b = bound_name(path);
+    if (!b) return -ENOENT;
+    struct endpoint *listener = b->owner;
+    if (!listener || listener->state != LISTENER) return -ECONNREFUSED;
+    if (listener->waiting >= listener->backlog) return would_block(f, 0);
+    struct endpoint *accepted = new_endpoint();
+    if (!accepted) return -ENOSPC;
+    strcpy(accepted->name, listener->name);
+    link_endpoints(s, accepted, listener->listener_pid);
+    listener->pending[listener->waiting++] = accepted;
+    return 0;
+}
+
+static unsigned address_out(const char *name, unsigned long dst, unsigned capacity)
+{
+    struct unix_address un = { .family = 1 };
+    strcpy(un.path, name);
+    unsigned n = sizeof un.family + (*name ? strlen(name) + 1 : 0);
+    if (capacity) memcpy((void *)dst, &un, capacity < n ? capacity : n);
+    return n;
+}
+
+static int socket_name(const char *name, unsigned long dst, unsigned long length)
+{
+    unsigned cap;
+    if (!user_writable(length, sizeof cap)) return -EFAULT;
+    memcpy(&cap, (const void *)length, sizeof cap);
+    if (cap > sizeof(struct unix_address)) cap = sizeof(struct unix_address);
+    if (cap && !user_writable(dst, cap)) return -EFAULT;
+    cap = address_out(name, dst, cap);
+    memcpy((void *)length, &cap, sizeof cap);
+    return 0;
+}
+
+static int socket_accept(struct file *f, unsigned long addr, unsigned long len, unsigned flags)
+{
+    if (flags & ~(CLOEXEC | NONBLOCK)) return -EINVAL;
+    struct endpoint *s = f->socket;
+    if (s->state != LISTENER) return -EINVAL;
+    if (!s->waiting) return would_block(f, 0);
+    struct endpoint *t = s->pending[0];
+    if (addr) TRY(socket_name(t->peer_name, addr, len));
+    int fd = install_socket(t, flags);
+    if (fd < 0) return fd;
+    --s->waiting;
+    memmove(s->pending, s->pending + 1, s->waiting * sizeof s->pending[0]);
+    return fd;
+}
+
+static int socket_eof(const struct endpoint *s)
+{
+    return s->no_read || !s->peer || s->peer->no_write;
+}
+
+static int socket_readable(const struct endpoint *s)
+{
+    if (s->state == LISTENER) return s->waiting != 0;
+    return s->state == CONNECTED && (s->rx.length || socket_eof(s));
+}
+
+static short socket_poll(const struct endpoint *s, short events)
+{
+    short result = socket_readable(s) ? events & (IN | RDNORM) : 0;
+    if (s->state == LISTENER) return result;
+    if (s->state == FRESH) return HUP | (events & (OUT | WRNORM));
+    if (socket_eof(s)) result |= events & RDHUP;
+    if (!s->peer || (s->no_read && s->no_write)) result |= HUP;
+    if (s->no_write || !s->peer || s->peer->no_read || s->peer->rx.length < PIPE_SIZE)
+        result |= events & (OUT | WRNORM);
+    return result;
+}
+
+static int socket_shutdown(struct endpoint *s, unsigned how)
+{
+    if (how > 2) return -EINVAL;
+    if (s->state != CONNECTED) return -ENOTCONN;
+    if (how != 1) { s->no_read = 1; clear_rx(s); }
+    if (how != 0) s->no_write = 1;
+    return 0;
+}
+
+static int socket_option(struct endpoint *s, int level, int opt, unsigned long val,
+                         unsigned long length, int set)
+{
+    if (level != 1) return -ENOPROTOOPT;
+    if (set) {
+        if (opt != 7 && opt != 8) return -ENOPROTOOPT;
+        unsigned request;
+        if (length < sizeof request) return -EINVAL;
+        if (!user_ok(val, sizeof request)) return -EFAULT;
+        memcpy(&request, (const void *)val, sizeof request);
+        return request <= PIPE_SIZE ? 0 : -ENOSPC;
+    }
+    int out[3] = {0};
+    unsigned bytes = sizeof(int), cap;
+    switch (opt) {
+    case 3: out[0] = 1; break; /* SO_TYPE */
+    case 4: case 38: break; /* SO_ERROR, SO_PROTOCOL */
+    case 7: case 8: out[0] = PIPE_SIZE; break;
+    case 17: /* SO_PEERCRED */
+        if (s->state != CONNECTED) return -ENOTCONN;
+        out[0] = s->peer_pid; bytes = sizeof out; break; /* uid/gid 0 */
+    case 30: out[0] = s->state == LISTENER; break;
+    case 39: out[0] = 1; break; /* SO_DOMAIN */
+    default: return -ENOPROTOOPT;
+    }
+    if (!user_writable(length, sizeof cap)) return -EFAULT;
+    memcpy(&cap, (const void *)length, sizeof cap);
+    if (cap < bytes) bytes = cap;
+    if (bytes && !user_writable(val, bytes)) return -EFAULT;
+    if (bytes) memcpy((void *)val, out, bytes);
+    memcpy((void *)length, &bytes, sizeof bytes);
+    return 0;
+}
+
+/* Parse control data before acquiring references. Linux accepts CMSG_LEN
+ * without the final CMSG_SPACE padding, as used by libwayland-client. */
+static int collect_rights(const struct message *m, struct rights *r)
+{
+    size_t left = m->controllen;
+    if (left > 4096) return -EMSGSIZE;
+    if (!left) return 0;
+    if (!user_ok(m->control, left)) return -EFAULT;
+    const char *p = (const char *)m->control;
+    while (left) {
+        struct control_header h;
+        if (left < sizeof h) return -EINVAL;
+        memcpy(&h, p, sizeof h);
+        if (h.length < sizeof h || h.length > left) return -EINVAL;
+        if (h.level != 1 || h.type != 1) return -EOPNOTSUPP;
+        size_t bytes = h.length - sizeof h;
+        if (bytes % sizeof(int)) return -EINVAL;
+        if (bytes / sizeof(int) > MAX_RIGHTS - r->count) return -EMSGSIZE;
+        for (size_t i = 0; i < bytes; i += sizeof(int)) {
+            int fd;
+            memcpy(&fd, p + sizeof h + i, sizeof fd);
+            struct file *f = get(fd);
+            if (!f) return -EBADF;
+            if (f->kind == SOCKET_NODE || f->kind == EPOLL_NODE) return -EOPNOTSUPP;
+            r->files[r->count++] = f;
+        }
+        size_t space = (h.length + 7) & ~7UL;
+        if (space >= left) break;
+        left -= space;
+        p += space;
+    }
+    return 0;
+}
+
+/* Return as many descriptors as fit, flag truncation, and never leak
+ * undelivered references. Peeking installs fresh fds but keeps the batch. */
+static size_t deliver_rights(struct rights *r, struct message *m, unsigned flags)
+{
+    size_t space = m ? m->controllen : 0;
+    int ids[MAX_RIGHTS];
+    unsigned count = 0;
+    while (count < r->count &&
+           sizeof(struct control_header) + (count + 1) * sizeof(int) <= space) {
+        int fd = free_fd(0);
+        if (fd < 0) break;
+        struct file *file = r->files[count];
+        ++file->refs;
+        current.fd[fd] = (struct descriptor){ file, !!(flags & MSG_CMSG_CLOEXEC) };
+        ids[count++] = fd;
+    }
+    if (m && count < r->count) m->flags |= MSG_CTRUNC;
+    if (!count) return 0;
+    size_t bytes = count * sizeof(int);
+    struct control_header h = { sizeof h + bytes, 1, 1 };
+    size_t used = (h.length + 7) & ~7UL;
+    if (used > space) used = space;
+    char *dst = (char *)m->control;
+    memset(dst, 0, used);
+    memcpy(dst, &h, sizeof h);
+    memcpy(dst + sizeof h, ids, bytes);
+    return used;
+}
+
+static void consume_stream(struct endpoint *s, size_t n, int delivered)
+{
+    if (delivered) {
+        struct rights *r = s->rights;
+        for (unsigned i = 0; i < r->count; ++i) release_file(r->files[i]);
+        --s->batches;
+        memmove(r, r + 1, s->batches * sizeof *r);
+    }
+    for (unsigned i = 0; i < s->batches; ++i) s->rights[i].skip -= n;
+    queue_consume(&s->rx, n);
+}
+
+/* Operations on a byte stream may be partial. Stop immediately before
+ * the next ancillary record so no read or retry can lose its first byte. */
+static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, size_t total,
+                      int writing, unsigned flags, struct message *m)
+{
+    struct endpoint *s = f->socket;
+    if (s->state != CONNECTED) return -ENOTCONN;
+    unsigned allowed = MSG_DONTWAIT | MSG_NOSIGNAL |
+                       (writing ? MSG_MORE : MSG_PEEK | MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    if (flags & ~allowed) return -EOPNOTSUPP;
+    if (!total) {
+        if (m && !writing) m->controllen = 0;
+        return 0;
+    }
+    struct rights outgoing = {0};
+    struct endpoint *dest = writing ? s->peer : s;
+    int deliver = 0;
+    if (writing) {
+        if (!dest || s->no_write || dest->no_read) return -EPIPE;
+        if (m) TRY(collect_rights(m, &outgoing));
+        size_t room = PIPE_SIZE - dest->rx.length;
+        if (!room || (outgoing.count && dest->batches == MAX_BATCH))
+            return would_block(f, flags);
+        if (total > room) total = room;
+    } else {
+        if (!s->rx.length) {
+            if (!socket_eof(s)) return would_block(f, flags);
+            if (m) m->controllen = 0;
+            return 0;
+        }
+        if (total > s->rx.length) total = s->rx.length;
+        deliver = s->batches && !s->rights[0].skip;
+        if (s->batches > (unsigned)deliver && total > s->rights[deliver].skip)
+            total = s->rights[deliver].skip;
+    }
+
+    struct channel *q = &dest->rx;
+    queue_vectors(q, iov, iovlen, total, writing);
+    if (writing) {
+        if (outgoing.count) {
+            outgoing.skip = q->length;
+            for (unsigned i = 0; i < outgoing.count; ++i) ++outgoing.files[i]->refs;
+            dest->rights[dest->batches++] = outgoing;
+        }
+        q->length += total;
+    } else {
+        if (m) m->controllen = deliver ? deliver_rights(s->rights, m, flags) : 0;
+        if (!(flags & MSG_PEEK)) consume_stream(s, total, deliver);
+    }
+    return total;
+}
+
+static long socket_message(struct file *f, unsigned long addr, unsigned flags, int writing)
+{
+    struct message m;
+    if (!user_ok(addr, sizeof m) || (!writing && !user_writable(addr, sizeof m))) return -EFAULT;
+    memcpy(&m, (void *)addr, sizeof m);
+    if (writing && m.name && m.namelen) return -EISCONN;
+    if (!writing) {
+        if (m.controllen && !user_writable(m.control, m.controllen)) return -EFAULT;
+        if (m.namelen > sizeof(struct unix_address)) m.namelen = sizeof(struct unix_address);
+        if (m.name && m.namelen && !user_writable(m.name, m.namelen)) return -EFAULT;
+        m.flags = flags & MSG_CMSG_CLOEXEC;
+    }
+    size_t total;
+    TRY(vectors_copy(m.iov, m.iovlen, writing, &total));
+    long rc = stream_io(f, ipc->vectors, m.iovlen, total, writing, flags, &m);
+    if (rc >= 0 && !writing) {
+        m.namelen = m.name ? address_out(f->socket->peer_name, m.name, m.namelen) : 0;
+        memcpy((void *)addr, &m, sizeof m);
+    }
+    return rc;
+}
+
+static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsigned long d,
+                        unsigned long e, unsigned long h)
+{
+    if (nr == 41 || nr == 53) return create_socket(nr == 53, fd, b, c, d);
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != SOCKET_NODE) return -ENOTSOCK;
+    struct endpoint *s = f->socket;
+    switch (nr) {
+    case 42: return socket_connect(f, b, c);
+    case 43: case 288: return socket_accept(f, b, c, nr == 288 ? d : 0);
+    case 44: case 45: { /* sendto / recvfrom */
+        int writing = nr == 44;
+        if (writing && e && h) return -EISCONN;
+        if (c && !(writing ? user_ok : user_writable)(b, c)) return -EFAULT;
+        struct vector v = { b, c };
+        if (writing || !e) return stream_io(f, &v, 1, c, writing, d, NULL);
+        unsigned len;
+        if (!user_writable(h, sizeof len)) return -EFAULT;
+        memcpy(&len, (const void *)h, sizeof len);
+        if (len > sizeof(struct unix_address)) len = sizeof(struct unix_address);
+        if (len && !user_writable(e, len)) return -EFAULT;
+        long rc = stream_io(f, &v, 1, c, 0, d, NULL);
+        if (rc >= 0) {
+            len = address_out(s->peer_name, e, len);
+            memcpy((void *)h, &len, sizeof len);
+        }
+        return rc;
+    }
+    case 46: case 47: return socket_message(f, b, c, nr == 46);
+    case 48: return socket_shutdown(s, b);
+    case 49: return socket_bind(s, b, c);
+    case 50: return socket_listen(s, b);
+    case 51: return socket_name(s->name, b, c);
+    case 52: return s->state != CONNECTED ? -ENOTCONN : socket_name(s->peer_name, b, c);
+    case 54: case 55: return socket_option(s, b, c, d, e, nr == 54);
+    default: return -ENOSYS;
+    }
+}
+
+/* Level-triggered epoll. Each subscription is identified by the original
+ * fd number AND the open description. A final release removes all its
+ * subscriptions. Watches neither own references nor allow nesting. */
+static short file_poll(struct file *f, short events);
+
+static void unwatch(struct file *f)
+{
+    for (unsigned i = 0; i < NSETS; ++i) {
+        struct pollset *set = &ipc->sets[i];
+        if (!set->used) continue;
+        for (unsigned j = 0; j < NWATCH; ++j)
+            if (set->watch[j].file == f) set->watch[j].file = NULL;
+    }
+}
+
+static int epoll_open(int flags)
+{
+    if (flags & ~CLOEXEC) return -EINVAL;
+    int fd = free_fd(0);
+    struct file *f = free_file();
+    if (fd < 0 || !f) return -EMFILE;
+    for (unsigned i = 0; i < NSETS; ++i) {
+        struct pollset *set = &ipc->sets[i];
+        if (set->used) continue;
+        memset(set, 0, sizeof *set);
+        set->used = 1;
+        *f = (struct file){ .kind = EPOLL_NODE, .refs = 1, .flags = 2, .set = set };
+        strcpy(f->path, "anon_inode:[eventpoll]");
+        current.fd[fd] = (struct descriptor){ f, !!flags };
+        return fd;
+    }
+    return -ENOSPC;
+}
+
+static int epoll_control(int epfd, int op, int fd, unsigned long addr)
+{
+    struct file *e = get(epfd), *f = get(fd);
+    if (!e || !f) return -EBADF;
+    if (e->kind != EPOLL_NODE || e == f || op < 1 || op > 3) return -EINVAL;
+    if (f->kind == EPOLL_NODE) return -EOPNOTSUPP;
+    if (f->kind != SOCKET_NODE && f->kind != PIPE_NODE && f->kind != TTY_NODE &&
+        f->kind != INPUT_NODE && f->kind != EVENT_NODE) return -EPERM;
+    struct poll_event event = {0};
+    if (op != 2) {
+        if (!user_ok(addr, sizeof event)) return -EFAULT;
+        memcpy(&event, (const void *)addr, sizeof event);
+        if (event.events & ~(IN | OUT | ERR | HUP | RDNORM | WRNORM | RDHUP | 2u))
+            return -EOPNOTSUPP;
+    }
+    struct watch *empty = NULL;
+    for (unsigned i = 0; i < NWATCH; ++i) {
+        struct watch *w = &e->set->watch[i];
+        if (!w->file) empty = w;
+        if (w->file != f || w->fd != fd) continue;
+        if (op == 1) return -EEXIST;
+        if (op == 2) w->file = NULL;
+        else w->event = event;
+        return 0;
+    }
+    if (op != 1) return -ENOENT;
+    if (!empty) return -ENOSPC;
+    *empty = (struct watch){ f, fd, event };
+    return 0;
+}
+
+static int epoll_scan(struct pollset *set, unsigned long dst, int limit)
+{
+    unsigned start = set->cursor;
+    int count = 0;
+    for (unsigned i = 0; i < NWATCH; ++i) {
+        unsigned index = (start + i) % NWATCH;
+        struct watch *w = &set->watch[index];
+        if (!w->file) continue;
+        struct poll_event out = w->event;
+        out.events = file_poll(w->file, out.events);
+        if (!out.events) continue;
+        if (!limit) return 1; /* polling the epoll descriptor itself */
+        memcpy((void *)dst, &out, sizeof out);
+        dst += sizeof out;
+        set->cursor = (index + 1) % NWATCH;
+        if (++count == limit) break;
+    }
+    return count;
+}
+
+int vfs_epoll(int fd, unsigned long dst, int maxevents)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != EPOLL_NODE || maxevents <= 0 ||
+        (unsigned)maxevents > 0x7fffffffu / sizeof(struct poll_event)) return -EINVAL;
+    if (maxevents > NWATCH) maxevents = NWATCH;
+    if (!user_writable(dst, maxevents * sizeof(struct poll_event))) return -EFAULT;
+    return epoll_scan(f->set, dst, maxevents);
+}

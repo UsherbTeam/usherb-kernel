@@ -8,14 +8,14 @@
 1. Войдите в GitHub с доступом к приватному репозиторию.
 2. Откройте [Boot GNU Bash on Usherb для ветки codex/usherb-console](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console).
    Выберите успешный запуск нужного выпуска.
-3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.3`
-   это `usherb-bash-x86_64-0.6.3`. Соответствующие исходники находятся
-   в `usherb-sources-0.6.3`. Срок хранения в Actions — 14 дней.
+3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.4`
+   это `usherb-bash-x86_64-0.6.4`. Соответствующие исходники находятся
+   в `usherb-sources-0.6.4`. Срок хранения в Actions — 14 дней.
 4. Распакуйте весь ZIP в новую папку. Сохраните структуру каталогов `build/` и `host/`.
 
 ### Обновление
 
-При переходе с 0.4, 0.5, 0.6, 0.6.1 или 0.6.2 закройте QEMU, сохраните старую
+При переходе с 0.4, 0.5, 0.6, 0.6.1, 0.6.2 или 0.6.3 закройте QEMU, сохраните старую
 папку и распакуйте новый архив отдельно.
 Чтобы перенести свои файлы и программы, скопируйте `data.img` и `packages.img`
 в новую папку до первого запуска. Старая папка `build/` не нужна.
@@ -67,7 +67,9 @@ sh run.sh
 | `sh run.sh --kvm` | Ускорение CPU на Linux x86-64 при доступе к `/dev/kvm` |
 | `sh run.sh --offline` | Без сетевой карты и помощника загрузки пакетов |
 
-Виртуальная машина использует PC i440FX, SeaBIOS, один процессор и 320 МиБ ОЗУ.
+Виртуальная машина использует PC i440FX, SeaBIOS, один процессор и 1 ГиБ ОЗУ.
+С версии 0.6.4 используйте новый `run.sh`. Если запускаете QEMU вручную,
+задайте `-m 1024M`. Устанавливать Wayland на хосте для запуска ZIP не нужно.
 Ядро отображает первые 288 МиБ памяти. Оно загружается с ISO при каждом старте.
 UEFI, SATA и VirtIO для этой конфигурации не поддерживаются.
 
@@ -76,6 +78,11 @@ UEFI, SATA и VirtIO для этой конфигурации не поддер�
 версию командой `uname -r` в Usherb. Она должна совпасть с номером в имени
 архива. Выполните `fbtest` и нажмите Enter в окне виртуальной машины
 для возврата к Bash.
+
+Команда `wltest` проверяет передачу кадра Wayland между двумя процессами.
+Когда появится пейзаж, нажмите Enter в окне виртуальной машины. В текстовой
+консоли можно проверить работу двух команд через канал. Введите
+`busybox seq 1 20000 | busybox wc -l`. Результат должен быть равен 20000.
 
 Команда `wmtest` открывает две панели. Выберите панель клавиатуры щелчком
 или нажмите Tab сразу после запуска. Наберите `ghbdtn` на физических
@@ -147,7 +154,7 @@ debugfs -R 'cat /tmp/hello.sh' data.img
 
 ```sh
 sudo apt update
-sudo apt install git build-essential bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 seabios python3
+sudo apt install git build-essential libwayland-dev bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 seabios python3
 git clone --branch codex/usherb-console https://github.com/UsherbTeam/usherb-kernel.git usherb-vm
 cd usherb-vm
 make -j2

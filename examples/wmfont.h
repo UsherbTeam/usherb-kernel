@@ -110,7 +110,7 @@ static unsigned glyph_row(unsigned cp, unsigned row)
 
 /* Physical evdev positions, independent of host locale or modifiers.
  * The two columns give the Unicode capital for US QWERTY and ЙЦУКЕН. */
-static unsigned letter_key(unsigned code, int russian)
+static inline unsigned letter_key(unsigned code, int russian)
 {
     static const unsigned short letters[][2] = {
         [KEY_GRAVE]      = {  0, U'Ё'},

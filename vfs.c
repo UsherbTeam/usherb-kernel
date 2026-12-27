@@ -19,27 +19,28 @@ extern const char *process_path(void);
 extern const char *process_init_path(void);
 
 enum {
-    ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
+    EPERM = 1, ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
     ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
     EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EROFS = 30, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
 };
 enum {
-    NFD = 256, NOPEN = 32, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
+    NFD = 256, NOPEN = 96, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
-enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE, PACKAGE_NODE, FB_NODE, INPUT_NODE };
-
-/* These queues live in kernel memory across a synchronous child. Counts are
- * open descriptions, so dup and inheritance only affect file.refs. */
-enum { NPIPE = 8, PIPE_SIZE = 8192 };
+enum kind {
+    FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE,
+    PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE
+};
+enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
+       RDHUP = 0x2000 };
+enum { NPIPE = 16, PIPE_SIZE = 65536 };
 struct channel {
     unsigned readers, writers;
     size_t head, length;
     char data[PIPE_SIZE];
 };
-static struct channel channels[NPIPE];
 
 #define TRY(expr) do { int rc_ = (expr); if (rc_ < 0) return rc_; } while (0)
 #define EQ(s,t) (strcmp((s),(t)) == 0)
@@ -57,13 +58,22 @@ static int status(int fs_result)
 struct file {
     unsigned refs, flags;
     enum kind kind;
-    union { size_t pos; struct channel *pipe; int device; };
+    union { unsigned shm; int semaphore; };
+    union {
+        uint64_t counter;
+        size_t pos;
+        struct channel *pipe;
+        struct endpoint *socket;
+        struct pollset *set;
+        int device;
+    };
     char path[PATH];
 };
 struct descriptor { struct file *file; int cloexec; };
 struct context { struct descriptor fd[NFD]; char cwd[PATH]; };
-static struct context current, parents[VFS_MAX_PARENTS];
-static unsigned parent_count;
+static struct context contexts[VFS_SLOTS];
+static unsigned active_slot;
+#define current (contexts[active_slot])
 static struct file files[NOPEN];
 /* Missing optional data disk: the boot archive remains a complete namespace.
    An actual I/O failure after a successful mount must still propagate EIO. */
@@ -74,31 +84,37 @@ static struct file *get(int fd)
     return (unsigned)fd < NFD ? current.fd[fd].file : NULL;
 }
 
-int vfs_readable(int fd)
+#include "ipc.inc"
+
+static int file_readable(struct file *f)
 {
-    struct file *f = get(fd);
     if (!f) return -EBADF;
     if ((f->flags & 3) == 1) return 0;
     if (f->kind == INPUT_NODE) return input_ready(f->device);
+    if (f->kind == SOCKET_NODE) return socket_readable(f->socket);
+    if (f->kind == EVENT_NODE) return f->counter != 0;
+    if (f->kind == EPOLL_NODE) return epoll_scan(f->set, 0, 0);
     if (f->kind == PIPE_NODE)
         return f->pipe->length != 0 || !f->pipe->writers; /* data or EOF */
     return f->kind == TTY_NODE ? tty_ready() : 1;
 }
 
-short vfs_poll(int fd, short events)
+int vfs_readable(int fd) { return file_readable(get(fd)); }
+
+static short file_poll(struct file *f, short events)
 {
-    enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256 };
-    struct file *f = get(fd);
     if (!f) return NVAL;
+    if (f->kind == SOCKET_NODE) return socket_poll(f->socket, events);
     short result = 0;
     if (events & (IN | RDNORM)) {
-        int ready = vfs_readable(fd);
+        int ready = file_readable(f);
         if (ready < 0) return ERR;
         if (ready) result |= events & (IN | RDNORM);
     }
     if (f->kind == PIPE_NODE && (f->flags & 3) != 1 && !f->pipe->writers)
         result |= HUP;
-    if (f->flags & 3) {
+    if (f->kind == EVENT_NODE && f->counter == UINT64_MAX - 1) return result;
+    if ((f->flags & 3) && f->kind != EPOLL_NODE) {
         if (f->kind == PIPE_NODE && !f->pipe->readers) result |= ERR;
         else if (f->kind != PIPE_NODE || f->pipe->length < PIPE_SIZE)
             result |= events & (OUT | WRNORM);
@@ -106,34 +122,46 @@ short vfs_poll(int fd, short events)
     return result;
 }
 
+short vfs_poll(int fd, short events) { return file_poll(get(fd), events); }
+
 int vfs_framebuffer(int fd)
 {
     struct file *f = get(fd);
     return f && f->kind == FB_NODE ? (int)(f->flags & 3) + 1 : 0;
 }
 
+static void release_file(struct file *f)
+{
+    if (!f || --f->refs) return;
+    unwatch(f);
+    if (f->kind == EPOLL_NODE) f->set->used = 0;
+    if (f->kind == SOCKET_NODE) close_endpoint(f->socket);
+    if (f->kind == SHM_NODE) ipc->shared[f->shm].open = 0;
+    if (f->kind == FB_NODE) display_release();
+    if (f->kind == INPUT_NODE) input_close(f->device);
+    if (f->kind == PIPE_NODE) {
+        if ((f->flags & 3) != 1) --f->pipe->readers;
+        if (f->flags & 3) --f->pipe->writers;
+    }
+}
+
 static void drop(int fd)
 {
-    struct file *f = get(fd);
-    if (f && --f->refs == 0) {
-        if (f->kind == FB_NODE) display_release();
-        if (f->kind == INPUT_NODE) input_close(f->device);
-        if (f->kind == PIPE_NODE) {
-            if ((f->flags & 3) != 1) --f->pipe->readers;
-            if (f->flags & 3) --f->pipe->writers;
-        }
-    }
+    release_file(get(fd));
     current.fd[fd] = (struct descriptor){0};
 }
 
-void vfs_save(void)
+void vfs_fork(unsigned slot)
 {
-    /* process.c checks the same limit before forking. The child starts
-     * with the same open descriptions but its own descriptor flags and cwd. */
-    if (parent_count == VFS_MAX_PARENTS) return;
-    parents[parent_count++] = current;
+    if (slot >= VFS_SLOTS || slot == active_slot) return;
+    contexts[slot] = current;
     for (int i = 0; i < NFD; ++i)
         if (get(i)) ++get(i)->refs;
+}
+
+void vfs_switch(unsigned slot)
+{
+    if (slot < VFS_SLOTS) active_slot = slot;
 }
 
 void vfs_exec(void)
@@ -145,13 +173,6 @@ void vfs_exec(void)
 void vfs_close_all(void)
 {
     for (int i = 0; i < NFD; ++i) drop(i);
-}
-
-void vfs_restore(void)
-{
-    if (!parent_count) return;
-    vfs_close_all();
-    current = parents[--parent_count];
 }
 
 static int free_fd(int start)
@@ -171,9 +192,10 @@ static struct file *free_file(void)
 static struct channel *pipe_target(const char *p)
 {
     /* Only link_target and fd-based stat can supply a non-absolute name. */
-    if (strncmp(p, "pipe:[", 6) || p[6] < '0' || p[6] >= '0' + NPIPE ||
-        p[7] != ']' || p[8]) return NULL;
-    return &channels[p[6] - '0'];
+    if (strncmp(p, "pipe:[", 6) || p[6] < '0' || p[6] > '9' ||
+        p[7] < '0' || p[7] > '9' || p[8] != ']' || p[9]) return NULL;
+    unsigned n = (p[6] - '0') * 10 + p[7] - '0';
+    return n < NPIPE ? &ipc->pipes[n] : NULL;
 }
 
 static int pipe_end(struct channel *q, unsigned flags)
@@ -187,8 +209,10 @@ static int pipe_end(struct channel *q, unsigned flags)
     f->flags = flags & (NONBLOCK | 3);
     if ((flags & 3) != 1) ++q->readers;
     if (flags & 3) ++q->writers;
-    strcpy(f->path, "pipe:[0]");
-    f->path[6] += q - channels;
+    unsigned index = q - ipc->pipes;
+    strcpy(f->path, "pipe:[00]");
+    f->path[6] += index / 10;
+    f->path[7] += index % 10;
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
     return fd;
 }
@@ -199,7 +223,7 @@ static int make_pipe(unsigned long addr, unsigned flags)
     if (flags & ~(CLOEXEC | NONBLOCK)) return -EINVAL;
     if (!user_writable(addr, sizeof pair)) return -EFAULT;
     for (unsigned i = 0; i < NPIPE; ++i) {
-        struct channel *q = &channels[i];
+        struct channel *q = &ipc->pipes[i];
         if (q->readers || q->writers) continue;
         q->head = q->length = 0;
         pair[0] = pipe_end(q, flags);
@@ -215,32 +239,24 @@ static int make_pipe(unsigned long addr, unsigned flags)
     return -EMFILE;
 }
 
-/* There is no runnable peer until the current task yields control. Return
- * EAGAIN instead of sleeping forever, even on a descriptor without O_NONBLOCK. */
-static long pipe_io(struct channel *q, char *buf, size_t count, int writing)
+static long pipe_io(struct file *f, const struct vector *iov, size_t iovlen,
+                    size_t count, int writing)
 {
-    size_t pos = q->head;
+    if (!count) return 0;
+    struct channel *q = f->pipe;
     if (writing) {
         if (!q->readers) return -EPIPE;
         size_t room = PIPE_SIZE - q->length;
-        if (!room || (count <= 4096 && count > room)) return -EAGAIN;
+        /* PIPE_BUF atomicity applies to the whole writev. */
+        if (!room || (count <= 4096 && count > room)) return would_block(f, 0);
         if (count > room) count = room;
-        pos = (pos + q->length) % PIPE_SIZE;
-    } else {
-        if (!q->length) return q->writers ? -EAGAIN : 0;
-        if (count > q->length) count = q->length;
-    }
-    size_t first = PIPE_SIZE - pos;
-    if (first > count) first = count;
-    if (writing) {
-        memcpy(q->data + pos, buf, first);
-        memcpy(q->data, buf + first, count - first);
+        queue_vectors(q, iov, iovlen, count, 1);
         q->length += count;
     } else {
-        memcpy(buf, q->data + pos, first);
-        memcpy(buf + first, q->data, count - first);
-        q->head = (pos + count) % PIPE_SIZE;
-        q->length -= count;
+        if (!q->length) return q->writers ? would_block(f, 0) : 0;
+        if (count > q->length) count = q->length;
+        queue_vectors(q, iov, iovlen, count, 0);
+        queue_consume(q, count);
     }
     return count;
 }
@@ -267,6 +283,7 @@ static int control(int fd, int cmd, int arg)
     }
     case 1: return current.fd[fd].cloexec;
     case 2: current.fd[fd].cloexec = arg & 1; return 0;
+    case 1033: case 1034: return shm_control(f, cmd, arg);
     case 1032: return f->kind == PIPE_NODE ? PIPE_SIZE : -EINVAL; /* F_GETPIPE_SZ */
     case 3: return f->flags;
     case 4:
@@ -352,6 +369,7 @@ static const char *link_target(const char *p)
 static int base_dir(const char *p)
 {
     return proc_dir(p) || fd_dir(p) || EQ(p, INPUT_DIR) || EQ(p, "/dev") || EQ(p, "/proc") ||
+           (archive_only && EQ(p, "/tmp")) ||
            EQ(p, "/usr") || EQ(p, "/run") || bin(p) || EQ(p, "/");
 }
 
@@ -376,6 +394,7 @@ static int is_directory(const char *p)
 {
     const char *target = link_target(p);
     if (target) p = target;
+    if (*p != '/' || bound_name(p)) return -ENOTDIR;
     if (virtual_dir(p)) return 0;
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     size_t unused;
@@ -447,6 +466,17 @@ static int inspect(const char *path, size_t *size)
     if (EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
         return process_wants_reboot() ? COMMAND : -ENOENT;
     if (pipe_target(path)) return PIPE_NODE;
+    if (*path != '/') {
+        /* Internal names supplied only by fstat or the /proc/self/fd links. */
+        for (unsigned i = 0; i < NOPEN; ++i) {
+            struct file *f = &files[i];
+            if (!f->refs || !EQ(f->path, path)) continue;
+            if (f->kind == SHM_NODE) *size = ipc->shared[f->shm].length;
+            return f->kind;
+        }
+        return -ENOENT;
+    }
+    if (bound_name(path)) return SOCKET_NODE;
     if (tty_device(path)) return TTY_NODE;
     if (input_child(path)) return input_device(path) >= 0 ? INPUT_NODE : -ENOENT;
     if (EQ(path, "/dev/null")) return NULL_NODE;
@@ -489,7 +519,9 @@ static int open_file(const char *p, unsigned flags)
     if ((flags & DIRECTORY) && type != DIR_NODE) return -ENOTDIR;
     if (type == DIR_NODE && (flags & 3)) return -EISDIR;
     if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
-    if (type == COMMAND) return -EACCES;
+    if (type == COMMAND || type == SHM_NODE || type == SOCKET_NODE ||
+        type == EPOLL_NODE || type == EVENT_NODE)
+        return -EACCES;
     if (type == PACKAGE_NODE && (flags & (3 | TRUNC))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
@@ -515,10 +547,10 @@ static int open_file(const char *p, unsigned flags)
 
 int vfs_init(void)
 {
-    parent_count = 0;
+    active_slot = 0;
     memset(files, 0, sizeof files);
-    memset(channels, 0, sizeof channels);
-    memset(&current, 0, sizeof current);
+    memset(ipc, 0, sizeof *ipc);
+    memset(contexts, 0, sizeof contexts);
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
     for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2));
@@ -578,14 +610,23 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
     if (!count) return 0;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
-    if (f->kind == INPUT_NODE)
-        return input_read(f->device, buf, count, !!(f->flags & NONBLOCK));
-    if (f->kind == PIPE_NODE) return pipe_io(f->pipe, buf, count, writing);
+    if (f->kind == INPUT_NODE) {
+        long n = input_read(f->device, buf, count, 1);
+        return n == -EAGAIN ? would_block(f, 0) : n;
+    }
+    if (f->kind == EVENT_NODE) return event_io(f, buf, count, writing);
+    if (f->kind == SHM_NODE) return shm_io(f, buf, count, writing);
+    if (f->kind == PIPE_NODE || f->kind == SOCKET_NODE) {
+        struct vector v = { (unsigned long)buf, count };
+        if (f->kind == PIPE_NODE) return pipe_io(f, &v, 1, count, writing);
+        return stream_io(f, &v, 1, count, writing, 0, NULL);
+    }
+    if (f->kind == EPOLL_NODE) return -EINVAL;
     if (f->kind == DIR_NODE) return -EISDIR;
     if (f->kind == NULL_NODE) return writing ? (long)count : 0;
     if (f->kind == TTY_NODE) {
         if (!writing) {
-            if (count && (f->flags & NONBLOCK) && !tty_ready()) return -EAGAIN;
+            if (!tty_ready()) return would_block(f, 0);
             return tty_read(buf, count);
         }
         if (count == 7 && !memcmp(buf, "\033[2J\033[H", 7)) {
@@ -637,21 +678,18 @@ void vfs_output(int fd, const char *text)
 
 static long vectored(int fd, unsigned long p, size_t count, int writing)
 {
-    struct vector { unsigned long base, len; };
     struct file *f = get(fd);
-    if (!f) return -EBADF;
-    if (count > 1024) return -EINVAL;
-    if (!user_ok(p, count * sizeof(struct vector))) return -EFAULT;
+    if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
+    size_t bytes;
+    TRY(vectors_copy(p, count, writing, &bytes));
+    if (f->kind == SOCKET_NODE)
+        return stream_io(f, ipc->vectors, count, bytes, writing, 0, NULL);
+    if (f->kind == PIPE_NODE) return pipe_io(f, ipc->vectors, count, bytes, writing);
+    if (f->kind == EVENT_NODE) return event_vectors(f, count, bytes, writing);
     long total = 0;
     for (size_t i = 0; i < count; ++i) {
-        struct vector v;
-        memcpy(&v, (void *)(p + i * sizeof v), sizeof v);
+        struct vector v = ipc->vectors[i];
         if (!v.len) continue;
-        if (!(writing ? user_ok : user_writable)(v.base, v.len)) return total ? total : -EFAULT;
-        /* A blocking readv must not wait for another batch of events once
-         * an earlier vector has already consumed the available records. */
-        if (total && !writing && f->kind == INPUT_NODE && vfs_readable(fd) <= 0)
-            break;
         long n = transfer(fd, (char *)v.base, v.len, writing);
         if (n < 0) return total ? total : n;
         total += n;
@@ -660,12 +698,18 @@ static long vectored(int fd, unsigned long p, size_t count, int writing)
     return total;
 }
 
+static int unseekable(const struct file *f)
+{
+    return f->kind == TTY_NODE || f->kind == PIPE_NODE || f->kind == INPUT_NODE ||
+           f->kind == SOCKET_NODE || f->kind == EPOLL_NODE || f->kind == EVENT_NODE;
+}
+
 static long seek(int fd, long offset, int whence)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
     if (f->kind == NULL_NODE) return 0;
-    if (f->kind == TTY_NODE || f->kind == PIPE_NODE || f->kind == INPUT_NODE) return -ESPIPE;
+    if (unseekable(f)) return -ESPIPE;
     size_t base = 0;
     if (whence == 1) base = f->pos;
     else if (whence == 2) {
@@ -730,6 +774,9 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
     case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
+    case SHM_NODE: s.mode = 0100777; s.dev = 5; s.links = 0; s.blksize = 4096; break;
+    case SOCKET_NODE: s.mode = 0140777; s.dev = 6; s.blksize = 4096; break;
+    case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
     case COMMAND: s.mode = 0100755; break;
     case PACKAGE_NODE:
         s.dev = 4;
@@ -739,7 +786,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     case LINK_NODE: s.mode = 0120777; break;
     default: s.mode = 0100644; break;
     }
-    s.blocks = type == PACKAGE_NODE ? (s.size + 511) / 512 : (s.size ? 2 : 0);
+    s.blocks = (type == PACKAGE_NODE || type == SHM_NODE) ? (s.size + 511) / 512 : (s.size ? 2 : 0);
     memcpy((void *)dst, &s, sizeof s);
     return 0;
 }
@@ -772,9 +819,13 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         /* Root and /usr normally get these directories from the ext2 disk. */
         if (EQ(p, "/")) {
             emit("bin", 1); emit("dev", 1); emit("proc", 1); emit("usr", 1);
+            if (archive_only) { emit("run", 1); emit("tmp", 1); }
         } else if (EQ(p, "/usr")) emit("bin", 1);
     }
-    if (!special(p)) pkg_list(p, emit);
+    if (!special(p)) {
+        pkg_list(p, emit);
+        list_sockets(p, emit);
+    }
     if (bin(p))
         for (unsigned i = 0; i < COUNT(commands); ++i) emit(commands[i], 0);
     if (EQ(p, "/dev")) {
@@ -813,7 +864,7 @@ static void emit_entry(const char *name, int is_dir)
         for (unsigned i = 0; i < COUNT(input_paths); ++i)
             if (EQ(name, input_paths[i] + sizeof INPUT_DIR)) device = input_paths[i];
     }
-    uint64_t ino = file_id(device ? device : name);
+    uint64_t ino = file_id(socket_entry ? socket_entry : (device ? device : name));
     if (listing.in_dev && EQ(name, "input")) ino = file_id(INPUT_DIR);
     memset(p, 0, span);
     memcpy(p, &ino, 8);
@@ -821,6 +872,7 @@ static void emit_entry(const char *name, int is_dir)
     memcpy(p + 16, &span, 2);
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
     if (listing.in_proc && EQ(name, "exe")) p[18] = 10; /* DT_LNK */
+    if (socket_entry) p[18] = 12; /* DT_SOCK */
     memcpy(p + 19, name, n);
     listing.used += span;
 }
@@ -958,11 +1010,18 @@ static long terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    if (request == 0x5421) { /* FIONBIO */
+        int on;
+        if (!user_ok(arg, sizeof on)) return -EFAULT;
+        memcpy(&on, (const void *)arg, sizeof on);
+        f->flags = (f->flags & ~NONBLOCK) | (on ? NONBLOCK : 0);
+        return 0;
+    }
     if (f->kind == INPUT_NODE) return input_ioctl(f->device, request, arg);
     if (f->kind == FB_NODE)
         return request == USHERB_FB_DRAW ? draw_request(f, arg) : fb_ioctl(request, arg);
-    if (f->kind == PIPE_NODE && request == 0x541b) { /* FIONREAD */
-        int available = f->pipe->length;
+    if ((f->kind == PIPE_NODE || f->kind == SOCKET_NODE) && request == 0x541b) { /* FIONREAD */
+        int available = f->kind == PIPE_NODE ? f->pipe->length : f->socket->rx.length;
         if (!user_writable(arg, sizeof available)) return -EFAULT;
         memcpy((void *)arg, &available, sizeof available);
         return 0;
@@ -1004,8 +1063,7 @@ static long terminal(int fd, unsigned request, unsigned long arg)
 long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
               unsigned long d, unsigned long e, unsigned long f)
 {
-    (void)e;
-    (void)f;
+    if ((nr >= 41 && nr <= 55) || nr == 288) return socket_call(nr, (int)a, b, c, d, e, f);
     int fd = (int)a;
     struct file *file = get(fd);
     switch (nr) {
@@ -1021,8 +1079,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 16: return terminal(fd, b, c);
     case 17: case 18: { /* pread64 / pwrite64 */
         if (!file) return -EBADF;
-        if (file->kind == TTY_NODE || file->kind == PIPE_NODE || file->kind == INPUT_NODE)
-            return -ESPIPE;
+        if (unseekable(file)) return -ESPIPE;
         if ((long)d < 0) return -EINVAL;
         if (c && !(nr == 18 ? user_ok : user_writable)(b, c)) return -EFAULT;
         size_t saved = file->pos;
@@ -1037,6 +1094,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 32: return control(fd, 0, 0); /* dup */
     case 33: return duplicate(fd, b, 0); /* dup2 */
     case 72: return control(fd, b, c); /* fcntl */
+    case 77: return shm_resize(file, b); /* ftruncate */
+    case 213: return (int)a > 0 ? epoll_open(0) : -EINVAL;
+    case 233: return epoll_control(fd, b, c, d);
+    case 284: return event_open(a, 0);
+    case 290: return event_open(a, b);
+    case 291: return epoll_open(a);
+    case 319: return memfd_create(a, b);
     case 74: case 75: return file ? 0 : -EBADF; /* disk writes are synchronous */
     case 79: { /* getcwd */
         size_t n = strlen(current.cwd) + 1;
@@ -1094,6 +1158,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
         size_t unused;
+        if (bound_name(path)) return -EEXIST;
         if (input_child(path)) return input_device(path) >= 0 ? -EEXIST : -EROFS;
         if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
             package_file(path, &unused)) return -EEXIST;
@@ -1101,6 +1166,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     }
     case 87: case 263: { /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
+        struct binding *binding = bound_name(path);
+        if (binding) { memset(binding, 0, sizeof *binding); return 0; }
         if (input_child(path)) return input_device(path) >= 0 ? -EACCES : -ENOENT;
         if (target || tty_device(path) || framebuffer(path) || command(path)) return -EACCES;
         size_t unused;

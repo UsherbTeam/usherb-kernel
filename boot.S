@@ -5,8 +5,8 @@
 .set MAX_MODULE, 8*1024*1024
 .set PACKAGE_COPY, 104*1024*1024
 .set MAX_PACKAGE, 24*1024*1024
-.set SCRATCH, 128*1024*1024       /* before any parent snapshot exists */
-.set MEM_MIB, 288                 /* fork snapshot plus 64 MiB live package store */
+.set SCRATCH, 128*1024*1024       /* temporary staging before user mappings */
+.set MEM_MIB, 1000                /* eight private address spaces + shared arena */
 
 .section .multiboot,"a",@progbits
 .balign 4
@@ -43,9 +43,25 @@ _start:
     jne .Lbad
     movl 8(%ebx), %eax
     cmpl $((MEM_MIB - 1) * 1024), %eax
-    jb .Lbad
+    jae .Lram_ok
+    /* Do not touch the runtime arenas on VMs configured for older releases. */
+    movl $.Lram_msg, %esi
+    movl $0xb8000, %edi
+    movb $0x4f, %ah
+.Lram_char:
+    lodsb
+    testb %al, %al
+    jz .Lram_halt
+    stosw
+    jmp .Lram_char
+.Lram_halt:
+    hlt
+    jmp .Lram_halt
+.Lram_msg:
+    .asciz "Usherb needs 1 GiB RAM. Start the new run.sh or set QEMU -m 1024M."
+.Lram_ok:
     addl $1024, %eax
-    shll $10, %eax                /* end of contiguous RAM on our 320 MiB PC */
+    shll $10, %eax                /* end of contiguous RAM on our 1 GiB PC */
     cmpl $1, 20(%ebx)
     jb .Lbad
     cmpl $2, 20(%ebx)
@@ -58,7 +74,7 @@ _start:
     ja .Lbad
     movl (%edx), %esi
     movl 4(%edx), %ebp
-    cmpl %eax, %ebp
+    cmpl $(152*1024*1024), %ebp
     ja .Lbad
     cmpl %esi, %ebp
     jbe .Lbad
@@ -76,7 +92,7 @@ _start:
     movl 16(%edx), %edx
     testl %edx, %edx
     jz .Lbad
-    cmpl %eax, %ebx
+    cmpl $(152*1024*1024), %ebx
     ja .Lbad
     cmpl %edx, %ebx
     jbe .Lbad
@@ -123,12 +139,25 @@ _start:
     movl %ebp, bash_bytes
     movl %ebx, package_bytes
 
-    /* Identity map [0,288 MiB) with 2 MiB leaves. Only 4..96 MiB are
-       accessible from ring 3. Upper levels must allow user traversal. */
+    /* Slot 0 overlaps scratch. Clear it and all per-task/IPC metadata.
+       Physical RAM outside 4..96 MiB stays supervisor-only. */
+    movl $SCRATCH, %edi
+    movl $(24*1024*1024/4), %ecx
+    rep stosl
+    movl $(304*1024*1024), %edi
+    movl $(16*1024*1024/4), %ecx
+    rep stosl
+
+    /* Identity map RAM except the VGA and shared mapping apertures. */
     movl $(pdpt+7), pml4
     movl $(pd+7), pdpt
     xorl %ecx, %ecx
 .Lpage:
+    cmpl $160, %ecx
+    jb .Lidentity
+    cmpl $170, %ecx
+    jb .Lnext
+.Lidentity:
     movl %ecx, %eax
     shll $21, %eax
     orl $0x83, %eax
@@ -139,6 +168,7 @@ _start:
     orl $4, %eax
 .Lstore:
     movl %eax, pd(,%ecx,8)
+.Lnext:
     incl %ecx
     cmpl $(MEM_MIB / 2), %ecx
     jb .Lpage
@@ -209,7 +239,7 @@ enter_user:
     movw %ax, %gs
     pushq $0x1b
     pushq %rsi                   /* rsp */
-    pushq $2                     /* IF=0, IOPL=0 */
+    pushq $0x202                 /* user mode is preemptible, IOPL=0 */
     pushq $0x23
     pushq %rdi                   /* rip */
     xorl %eax, %eax
@@ -229,18 +259,15 @@ enter_user:
     xorl %r15d, %r15d
     iretq
 
-/* Single CPU. SYSCALL leaves RSP untouched. Switch to a kernel stack
-   before pushing registers, and never reload FS (glibc TLS base). */
-syscall_entry:
-    movq %rsp, user_rsp(%rip)
-    leaq stack_top(%rip), %rsp
+/* One kernel stack, non-preemptible in ring 0. Both entries use the same
+   full register frame including the five words consumed by iretq. */
+.macro save_gprs
     pushq %r15
     pushq %r14
     pushq %r13
     pushq %r12
     pushq %rbp
     pushq %rbx
-    pushq user_rsp(%rip)
     pushq %r11
     pushq %rcx
     pushq %r9
@@ -250,22 +277,45 @@ syscall_entry:
     pushq %rsi
     pushq %rdi
     pushq %rax
+.endm
+
+syscall_entry:
+    movq %rsp, user_rsp(%rip)
+    leaq stack_top(%rip), %rsp
+    pushq $0x1b
+    pushq user_rsp(%rip)
+    pushq %r11
+    pushq $0x23
+    pushq %rcx
+    save_gprs
     movq %rsp, %rdi
     call syscall_dispatch
-    jmp syscall_return
+    jmp user_return
 
-/* Resume the saved syscall frame of a parent after a child fault. */
-.global resume_parent
-resume_parent:
-    movq %rdi, %rsi
-    leaq stack_top-128(%rip), %rsp
+.global irq_timer
+irq_timer:
+    testb $3, 8(%rsp)
+    jz irq_wake                  /* interrupt during a kernel idle wait */
+    cld
+    save_gprs
+    movb $0x20, %al
+    outb %al, $0x20
     movq %rsp, %rdi
-    movl $16, %ecx
+    call task_tick
+    jmp user_return
+
+/* A faulted task is discarded on the dedicated exception stack. */
+.global resume_task
+resume_task:
+    movq %rdi, %rsi
+    leaq stack_top-160(%rip), %rsp
+    movq %rsp, %rdi
+    movl $20, %ecx
     cld
     rep movsq
-syscall_return:
-    movq 72(%rsp), %rax
-    movq %rax, user_rsp(%rip)
+user_return:
+    andq $0x240dd5, 136(%rsp)
+    orq $0x202, 136(%rsp)
     popq %rax
     popq %rdi
     popq %rsi
@@ -275,30 +325,21 @@ syscall_return:
     popq %r9
     popq %rcx
     popq %r11
-    addq $8, %rsp
     popq %rbx
     popq %rbp
     popq %r12
     popq %r13
     popq %r14
     popq %r15
-    andl $0x240dd5, %r11d        /* user flags only, no IF or IOPL */
-    orl $2, %r11d
-    pushq $0x1b
-    pushq user_rsp(%rip)
-    pushq %r11
-    pushq $0x23
-    pushq %rcx
     iretq
 
 /* Only wake the polling loop. A slave IRQ also occupies master IRQ2. */
-.global irq_slave_wake, irq_wake, irq_timer
+.global irq_slave_wake, irq_wake
 irq_slave_wake:
     pushq %rax
     movb $0x20, %al
     outb %al, $0xa0
     jmp .Leoi_master
-irq_timer:
 irq_wake:
     pushq %rax
     movb $0x20, %al
@@ -365,7 +406,7 @@ bash_bytes: .skip 4
 .global package_bytes
 package_bytes: .skip 4
 .balign 16
-.skip 16384
+.skip 65536
 fault_stack_top:
 .skip 131072
 stack_top:

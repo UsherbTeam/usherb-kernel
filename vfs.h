@@ -2,12 +2,15 @@
 #ifndef USHERB_VFS_H
 #define USHERB_VFS_H
 
-#define VFS_MAX_PARENTS 5
+#define VFS_SLOTS 8
+/* Internal scheduler sentinel. Never return this value to userspace. */
+#define VFS_RETRY (-4096)
 
 int vfs_init(void);
-void vfs_save(void);
+/* Clone into an unused slot without switching away from the caller. */
+void vfs_fork(unsigned slot);
+void vfs_switch(unsigned slot);
 void vfs_exec(void);
-void vfs_restore(void);
 void vfs_close_all(void);
 const char *vfs_cwd(void);
 int vfs_resolve(const char *arg, char *out); /* out must hold 512 bytes */
@@ -16,10 +19,17 @@ void vfs_output(int fd, const char *text);
 const unsigned char *vfs_mapping(int fd, unsigned long *size);
 /* Access bits for a framebuffer fd: read = 1, write = 2, other fd = 0. */
 int vfs_framebuffer(int fd);
+/* A borrowed ID is valid while fd is open. Pin each mapping separately
+ * (including inherited mappings) until munmap, exec or exit. */
+int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
+void vfs_shm_ref(int id);
+void vfs_shm_put(int id);
 /* Poll without consuming input events. Return 1 for data or EOF, 0 for idle,
  * or a negative errno for a closed fd or unavailable device. */
 int vfs_readable(int fd);
 short vfs_poll(int fd, short events);
+/* Nonblocking readiness scan. The scheduler handles the timeout. */
+int vfs_epoll(int fd, unsigned long dst, int maxevents);
 long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
               unsigned long d, unsigned long e, unsigned long f);
 

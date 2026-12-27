@@ -49,7 +49,7 @@ void mouse_irq(int enabled) {
 static void init_interrupts(void) {
     for (unsigned i = 0; i < 48; i++) {
         uintptr_t fn = (uintptr_t)(i < 32 ? fault_handlers[i] :
-                                   i < 40 ? irq_wake : irq_slave_wake);
+                                   i == 32 ? irq_timer : i < 40 ? irq_wake : irq_slave_wake);
         idt[i] = (struct gate){fn, 8, 0, 0x8e, fn >> 16, fn >> 32, 0};
     }
     const struct {
@@ -63,6 +63,10 @@ static void init_interrupts(void) {
     out8(0x21, 0x20); out8(0xa1, 0x28);
     out8(0x21, 4);    out8(0xa1, 2);
     out8(0x21, 1);    out8(0xa1, 1);
+    /* PIT channel 0, rate generator, approximately 100 time slices/s. */
+    out8(0x43, 0x34);
+    out8(0x40, 11932 & 255);
+    out8(0x40, 11932 >> 8);
     mouse_irq(0);
 }
 

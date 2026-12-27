@@ -10,6 +10,14 @@ import tempfile
 from boot import BANNER, Console, ROOT, RELEASE
 
 
+def check_python_ipc(terminal):
+    # The same program in the original distro interpreters, including offline.
+    terminal.run("python3 -c 'import os, socket, select; a,b=socket.socketpair(); "
+                 "p=os.fork(); (a.send(bytes([42])),os._exit(0)) if p==0 else None; "
+                 "r=select.select([b],[],[],5)[0]; assert r == [b]; print(b.recv(1)[0],os.waitpid(p,0)[1])'",
+                 "42 0", timeout=60)
+
+
 def check_neofetch(terminal):
     terminal.run("type -P neofetch", "/usr/bin/neofetch")
     # Upstream 7.x exits with 1 on --version, so verify its output.
@@ -62,6 +70,7 @@ def start(folder, expected=None, *flags):
                 terminal.run("jq -n '6 * 7'", "42")
                 terminal.run("sqlite3 :memory: 'select 21*2;'", "42")
                 terminal.run("python3 -c 'import math; print(math.factorial(6))'", "720", timeout=45)
+                check_python_ipc(terminal)
                 terminal.calculator(40, 2, "+", 42)
                 return
             if expected:
@@ -105,6 +114,7 @@ def start(folder, expected=None, *flags):
                 raise AssertionError("Python did not start")
             terminal.run("python -c 'print(6 * 7)'", "42", timeout=45)
             terminal.run("python3 /tmp/calc.py", "42", timeout=45)
+            check_python_ipc(terminal)
             terminal.calculator(43, 1, "-", 42)
             terminal.run("python /root/pixels.py < /tmp/launch && echo pixels-ok",
                          "pixels-ok", timeout=45)
