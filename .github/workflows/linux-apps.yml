@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Check Linux application containers
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the exact source archive for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Prepare a signed Arch package cache
+        run: python3 host/linux_apps.py
+      - name: Install and open KDE, Firefox and Qt 6 Widgets
+        run: python3 tests/linux_apps.py
