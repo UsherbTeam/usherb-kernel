@@ -73,6 +73,7 @@ run-serial: all
 
 test: build/usherb.iso
 	python3 tests/boot.py
+	python3 tests/abi.py
 
 clean:
 	rm -rf build

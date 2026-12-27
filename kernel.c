@@ -281,7 +281,7 @@ void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
-    console_write("Usherb Kernel 0.4 (x86_64)\n");
+    console_write("Usherb Kernel 0.5 (x86_64)\n");
     if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
     if (vfs_init() < 0)
         console_write("Filesystem unavailable. Running without a data disk.\n");

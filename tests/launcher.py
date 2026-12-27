@@ -21,7 +21,8 @@ def start(folder, expected=None, *flags):
             terminal.run('[[ -n "$BASH_VERSION" ]] && echo bash-ok', "bash-ok")
             terminal.run("apt install git", "Already installed: git")
             if expected == "debian":
-                terminal.run("apt install python3", "Installed: python3", timeout=250)
+                terminal.run("apt install python3 sqlite3", "Installed: sqlite3", timeout=360)
+                terminal.run("sqlite3 :memory: 'select 21*2;'", "42")
                 terminal.run("python3 -c 'import math; print(math.factorial(6))'", "720", timeout=45)
                 return
             if expected:
@@ -56,6 +57,8 @@ def start(folder, expected=None, *flags):
             terminal.run("python -c 'import json; print(json.dumps([2, 3]))'", "[2, 3]", timeout=45)
             terminal.run("pacman -S python", "Already installed: python")
             terminal.run("jq -n '6 * 7'", "42")
+            terminal.run("jq -C -n '7 * 6'", "42")
+            terminal.run("pacman -S python which", "Already installed: which")
             terminal.run("which hello", "/usr/bin/hello")
             output = terminal.run("tree --version")
             if "tree v" not in output.lower():

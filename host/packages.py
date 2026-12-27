@@ -89,7 +89,10 @@ def fetch(manager, name, work):
     # or upgrading any host packages. Accept HTTPS and verify the database hash.
     config = os.environ.get("USHERB_PACMAN_CONFIG")
     opts = ["--config", config] if config else []
-    info = command("pacman", *opts, "-Spdd", "--print-format", "%n|%v|%r|%l|%a|%h", "--", name)
+    # A cached host package can make %l a file:// URI. Ask for the mirror
+    # location instead, without granting the guest access to arbitrary paths.
+    info = command("pacman", *opts, "--cachedir", str(folder.resolve()), "-Spdd",
+                   "--print-format", "%n|%v|%r|%l|%a|%h", "--", name)
     fields = info.split("|")
     require(len(fields) == 6 and "\n" not in info, "Invalid Pacman metadata")
     pkg, version, repo, url, arch, digest = fields

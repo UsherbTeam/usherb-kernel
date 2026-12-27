@@ -76,7 +76,7 @@ class Console:
 
 
 @contextmanager
-def boot(disk):
+def boot(disk, package_disk=None):
     args = [
         "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", "320M",
         "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
@@ -85,6 +85,8 @@ def boot(disk):
     ]
     if disk:
         args += ["-drive", f"file={disk},format=raw,if=ide,index=0"]
+    if package_disk:
+        args += ["-drive", f"file={package_disk},format=raw,if=ide,index=1"]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
         try:
             with socket.socket(socket.AF_UNIX) as sock:
@@ -170,7 +172,7 @@ def test():
         vm.run('echo "${#guard} ${guard: -2}"', "8000 42")
         vm.run("pkg add apt bad/name 2>/dev/null || echo rejected", "rejected")
         vm.run("uname -m", "x86_64")
-        vm.run("uname -r", "0.4")
+        vm.run("uname -r", "0.5")
         vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
         vm.run("cat < /tmp/log", "two")
         vm.run("cat - < /tmp/log", "one")
@@ -208,7 +210,7 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        if "Usherb Kernel 0.4" not in vm.run("reboot"):
+        if "Usherb Kernel 0.5" not in vm.run("reboot"):
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")

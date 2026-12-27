@@ -61,8 +61,23 @@ static int index_tar(const unsigned char *p, unsigned long left)
             if (!info || !info_len || info[info_len - 1] != '\n') return -1;
             for (unsigned i = 0; i < info_len; ++i)
                 if (info[i] != '\n' && (info[i] < 32 || info[i] > 126)) return -1;
-            memcpy(manifest + manifest_size, info, info_len);
-            manifest_size += info_len;
+            /* Multiple packages may ship an identical provider. Keep one
+               row per version while leaving the underlying blobs immutable. */
+            for (unsigned from = 0; from < info_len; ) {
+                unsigned end = from;
+                while (info[end++] != '\n') {}
+                unsigned len = end - from, j = 0;
+                while (j < manifest_size) {
+                    if (len <= manifest_size - j && !memcmp(info + from, manifest + j, len))
+                        break;
+                    while (manifest[j++] != '\n') {}
+                }
+                if (j == manifest_size) {
+                    memcpy(manifest + manifest_size, info + from, len);
+                    manifest_size += len;
+                }
+                from = end;
+            }
             manifest[manifest_size] = 0;
             count = n;
             return 0;

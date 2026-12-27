@@ -84,7 +84,7 @@ int start_bash(void) {
         "bash", "--noprofile", "--norc", "--noediting", "-i", NULL
     };
     static const char *const env[] = {
-        "HOME=/root", "PATH=/bin:/usr/bin", "TERM=dumb",
+        "HOME=/root", "PATH=/bin:/usr/bin", "TERM=dumb", "NO_COLOR=1",
         "HISTFILE=/dev/null", "LC_ALL=C", "PS1=root@usherb:\\w# ",
         "PS2=> ", "USER=root", "SHELL=/bin/bash",
         "PYTHONDONTWRITEBYTECODE=1", "PYTHON_BASIC_REPL=1", NULL

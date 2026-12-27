@@ -457,7 +457,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return b ? -ENOSYS : 0;
     case 63: {
         static const char name[6][65] = {
-            "Usherb", "usherb", "0.4", "Usherb Kernel", "x86_64", "(none)"
+            "Usherb", "usherb", "0.5", "Usherb Kernel", "x86_64", "(none)"
         };
         return put(a, name, sizeof name);
     }

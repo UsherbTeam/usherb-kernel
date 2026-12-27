@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Load a test child from a v1 disk, exercise futex and recover from SIGILL."""
+import io
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tarfile
+import tempfile
+
+from boot import boot, ROOT
+
+
+def make_disk(path):
+    subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none",
+                    str(ROOT / "tests/abi.S"), "-o", "abi"], check=True)
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, body, mode in (("etc/usherb.packages", b"test abi 1\n", 0o444),
+                                 ("usr/bin/abi", Path("abi").read_bytes(), 0o555)):
+            item = tarfile.TarInfo(name)
+            item.size, item.mode = len(body), mode
+            tar.addfile(item, io.BytesIO(body))
+    block = data.getvalue()
+    checksum = 2166136261
+    for byte in block:
+        checksum = ((checksum ^ byte) * 16777619) & 0xffffffff
+    with path.open("wb") as disk:
+        disk.write(struct.pack("<16sII", b"USHERB-PKG-1", len(block), checksum))
+        disk.seek(512)
+        disk.write(block)
+        disk.truncate((24 << 20) + 512)
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    disk = Path("packages.img")
+    make_disk(disk)
+    subprocess.run(["sh", str(ROOT / "mkfs.sh"), "data.img"], check=True)
+    with boot("data.img", disk) as vm:
+        vm.expect(timeout=45)
+        vm.run("pkg list", "test abi 1")
+        vm.run("abi; echo status=$?", "status=132")
+        vm.run("echo shell-ok", "shell-ok")
+        vm.run("hello", "Hello, world!")
+    with disk.open("r+b") as f:
+        f.seek(512)
+        f.write(b"!")
+    before = disk.read_bytes()
+    with boot("data.img", disk) as vm:
+        if "Package disk invalid" not in vm.expect(timeout=45):
+            raise AssertionError("Corruption not detected")
+        vm.run("type -P abi || echo rejected", "rejected")
+        vm.run("hello", "Hello, world!")
+    assert disk.read_bytes() == before
+    print("Legacy disk, child fault recovery and damaged package checks passed.")

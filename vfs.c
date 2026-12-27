@@ -419,6 +419,22 @@ const unsigned char *vfs_mapping(int fd, unsigned long *size)
     return pkg_lookup(f->path, size);
 }
 
+/* This console is monochrome. Discard SGR color controls even when
+ * split across writes, without passing raw escapes to the host terminal. */
+static void tty_print(char c)
+{
+    static unsigned esc;
+    if (c == 27) { esc = 1; return; }
+    if (esc == 1 && c == '[') { esc = 2; return; }
+    if (esc >= 2 && esc < 48 && ((c >= '0' && c <= '9') || c == ';' || c == ':')) {
+        ++esc;
+        return;
+    }
+    int color = esc >= 2 && c == 'm';
+    esc = 0;
+    if (!color) console_putc(c);
+}
+
 static long transfer(int fd, char *buf, size_t count, int writing)
 {
     struct file *f = get(fd);
@@ -433,7 +449,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
             console_clear();
             return 7;
         }
-        for (size_t i = 0; i < count; ++i) console_putc(buf[i]);
+        for (size_t i = 0; i < count; ++i) tty_print(buf[i]);
         return count;
     }
 
