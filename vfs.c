@@ -1,0 +1,589 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Single-task Linux x86-64 file ABI over the text-only Usherb ext2 driver. */
+#include "vfs.h"
+#include "fs.h"
+#include "kernel.h"
+#include "string.h"
+#include <stdint.h>
+
+#include "runtime.h"
+extern int tty_read(char *dst, unsigned long count);
+
+enum {
+    ENOENT = 2, EIO = 5, EBADF = 9, EACCES = 13, EFAULT = 14, EEXIST = 17,
+    ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
+    EFBIG = 27, ENOSPC = 28, ESPIPE = 29, ERANGE = 34, ENAMETOOLONG = 36,
+    ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
+};
+enum {
+    NFD = 256, NOPEN = 32, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
+    CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
+    NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
+};
+enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE };
+
+#define TRY(expr) do { int rc_ = (expr); if (rc_ < 0) return rc_; } while (0)
+#define EQ(s,t) (strcmp((s),(t)) == 0)
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static int status(int fs_result)
+{
+    static const int errors[] = {0, EIO, EIO, EIO, ENOENT, ENOTDIR, EEXIST,
+                                 ENOSPC, EOPNOTSUPP, ENAMETOOLONG, EISDIR};
+    return fs_result < 0 && fs_result >= -10 ? -errors[-fs_result] : fs_result;
+}
+
+/* Duplicates and inherited descriptors share offsets and status flags.
+ * Close-on-exec and the working directory belong to the calling process. */
+struct file {
+    unsigned refs, flags;
+    enum kind kind;
+    size_t pos;
+    char path[PATH];
+};
+struct descriptor { struct file *file; int cloexec; };
+struct context { struct descriptor fd[NFD]; char cwd[PATH]; };
+static struct context current, parent;
+static struct file files[NOPEN];
+
+static struct file *get(int fd)
+{
+    return (unsigned)fd < NFD ? current.fd[fd].file : NULL;
+}
+
+static void drop(int fd)
+{
+    if (get(fd)) --current.fd[fd].file->refs;
+    current.fd[fd] = (struct descriptor){0};
+}
+
+void vfs_save(void)
+{
+    parent = current;
+    for (int i = 0; i < NFD; ++i)
+        if (get(i)) ++get(i)->refs;
+}
+
+void vfs_exec(void)
+{
+    for (int i = 0; i < NFD; ++i)
+        if (current.fd[i].cloexec) drop(i);
+}
+
+void vfs_restore(void)
+{
+    for (int i = 0; i < NFD; ++i) drop(i);
+    current = parent;
+}
+
+static int free_fd(int start)
+{
+    if ((unsigned)start >= NFD) return -EINVAL;
+    while (start < NFD && get(start)) ++start;
+    return start == NFD ? -EMFILE : start;
+}
+
+static int duplicate(int src, int dst, int cloexec)
+{
+    struct file *file = get(src);
+    if (!file || (unsigned)dst >= NFD) return -EBADF;
+    if (src == dst) return dst;
+    drop(dst);
+    ++file->refs;
+    current.fd[dst] = (struct descriptor){file, !!cloexec};
+    return dst;
+}
+
+static int control(int fd, int cmd, int arg)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    switch (cmd) {
+    case 0: case 1030: { /* F_DUPFD, F_DUPFD_CLOEXEC */
+        int n = free_fd(arg);
+        return n < 0 ? n : duplicate(fd, n, cmd == 1030);
+    }
+    case 1: return current.fd[fd].cloexec;
+    case 2: current.fd[fd].cloexec = arg & 1; return 0;
+    case 3: return f->flags;
+    case 4:
+        f->flags = (f->flags & ~(APPEND | NONBLOCK)) | (arg & (APPEND | NONBLOCK));
+        return 0;
+    default: return -EINVAL;
+    }
+}
+
+static const char *const commands[] = {
+    "bash", "ls", "uname", "cat", "mkdir", "touch", "rm", "write",
+    "clear", "reboot", "halt"
+};
+
+static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
+static int proc_dir(const char *p) { return EQ(p, "/proc/self"); }
+static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
+
+static int command(const char *p)
+{
+    if (!strncmp(p, "/usr/", 5)) p += 4;
+    if (strncmp(p, "/bin/", 5)) return 0;
+    for (unsigned i = 0; i < COUNT(commands); ++i)
+        if (EQ(p + 5, commands[i])) return 1;
+    return 0;
+}
+
+static const char *link_target(const char *p)
+{
+    if (EQ(p, "/proc/self/exe")) return "/bin/bash";
+    if (EQ(p, "/proc/self/cwd")) return current.cwd;
+    unsigned fd = 0;
+    if (EQ(p, "/dev/stdin")) fd = 0;
+    else if (EQ(p, "/dev/stdout")) fd = 1;
+    else if (EQ(p, "/dev/stderr")) fd = 2;
+    else {
+        if (!strncmp(p, "/dev/fd/", 8)) p += 8;
+        else if (!strncmp(p, "/proc/self/fd/", 14)) p += 14;
+        else return NULL;
+        if (!*p) return NULL;
+        while (*p) {
+            if (*p < '0' || *p > '9') return NULL;
+            fd = fd * 10 + (*p++ - '0');
+            if (fd >= NFD) return NULL;
+        }
+    }
+    return get(fd) ? get(fd)->path : NULL;
+}
+
+static int is_directory(const char *p)
+{
+    if (proc_dir(p) || fd_dir(p) || EQ(p, "/dev") || EQ(p, "/proc") ||
+        EQ(p, "/usr") || bin(p) || EQ(p, "/")) return 0;
+    const char *target = link_target(p);
+    return status(fs_is_dir(target ? target : p));
+}
+
+const char *vfs_cwd(void) { return current.cwd; }
+
+static int resolve(int at, const char *p, char *out)
+{
+    const char *base = current.cwd;
+    if (*p == '/') base = "/";
+    else if (at != CWD) {
+        struct file *f = get(at);
+        if (!f) return -EBADF;
+        if (f->kind != DIR_NODE) return -ENOTDIR;
+        base = f->path;
+    }
+    strcpy(out, base);
+    size_t used = strlen(out);
+    while (*p) {
+        if (*p == '/') { ++p; continue; }
+        const char *start = p;
+        while (*p && *p != '/') ++p;
+        size_t n = p - start;
+        if (n == 1 && *start == '.') continue;
+        if (n == 2 && !memcmp(start, "..", 2)) {
+            while (used > 1 && out[used - 1] != '/') --used;
+            if (used > 1) --used;
+        } else {
+            if (n > 255 || used + (used > 1) + n >= PATH) return -ENAMETOOLONG;
+            if (used > 1) out[used++] = '/';
+            memcpy(out + used, start, n);
+            used += n;
+        }
+        out[used] = 0;
+        if (*p) TRY(is_directory(out));
+    }
+    return 0;
+}
+
+int vfs_resolve(const char *arg, char *out) { return resolve(CWD, arg, out); }
+
+static int user_path(int at, unsigned long addr, int flags, char *path)
+{
+    if (!user_str(addr, PATH)) return -EFAULT;
+    const char *p = (const char *)addr;
+    if (*p) return resolve(at, p, path);
+    if (!(flags & EMPTY_PATH)) return -ENOENT;
+    if (at != CWD && !get(at)) return -EBADF;
+    strcpy(path, at == CWD ? current.cwd : get(at)->path);
+    return 0;
+}
+
+/* Synthetic commands are visible to PATH lookup but have no file payload. */
+static int inspect(const char *path, size_t *size)
+{
+    *size = 0;
+    if (EQ(path, "/dev/tty")) return TTY_NODE;
+    if (EQ(path, "/dev/null")) return NULL_NODE;
+    if (command(path)) return COMMAND;
+    if (proc_dir(path) || fd_dir(path)) return DIR_NODE;
+    char buf[FS_MAX_FILE + 1];
+    int rc = status(fs_read(path, buf));
+    if (rc == -EISDIR) return DIR_NODE;
+    if (rc < 0) return rc;
+    *size = strlen(buf);
+    return FILE_NODE;
+}
+
+static int open_file(const char *p, unsigned flags)
+{
+    int fd = free_fd(0);
+    if (fd < 0) return fd;
+    struct file *f = files;
+    while (f < files + NOPEN && f->refs) ++f;
+    if (f == files + NOPEN) return -EMFILE;
+    const char *target = link_target(p);
+    if (target && (flags & NOFOLLOW)) return -ELOOP;
+    if (target) p = target;
+    size_t size;
+    int type = inspect(p, &size);
+    if (type == -ENOENT && (flags & CREATE) && !(flags & DIRECTORY)) {
+        TRY(status(fs_touch(p)));
+        type = FILE_NODE;
+    } else if (type < 0) return type;
+    else if ((flags & CREATE) && (flags & EXCL)) return -EEXIST;
+    if ((flags & DIRECTORY) && type != DIR_NODE) return -ENOTDIR;
+    if (type == DIR_NODE && (flags & 3)) return -EISDIR;
+    if (type == COMMAND) return -EACCES;
+    if (type == FILE_NODE && (flags & TRUNC) && (flags & 3))
+        TRY(status(fs_write(p, "")));
+    f->refs = 1;
+    f->flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC);
+    f->kind = type;
+    f->pos = 0;
+    strcpy(f->path, p);
+    current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+    return fd;
+}
+
+int vfs_init(void)
+{
+    memset(files, 0, sizeof files);
+    memset(&current, 0, sizeof current);
+    strcpy(current.cwd, "/");
+    /* A shell can still use its terminal when no data disk is mounted. */
+    for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2));
+    return fs_mount();
+}
+
+static long transfer(int fd, char *buf, size_t count, int writing)
+{
+    struct file *f = get(fd);
+    if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
+    if (!count) return 0;
+    if (f->kind == DIR_NODE) return -EISDIR;
+    if (f->kind == NULL_NODE) return writing ? (long)count : 0;
+    if (f->kind == TTY_NODE) {
+        if (!writing) return tty_read(buf, count);
+        if (count == 7 && !memcmp(buf, "\033[2J\033[H", 7)) {
+            console_clear();
+            return 7;
+        }
+        for (size_t i = 0; i < count; ++i) console_putc(buf[i]);
+        return count;
+    }
+
+    char data[FS_MAX_FILE + 1];
+    TRY(status(fs_read(f->path, data)));
+    size_t len = strlen(data);
+    if (writing) {
+        size_t pos = (f->flags & APPEND) ? len : f->pos;
+        if (pos > len) return -EOPNOTSUPP; /* no holes or embedded NULs */
+        if (count > FS_MAX_FILE - pos) return -EFBIG;
+        for (size_t i = 0; i < count; ++i)
+            if (!buf[i]) return -EOPNOTSUPP;
+        memcpy(data + pos, buf, count);
+        if (pos + count > len) data[pos + count] = 0;
+        TRY(status(fs_write(f->path, data)));
+        f->pos = pos + count;
+    } else {
+        if (f->pos >= len) return 0;
+        if (count > len - f->pos) count = len - f->pos;
+        memcpy(buf, data + f->pos, count);
+        f->pos += count;
+    }
+    return count;
+}
+
+void vfs_output(int fd, const char *text)
+{
+    (void)transfer(fd, (char *)text, strlen(text), 1);
+}
+
+static long vectored(int fd, unsigned long p, size_t count, int writing)
+{
+    struct vector { unsigned long base, len; };
+    if (count > 1024) return -EINVAL;
+    if (!user_ok(p, count * sizeof(struct vector))) return -EFAULT;
+    long total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        struct vector v;
+        memcpy(&v, (void *)(p + i * sizeof v), sizeof v);
+        if (!v.len) continue;
+        if (!(writing ? user_ok : user_writable)(v.base, v.len)) return total ? total : -EFAULT;
+        long n = transfer(fd, (char *)v.base, v.len, writing);
+        if (n < 0) return total ? total : n;
+        total += n;
+        if ((size_t)n != v.len) break;
+    }
+    return total;
+}
+
+static long seek(int fd, long offset, int whence)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind == NULL_NODE) return 0;
+    if (f->kind == TTY_NODE) return -ESPIPE;
+    size_t base = 0;
+    if (whence == 1) base = f->pos;
+    else if (whence == 2) { TRY(inspect(f->path, &base)); }
+    else if (whence) return -EINVAL;
+    long next;
+    if (__builtin_add_overflow((long)base, offset, &next) || next < 0)
+        return -EINVAL;
+    f->pos = next;
+    return next;
+}
+
+/* Linux x86-64 stat, including timestamps and reserved words. */
+struct linux_stat {
+    unsigned long dev, ino, links;
+    uint32_t mode, uid, gid, pad;
+    unsigned long rdev, size, blksize, blocks, times[6], reserved[3];
+};
+_Static_assert(sizeof(struct linux_stat) == 144, "x86-64 stat");
+
+static uint64_t file_id(const char *p)
+{
+    uint64_t id = 2;
+    while (*p) id = id * 31 + (unsigned char)*p++;
+    return id | 1;
+}
+
+static int attributes(const char *p, unsigned long dst, int nofollow)
+{
+    if (!user_writable(dst, sizeof(struct linux_stat))) return -EFAULT;
+    const char *target = link_target(p);
+    if (target && !nofollow) p = target;
+    struct linux_stat s = { .dev = 1, .ino = file_id(p), .links = 1, .blksize = 1024 };
+    int type;
+    if (target && nofollow) {
+        type = LINK_NODE;
+        s.size = strlen(target);
+    } else type = inspect(p, &s.size);
+    if (type < 0) return type;
+    switch (type) {
+    case DIR_NODE: s.mode = 0040755; s.links = 2; s.size = 1024; break;
+    case TTY_NODE: s.mode = 0020666; s.rdev = 0x500; break;
+    case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
+    case COMMAND: s.mode = 0100755; break;
+    case LINK_NODE: s.mode = 0120777; break;
+    default: s.mode = 0100644; break;
+    }
+    s.blocks = s.size ? 2 : 0;
+    memcpy((void *)dst, &s, sizeof s);
+    return 0;
+}
+
+int vfs_list(const char *p, void (*emit)(const char *, int))
+{
+    if (proc_dir(p)) {
+        emit("cwd", 0); emit("exe", 0); emit("fd", 1);
+        return 0;
+    }
+    if (fd_dir(p)) {
+        for (int i = 0; i < NFD; ++i) if (get(i)) {
+            char num[4] = {0};
+            int n = i, j = 3;
+            do { num[--j] = '0' + n % 10; n /= 10; } while (n);
+            emit(num + j, 0);
+        }
+        return 0;
+    }
+    TRY(status(fs_list(p, emit)));
+    if (bin(p))
+        for (unsigned i = 0; i < COUNT(commands); ++i) emit(commands[i], 0);
+    if (EQ(p, "/dev")) {
+        emit("tty", 0); emit("null", 0); emit("fd", 1);
+        emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
+    }
+    if (EQ(p, "/proc")) emit("self", 1);
+    return 0;
+}
+
+/* fs_list has no context argument. Directory enumeration is synchronous. */
+static struct {
+    char *buf;
+    size_t limit, used, index, skip;
+    int full;
+} listing;
+
+static void emit_entry(const char *name, int is_dir)
+{
+    if (listing.full || listing.index++ < listing.skip) return;
+    size_t n = strlen(name) + 1;
+    uint16_t span = (19 + n + 7) & ~7u;
+    if (span > listing.limit - listing.used) { listing.full = 1; return; }
+    char *p = listing.buf + listing.used;
+    uint64_t ino = file_id(name);
+    memset(p, 0, span);
+    memcpy(p, &ino, 8);
+    memcpy(p + 8, &listing.index, 8);
+    memcpy(p + 16, &span, 2);
+    p[18] = is_dir ? 4 : 8;
+    memcpy(p + 19, name, n);
+    listing.used += span;
+}
+
+static long entries(int fd, unsigned long buf, size_t count)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != DIR_NODE) return -ENOTDIR;
+    if (!user_writable(buf, count)) return -EFAULT;
+    listing.buf = (char *)buf;
+    listing.limit = count;
+    listing.skip = f->pos;
+    listing.used = listing.index = listing.full = 0;
+    emit_entry(".", 1);
+    emit_entry("..", 1);
+    TRY(vfs_list(f->path, emit_entry));
+    if (listing.full && !listing.used) return -EINVAL;
+    f->pos = listing.index - listing.full;
+    return listing.used;
+}
+
+static int terminal(int fd, unsigned request, unsigned long arg)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != TTY_NODE) return -ENOTTY;
+    static const struct {
+        unsigned input, output, control, local;
+        unsigned char line, cc[19];
+    } termios = {0x500, 5, 0xbf, 0x8a3b, 0, {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26}};
+    static const uint16_t winsize[] = {25, 80, 0, 0};
+    static const int group = 1;
+    const void *value;
+    size_t n;
+    switch (request) {
+    case 0x5401: value = &termios; n = sizeof termios; break; /* TCGETS */
+    case 0x540f: value = &group; n = sizeof group; break;     /* TIOCGPGRP */
+    case 0x5413: value = winsize; n = sizeof winsize; break; /* TIOCGWINSZ */
+    case 0x5410: return user_ok(arg, sizeof group) ? 0 : -EFAULT;
+    case 0x5402: case 0x5403: case 0x5404:
+        return user_ok(arg, sizeof termios) ? 0 : -EFAULT;
+    default: return -ENOTTY;
+    }
+    if (!user_writable(arg, n)) return -EFAULT;
+    memcpy((void *)arg, value, n);
+    return 0;
+}
+
+long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
+              unsigned long d, unsigned long e, unsigned long f)
+{
+    (void)e;
+    (void)f;
+    int fd = (int)a;
+    struct file *file = get(fd);
+    switch (nr) {
+    case 0: case 1: /* read / write */
+        if (c && !(nr == 1 ? user_ok : user_writable)(b, c)) return -EFAULT;
+        return transfer(fd, (char *)b, c, nr == 1);
+    case 3: /* close */
+        if (!file) return -EBADF;
+        drop(fd);
+        return 0;
+    case 5: return file ? attributes(file->path, b, 0) : -EBADF; /* fstat */
+    case 8: return seek(fd, b, c);
+    case 16: return terminal(fd, b, c);
+    case 17: case 18: { /* pread64 / pwrite64 */
+        if (!file) return -EBADF;
+        if (file->kind == TTY_NODE) return -ESPIPE;
+        if ((long)d < 0) return -EINVAL;
+        if (c && !(nr == 18 ? user_ok : user_writable)(b, c)) return -EFAULT;
+        size_t saved = file->pos;
+        file->pos = d;
+        long result = transfer(fd, (char *)b, c, nr == 18);
+        file->pos = saved;
+        return result;
+    }
+    case 19: case 20: return vectored(fd, b, c, nr == 20); /* readv / writev */
+    case 32: return control(fd, 0, 0); /* dup */
+    case 33: return duplicate(fd, b, 0); /* dup2 */
+    case 72: return control(fd, b, c); /* fcntl */
+    case 74: case 75: return file ? 0 : -EBADF; /* disk writes are synchronous */
+    case 79: { /* getcwd */
+        size_t n = strlen(current.cwd) + 1;
+        if (n > b) return -ERANGE;
+        if (!user_writable(a, n)) return -EFAULT;
+        memcpy((void *)a, current.cwd, n);
+        return n;
+    }
+    case 81: /* fchdir */
+        if (!file) return -EBADF;
+        if (file->kind != DIR_NODE) return -ENOTDIR;
+        strcpy(current.cwd, file->path);
+        return 0;
+    case 217: return entries(fd, b, c); /* getdents64 */
+    case 292: /* dup3 */
+        if (fd == (int)b || (c & ~CLOEXEC)) return -EINVAL;
+        return duplicate(fd, b, c & CLOEXEC);
+    case 2: case 4: case 6: case 21: case 80: case 83: case 85: case 87: case 89:
+        break;
+    case 257: case 258: case 262: case 263: case 267: case 269: case 439:
+        break;
+    default: return -ENOSYS;
+    }
+
+    /* Normalize the *at and traditional argument forms into one path. */
+    char path[PATH];
+    int at = CWD;
+    if (nr >= 257) {
+        at = fd;
+        a = b; b = c; c = d;
+    }
+    TRY(user_path(at, a, nr == 262 || nr == 439 ? c : 0, path));
+    const char *target = link_target(path);
+    switch (nr) {
+    case 2: case 257: return open_file(path, b); /* open / openat */
+    case 85: return open_file(path, CREATE | TRUNC | 1); /* creat */
+    case 4: case 6: case 262: /* stat / lstat / newfstatat */
+        return attributes(path, b, nr == 6 || (nr == 262 && (c & 0x100)));
+    case 21: case 269: case 439: { /* access / faccessat / faccessat2 */
+        size_t size;
+        int kind = inspect(target ? target : path, &size);
+        if (kind < 0) return kind;
+        if ((b & 1) && kind != DIR_NODE && kind != COMMAND) return -EACCES;
+        if ((b & 2) && kind == COMMAND) return -EACCES;
+        return 0;
+    }
+    case 80: /* chdir */
+        TRY(is_directory(path));
+        strcpy(current.cwd, target ? target : path);
+        return 0;
+    case 83: case 258: /* mkdir / mkdirat */
+        if (target || command(path) || proc_dir(path) || fd_dir(path)) return -EEXIST;
+        return status(fs_mkdir(path));
+    case 87: case 263: /* unlink / unlinkat */
+        if (nr == 263 && b) return -EOPNOTSUPP;
+        if (target || command(path)) return -EACCES;
+        return status(fs_remove(path));
+    case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
+        if (!target) {
+            size_t unused;
+            TRY(inspect(path, &unused));
+            return -EINVAL;
+        }
+        if (!c) return -EINVAL;
+        size_t n = strlen(target);
+        if (n > c) n = c;
+        if (!user_writable(b, n)) return -EFAULT;
+        memcpy((void *)b, target, n);
+        return n;
+    }
+    default: return -ENOSYS;
+    }
+}

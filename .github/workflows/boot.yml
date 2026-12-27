@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-name: Build and boot Usherb
+name: Boot GNU Bash on Usherb
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -7,7 +7,7 @@ permissions:
 jobs:
   qemu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - name: Fetch the exact source archive for this commit
         env:
@@ -17,20 +17,45 @@ jobs:
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install build and emulation tools
         run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential xorriso e2fsprogs qemu-system-x86 seabios
+          sudo apt-get install -y --no-install-recommends build-essential xorriso e2fsprogs qemu-system-x86 seabios grub-pc-bin grub-common mtools bash-static
+          /bin/bash-static --version
+          file /bin/bash-static
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test VGA, keyboard, console and ext2 persistence
+      - name: Test GNU Bash scripts, keyboard, VGA and ext2 persistence
         run: make test
+      - name: Collect matching source packages and notices
+        run: |
+          mkdir -p sources notices
+          cp /usr/share/common-licenses/GPL-3 notices/
+          for pkg in bash-static grub-pc-bin libc6-dev libtinfo6; do
+            cp -L /usr/share/doc/$pkg/copyright notices/"$pkg".copyright
+            dpkg-query -W -f='${source:Package}=${source:Version}\n' "$pkg" >> notices/source-versions
+          done
+          cp "$RUNNER_TEMP/usherb.tar.gz" sources/
+          (cd sources && apt-get source --download-only $(sort -u ../notices/source-versions))
+      - name: Upload matching sources
+        uses: actions/upload-artifact@v7
+        with:
+          name: usherb-sources
+          path: |
+            sources/
+            notices/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload the ISO and a clean, unused data disk
         uses: actions/upload-artifact@v7
         with:
-          name: usherb-x86_64
+          name: usherb-bash-x86_64
           path: |
             build/usherb.iso
             data.img
             README.md
+            VM.md
+            notices/
             LICENSE
           if-no-files-found: error
           retention-days: 14

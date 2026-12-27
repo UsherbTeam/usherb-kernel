@@ -5,12 +5,14 @@ LD := ld
 OBJCOPY := objcopy
 QEMU ?= qemu-system-x86_64
 DISK ?= data.img
+BASH_STATIC ?= /bin/bash-static
 CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pic \
           -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none \
           -I. -MMD -MP
-OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o
-VM := $(QEMU) -machine pc -m 32M -boot order=d -cdrom build/usherb.iso \
+OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
+           build/loader.o build/runtime.o build/vfs.o build/process.o build/applets.o
+VM := $(QEMU) -machine pc -m 256M -boot order=d -cdrom build/usherb.iso \
       -drive file=$(DISK),format=raw,if=ide,index=0 -nic none -monitor none
 
 .PHONY: all clean run run-serial test
@@ -25,21 +27,29 @@ build/%.o: %.c Makefile | build
 build/boot.o: boot.S Makefile | build
 	$(CC) -m64 -c $< -o $@
 
+# Separate freestanding ring-3 utility image at a fixed user address.
+build/tools.o: user/tools.c Makefile | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/applets.o: build/tools.o user/tools.ld
+	$(LD) -m elf_x86_64 -nostdlib -T user/tools.ld --oformat binary -o build/applets.bin $<
+	cd build && $(LD) -m elf_x86_64 -r -b binary -o applets.o applets.bin
+
 build/kernel.elf: $(OBJECTS) link.ld
-	$(LD) -m elf_x86_64 --build-id=none -nostdlib -T link.ld -o $@ $(OBJECTS)
+	$(LD) -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --build-id=none -nostdlib -T link.ld -o $@ $(OBJECTS)
 
-build/kernel.bin: build/kernel.elf
-	$(OBJCOPY) -O binary $< $@
-	wc -c $@
+build/usherb.elf: build/kernel.elf
+	$(OBJCOPY) -O elf32-i386 $< $@
+	grub-file --is-x86-multiboot $@
 
-# BIOS loads 64 virtual 512-byte sectors directly at 0x7c00.
-build/usherb.iso: build/kernel.bin
-	mkdir -p build/iso
-	cp $< build/iso/boot.bin
-	test "$$(wc -c < build/iso/boot.bin)" -le 32768
-	truncate -s 32768 build/iso/boot.bin
-	xorriso -as mkisofs -quiet -V USHERB -no-pad -b boot.bin -no-emul-boot \
-	    -boot-load-size 64 -o $@ build/iso
+build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC)
+	mkdir -p build/iso/boot/grub
+	cp boot/grub/grub.cfg build/iso/boot/grub/
+	cp build/usherb.elf build/iso/boot/
+	LC_ALL=C readelf -h "$(BASH_STATIC)" | grep -q 'X86-64'
+	! LC_ALL=C readelf -l "$(BASH_STATIC)" | grep -q INTERP
+	cp "$(BASH_STATIC)" build/iso/boot/bash
+	grub-mkrescue -d /usr/lib/grub/i386-pc -o $@ build/iso
 
 # Never overwrite or clean a persistent disk.
 $(DISK):
@@ -57,4 +67,4 @@ test: build/usherb.iso
 clean:
 	rm -rf build
 
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) build/tools.d

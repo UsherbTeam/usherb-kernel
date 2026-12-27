@@ -1,0 +1,16 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef USHERB_VFS_H
+#define USHERB_VFS_H
+
+int vfs_init(void);
+void vfs_save(void);
+void vfs_exec(void);
+void vfs_restore(void);
+const char *vfs_cwd(void);
+int vfs_resolve(const char *arg, char *out); /* out must hold 512 bytes */
+int vfs_list(const char *path, void (*emit)(const char *name, int is_dir));
+void vfs_output(int fd, const char *text);
+long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
+              unsigned long d, unsigned long e, unsigned long f);
+
+#endif

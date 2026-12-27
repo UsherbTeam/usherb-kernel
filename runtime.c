@@ -1,0 +1,413 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "runtime.h"
+#include "string.h"
+
+typedef unsigned long word;
+extern int process_id(void);
+
+enum {
+    EPERM = 1, ESRCH = 3, EIO = 5, EAGAIN = 11, ENOMEM = 12,
+    EFAULT = 14, EINVAL = 22, ENOSYS = 38,
+    PAGE = 4096, FIRST = 4 << 20, LAST = 96 << 20,
+    HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 80 << 20,
+    PAGES = (LAST - FIRST) / PAGE,
+    READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
+};
+
+#define FS_BASE 0xc0000100u
+#define CANT_MASK ((1UL << (9 - 1)) | (1UL << (19 - 1))) /* KILL, STOP */
+
+struct action { word handler, flags, restorer, mask; };
+struct runtime {
+    word fs, heap, mask, umask, pgid;
+    struct action actions[64];
+    unsigned char pages[PAGES];
+};
+
+static struct runtime current, parent;
+static word ptes[PAGES] __attribute__((aligned(PAGE)));
+static word nx, boot_time, elapsed;
+
+static word msr(unsigned number)
+{
+    unsigned lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(number));
+    return ((word)hi << 32) | lo;
+}
+
+static void set_fs(word base)
+{
+    __asm__ volatile ("wrmsr" :: "c"(FS_BASE), "a"((unsigned)base),
+                      "d"((unsigned)(base >> 32)) : "memory");
+}
+
+static word cr3(void)
+{
+    word root;
+    __asm__ volatile ("mov %%cr3,%0" : "=r"(root));
+    return root;
+}
+
+static void flush(void)
+{
+    __asm__ volatile ("mov %0,%%cr3" :: "r"(cr3()) : "memory");
+}
+
+/* Supervisor can still snapshot the whole guest, including PROT_NONE,
+   with CR0.WP clear. User access is controlled independently for each page. */
+static void update(word i)
+{
+    unsigned mode = current.pages[i];
+    word flags = 1;
+    if (mode & (READ | WRITE | EXEC)) flags |= 4;
+    if (mode & WRITE) flags |= 2;
+    if (!(mode & EXEC)) flags |= nx;
+    ptes[i] = (FIRST + i * PAGE) | flags;
+}
+
+int user_ok(word addr, word size)
+{
+    if (addr < FIRST || addr >= LAST || size > LAST - addr) return 0;
+    if (!size) return 1;
+    for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
+        if (!(current.pages[i] & 7)) return 0;
+    return 1;
+}
+
+int user_str(word addr, word max)
+{
+    for (word n = 0; n < max; ++n, ++addr) {
+        if ((!n || !(addr % PAGE)) && !user_ok(addr, 1)) return 0;
+        if (!*(const char *)addr) return 1;
+    }
+    return 0;
+}
+
+int user_writable(word addr, word size)
+{
+    if (!user_ok(addr, size)) return 0;
+    if (!size) return 1;
+    for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
+        if (!(current.pages[i] & WRITE)) return 0;
+    return 1;
+}
+
+static long put(word addr, const void *value, word size)
+{
+    if (!user_writable(addr, size)) return -EFAULT;
+    memcpy((void *)addr, value, size);
+    return 0;
+}
+
+static long map_anon(word length, word prot, word flags, word offset)
+{
+    /* MAP_PRIVATE | MAP_ANONYMOUS, optionally MAP_STACK or MAP_NORESERVE. */
+    if ((flags & ~0x24000UL) != 0x22 || offset) return -ENOSYS;
+    if (!length || (prot & ~7UL)) return -EINVAL;
+    if (length > MAP_END - MAP_START) return -ENOMEM;
+    word count = (length + PAGE - 1) / PAGE, run = 0;
+    for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i) {
+        run = current.pages[i] ? 0 : run + 1;
+        if (run != count) continue;
+        word start = i + 1 - count;
+        for (word j = start; j <= i; ++j) {
+            current.pages[j] = ALLOCATED | prot;
+            update(j);
+        }
+        flush();
+        word address = FIRST + start * PAGE;
+        memset((void *)address, 0, count * PAGE);
+        return (long)address;
+    }
+    return -ENOMEM;
+}
+
+static long change_pages(word addr, word length, word prot, int unmap)
+{
+    if (addr % PAGE || (prot & ~7UL)) return -EINVAL;
+    if (unmap && (!length || addr < MAP_START || addr >= MAP_END ||
+                  length > MAP_END - addr)) return -EINVAL;
+    if (addr < FIRST || addr >= LAST || length > LAST - addr) return -ENOMEM;
+    word start = (addr - FIRST) / PAGE;
+    word end = start + (length + PAGE - 1) / PAGE;
+    if (!unmap)
+        for (word i = start; i < end; ++i)
+            if (!current.pages[i]) return -ENOMEM;
+    for (word i = start; i < end; ++i) {
+        current.pages[i] = unmap ? 0 : ALLOCATED | prot;
+        update(i);
+    }
+    flush();
+    return 0;
+}
+
+static long signal_action(word sig, word action, word old, word size)
+{
+    if (size != 8 || sig < 1 || sig > 64 ||
+        (action && (sig == 9 || sig == 19))) return -EINVAL;
+    struct action *slot = &current.actions[sig - 1], next;
+    if (action) {
+        if (!user_ok(action, sizeof next)) return -EFAULT;
+        memcpy(&next, (void *)action, sizeof next);
+        next.mask &= ~CANT_MASK;
+    }
+    if (old && put(old, slot, sizeof *slot)) return -EFAULT;
+    if (action) *slot = next;
+    return 0;
+}
+
+static long signal_mask(word how, word set, word old, word size)
+{
+    if (size != 8) return -EINVAL;
+    word mask = current.mask, bits;
+    if (set) {
+        if (!user_ok(set, sizeof bits)) return -EFAULT;
+        memcpy(&bits, (void *)set, sizeof bits);
+        if (how == 0) mask |= bits;
+        else if (how == 1) mask &= ~bits;
+        else if (how == 2) mask = bits;
+        else return -EINVAL;
+    }
+    if (old && put(old, &current.mask, 8)) return -EFAULT;
+    current.mask = mask & ~CANT_MASK;
+    return 0;
+}
+
+/* Return limits for this one foreground process and one synchronous child. */
+static long limits(int pid, word resource, word next, word old)
+{
+    static const word maximum[16] = {
+        ~0UL, ~0UL, MAP_START - HEAP, LAST - MAP_END, 0, LAST - FIRST,
+        2, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
+    };
+    if (pid && pid != process_id() && pid != 1) return -ESRCH;
+    if (resource >= 16) return -EINVAL;
+    word pair[2] = {maximum[resource], maximum[resource]};
+    if (next) {
+        if (!user_ok(next, sizeof pair)) return -EFAULT;
+        if (memcmp((void *)next, pair, sizeof pair)) return -EPERM;
+    }
+    return old ? put(old, pair, sizeof pair) : 0;
+}
+
+static unsigned char cmos(unsigned char reg)
+{
+    unsigned char result;
+    __asm__ volatile ("outb %0,$0x70" :: "a"(reg));
+    __asm__ volatile ("inb $0x71,%0" : "=a"(result));
+    return result;
+}
+
+/* QEMU PC's UTC RTC. Handle 12-hour and BCD modes, including the update window.
+   The machine profile assumes the two-digit year denotes 2000 through 2099. */
+static word rtc(void)
+{
+    static const unsigned short days[12] =
+        {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    static const unsigned char regs[6] = {0, 2, 4, 7, 8, 9};
+    unsigned v[6];
+    for (unsigned retry = 0; retry < 10000; ++retry) {
+        if (cmos(10) & 128) continue;
+        unsigned flags = cmos(11);
+        for (unsigned i = 0; i < 6; ++i) v[i] = cmos(regs[i]);
+        if ((cmos(10) & 128) || v[0] != cmos(0)) continue;
+        unsigned pm = v[2] & 128;
+        v[2] &= 127;
+        if (!(flags & 4))
+            for (unsigned i = 0; i < 6; ++i)
+                v[i] = (v[i] >> 4) * 10 + (v[i] & 15);
+        if (!(flags & 2)) v[2] = v[2] % 12 + (pm ? 12 : 0);
+        unsigned y = v[5], m = v[4];
+        if (m < 1 || m > 12 || y > 99 || v[3] < 1 || v[3] > 31 ||
+            v[2] >= 24 || v[1] >= 60 || v[0] >= 60) return 0;
+        word d = y * 365 + (y + 3) / 4 + days[m - 1] + v[3] - 1;
+        if (m > 2 && !(y % 4)) ++d;
+        return 946684800UL + d * 86400 + v[2] * 3600 + v[1] * 60 + v[0];
+    }
+    return 0;
+}
+
+static long clock_value(int id, word addr, int resolution)
+{
+    int wall = id == 0 || id == 5;
+    if (!wall && id != 1 && id != 6 && id != 7) return -EINVAL;
+    word pair[2] = {1, 0};
+    if (resolution && !addr) return 0;
+    if (!resolution) {
+        word now = rtc();
+        if (!now) return -EIO;
+        if (!boot_time) boot_time = now;
+        if (now > boot_time + elapsed) elapsed = now - boot_time;
+        pair[0] = wall ? now : elapsed;
+    }
+    return put(addr, pair, sizeof pair);
+}
+
+static long sys_info(word addr)
+{
+    /* Offsets in x86-64 struct sysinfo, including the two alignment gaps. */
+    word info[14] = {0};
+    word now = rtc();
+    if (now > boot_time && boot_time) info[0] = now - boot_time;
+    info[4] = LAST - FIRST;
+    info[5] = MAP_START - current.heap;
+    for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
+        if (!current.pages[i]) info[5] += PAGE;
+    info[10] = process_id();
+    info[13] = 1;
+    return put(addr, info, sizeof info);
+}
+
+static long random_bytes(word addr, word count, word flags)
+{
+    if (flags & ~3UL) return -EINVAL;
+    if (!count) return 0;
+    unsigned a, b, c, d;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    if (!(c & (1u << 30))) return -ENOSYS;
+    if (count > 256) count = 256;
+    if (!user_writable(addr, count)) return -EFAULT;
+    word pos = 0;
+    while (pos < count) {
+        word sample;
+        unsigned char valid;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            __asm__ volatile ("rdrand %0; setc %1"
+                              : "=r"(sample), "=qm"(valid) :: "cc");
+            if (valid) break;
+        }
+        if (!valid) return pos ? (long)pos : -EAGAIN;
+        word n = count - pos < 8 ? count - pos : 8;
+        memcpy((void *)(addr + pos), &sample, n);
+        pos += n;
+    }
+    return (long)pos;
+}
+
+void runtime_init(void)
+{
+    memset(&current, 0, sizeof current);
+    current.heap = HEAP;
+    current.umask = 0022;
+    current.pgid = 1;
+    set_fs(0);
+    if (!boot_time) boot_time = rtc();
+    nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
+    for (word i = 0; i < PAGES; ++i) {
+        word addr = FIRST + i * PAGE;
+        if (addr < MAP_START || addr >= MAP_END)
+            current.pages[i] = ALLOCATED | READ | WRITE | EXEC;
+        update(i);
+    }
+    /* Boot has already set U/S in the two upper levels. All table pages
+       and this array are identity-mapped, below the guest region. */
+    const word address = 0x000ffffffffff000UL;
+    word *l4 = (word *)(cr3() & address);
+    word *l3 = (word *)(l4[0] & address);
+    word *l2 = (word *)(l3[0] & address);
+    for (word i = 0; i < PAGES; i += 512)
+        l2[(FIRST >> 21) + i / 512] = (word)&ptes[i] | 7;
+    flush();
+}
+
+void runtime_save(void)
+{
+    current.fs = msr(FS_BASE);
+    parent = current;
+}
+
+void runtime_restore(void)
+{
+    current = parent;
+    set_fs(current.fs);
+    for (word i = 0; i < PAGES; ++i) update(i);
+    flush();
+}
+
+/* Signal dispositions/masks support libc queries and inheritance. There is
+   no asynchronous delivery, so kill only supports existence tests. */
+long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
+{
+    int pid = process_id();
+    unsigned root = 0;
+    word zero = 0;
+    (void)e;
+    switch (nr) {
+    case 9: return map_anon(b, c, d, f);
+    case 10: return change_pages(a, b, c, 0);
+    case 11: return change_pages(a, b, 0, 1);
+    case 12: /* brk returns the unchanged break on failure */
+        if (a >= HEAP && a <= MAP_START) {
+            if (a > current.heap)
+                memset((void *)current.heap, 0, a - current.heap);
+            current.heap = a;
+        }
+        return current.heap;
+    case 13: return signal_action(a, b, c, d);
+    case 14: return signal_mask(a, b, c, d);
+    case 39: case 186: return pid; /* getpid, gettid */
+    case 62: /* kill */
+        if (b > 64) return -EINVAL;
+        if ((int)a && (int)a != pid && (int)a != 1 &&
+            (int)a != -1 && (int)a != -(int)current.pgid) return -ESRCH;
+        return b ? -ENOSYS : 0;
+    case 63: {
+        static const char name[6][65] = {
+            "Usherb", "usherb", "0.2", "Usherb Kernel", "x86_64", "(none)"
+        };
+        return put(a, name, sizeof name);
+    }
+    case 95: {
+        word old = current.umask;
+        current.umask = a & 0777;
+        return old;
+    }
+    case 96: /* gettimeofday */
+        if (b && put(b, &zero, 8)) return -EFAULT;
+        return a ? clock_value(0, a, 0) : 0;
+    case 97: return limits(0, a, 0, b);
+    case 99: return sys_info(a);
+    case 102: case 104: case 107: case 108: return 0; /* root */
+    case 109: /* setpgid */
+        if ((int)a && (int)a != pid) return -ESRCH;
+        if ((int)b < 0) return -EINVAL;
+        if ((int)b && (int)b != 1 && (int)b != pid) return -EPERM;
+        current.pgid = (int)b ? (int)b : pid;
+        return 0;
+    case 110: return pid == 1 ? 0 : 1;
+    case 111: return current.pgid;
+    case 115: return (int)a < 0 ? -EINVAL : 0; /* no supplementary groups */
+    case 118: case 120: /* getresuid/getresgid */
+        if (put(a, &root, 4) || put(b, &root, 4)) return -EFAULT;
+        return put(c, &root, 4);
+    case 121: case 124: /* getpgid/getsid */
+        if ((int)a && (int)a != pid && (int)a != 1) return -ESRCH;
+        return (nr == 124 || (int)a == 1) ? 1 : (long)current.pgid;
+    case 127: return b == 8 ? put(a, &zero, 8) : -EINVAL; /* rt_sigpending */
+    case 158: /* arch_prctl */
+        if (a == 0x1002) {
+            if (b && !user_ok(b, 1)) return -EPERM;
+            set_fs(b);
+            return 0;
+        }
+        if (a == 0x1003) {
+            word base = msr(FS_BASE);
+            return put(b, &base, 8);
+        }
+        return -EINVAL;
+    case 160: return limits(0, a, b, 0);
+    case 201: { /* time */
+        word now = rtc();
+        if (!now) return -EIO;
+        if (a && put(a, &now, 8)) return -EFAULT;
+        return now;
+    }
+    case 218: /* set_tid_address: no siblings can observe the exit store */
+        if (a && !user_writable(a, 4)) return -EFAULT;
+        return pid;
+    case 228: case 229: return clock_value((int)a, b, nr == 229);
+    case 302: return limits((int)a, b, c, d);
+    case 318: return random_bytes(a, b, c);
+    default: return -ENOSYS;
+    }
+}

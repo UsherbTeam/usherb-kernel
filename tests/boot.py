@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import select
 import socket
@@ -52,6 +53,8 @@ class Console:
         self.process.stdin.flush()
         output = self.expect(f"root@usherb:{cwd}# ".encode())
         # Check complete output lines, so echoed input cannot pass as a result.
+        if "recovery console" in output or "CPU exception" in output:
+            raise AssertionError("Bash left user mode unexpectedly")
         if result and result not in output.splitlines()[1:-1]:
             raise AssertionError(f"{cmd!r}: missing line {result!r} in {output!r}")
         return output
@@ -73,7 +76,7 @@ class Console:
 @contextmanager
 def boot(disk):
     args = [
-        "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-m", "32M",
+        "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-m", "256M",
         "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
         "-monitor", "none", "-serial", "stdio", "-no-reboot",
         "-qmp", "unix:monitor.sock,server=on,wait=off",
@@ -94,7 +97,8 @@ def boot(disk):
                             raise
                         time.sleep(0.05)
                 with sock.makefile("rwb", buffering=0) as monitor:
-                    assert "QMP" in json.loads(monitor.readline())
+                    if "QMP" not in json.loads(monitor.readline()):
+                        raise RuntimeError("Missing QEMU monitor greeting")
                     console = Console(vm, monitor)
                     console.qmp("qmp_capabilities")
                     yield console
@@ -116,7 +120,18 @@ def test():
     with boot("test.img") as vm:
         assert "Filesystem unavailable" not in vm.expect()
         vm.check_keyboard_and_vga()
-        vm.run("unamx\be", "Usherb")
+        # Recovery shell cannot pass these. Check Bash's own version and parser.
+        version = vm.run('printf "BASH_VERSION=%s\\n" "$BASH_VERSION"')
+        if not re.search(r"^BASH_VERSION=5\.\d+.*$", version, re.M):
+            raise AssertionError("GNU Bash did not reach its interactive prompt")
+        vm.run('declare -a v=(3 5); echo "$((v[0] + v[1]))"', "8")
+        vm.run('for i in 1 2; do echo "loop-$i"; done', "loop-2")
+        vm.run('greet() { echo "hello $1"; }; greet Usherb', "hello Usherb")
+        vm.run('printf "echo script-ok\\n" > /tmp/hello.sh')
+        vm.run('source /tmp/hello.sh', "script-ok")
+        vm.run('echo one > /tmp/log; echo two >> /tmp/log')
+        vm.run('cat /tmp/log', "two")
+        vm.run('unamx\be', "Usherb")
         vm.run("ls /", "etc/")
         vm.run("cat /etc/os-release", "ID=usherb")
         vm.run("mkdir /tmp/test")
@@ -136,6 +151,7 @@ def test():
     with boot("test.img") as vm:
         assert "Filesystem unavailable" not in vm.expect()
         vm.run("cat /tmp/test/note", "Hello Usherb")
+        vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("rm /tmp/test/note")
         assert "note" not in vm.run("ls /tmp/test")
     check_disk()

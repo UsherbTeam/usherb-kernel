@@ -6,17 +6,18 @@ PHDRS {
     data PT_LOAD FLAGS(6);
 }
 SECTIONS {
-    . = 0x7c00;
-    .boot : { KEEP(*(.boot)) } :code
-    .text : { *(.text .text.*) } :code
+    . = 0x100000;
+    .multiboot : { KEEP(*(.multiboot)) } :code
+    .text : { *(.boot) *(.text .text.*) } :code
     .rodata : { *(.rodata .rodata.*) } :code
+    . = ALIGN(4096);
     .data : { *(.data .data.*) } :data
-    ASSERT(. <= 0xfc00, "Kernel exceeds 32 KiB El Torito preload")
-    .bss (NOLOAD) : {
+    .bss ALIGN(4096) (NOLOAD) : {
         bss_start = .;
         *(.bss .bss.* COMMON)
+        . = ALIGN(16);
         bss_end = .;
     } :data
-    ASSERT(. <= 0x60000, "BSS leaves less than 128 KiB for stack")
+    ASSERT(. <= 0x400000, "Kernel overlaps userspace at 4 MiB")
     /DISCARD/ : { *(.comment .note* .eh_frame*) }
 }

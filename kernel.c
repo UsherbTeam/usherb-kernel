@@ -2,6 +2,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "kernel.h"
+#include "arch.h"
+#include "runtime.h"
+#include "vfs.h"
+#include "string.h"
 
 enum { COLS = 80, ROWS = 25, COM1 = 0x3f8, BLANK = 0x0720 };
 static volatile uint16_t *const vga = (volatile uint16_t *)0xb8000;
@@ -30,11 +34,11 @@ struct gate {
 
 static struct gate idt[48];
 extern void irq_wake(void);
-extern void cpu_fault(void);
+
 
 static void init_interrupts(void) {
     for (unsigned i = 0; i < 48; i++) {
-        uintptr_t fn = (uintptr_t)(i < 32 ? cpu_fault : irq_wake);
+        uintptr_t fn = (uintptr_t)(i < 32 ? fault_handlers[i] : irq_wake);
         idt[i] = (struct gate){fn, 8, 0, 0x8e, fn >> 16, fn >> 32, 0};
     }
     const struct {
@@ -224,15 +228,62 @@ _Noreturn void machine_reboot(void) {
     machine_halt();
 }
 
-_Noreturn void report_fault(void) {
-    console_write("\nCPU exception. Halted.\n");
-    machine_halt();
+/* Bash runs without readline. Hold a canonical line for its small reads. */
+int tty_read(char *dst, unsigned long count) {
+    static char line[1024];
+    static unsigned pos, end;
+    if (!count) return 0;
+    if (pos == end) {
+        pos = end = 0;
+        int full = 0;
+        for (;;) {
+            int c = console_getc();
+            if (c == 4) break; /* EOF */
+            if (c == 3 || c == 21) {
+                end = 0;
+                full = 0;
+                console_write(c == 3 ? "^C\n" : "^U\n");
+                line[end++] = '\n';
+                break;
+            }
+            if (c == '\n') {
+                console_putc('\n');
+                if (full) {
+                    console_write("Input too long. Line discarded.\n");
+                    end = 0;
+                }
+                line[end++] = '\n';
+                break;
+            }
+            if (full) continue;
+            if (c == '\b' || c == 127) {
+                if (end) { --end; console_putc('\b'); }
+            } else if (c == '\t' || (c >= 32 && c <= 126)) {
+                if (end >= sizeof line - 1) full = 1;
+                else {
+                    if (c == '\t') c = ' ';
+                    line[end++] = (char)c;
+                    console_putc(c);
+                }
+            }
+        }
+    }
+    unsigned n = end - pos;
+    if (count < n) n = count;
+    memcpy(dst, line + pos, n);
+    pos += n;
+    return (int)n;
 }
 
 void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
+    console_write("Usherb Kernel 0.2 (x86_64)\n");
+    if (vfs_init() < 0)
+        console_write("Filesystem unavailable. Running without a data disk.\n");
+    if (start_bash() < 0) console_write("Could not load GNU Bash.\n");
+    console_write("Usherb recovery console\n");
     shell_run();
     machine_halt();
 }

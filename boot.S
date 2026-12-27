@@ -1,60 +1,103 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* BIOS El Torito loads the complete image at 0000:7c00. */
+.set MB_MAGIC, 0x1badb002
+.set MB_FLAGS, 3                  /* align modules and supply memory sizes */
+.set MODULE_COPY, 96*1024*1024
+.set MAX_MODULE, 8*1024*1024
+.set MEM_MIB, 224                 /* also map space for a fork snapshot */
+
+.section .multiboot,"a",@progbits
+.balign 4
+.long MB_MAGIC, MB_FLAGS, -(MB_MAGIC + MB_FLAGS)
+
 .section .boot,"ax",@progbits
-.code16
+.code32
 .global _start
 _start:
     cli
-    ljmp $0, $real_mode
-real_mode:
-    xorw %ax, %ax
-    movw %ax, %ss
-    movw $0x7c00, %sp
-    movw $3, %ax                 /* standard 80x25 color text mode */
-    int $0x10
-    cli
     cld
+    /* Flat data segments are part of the Multiboot v1 entry contract.
+       Save the module before touching BSS, stacks or user memory. */
+    xorl %ebp, %ebp
+    cmpl $0x2badb002, %eax
+    jne .Lclear
+    movl (%ebx), %eax
+    andl $9, %eax
+    cmpl $9, %eax
+    jne .Lclear
+    cmpl $((MEM_MIB - 1) * 1024), 8(%ebx)
+    jb .Lclear
+    cmpl $1, 20(%ebx)
+    jne .Lclear
+    movl 24(%ebx), %edx
+    movl (%edx), %esi
+    movl 4(%edx), %ecx
+    cmpl %esi, %ecx
+    jbe .Lclear
+    subl %esi, %ecx
+    cmpl $MAX_MODULE, %ecx
+    ja .Lclear
+    movl %ecx, %ebp
+    movl $MODULE_COPY, %edi
+    cmpl %esi, %edi
+    jbe .Lcopy
+    cmpl 4(%edx), %edi
+    jae .Lcopy
+    /* A higher destination must be copied back to front on overlap. */
+    leal -1(%esi,%ecx), %esi
+    leal -1(%edi,%ecx), %edi
+    std
+.Lcopy:
+    rep movsb
+    cld
+.Lclear:
+    movl $bss_start, %edi
+    movl $bss_end, %ecx
+    subl %edi, %ecx
     xorl %eax, %eax
-    movw %ax, %ds
-    movw %ax, %es
+    rep stosb
+    movl %ebp, bash_bytes
 
-    /* Identity map the first 2 MiB with one large page.
-       The three tables occupy 0x1000..0x3fff below the boot stack. */
-    movw $0x1000, %di
-    movw $3072, %cx
-    rep stosl
-    movl $0x2003, 0x1000
-    movl $0x3003, 0x2000
-    movl $0x0083, 0x3000
+    /* Identity map [0,224 MiB) with 2 MiB leaves. Only 4..96 MiB are
+       accessible from ring 3. Upper levels must allow user traversal. */
+    movl $(pdpt+7), pml4
+    movl $(pd+7), pdpt
+    xorl %ecx, %ecx
+.Lpage:
+    movl %ecx, %eax
+    shll $21, %eax
+    orl $0x83, %eax
+    cmpl $2, %ecx
+    jb .Lstore
+    cmpl $48, %ecx
+    jae .Lstore
+    orl $4, %eax
+.Lstore:
+    movl %eax, pd(,%ecx,8)
+    incl %ecx
+    cmpl $(MEM_MIB / 2), %ecx
+    jb .Lpage
 
-    inb $0x92, %al
-    orb $2, %al
-    andb $0xfe, %al
-    outb %al, $0x92
-
-    movl %cr4, %eax
-    orl $0x20, %eax              /* PAE */
+    movl $0x620, %eax            /* PAE, OSFXSR and OSXMMEXCPT */
     movl %eax, %cr4
-    movl $0x1000, %eax
+    movl $pml4, %eax
     movl %eax, %cr3
+    movl $0x80000001, %eax
+    cpuid
+    movl %edx, %ebx
     movl $0xc0000080, %ecx
     rdmsr
-    orl $0x100, %eax             /* EFER.LME */
+    orl $0x101, %eax             /* SYSCALL and long mode */
+    testl $0x00100000, %ebx
+    jz .Lno_nx
+    orl $0x800, %eax             /* EFER.NXE where available */
+.Lno_nx:
     wrmsr
     lgdt gdt_pointer
     movl %cr0, %eax
-    orl $0x80000001, %eax        /* paging + protected mode */
+    andl $0xfffefff3, %eax       /* clear WP, EM and TS */
+    orl $0x80000023, %eax        /* paging, NE, MP, PE */
     movl %eax, %cr0
     ljmp $8, $long_mode
-
-.balign 8
-gdt:
-    .quad 0
-    .quad 0x00af9a000000ffff
-    .quad 0x00cf92000000ffff
-gdt_pointer:
-    .word gdt_pointer - gdt - 1
-    .long gdt
 
 .code64
 long_mode:
@@ -62,18 +105,116 @@ long_mode:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
-    movl $0x80000, %esp
+    leaq stack_top(%rip), %rsp
     xorl %ebp, %ebp
-    leaq bss_start(%rip), %rdi
-    leaq bss_end(%rip), %rcx
-    subq %rdi, %rcx
+    fninit
+    ldmxcsr mxcsr_default(%rip)
+
+    /* TSS.RSP0 is used on ring transitions through interrupt gates. */
+    movq %rsp, tss+4(%rip)
+    movw $104, tss+102(%rip)
+    movl $tss, %eax
+    movw %ax, tss_desc+2(%rip)
+    shrl $16, %eax
+    movb %al, tss_desc+4(%rip)   /* TSS is below 4 MiB */
+    movw $40, %ax
+    ltr %ax
+
+    movl $0xc0000081, %ecx       /* STAR: kernel CS=8, user CS=0x23 */
+    movl $0x00100008, %edx
     xorl %eax, %eax
-    rep stosb
+    wrmsr
+    incl %ecx                    /* LSTAR */
+    movl $syscall_entry, %eax
+    xorl %edx, %edx
+    wrmsr
+    movl $0xc0000084, %ecx       /* FMASK: discard DF, TF, IF, AC, ... */
+    movl $0x77700, %eax
+    wrmsr
     call kernel_main
     jmp machine_halt
 
-/* The console polls device buffers after waking. IRQs never run C code. */
-.global irq_wake
+.global enter_user
+enter_user:
+    movw $0x1b, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    pushq $0x1b
+    pushq %rsi                   /* rsp */
+    pushq $2                     /* IF=0, IOPL=0 */
+    pushq $0x23
+    pushq %rdi                   /* rip */
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
+    xorl %edx, %edx              /* no dynamic linker finalizer */
+    xorl %edi, %edi
+    xorl %esi, %esi
+    xorl %ebp, %ebp
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
+    xorl %r11d, %r11d
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d
+    xorl %r14d, %r14d
+    xorl %r15d, %r15d
+    iretq
+
+/* Single CPU. SYSCALL leaves RSP untouched. Switch to a kernel stack
+   before pushing registers, and never reload FS (glibc TLS base). */
+syscall_entry:
+    movq %rsp, user_rsp(%rip)
+    leaq stack_top(%rip), %rsp
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %rbp
+    pushq %rbx
+    pushq user_rsp(%rip)
+    pushq %r11
+    pushq %rcx
+    pushq %r9
+    pushq %r8
+    pushq %r10
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rax
+    movq %rsp, %rdi
+    call syscall_dispatch
+    movq 72(%rsp), %rax
+    movq %rax, user_rsp(%rip)
+    popq %rax
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %r10
+    popq %r8
+    popq %r9
+    popq %rcx
+    popq %r11
+    addq $8, %rsp
+    popq %rbx
+    popq %rbp
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    andl $0x240dd5, %r11d        /* user flags only, no IF or IOPL */
+    orl $2, %r11d
+    pushq $0x1b
+    pushq user_rsp(%rip)
+    pushq %r11
+    pushq $0x23
+    pushq %rcx
+    iretq
+
+.global irq_wake, irq_timer
+irq_timer:
 irq_wake:
     pushq %rax
     movb $0x20, %al
@@ -81,14 +222,64 @@ irq_wake:
     popq %rax
     iretq
 
+/* Supply an error code for vectors where the CPU does not push one. */
 .global cpu_fault
 cpu_fault:
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+exception_\n:
+    .if (\n != 8) && (\n < 10 || \n > 14) && (\n != 17) && (\n != 21) && (\n != 29) && (\n != 30)
+        pushq $0
+    .endif
+    pushq $\n
+    jmp fault_common
+.endr
+fault_common:
     cli
     cld
-    movl $0x80000, %esp
-    call report_fault
+    movq %rsp, %rdi
+    movq %cr2, %rsi
+    leaq fault_stack_top(%rip), %rsp
+    call arch_fault
     jmp machine_halt
 
-.org 510
-.word 0xaa55
+.section .rodata
+.balign 8
+.global fault_handlers
+fault_handlers:
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .quad exception_\n
+.endr
+mxcsr_default:
+    .long 0x1f80
+
+.section .data
+.balign 8
+gdt:
+    .quad 0
+    .quad 0x00af9a000000ffff     /* 0x08 kernel code */
+    .quad 0x00cf92000000ffff     /* 0x10 kernel data */
+    .quad 0x00cff2000000ffff     /* 0x1b user data */
+    .quad 0x00affa000000ffff     /* 0x23 user code */
+tss_desc:
+    .word 103, 0
+    .byte 0, 0x89, 0, 0
+    .quad 0
+gdt_pointer:
+    .word gdt_pointer - gdt - 1
+    .long gdt
+
+.section .bss
+.balign 4096
+pml4: .skip 4096
+pdpt: .skip 4096
+pd:   .skip 4096
+tss:  .skip 104
+user_rsp: .skip 8
+.global bash_bytes
+bash_bytes: .skip 4
+.balign 16
+.skip 16384
+fault_stack_top:
+.skip 131072
+stack_top:
 .section .note.GNU-stack,"",@progbits
