@@ -46,7 +46,7 @@ if __name__ == "__main__":
     desk = apps.Desktop()
     try:
         assert desk.dispatch(b"/gui/invalid/open/") == b"E"
-        for app in ("qt6widgets", "kate", "dolphin", "konsole", "firefox"):
+        for app in apps.BUILTIN:
             data = apps.install(app)
             assert (app + ".lxapp").encode() in data
             name = app.encode()

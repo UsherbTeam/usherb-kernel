@@ -10,9 +10,9 @@
 1. Войдите в GitHub с доступом к приватному репозиторию.
 2. Откройте [Boot GNU Bash on Usherb для ветки codex/usherb-console](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console).
    Выберите успешный запуск нужного выпуска.
-3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.7`
-   это `usherb-bash-x86_64-0.6.7`. Соответствующие исходники находятся
-   в `usherb-sources-0.6.7`. Срок хранения в Actions — 14 дней.
+3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.8`
+   это `usherb-bash-x86_64-0.6.8`. Соответствующие исходники находятся
+   в `usherb-sources-0.6.8`. Срок хранения в Actions — 14 дней.
 4. Распакуйте весь ZIP в новую папку. Сохраните структуру каталогов `build/` и `host/`.
 
 ### Обновление
@@ -65,12 +65,17 @@ sh run.sh
 | Команда на хосте | Режим |
 | --- | --- |
 | `sh run.sh` | Терминал, программная эмуляция QEMU TCG, сеть через NAT |
-| `sh run.sh --window` | Окно QEMU, текст 80×25, графика 800×600, клавиатура и мышь PS/2 |
+| `sh run.sh --window` | Окно QEMU, PS/2, для QHD запустите `yde 2560x1440` в госте |
+| `sh run.sh --linux-apps` | Окно QEMU и [служба Linux-приложений](LINUX-APPS.md) с отдельным диском пакетов |
 | `sh run.sh --window --vmware-vga` | Эмуляция VMware SVGA II в QEMU для проверки того же драйвера, что в шаблоне Workstation |
 | `sh run.sh --kvm` | Ускорение CPU на Linux x86-64 при доступе к `/dev/kvm` |
 | `sh run.sh --offline` | Без сетевой карты и помощника загрузки пакетов |
 
 Виртуальная машина использует PC i440FX, SeaBIOS, один процессор и 2 ГиБ ОЗУ.
+У эмулятора QEMU VMware SVGA максимальная ширина 2368 пикселей. Для проверки
+2560×1440 выберите стандартное видео без `--vmware-vga`. Эмуляция SVGA
+подходит для `yde 1280x720` и `yde 1024x768`.
+
 С версии 0.6.5 используйте новый `run.sh`. Если запускаете QEMU вручную,
 задайте `-m 2048M`. Устанавливать Wayland на хосте для запуска ZIP не нужно.
 Ядро загружается с ISO при каждом старте.
@@ -163,7 +168,7 @@ debugfs -R 'cat /tmp/hello.sh' data.img
 
 ```sh
 sudo apt update
-sudo apt install git zstd build-essential pkg-config qtbase5-dev libwayland-dev libwayland-bin wayland-protocols qemu-system-gui bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 seabios python3
+sudo apt install git zstd build-essential pkg-config qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libwayland-dev libwayland-bin wayland-protocols qemu-system-gui bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 seabios python3
 git clone --branch codex/usherb-console https://github.com/UsherbTeam/usherb-kernel.git usherb-vm
 cd usherb-vm
 make -j2

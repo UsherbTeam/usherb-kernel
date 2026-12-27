@@ -163,7 +163,7 @@ build/install.iso: build/install.elf build/empty.img build/usherb.iso boot/grub/
 vmware: build/install.iso
 	python3 host/vmware.py
 	cp prepare-vmware.sh prepare-vmware.cmd build/vmware/
-	cp build/install.iso VMWARE.md GRAPHICS.md PACKAGES.md LICENSE examples/YDE-FONTS.txt SHA256-LICENSE.txt vmware-packages.py build/vmware/
+	cp build/install.iso VMWARE.md GRAPHICS.md PACKAGES.md LINUX-APPS.md LICENSE examples/YDE-FONTS.txt SHA256-LICENSE.txt vmware-packages.py build/vmware/
 	mkdir -p build/vmware/host build/vmware/qt-repo
 	cp host/packages.py host/serve.py host/archmirror.py host/dependencies.py host/ports.py host/providers.py host/python_runtime.py host/zstd_stream.py host/vmware.py build/vmware/host/
 	cp build/qt-repo/* build/vmware/qt-repo/

@@ -220,6 +220,7 @@ jobs:
             framebuffer.c
             GRAPHICS.md
             PACKAGES.md
+            LINUX-APPS.md
             README.md
             VM.md
             VMWARE.md
