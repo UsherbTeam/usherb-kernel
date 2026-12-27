@@ -299,6 +299,7 @@ void kernel_main(void) {
     console_write(home_mount() > 0 ? "Home disk mounted (2 GiB).\n" :
                   "Home disk not mounted. Limited storage.\n");
     int desktop = pkg_native_mount();
+    if (desktop > 0) pkg_desktop_list();
     console_write(desktop > 0 ? "Native desktop disk mounted.\n" :
                   desktop ? "Invalid desktop disk.\n" : "No native desktop disk.\n");
 #endif

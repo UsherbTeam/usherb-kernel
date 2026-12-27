@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Software compositor for one connected Wayland client on Usherb fbdev.
- * Basic xdg_toplevel windows stack in mapping order. No decorations,
- * interactive window management, popups or seats. wltest may still submit
- * a plain wl_surface, using the original origin at (0,0). */
+ * Basic xdg_toplevel windows stack in mapping order. Optional --gtk mode
+ * adds a local seat and maximized software windows. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,11 +19,14 @@
 #include <wayland-server-protocol.h>
 #include "xdg-shell-server-protocol.h"
 
-enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE, MAX_SURFACES = 8 };
+enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE, MAX_SURFACES = 32 };
+static int gtk_mode;
 
 struct surface {
     struct compositor *server;
-    struct wl_resource *resource, *pending, *wm, *xdg, *top;
+    struct wl_resource *resource, *pending, *wm, *xdg, *top, *sub;
+    struct surface *parent;
+    int relative_x, relative_y, cursor, popup, popup_width, popup_height;
     struct wl_listener buffer_gone;
     struct wl_list frames, link;
     int attached, role, configured, waiting, reconfigure;
@@ -41,6 +43,9 @@ struct compositor {
     int disconnected, failed, presented;
     uint32_t *front;
 };
+
+static void cursor(uint32_t *image);
+static void input_focus(struct surface *s, int showing);
 
 static void *framebuffer(void)
 {
@@ -86,6 +91,7 @@ static void repaint(struct compositor *server)
             else for (int x = 0; x < s->width; ++x) row[x] = over(src[x], row[x]);
         }
     }
+    if (gtk_mode) cursor(image);
     memcpy(server->front, image, sizeof image);
 }
 
@@ -96,6 +102,7 @@ static void unmap(struct surface *s)
     free(s->pixels);
     s->pixels = NULL;
     wl_list_remove(&s->link);
+    input_focus(s, 0);
     if (!s->server->disconnected) {
         struct wl_resource *output;
         wl_resource_for_each(output, &s->server->outputs)
@@ -115,12 +122,23 @@ static int present(struct surface *s)
     int w = wl_shm_buffer_get_width(b), h = wl_shm_buffer_get_height(b);
     int stride = wl_shm_buffer_get_stride(b);
     uint32_t format = wl_shm_buffer_get_format(b);
-    if (w <= 0 || w > W || h <= 0 || h > H || stride < w*4 || stride > INT_MAX/h ||
+    if (w <= 0 || w > (gtk_mode ? 2048 : W) || h <= 0 || h > (gtk_mode ? 2048 : H) ||
+        stride < w*4 || stride > INT_MAX/h ||
         (format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ARGB8888))
         return -1;
 
+    /* GTK can attach a larger image including shadows. Read only the
+       visible rectangle using the original buffer's row pitch. */
+    if (w > W) w = W;
+    if (h > H) h = H;
     long x = s->x, y = s->y;
-    if (!s->pixels && s->top) {
+    if (gtk_mode && s->parent) {
+        x = s->parent->x + s->relative_x;
+        y = s->parent->y + s->relative_y;
+    } else if (gtk_mode && s->top) {
+        x = (W - w) / 2;
+        y = (H - h) / 2;
+    } else if (!s->pixels && s->top) {
         int n = wl_list_length(&server->stack);
         x = 72 + 220 * (n % 3);
         y = 84 + 144 * (n % 4);
@@ -150,8 +168,11 @@ static int present(struct surface *s)
         wl_resource_for_each(output, &server->outputs)
             wl_surface_send_enter(s->resource, output);
     }
+    if (first) input_focus(s, 1);
     repaint(server);
-    server->presented = 1;
+    if (gtk_mode && !server->presented && s->top)
+        fprintf(stderr, "Usherb Wayland: first frame %dx%d\n", w, h);
+    if (!gtk_mode || s->top) server->presented = 1;
     return 0;
 }
 
@@ -217,7 +238,15 @@ static void configure(struct surface *s)
     struct wl_array states = {0};
     s->serial = wl_display_next_serial(s->server->display);
     s->waiting = 1;
-    xdg_toplevel_send_configure(s->top, 0, 0, &states);
+    if (s->popup) {
+        xdg_popup_send_configure(s->top, s->relative_x, s->relative_y,
+                                 s->popup_width, s->popup_height);
+    } else if (gtk_mode) {
+        uint32_t flags[] = { XDG_TOPLEVEL_STATE_MAXIMIZED, XDG_TOPLEVEL_STATE_ACTIVATED };
+        states.data = flags;
+        states.size = sizeof flags;
+        xdg_toplevel_send_configure(s->top, W, H, &states);
+    } else xdg_toplevel_send_configure(s->top, 0, 0, &states);
     xdg_surface_send_configure(s->xdg, s->serial);
 }
 
@@ -245,7 +274,7 @@ static void commit(struct wl_client *client, struct wl_resource *surface)
         return;
     }
     if (s->pending) {
-        if (present(s)) {
+        if (!s->cursor && present(s)) {
             s->server->failed = 1;
             wl_client_post_implementation_error(client, "expected a fitting RGB32 shm buffer and fb0");
             return;
@@ -255,7 +284,7 @@ static void commit(struct wl_client *client, struct wl_resource *surface)
         unmap(s);
     }
     forget_buffer(s);
-    if (!s->pixels) return;
+    if (!s->pixels && !s->cursor) return;
 
     struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -272,6 +301,11 @@ static void drop_surface(struct wl_resource *surface)
     struct surface *s = wl_resource_get_user_data(surface);
     forget_buffer(s);
     unmap(s);
+    if (s->sub) wl_resource_set_user_data(s->sub, NULL);
+    for (unsigned i = 0; i < MAX_SURFACES; ++i) {
+        struct surface *child = &s->server->surfaces[i];
+        if (child->parent == s) child->parent = NULL;
+    }
     s->resource = NULL;
     /* The slot and its frame list stay alive during arbitrary-order
      * destruction by libwayland on disconnect. */
@@ -299,8 +333,7 @@ static void destroy(struct wl_client *client, struct wl_resource *resource)
     wl_resource_destroy(resource);
 }
 
-/* This server repaints the whole buffer. It neither culls surfaces nor
- * routes input, so damage and region hints need no retained geometry. */
+/* Whole-buffer repaint and rectangular input areas. */
 static void rectangle(struct wl_client *client, struct wl_resource *resource,
                       int32_t x, int32_t y, int32_t width, int32_t height)
 {
@@ -346,7 +379,7 @@ static void create_surface(struct wl_client *client, struct wl_resource *resourc
         .set_buffer_transform = transform, .set_buffer_scale = scale, .damage_buffer = rectangle
     };
     struct compositor *server = wl_resource_get_user_data(resource);
-    for (int i = 0; i < MAX_SURFACES; ++i) {
+    for (int i = 0; i < (gtk_mode ? MAX_SURFACES : 8); ++i) {
         struct surface *s = &server->surfaces[i];
         if (s->resource) continue;
         *s = (struct surface){ .server = server };
@@ -446,6 +479,8 @@ static void destroy_top(struct wl_client *c, struct wl_resource *r)
     unmap(s);
     forget_buffer(s);
     s->top = NULL;
+    s->popup = 0;
+    s->parent = NULL;
     wl_resource_destroy(r);
 }
 
@@ -471,11 +506,13 @@ static void get_toplevel(struct wl_client *client, struct wl_resource *r, uint32
     else wl_client_post_no_memory(client);
 }
 
+#include "wlgtk.inc"
+
 static void get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
                       struct wl_resource *parent, struct wl_resource *positioner)
 {
-    (void)r; (void)id; (void)parent; (void)positioner;
-    wl_client_post_implementation_error(c, "xdg_popup is not supported");
+    if (gtk_mode) gtk_popup(c, r, id, parent, positioner);
+    else wl_client_post_implementation_error(c, "xdg_popup is not supported");
 }
 
 static void geometry(struct wl_client *c, struct wl_resource *r, int32_t x,
@@ -523,7 +560,7 @@ static void get_xdg_surface(struct wl_client *client, struct wl_resource *wm,
         .set_window_geometry = geometry, .ack_configure = ack_configure
     };
     struct surface *s = wl_resource_get_user_data(surface);
-    if (s->xdg || s->pending || s->pixels) {
+    if (s->xdg || s->pending || s->pixels || s->cursor || s->sub) {
         wl_resource_post_error(wm, XDG_WM_BASE_ERROR_ROLE, "surface already in use");
         return;
     }
@@ -535,8 +572,9 @@ static void get_xdg_surface(struct wl_client *client, struct wl_resource *wm,
 
 static void positioner(struct wl_client *c, struct wl_resource *r, uint32_t id)
 {
-    (void)r; (void)id;
-    wl_client_post_implementation_error(c, "xdg_positioner is not supported");
+    (void)r;
+    if (gtk_mode) gtk_positioner(c, id);
+    else wl_client_post_implementation_error(c, "xdg_positioner is not supported");
 }
 
 static void pong(struct wl_client *c, struct wl_resource *r, uint32_t serial)
@@ -588,6 +626,7 @@ static int serve(struct wl_display *display, int fd)
         fprintf(stderr, "wlserver: cannot advertise display globals\n");
         return 1;
     }
+    if (gtk_mode && gtk_init_seat(&s) < 0) return 1;
     struct wl_client *client = wl_client_create(display, fd);
     if (!client) {
         perror("wlserver: cannot add client");
@@ -612,9 +651,10 @@ static int serve(struct wl_display *display, int fd)
 int main(int argc, char **argv)
 {
     char *end = NULL;
-    long fd = argc == 2 ? strtol(argv[1], &end, 10) : -1;
+    gtk_mode = argc == 3 && !strcmp(argv[2], "--gtk");
+    long fd = argc == 2 || gtk_mode ? strtol(argv[1], &end, 10) : -1;
     if (fd < 3 || fd > INT_MAX || *end || fcntl(fd, F_GETFD) < 0) {
-        fprintf(stderr, "Usage: wlserver CONNECTED_FD\n");
+        fprintf(stderr, "Usage: wlserver CONNECTED_FD [--gtk]\n");
         return 2;
     }
     struct wl_display *display = wl_display_create();
@@ -622,7 +662,9 @@ int main(int argc, char **argv)
         perror("wlserver: cannot create display");
         return 1;
     }
+    seat.fd[0] = seat.fd[1] = seat.keymap = -1;
     int result = serve(display, fd);
+    if (gtk_mode) gtk_shutdown();
     wl_display_destroy(display);
     return result;
 }

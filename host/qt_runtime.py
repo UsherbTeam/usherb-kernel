@@ -39,6 +39,7 @@ MINIMAL = Path("/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqminimal.so")
 
 def libraries():
     for obj in (ROOT / "build/qtplot", ROOT / "build/qt6pad", MINIMAL):
+        # Qt GUI also supplies libpng for the YDE theme loader.
         yield from linked_libraries(obj)
 
 
@@ -54,7 +55,7 @@ def include_qt(files, manifest):
         package = owner(path.resolve())
         packages.add(package)
         files[key] = (False, path.read_bytes())
-    for name in ("libQt6Widgets.so.6", "libQt6Core.so.6", "libQt6Gui.so.6", "libQt5Core.so.5", "libQt5Gui.so.5", "libwayland-client.so.0"):
+    for name in ("libpng16.so.16", "libQt6Widgets.so.6", "libQt6Core.so.6", "libQt6Gui.so.6", "libQt5Core.so.5", "libQt5Gui.so.5", "libwayland-client.so.0"):
         require(library_path(name) in files, f"Missing Qt dependency {name}")
     sources = set()
     docs = ROOT / "build/qt-notices"

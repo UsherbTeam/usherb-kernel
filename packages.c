@@ -465,6 +465,35 @@ static int contains(const char *p, const char *name)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+/* Only advertise programs that really have executable files on this disk. */
+void pkg_desktop_list(void)
+{
+    static const char *names[] = {"dolphin", "kate", "konsole", "firefox"};
+    unsigned long bytes;
+    const unsigned char *p = pkg_lookup("/usr/share/usherb/native-list", &bytes);
+    if (!p || !bytes || bytes > 512 || bytes >= sizeof manifest - manifest_size) return;
+    unsigned off = 0;
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        char path[40] = "/usr/bin/";
+        strcpy(path + 9, names[i]);
+        size_t len = strlen(names[i]);
+        if (!pkg_exec(path) || bytes - off < len + 10 ||
+            memcmp(p + off, "native ", 7) || memcmp(p + off + 7, names[i], len) ||
+            p[off + 7 + len] != ' ') return;
+        off += len + 8;
+        unsigned start = off;
+        while (off < bytes && p[off] >= 33 && p[off] <= 126) ++off;
+        if (off == start || off == bytes || p[off++] != '\n') return;
+    }
+    if (off == bytes) {
+        memcpy(manifest + manifest_size, p, bytes);
+        manifest_size += bytes;
+        manifest[manifest_size] = 0;
+    }
+}
+#endif
+
 int pkg_installed(const char *name)
 {
     return contains((const char *)manifest, name);

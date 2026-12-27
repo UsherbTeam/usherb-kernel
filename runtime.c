@@ -20,11 +20,11 @@ extern long task_futex_wake(word key, unsigned mask, unsigned limit);
 enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
     EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38, EOVERFLOW = 75,
-    PAGE = 4096, FIRST = 4 << 20, LAST = 196 << 20,
+    PAGE = 4096, LAST = 196 << 20,
 #ifdef NATIVE_DESKTOP
-    HEAP = 96 << 20, MAP_START = 128 << 20, MAP_END = 180 << 20,
+    FIRST = 2 << 20, HEAP = 96 << 20, MAP_START = 128 << 20, MAP_END = 180 << 20,
 #else
-    HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
+    FIRST = 4 << 20, HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
 #endif
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
     SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
@@ -72,7 +72,7 @@ struct space {
 };
 #ifdef NATIVE_DESKTOP
 #define spaces ((struct space *)(480UL << 20))
-_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (24UL << 20), "native page tables");
+_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (20UL << 20), "native page tables overlap kernel .bss");
 #else
 #define spaces ((struct space *)(304UL << 20))
 _Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (6UL << 20), "page table reserve");

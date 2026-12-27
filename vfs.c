@@ -1392,6 +1392,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 30: case 31: return segment_op(nr, a, b, c);
     case 64: return sem_get(a, b, c);
     case 65: case 66: return sem_op(nr, a, b, c, d);
+    case 220: /* glibc routes semop through semtimedop with NULL timeout. */
+        return d ? -EOPNOTSUPP : sem_op(65, a, b, c, 0);
     case 73: return file_lock(file, b);
     case 82: case 264: case 316: /* rename, renameat, renameat2 */
         return home_move(nr, a, b, c, d, e);

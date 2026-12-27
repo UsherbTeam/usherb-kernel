@@ -22,6 +22,14 @@ static int home_remove(const char *path, int directory)
     return home_unlink(path, directory);
 }
 
+static void home_update_name(char *path, const char *old, const char *dest)
+{
+    if (!beneath(path, old)) return;
+    size_t before = strlen(old), after = strlen(dest);
+    memmove(path + after, path + before, strlen(path + before) + 1);
+    memcpy(path, dest, after);
+}
+
 static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
                      unsigned long d, unsigned long e)
 {
@@ -35,10 +43,16 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (type < 0) return type;
     if (nr == 316 && e && home_stat(dest, &length) >= 0) return -EEXIST;
     if (EQ(old, dest)) return 0;
-    if (bound_name(dest) || home_busy(dest) || (type && home_busy(old))) return -EBUSY;
+    if (bound_name(dest) || home_busy(dest)) return -EBUSY;
+    for (unsigned i = 0; i < NSOCK; ++i)
+        if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, old)) return -EBUSY;
+    /* The disk checks the new length of every descendant before committing. */
     TRY(home_rename(old, dest));
     for (unsigned i = 0; i < NOPEN; ++i)
-        if (files[i].refs && EQ(files[i].path, old)) strcpy(files[i].path, dest);
+        if (files[i].refs && (files[i].kind == FILE_NODE || files[i].kind == DIR_NODE))
+            home_update_name(files[i].path, old, dest);
+    for (unsigned i = 0; i < VFS_SLOTS; ++i)
+        home_update_name(contexts[i].cwd, old, dest);
     return 0;
 }
 

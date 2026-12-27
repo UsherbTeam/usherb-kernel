@@ -2,6 +2,7 @@
 """Build a small x86-64 pacman repository. Also include offline packages."""
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -43,6 +44,7 @@ depend = wayland
 
 
 def include_repo(files):
+    native = os.environ.get("NATIVE_DESKTOP") == "1"
     version = (ROOT / "VERSION").read_text(encoding="ascii").strip() + "-1"
     repo = ROOT / "build/qt-repo"
     repo.mkdir(exist_ok=True)
@@ -61,13 +63,16 @@ def include_repo(files):
         require(not resolve(manager, items, lambda _: None), f"Missing dependencies for {name}")
         register_qt_clients(items, [path])
         require(path + ".qtapp" in items, "Not a Qt Wayland client")
-        mode = "offline" if name in OFFLINE else "online"
+        mode = "offline" if native or name in OFFLINE else "online"
         listing.append(f"usherb-qt {name} {version} {mode}\n")
-        if name in OFFLINE:
+        if mode == "offline":
             with tempfile.TemporaryDirectory() as work:
                 delta = Path(work) / "qt.tar"
                 save(delta, items, [f"{manager} {name} {version}"], DELTA_LIMIT)
                 files[f"usr/lib/usherb-repo/{name}.tar"] = (False, delta.read_bytes())
-    listing.extend(f"linux-apps {name} Arch container\n" for name in NAMES)
+    if native:
+        listing.extend(f"native {name} bundled\n" for name in ("firefox", "dolphin", "kate", "konsole"))
+    else:
+        listing.extend(f"linux-apps {name} Arch container\n" for name in NAMES)
     files["usr/lib/usherb-repo/index"] = (False, "".join(listing).encode("ascii"))
     (repo / "index").write_text("".join(records), encoding="ascii")

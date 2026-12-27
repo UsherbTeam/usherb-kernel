@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import select
+import subprocess
 import time
 from qt import save_frame
 from yde import key, READY
@@ -15,23 +16,46 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session():
-    args = ["-nic", "none"]
+def session(home=None):
+    args = ["-nic", "none", "-debugcon", "file:trace.bin"]
     for i, name in enumerate(("Usherb", "Packages", "Home", "Desktop")):
         path = MACHINE / (name + "-flat.vmdk")
         if name == "Home" and not path.exists():
             continue
-        args += ["-drive", f"file={path},format=raw,if=ide,index={i},snapshot=on"]
+        mode = "snapshot=on"
+        if home and name == "Home":
+            path, mode = home, "cache=writeback"
+        args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
     with boot(None, video="vmware", iso=None, network=args,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         banner = vm.expect(timeout=70)
         if "Native desktop disk mounted." not in banner:
             raise AssertionError("Native application volume unavailable")
-        yield vm
+        try:
+            yield vm
+        finally:
+            trace = Path("trace.bin").read_bytes()
+            if trace:
+                import struct
+                events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
+                print("Syscall tail (pid, nr, status, option)", events[-30:])
+                print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
+                      e[2] != -2})[:50], flush=True)
+
+
+def resources():
+    disk = Path.cwd() / "data.raw"
+    subprocess.run(["cp", "--sparse=always", MACHINE / "Home-flat.vmdk", disk], check=True)
+    for task in ("write", "read"):
+        with session(disk) as vm:
+            vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
+    with session() as vm:
+        vm.run("resourcestest", "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
 
 def application(name):
     with session() as vm:
+        print("Opening", name, "from YDE", flush=True)
         vm.process.stdin.write(b"yde\n")
         vm.process.stdin.flush()
         vm.expect(READY, timeout=40)
@@ -41,22 +65,27 @@ def application(name):
             key(vm, "down")
         key(vm, "ret")
         log = bytearray()
-        end = time.monotonic() + 70
+        end = time.monotonic() + (80 if name == "firefox" else 45)
         while time.monotonic() < end:
             if select.select([vm.process.stdout], [], [], .25)[0]:
                 data = os.read(vm.process.stdout.fileno(), 4096)
                 if not data:
                     raise RuntimeError("VM exited")
                 log.extend(data)
-                print(data.decode(errors="replace").strip(), flush=True)
-                if b"Usherb QPA: first frame" in log or b"User fault" in log or b"native exit" in log:
+                if len(log) > 160000:
+                    raise RuntimeError("Too many application diagnostics")
+                if b"first frame" in log or b"User fault" in log or b"native exit" in log:
                     break
+        print(log[-3400:].decode(errors="replace"), flush=True)
+        if b"first frame" not in log:
+            print(vm.qmp("human-monitor-command", **{"command-line": "info registers"})[:440])
         time.sleep(2)
         w, h, frame = vm.screenshot()
         save_frame(vm, "native-" + name)
         colors = len(set(frame[i:i+3] for i in range(0, len(frame), 45)))
         print(name, "frame size", w, h, "sample colors", colors)
-        if b"Usherb QPA: first frame" not in log or (w, h) != (800, 600) or colors < 8:
+        marker = b"Usherb Wayland: first frame" if name == "firefox" else b"Usherb QPA: first frame"
+        if marker not in log or (w, h) != (800, 600) or colors < 8:
             raise AssertionError(name + " failed to present its own window")
         key(vm, "f4", "alt")
 
@@ -65,6 +94,8 @@ def versions():
     failed = []
     try:
         with session() as vm:
+            vm.run("pacman -Q", timeout=30)
+            vm.run("pacman -S kate dolphin konsole firefox", "Already installed: firefox")
             vm.run("ptytest", "PTY guest ABI passed", timeout=30)
     except (TimeoutError, RuntimeError, AssertionError) as error:
         print(repr(error), flush=True)
@@ -88,7 +119,13 @@ def versions():
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
-        if len(sys.argv) > 1:
+        if sys.argv[1:] == ["resources"]:
+            resources()
+        elif sys.argv[1:] == ["theme"]:
+            from ushell2 import run_ushell2
+            with session() as vm:
+                run_ushell2(vm)
+        elif len(sys.argv) > 1:
             application(sys.argv[1])
         else:
             versions()

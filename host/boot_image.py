@@ -80,7 +80,8 @@ def build(target, archives):
     include_calculator(files, runtime, binaries)
     # The USTAR writer stores the executable once and deduplicates aliases.
     desktop = (True, (ROOT / "build/yde").read_bytes())
-    for name in ("yde", "ude", "ushell", "ushow"):
+    files["usr/share/usherb/ushell2.png"] = (False, (ROOT / "examples/ushell2.png").read_bytes())
+    for name in ("yde", "ude", "ushell", "ushow", "ushell2"):
         files["usr/bin/" + name] = desktop
     files["usr/bin/wmtest"] = (True, (ROOT / "build/wmtest").read_bytes())
     files["usr/bin/wlrun"] = (True, (ROOT / "build/wlrun").read_bytes())

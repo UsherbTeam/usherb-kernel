@@ -12,6 +12,9 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -I. -MMD -MP
 ifeq ($(NATIVE_DESKTOP),1)
 CPPFLAGS += -DNATIVE_DESKTOP
+ifeq ($(NATIVE_DIAGNOSTICS),1)
+CPPFLAGS += -DNATIVE_DIAGNOSTICS
+endif
 CFLAGS += $(CPPFLAGS)
 endif
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
@@ -77,7 +80,7 @@ build/xdg-shell-protocol.c: $(XDG_XML) | build
 build/xdg-shell-protocol.o: build/xdg-shell-protocol.c
 	$(CC) -Os -fPIC -c $< -o $@
 
-build/wlserver: examples/wlserver.c build/xdg-shell-server-protocol.h build/xdg-shell-protocol.o Makefile
+build/wlserver: examples/wlserver.c examples/wlgtk.inc build/xdg-shell-server-protocol.h build/xdg-shell-protocol.o Makefile
 	$(CC) -std=gnu11 $(WLFLAGS) -fno-pie $< build/xdg-shell-protocol.o -o $@ -lwayland-server
 
 build/xdgtest: examples/xdgtest.c examples/wmfont.h build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
@@ -96,10 +99,10 @@ $(QT_CLIENTS): build/%: examples/%.cpp examples/qtwindow.cpp examples/qtwindow.h
 build/wlrun: examples/wlrun.c Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/yde: examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
-	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lz
+build/yde: examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lpng16 -lz
 
-build/packages.tar: build/yde
+build/packages.tar: build/yde examples/ushell2.png
 
 # Host-side package extraction only, no maintainer scripts.
 build/packages.tar: build/qt6pad $(QT_CLIENTS) host/linux_apps.py host/linux-apps/catalog.txt host/qt_repo.py build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build

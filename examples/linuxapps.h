@@ -52,7 +52,7 @@ static int linux_installed(int i)
 #ifdef NATIVE_DESKTOP
     if (i < 0 || i >= 4) return 0;
     char binary[80];
-    snprintf(binary, sizeof binary, "/usr/bin/%s", linux_names[i]);
+    snprintf(binary, sizeof binary, "/usr/bin/%.*s", LINUX_NAME, linux_names[i]);
     return access(binary, X_OK) == 0;
 #else
     if (!linux_names[i][0]) return 0;

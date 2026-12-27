@@ -6,6 +6,8 @@
 .set PACKAGE_COPY, 352*1024*1024
 .set MAX_PACKAGE, 128*1024*1024
 #ifdef NATIVE_DESKTOP
+.global native_desktop
+.set native_desktop, 1            /* select the high .bss layout in link.ld */
 .set E820_COPY, 510*1024*1024
 .set MEM_MIB, 2880                /* includes supervisor app disk at 2048..2880 MiB */
 #else
@@ -162,7 +164,7 @@ _start:
     rep stosl
 
 #ifdef NATIVE_DESKTOP
-    /* Metadata for process page tables, scheduler and exec arguments.
+    /* Page tables [480,500), .bss [500,504), scheduler and exec [504,510).
        The frame pool starting at 512 MiB is scrubbed on allocation. */
     movl $(480*1024*1024), %edi
     movl $(30*1024*1024/4), %ecx
@@ -454,7 +456,7 @@ gdt_pointer:
     .word gdt_pointer - gdt - 1
     .long gdt
 
-.section .bss
+.section .boot_bss,"aw",@nobits
 .balign 4096
 pml4: .skip 4096
 pdpt: .skip 4096

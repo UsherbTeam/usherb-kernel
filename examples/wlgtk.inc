@@ -1,0 +1,565 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Optional one-client 800x600 seat. Used only by wlrun --gtk. */
+#include <linux/input.h>
+#include <sys/stat.h>
+
+static struct {
+    struct compositor *server;
+    struct wl_list keyboards, pointers;
+    struct wl_event_source *source[2];
+    int fd[2], keymap, x, y;
+    unsigned map_size, down, locked;
+    struct surface *focus, *pointer;
+} seat;
+
+static uint32_t serial(void)
+{
+    return wl_display_next_serial(seat.server->display);
+}
+
+static void cursor(uint32_t *image)
+{
+    if (!gtk_mode) return;
+    for (int j = 0; j < 17 && seat.y + j < H; ++j)
+        for (int i = 0; i <= j/2 && seat.x + i < W; ++i)
+            image[(seat.y + j)*W + seat.x + i] =
+                i && i < j/2 && j < 16 ? 0xfafafa : 0x101010;
+}
+
+static void send_modifiers(struct wl_resource *k)
+{
+    unsigned m = seat.down;
+    unsigned bits = (m & 3 ? 1 : 0) | (m & 12 ? 4 : 0) |
+                    (m & 48 ? 8 : 0) | (m & 192 ? 64 : 0);
+    wl_keyboard_send_modifiers(k, serial(), bits, seat.locked, 0, 0);
+}
+
+static void keyboard_enter(struct wl_resource *k)
+{
+    if (!seat.focus) return;
+    struct wl_array keys = {0};
+    wl_keyboard_send_enter(k, serial(), seat.focus->resource, &keys);
+    send_modifiers(k);
+}
+
+static void set_focus(struct surface *s)
+{
+    if (s == seat.focus) return;
+    struct wl_resource *k;
+    if (seat.focus)
+        wl_resource_for_each(k, &seat.keyboards)
+            wl_keyboard_send_leave(k, serial(), seat.focus->resource);
+    seat.focus = s;
+    wl_resource_for_each(k, &seat.keyboards) keyboard_enter(k);
+}
+
+static void pointer_frame(struct wl_resource *p)
+{
+    if (wl_resource_get_version(p) >= 5) wl_pointer_send_frame(p);
+}
+
+static void pointer_enter(struct wl_resource *p)
+{
+    struct surface *s = seat.pointer;
+    if (!s) return;
+    wl_pointer_send_enter(p, serial(), s->resource,
+                          wl_fixed_from_int(seat.x - s->x), wl_fixed_from_int(seat.y - s->y));
+    pointer_frame(p);
+}
+
+static void pointer_focus(void)
+{
+    struct surface *s, *target = NULL;
+    wl_list_for_each_reverse(s, &seat.server->stack, link) {
+        if (seat.x >= s->x && seat.x < s->x + s->width &&
+            seat.y >= s->y && seat.y < s->y + s->height) {
+            target = s;
+            break;
+        }
+    }
+    if (target == seat.pointer) return;
+    struct wl_resource *p;
+    if (seat.pointer) {
+        wl_resource_for_each(p, &seat.pointers) {
+            wl_pointer_send_leave(p, serial(), seat.pointer->resource);
+            pointer_frame(p);
+        }
+    }
+    seat.pointer = target;
+    wl_resource_for_each(p, &seat.pointers) pointer_enter(p);
+}
+
+static void input_focus(struct surface *s, int showing)
+{
+    if (!gtk_mode || s->server->disconnected) return;
+    if (showing && s->top && !s->popup) set_focus(s);
+    if (!showing && seat.focus == s) {
+        struct surface *next, *target = NULL;
+        wl_list_for_each_reverse(next, &seat.server->stack, link)
+            if (next->top && !next->popup) { target = next; break; }
+        set_focus(target);
+    }
+    pointer_focus();
+}
+
+static unsigned modifier(unsigned code)
+{
+    switch (code) {
+    case KEY_LEFTSHIFT: return 1;
+    case KEY_RIGHTSHIFT: return 2;
+    case KEY_LEFTCTRL: return 4;
+    case KEY_RIGHTCTRL: return 8;
+    case KEY_LEFTALT: return 16;
+    case KEY_RIGHTALT: return 32;
+    case KEY_LEFTMETA: return 64;
+    case KEY_RIGHTMETA: return 128;
+    default: return 0;
+    }
+}
+
+static void key_event(const struct input_event *e, uint32_t ms)
+{
+    unsigned bit = modifier(e->code);
+    if (e->value) seat.down |= bit;
+    else seat.down &= ~bit;
+    if (e->code == KEY_CAPSLOCK && e->value) seat.locked ^= 2;
+    if (!seat.focus) return;
+    if (e->code == KEY_F4 && (seat.down & 48)) {
+        if (e->value && seat.focus->top) xdg_toplevel_send_close(seat.focus->top);
+        return;
+    }
+    struct wl_resource *k;
+    wl_resource_for_each(k, &seat.keyboards) {
+        wl_keyboard_send_key(k, serial(), ms, e->code, !!e->value);
+        if (bit || e->code == KEY_CAPSLOCK) send_modifiers(k);
+    }
+}
+
+static int input_ready(int fd, uint32_t mask, void *data)
+{
+    (void)mask; (void)data;
+    struct input_event events[32];
+    ssize_t n = read(fd, events, sizeof events);
+    int moved = 0;
+    if (n <= 0) return 0;
+    for (unsigned i = 0; i < (unsigned)n / sizeof events[0]; ++i) {
+        const struct input_event *e = &events[i];
+        uint32_t ms = (uint32_t)(e->input_event_sec * 1000 + e->input_event_usec / 1000);
+        if (e->type == EV_KEY && e->value == 2) continue;
+        if (fd == seat.fd[0]) {
+            if (e->type == EV_KEY) key_event(e, ms);
+            continue;
+        }
+        struct wl_resource *p;
+        if (e->type == EV_REL && (e->code == REL_X || e->code == REL_Y)) {
+            int *coord = e->code == REL_X ? &seat.x : &seat.y;
+            int edge = e->code == REL_X ? W - 1 : H - 1;
+            *coord += e->value;
+            if (*coord < 0) *coord = 0;
+            if (*coord > edge) *coord = edge;
+            moved = 1;
+        } else if (e->type == EV_SYN && moved) {
+            pointer_focus();
+            if (seat.pointer) wl_resource_for_each(p, &seat.pointers) {
+                wl_pointer_send_motion(p, ms, wl_fixed_from_int(seat.x - seat.pointer->x),
+                                      wl_fixed_from_int(seat.y - seat.pointer->y));
+                pointer_frame(p);
+            }
+        } else if (e->type == EV_KEY && e->code >= BTN_LEFT && e->code <= BTN_MIDDLE) {
+            pointer_focus();
+            if (!seat.pointer) continue;
+            if (e->value && seat.pointer->top && !seat.pointer->popup) set_focus(seat.pointer);
+            wl_resource_for_each(p, &seat.pointers) {
+                wl_pointer_send_button(p, serial(), ms, e->code, !!e->value);
+                pointer_frame(p);
+            }
+        } else if (e->type == EV_REL && e->code == REL_WHEEL && seat.pointer) {
+            wl_resource_for_each(p, &seat.pointers) {
+                wl_pointer_send_axis(p, ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                     wl_fixed_from_int(-10 * e->value));
+                pointer_frame(p);
+            }
+        }
+    }
+    if (moved && seat.server->front != MAP_FAILED) repaint(seat.server);
+    return 0;
+}
+
+static void set_cursor(struct wl_client *c, struct wl_resource *p, uint32_t number,
+                       struct wl_resource *surface, int32_t x, int32_t y)
+{
+    (void)c; (void)p; (void)number; (void)x; (void)y;
+    if (!surface) return;
+    struct surface *s = wl_resource_get_user_data(surface);
+    if (!s->xdg && !s->parent) {
+        unmap(s);
+        s->cursor = 1;
+    }
+}
+
+static void get_pointer(struct wl_client *client, struct wl_resource *resource, uint32_t id)
+{
+    static const struct wl_pointer_interface impl = { .set_cursor = set_cursor, .release = destroy };
+    struct wl_resource *p = wl_resource_create(client, &wl_pointer_interface,
+                                              wl_resource_get_version(resource), id);
+    if (!p) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(p, &impl, NULL, unlink_resource);
+    wl_list_insert(&seat.pointers, wl_resource_get_link(p));
+    pointer_enter(p);
+}
+
+static void get_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t id)
+{
+    static const struct wl_keyboard_interface impl = { .release = destroy };
+    struct wl_resource *k = wl_resource_create(client, &wl_keyboard_interface,
+                                              wl_resource_get_version(resource), id);
+    if (!k) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(k, &impl, NULL, unlink_resource);
+    wl_list_insert(&seat.keyboards, wl_resource_get_link(k));
+    wl_keyboard_send_keymap(k, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, seat.keymap, seat.map_size);
+    if (wl_resource_get_version(k) >= 4) wl_keyboard_send_repeat_info(k, 25, 400);
+    keyboard_enter(k);
+}
+
+static void get_touch(struct wl_client *client, struct wl_resource *resource, uint32_t id)
+{
+    (void)client; (void)id;
+    wl_resource_post_error(resource, WL_SEAT_ERROR_MISSING_CAPABILITY, "no touchscreen");
+}
+
+static void bind_seat(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    static const struct wl_seat_interface impl = {
+        .get_pointer = get_pointer, .get_keyboard = get_keyboard,
+        .get_touch = get_touch, .release = destroy
+    };
+    struct wl_resource *r = wl_resource_create(client, &wl_seat_interface, version, id);
+    if (!r) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(r, &impl, data, NULL);
+    wl_seat_send_capabilities(r, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    if (version >= 2) wl_seat_send_name(r, "seat0");
+}
+
+/* Subsurfaces share the parent's coordinate system. The private compositor
+   presents each submitted software buffer immediately. */
+static void sub_destroyed(struct wl_resource *r)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+    if (!s) return;
+    s->sub = NULL;
+    s->parent = NULL;
+    unmap(s);
+}
+
+static void sub_position(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    if (!s) return;
+    s->relative_x = x < -W ? -W : x > W ? W : x;
+    s->relative_y = y < -H ? -H : y > H ? H : y;
+}
+
+static void sub_order(struct wl_client *c, struct wl_resource *r, struct wl_resource *sibling)
+{
+    (void)c; (void)r; (void)sibling;
+}
+
+static void sub_sync(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c; (void)r;
+}
+
+static void get_subsurface(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                           struct wl_resource *surface, struct wl_resource *parent)
+{
+    static const struct wl_subsurface_interface impl = {
+        .destroy = destroy, .set_position = sub_position,
+        .place_above = sub_order, .place_below = sub_order,
+        .set_sync = sub_sync, .set_desync = sub_sync
+    };
+    struct surface *s = wl_resource_get_user_data(surface);
+    struct surface *p = wl_resource_get_user_data(parent);
+    for (struct surface *it = p; it; it = it->parent) {
+        if (it == s || s->xdg || s->cursor || s->sub) {
+            wl_resource_post_error(r, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "bad surface role");
+            return;
+        }
+    }
+    s->sub = wl_resource_create(c, &wl_subsurface_interface, 1, id);
+    if (!s->sub) { wl_client_post_no_memory(c); return; }
+    s->parent = p;
+    wl_resource_set_implementation(s->sub, &impl, s, sub_destroyed);
+}
+
+static void bind_subcompositor(struct wl_client *c, void *data, uint32_t version, uint32_t id)
+{
+    static const struct wl_subcompositor_interface impl = {
+        .destroy = destroy, .get_subsurface = get_subsurface
+    };
+    struct wl_resource *r = wl_resource_create(c, &wl_subcompositor_interface, version, id);
+    if (r) wl_resource_set_implementation(r, &impl, data, NULL);
+    else wl_client_post_no_memory(c);
+}
+
+/* One client and one local clipboard. Pass the receiving fd back to the
+   original source. No data leaves this private Wayland connection. */
+struct clipboard {
+    struct wl_resource *source, *offer;
+    char *types[32];
+    unsigned count;
+};
+static struct clipboard *selection;
+
+static void offer_accept(struct wl_client *c, struct wl_resource *r, uint32_t n,
+                         const char *type)
+{
+    (void)c; (void)n;
+    struct clipboard *d = wl_resource_get_user_data(r);
+    if (d) wl_data_source_send_target(d->source, type);
+}
+
+static void offer_receive(struct wl_client *c, struct wl_resource *r,
+                          const char *type, int32_t fd)
+{
+    (void)c;
+    struct clipboard *d = wl_resource_get_user_data(r);
+    if (d) for (unsigned i = 0; i < d->count; ++i) {
+        if (strcmp(d->types[i], type)) continue;
+        wl_data_source_send_send(d->source, type, fd);
+        break;
+    }
+    close(fd);
+}
+
+static void offer_destroyed(struct wl_resource *r)
+{
+    struct clipboard *d = wl_resource_get_user_data(r);
+    if (d) d->offer = NULL;
+}
+
+static void source_offer(struct wl_client *c, struct wl_resource *r, const char *type)
+{
+    struct clipboard *d = wl_resource_get_user_data(r);
+    if (d->count == 32 || strlen(type) > 256) return;
+    char *name = strdup(type);
+    if (name) d->types[d->count++] = name;
+    else wl_client_post_no_memory(c);
+}
+
+static void source_destroyed(struct wl_resource *r)
+{
+    struct clipboard *d = wl_resource_get_user_data(r);
+    if (selection == d) selection = NULL;
+    if (d->offer) wl_resource_set_user_data(d->offer, NULL);
+    for (unsigned i = 0; i < d->count; ++i) free(d->types[i]);
+    free(d);
+}
+
+static void create_source(struct wl_client *c, struct wl_resource *manager, uint32_t id)
+{
+    (void)manager;
+    static const struct wl_data_source_interface impl = {
+        .offer = source_offer, .destroy = destroy
+    };
+    struct clipboard *d = calloc(1, sizeof *d);
+    if (!d) { wl_client_post_no_memory(c); return; }
+    d->source = wl_resource_create(c, &wl_data_source_interface, 1, id);
+    if (!d->source) { free(d); wl_client_post_no_memory(c); return; }
+    wl_resource_set_implementation(d->source, &impl, d, source_destroyed);
+}
+
+static void set_selection(struct wl_client *c, struct wl_resource *device,
+                          struct wl_resource *source, uint32_t n)
+{
+    (void)n;
+    static const struct wl_data_offer_interface impl = {
+        .accept = offer_accept, .receive = offer_receive, .destroy = destroy
+    };
+    if (selection) {
+        if (selection->source == source) return;
+        if (selection->offer) wl_resource_set_user_data(selection->offer, NULL);
+        selection->offer = NULL;
+        wl_data_source_send_cancelled(selection->source);
+        selection = NULL;
+    }
+    if (!source) {
+        wl_data_device_send_selection(device, NULL);
+        return;
+    }
+    selection = wl_resource_get_user_data(source);
+    struct wl_resource *offer = wl_resource_create(c, &wl_data_offer_interface, 1, 0);
+    if (!offer) { wl_client_post_no_memory(c); return; }
+    selection->offer = offer;
+    wl_resource_set_implementation(offer, &impl, selection, offer_destroyed);
+    wl_data_device_send_data_offer(device, offer);
+    for (unsigned i = 0; i < selection->count; ++i)
+        wl_data_offer_send_offer(offer, selection->types[i]);
+    wl_data_device_send_selection(device, offer);
+}
+
+static void start_drag(struct wl_client *c, struct wl_resource *device, struct wl_resource *source,
+                       struct wl_resource *origin, struct wl_resource *icon, uint32_t n)
+{
+    (void)c; (void)device; (void)origin; (void)icon; (void)n;
+    if (source) wl_data_source_send_cancelled(source);
+}
+
+static void get_device(struct wl_client *c, struct wl_resource *manager, uint32_t id,
+                       struct wl_resource *seat_resource)
+{
+    (void)manager; (void)seat_resource;
+    static const struct wl_data_device_interface impl = {
+        .start_drag = start_drag, .set_selection = set_selection, .release = destroy
+    };
+    struct wl_resource *r = wl_resource_create(c, &wl_data_device_interface, 1, id);
+    if (r) wl_resource_set_implementation(r, &impl, NULL, NULL);
+    else wl_client_post_no_memory(c);
+}
+
+static void bind_data(struct wl_client *c, void *data, uint32_t version, uint32_t id)
+{
+    static const struct wl_data_device_manager_interface impl = {
+        .create_data_source = create_source, .get_data_device = get_device
+    };
+    struct wl_resource *r = wl_resource_create(c, &wl_data_device_manager_interface, version, id);
+    if (r) wl_resource_set_implementation(r, &impl, data, NULL);
+    else wl_client_post_no_memory(c);
+}
+
+/* xdg-shell version 1. Place transient menus inside the 800x600 work area. */
+struct position { int width, height, x, y, dx, dy; };
+
+static void free_position(struct wl_resource *r) { free(wl_resource_get_user_data(r)); }
+
+static int bound(int n, int low, int high) { return n < low ? low : n > high ? high : n; }
+
+static void pos_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+    (void)c;
+    struct position *p = wl_resource_get_user_data(r);
+    p->width = bound(w, 1, W);
+    p->height = bound(h, 1, H);
+}
+
+static void pos_anchor(struct wl_client *c, struct wl_resource *r,
+                       int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    (void)c; (void)width;
+    struct position *p = wl_resource_get_user_data(r);
+    p->x = bound(x, -W, W);
+    p->y = bound(y, -H, H) + bound(height, 0, H);
+}
+
+static void pos_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{
+    (void)c;
+    struct position *p = wl_resource_get_user_data(r);
+    p->dx = bound(x, -W, W);
+    p->dy = bound(y, -H, H);
+}
+
+static void pos_hint(struct wl_client *c, struct wl_resource *r, uint32_t hint)
+{
+    (void)c; (void)r; (void)hint;
+}
+
+static void gtk_positioner(struct wl_client *c, uint32_t id)
+{
+    static const struct xdg_positioner_interface impl = {
+        .destroy = destroy, .set_size = pos_size, .set_anchor_rect = pos_anchor,
+        .set_anchor = pos_hint, .set_gravity = pos_hint,
+        .set_constraint_adjustment = pos_hint, .set_offset = pos_offset
+    };
+    struct position *p = calloc(1, sizeof *p);
+    if (!p) { wl_client_post_no_memory(c); return; }
+    struct wl_resource *r = wl_resource_create(c, &xdg_positioner_interface, 1, id);
+    if (!r) { free(p); wl_client_post_no_memory(c); return; }
+    wl_resource_set_implementation(r, &impl, p, free_position);
+}
+
+static void popup_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *input,
+                       uint32_t number)
+{
+    (void)c; (void)r; (void)input; (void)number;
+}
+
+static void gtk_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                      struct wl_resource *parent, struct wl_resource *positioner)
+{
+    static const struct xdg_popup_interface impl = { .destroy = destroy_top, .grab = popup_grab };
+    struct surface *s = wl_resource_get_user_data(r);
+    struct position *p = wl_resource_get_user_data(positioner);
+    struct surface *root = parent ? wl_resource_get_user_data(parent) : seat.focus;
+    if (s->top || !root || root == s || !root->top || !p->width || !p->height) {
+        wl_resource_post_error(r, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "invalid popup");
+        return;
+    }
+    s->role = s->popup = 1;
+    s->parent = root;
+    s->relative_x = bound(p->x + p->dx, -root->x, W - p->width - root->x);
+    s->relative_y = bound(p->y + p->dy, -root->y, H - p->height - root->y);
+    s->popup_width = p->width;
+    s->popup_height = p->height;
+    s->top = wl_resource_create(c, &xdg_popup_interface, 1, id);
+    if (s->top) wl_resource_set_implementation(s->top, &impl, s, NULL);
+    else wl_client_post_no_memory(c);
+}
+
+static int init_keyboard(void)
+{
+    int source = open("/usr/share/usherb/us.xkb", O_RDONLY | O_CLOEXEC);
+    if (source < 0) return -1;
+    seat.keymap = memfd_create("xkb", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int ok = seat.keymap >= 0;
+    char data[4096], last = 1;
+    while (ok) {
+        ssize_t n = read(source, data, sizeof data);
+        if (!n) break;
+        if (n < 0 || seat.map_size + n > 1024 * 1024 ||
+            write(seat.keymap, data, n) != n) {
+            ok = 0;
+            break;
+        }
+        seat.map_size += n;
+        last = data[n - 1];
+    }
+    close(source);
+    if (!ok || last || !seat.map_size || lseek(seat.keymap, 0, SEEK_SET) < 0) return -1;
+    return fcntl(seat.keymap, F_ADD_SEALS,
+                 F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL);
+}
+
+static int gtk_init_seat(struct compositor *server)
+{
+    struct wl_display *d = server->display;
+    struct wl_event_loop *loop = wl_display_get_event_loop(d);
+    seat.server = server;
+    seat.x = W / 2;
+    seat.y = H / 2;
+    wl_list_init(&seat.keyboards);
+    wl_list_init(&seat.pointers);
+    if (init_keyboard() < 0) { perror("wlserver: US keymap"); return -1; }
+    for (int i = 0; i < 2; ++i) {
+        seat.fd[i] = open(i ? "/dev/input/event1" : "/dev/input/event0",
+                          O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (seat.fd[i] < 0) { perror("wlserver: input"); return -1; }
+        seat.source[i] = wl_event_loop_add_fd(loop, seat.fd[i], WL_EVENT_READABLE,
+                                               input_ready, NULL);
+        if (!seat.source[i]) { perror("wlserver: input watch"); return -1; }
+    }
+    if (!wl_global_create(d, &wl_seat_interface, 5, server, bind_seat) ||
+        !wl_global_create(d, &wl_subcompositor_interface, 1, server, bind_subcompositor) ||
+        !wl_global_create(d, &wl_data_device_manager_interface, 1, server, bind_data))
+        return -1;
+    return 0;
+}
+
+static void gtk_shutdown(void)
+{
+    for (int i = 0; i < 2; ++i) {
+        if (seat.source[i]) wl_event_source_remove(seat.source[i]);
+        if (seat.fd[i] >= 0) close(seat.fd[i]);
+    }
+    if (seat.keymap >= 0) close(seat.keymap);
+}

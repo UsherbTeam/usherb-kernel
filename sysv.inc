@@ -99,6 +99,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value
     if (!id || index >= SEM_SETS || sems[index].id != id) return -EINVAL;
     struct sem_set *s = &sems[index];
     if (nr == 66) { /* semctl */
+        n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }
         if (arg >= (unsigned)s->count) return -EINVAL;
         if (n == 12) return s->value[arg]; /* GETVAL */

@@ -99,8 +99,13 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    volume.add(BUILD / "ptytest", "/usr/bin/ptytest")
+    for binary in ("ptytest", "hometest", "resourcestest"):
+        volume.add(BUILD / binary, "/usr/bin/" + binary)
     volume.tree(MOZ)
+    for name in ("firefox-bin", "plugin-container"):
+        path = MOZ / name
+        if path.is_file():
+            sp.run(["readelf", "-Wl", path], check=True)
     volume.add("/usr/share/glib-2.0/schemas/gschemas.compiled")
     for icon in ("index.theme", "cursors/left_ptr", "cursors/xterm", "cursors/hand2"):
         path = Path("/usr/share/icons/Adwaita") / icon
@@ -114,7 +119,8 @@ def collect():
             volume.dependencies(path)
     volume.files["/usr/bin/firefox"] = (
         b'#!/bin/bash\nexport LD_LIBRARY_PATH=/usr/lib/firefox\n'
-        b'exec /usr/lib/firefox/firefox "$@"\n')
+        b'case "$1" in --version|-v|--help|-h|--headless) exec /usr/lib/firefox/firefox "$@" ;; esac\n'
+        b'exec /usr/bin/wlrun --gtk /usr/lib/firefox/firefox "$@"\n')
     for folder in ("kate", "katepart", "konsole", "dolphin", "katexmltools",
                    "org.kde.syntax-highlighting", "kservices5", "kservicetypes5",
                    "kxmlgui5", "kf5", "mime"):
@@ -143,6 +149,8 @@ def collect():
     volume.files["/etc/fonts/fonts.conf"] = (
         b'<?xml version="1.0"?><fontconfig><dir>/usr/lib/usherb-qt5/fonts</dir>'
         b'<cachedir>/tmp/fonts</cachedir></fontconfig>\n')
+    volume.files["/usr/share/usherb/native-list"] = "".join(
+        f"native {name} {installed(name)}\n" for name in PROGRAMS).encode("ascii")
     volume.versions()
     print("Native payload", len(volume.files), "files,",
           sum(map(len, volume.files.values())) >> 20, "MiB")

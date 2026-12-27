@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "yde_gfx.h"
+#include "ushell2_wall.h"
 #include "linuxapps.h"
 
 enum { TERM, FILES, EDIT, ABOUT, LOCAL_APPS, APPS = LOCAL_APPS + LINUX_APPS };
@@ -31,6 +32,12 @@ static struct win win[APPS] = {
 static int order[APPS];
 static int mx, my, drag = -1, dx, dy;
 static int menu, sel, russian, shift, ctrl;
+static int u2, u2_desk, u2_home[APPS], u2_ring, u2_bell = 1;
+
+static int visible_window(int id)
+{
+    return win[id].open && (!u2 || u2_home[id] == u2_desk);
+}
 static char clock_text[6], about[4][64];
 static const wchar_t *const names[LOCAL_APPS] = { L"Терминал", L"Файлы", L"Редактор", L"О системе" };
 
@@ -123,7 +130,8 @@ static void emit(wchar_t c)
         } else if (marklen + 4 < (int)sizeof mark) marklen += encode(c, mark + marklen);
         return;
     }
-    if (c == 27) escape = 1;
+    if (c == 7 && u2 && u2_bell) u2_ring = 1;
+    else if (c == 27) escape = 1;
     else if (c == '\n') newline();
     else if (c == '\r') col = 0;
     else if (c == '\b') { if (col) --col; }
@@ -446,6 +454,8 @@ static int doc_bytes(void)
 static void raise_win(int id)
 {
     if (top_win() != id) release_input();
+    if (u2 && win[id].open) u2_desk = u2_home[id];
+    else u2_home[id] = u2 ? u2_desk : 0;
     int i = 0;
     while (order[i] != id) ++i;
     for (; i < APPS - 1; ++i) order[i] = order[i + 1];
@@ -657,6 +667,8 @@ enum { ITEMS = COUNT(items), QT_ITEM = 6, LINUX_ITEM = 8,
        QT_ROWS = 5, LINUX_ROWS = 6 };
 static int menu_x, menu_y;
 
+#include "ushell2.h"
+
 static void ui_init(void)
 {
     mx = W / 2;
@@ -676,6 +688,16 @@ static void ui_init(void)
         int y = 48 + (H - height - 64) * cell[1] / 2;
         win[LOCAL_APPS+i] = (struct win){ 0, x, y, width, height };
     }
+    u2_alternate = (struct win){ 0, (W-U2_WIDTH)/2, (H-U2_HEIGHT)/2+6,
+                                 U2_WIDTH, U2_HEIGHT };
+}
+
+static void wallpaper(void)
+{
+    if (u2) {
+        ushell2_wall(wall, W, H);
+        return;
+    }
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             uint32_t c = mix(0x151826, 0x0b0c12, y * 255 / H);
@@ -690,7 +712,7 @@ static void ui_init(void)
 static int top_win(void)
 {
     for (int i = APPS - 1; i >= 0; --i)
-        if (win[order[i]].open) return order[i];
+        if (visible_window(order[i])) return order[i];
     return -1;
 }
 
@@ -849,7 +871,7 @@ static int update_linux(int *visible)
     for (int n = 0; n < LINUX_APPS; ++n) {
         int i = next;
         next = (next + 1) % LINUX_APPS;
-        if (!win[LOCAL_APPS+i].open || guest[i].state != YDE_CONNECTED) continue;
+        if (!visible_window(LOCAL_APPS+i) || guest[i].state != YDE_CONNECTED) continue;
         *visible = 1;
         int changed = linux_tick(i);
         if (changed < 0) {
@@ -896,6 +918,10 @@ static void draw_linux(int i, int focused)
 
 static void draw_window(int id, int focused)
 {
+    if (u2 && id == TERM) {
+        u2_terminal(&win[id], focused);
+        return;
+    }
     if (id >= LOCAL_APPS) {
         draw_linux(id - LOCAL_APPS, focused);
         return;
@@ -1045,18 +1071,22 @@ static void ui_draw(void)
 {
     memcpy(pix, wall, (size_t)W * H * sizeof *pix);
     int top = top_win();
-    if (top < 0 && !menu) text((W - 21 * CELL) / 2, H - 48, L"F1 — меню приложений", MUTED, 0);
+    if (!u2 && top < 0 && !menu) text((W - 21 * CELL) / 2, H - 48, L"F1 — меню приложений", MUTED, 0);
     for (int i = 0; i < APPS; ++i)
-        if (win[order[i]].open) draw_window(order[i], order[i] == top && !menu);
-    box(0, 0, W, BAR, 0, 0x0d0e15, 215);
-    if (menu) box(8, 5, 92, 24, 8, 0xffffff, 28);
-    box(18, 12, 10, 10, 3, ACCENT, 255);
-    text(36, 7, L"Yaherb", TEXT, 1);
-    utf(W / 2 - 22, 7, clock_text, 5, TEXT, 1);
-    box(W - 52, 6, 40, 22, 7, 0xffffff, 24);
-    text(W - 41, 7, russian ? L"RU" : L"EN", TEXT, 1);
+        if (visible_window(order[i])) draw_window(order[i], order[i] == top && !menu);
+    if (u2) u2_panel();
+    else {
+        box(0, 0, W, BAR, 0, 0x0d0e15, 215);
+        if (menu) box(8, 5, 92, 24, 8, 0xffffff, 28);
+        box(18, 12, 10, 10, 3, ACCENT, 255);
+        text(36, 7, L"Yaherb", TEXT, 1);
+        utf(W / 2 - 22, 7, clock_text, 5, TEXT, 1);
+        box(W - 52, 6, 40, 22, 7, 0xffffff, 24);
+        text(W - 41, 7, russian ? L"RU" : L"EN", TEXT, 1);
+    }
     if (menu) {
-        box(0, BAR, W, H - BAR, 0, 0, 90);
+        int bar = u2 ? U2_BAR : BAR;
+        box(0, bar, W, H-bar, 0, 0, 90);
         int h = menu == MENU_QT ? MENU_H - ROW : MENU_H;
         shadow(menu_x, menu_y, MENU_W, h);
         box(menu_x, menu_y, MENU_W, h, 14, PANEL, menu == MENU_MAIN ? 250 : 255);
@@ -1077,6 +1107,38 @@ static void app_open(int id)
     raise_win(id);
     if (id == TERM) term_start();
     if (id == FILES) list();
+}
+
+/* Change only the appearance and geometry. No shell is restarted and
+ * the editor, guest applications and their stacking order are preserved. */
+static void switch_theme(void)
+{
+    release_input();
+    menu = MENU_CLOSED;
+    struct win old = win[TERM];
+    win[TERM] = u2_alternate;
+    win[TERM].open = old.open;
+    u2_alternate = old;
+    u2 = !u2;
+    u2_next = 0;
+    wallpaper();
+    if (u2 && !win[TERM].open) {
+        if (shell_pid < 0 && !strcmp(cwd, "/root") && access(cwd, F_OK)) strcpy(cwd, "/");
+        app_open(TERM);
+    } else if (!u2) {
+        for (int i = 0; i < APPS; ++i)
+            if (win[i].y < BAR) win[i].y = BAR;
+    }
+}
+
+static void u2_workspace(int desk, int move)
+{
+    int id = top_win();
+    release_input();
+    menu = MENU_CLOSED;
+    if (move && id >= 0) u2_home[id] = desk;
+    u2_desk = desk;
+    u2_next = 0;
 }
 
 static void menu_back(void)
@@ -1201,11 +1263,37 @@ static int in_client(const struct win *w)
     return inside(w->x + 1, w->y + TITLE + 1, APP_WIDTH, APP_HEIGHT);
 }
 
+static int u2_panel_click(void)
+{
+    if (mx < 26) toggle_menu();
+    else if (mx >= 28 && mx < 28 + 20*U2_DESKS) u2_workspace((mx-28)/20, 0);
+    else {
+        menu = MENU_CLOSED;
+        switch (u2_action()) {
+        case 0: return choose(7);
+        case 1: russian = !russian; break;
+        case 2:
+            app_open(TERM);
+            /* Reuse the terminal without overwriting a command being typed. */
+            if (!busy && !ilen) {
+                wcscpy(input, L"net status");
+                ilen = (int)wcslen(input);
+                return term_submit();
+            }
+            break;
+        case 3: u2_bell = !u2_bell; u2_ring = u2_bell; break;
+        case 4: switch_theme(); break;
+        }
+    }
+    return ACT_NONE;
+}
+
 static int click(unsigned code)
 {
     int left = code == BTN_LEFT;
-    if (left && inside(0, 0, 108, BAR)) { toggle_menu(); return ACT_NONE; }
-    if (left && inside(W - 56, 0, 56, BAR)) { russian = !russian; return ACT_NONE; }
+    if (u2 && left && my < U2_BAR) return u2_panel_click();
+    if (!u2 && left && inside(0, 0, 108, BAR)) { toggle_menu(); return ACT_NONE; }
+    if (!u2 && left && inside(W - 56, 0, 56, BAR)) { russian = !russian; return ACT_NONE; }
     if (menu) {
         if (!left) return ACT_NONE;
         int row = menu_row();
@@ -1222,9 +1310,11 @@ static int click(unsigned code)
     for (int i = APPS - 1; i >= 0; --i) {
         int id = order[i];
         struct win *w = &win[id];
-        if (!w->open || !inside(w->x, w->y, w->w, w->h)) continue;
+        if (!visible_window(id) || !inside(w->x, w->y, w->w, w->h)) continue;
         raise_win(id);
-        if (id >= LOCAL_APPS && in_client(w))
+        if (u2 && id == TERM) {
+            if (left) { drag = id; dx = mx - w->x; dy = my - w->y; }
+        } else if (id >= LOCAL_APPS && in_client(w))
             client_event(id-LOCAL_APPS, EV_KEY, code, 1);
         else if (!left) break;
         else if (inside(w->x + w->w - 36, w->y + 4, 28, 28)) hide_window(id, 1);
@@ -1244,7 +1334,7 @@ static void ui_move(int x, int y, int wheel)
     int top = top_win();
     if (drag >= 0) {
         win[drag].x = clamp(mx - dx, 0, W - win[drag].w);
-        win[drag].y = clamp(my - dy, BAR, H - win[drag].h);
+        win[drag].y = clamp(my - dy, u2 ? U2_BAR : BAR, H - win[drag].h);
     } else if (menu) {
         int row = menu_row();
         if (wheel) menu_step(wheel > 0 ? -1 : 1);
@@ -1258,7 +1348,7 @@ static void ui_move(int x, int y, int wheel)
 static void cycle_focus(void)
 {
     for (int i = 0; i < APPS; ++i)
-        if (win[order[i]].open) { raise_win(order[i]); break; }
+        if (visible_window(order[i])) { raise_win(order[i]); break; }
 }
 
 /* value: 1 press, 0 release, 2 repeat */
@@ -1288,7 +1378,12 @@ static int ui_key(unsigned code, int value)
         return value == 1 ? click(code) : ACT_NONE;
 
     int top = top_win();
-    if (code == KEY_F1 || code == KEY_LEFTMETA) {
+    if (u2) u2_next = 0;
+    if (code == KEY_F8) {
+        if (value == 1) switch_theme();
+    } else if (u2 && ctrl && alts && code >= KEY_1 && code <= KEY_5) {
+        if (value == 1) u2_workspace(code - KEY_1, shift);
+    } else if (code == KEY_F1 || code == KEY_LEFTMETA) {
         if (value == 1) toggle_menu();
     } else if (code == KEY_F3) {
         if (value == 1) {
@@ -1476,20 +1571,31 @@ static int tick(void)
 {
     static time_t minute = -1;
     time_t now = time(NULL);
-    if (minute == now / 60) return 0;
+    int changed = u2 && u2_tick();
+    if (minute == now / 60) return changed;
     minute = now / 60;
     struct tm *t = localtime(&now);
     if (t) strftime(clock_text, sizeof clock_text, "%H:%M", t);
+    t = gmtime(&now);
+    if (t) strftime(u2_time, sizeof u2_time, "%A %H:%M", t);
     return 1;
 }
 
 int main(int argc, char **argv)
 {
+    const char *path = argc && argv[0] ? argv[0] : "";
+    const char *base = strrchr(path, '/');
+    int start_u2 = !strcmp(base ? base+1 : path, "ushell2");
+    if (argc > 1 && !strcmp(argv[1], "--ushell2")) {
+        start_u2 = 1;
+        --argc;
+        ++argv;
+    }
     if (argc == 2 && !strcmp(argv[1], "1024x768")) W = 1024, H = 768;
     else if (argc == 2 && !strcmp(argv[1], "1280x720")) W = 1280, H = 720;
     else if (argc == 2 && !strcmp(argv[1], "2560x1440")) W = 2560, H = 1440;
     else if (argc != 1 && (argc != 2 || strcmp(argv[1], "800x600"))) {
-        fputs("Usage: yde [800x600|1024x768|1280x720|2560x1440]\n", stderr);
+        fputs("Usage: yde [--ushell2] [800x600|1024x768|1280x720|2560x1440]\n", stderr);
         return 2;
     }
     size_t bytes = (size_t)W * H * sizeof *pix;
@@ -1504,6 +1610,9 @@ int main(int argc, char **argv)
     static char *const plot[] = { "/usr/bin/wlrun", "qtplot", "3", NULL };
     static char *const qt[] = { "/usr/bin/wlrun", qt_path, NULL };
     ui_init();
+#ifdef NATIVE_DESKTOP
+    if (!access("/home/desktop", F_OK)) strcpy(cwd, "/home/desktop");
+#endif
     signal(SIGPIPE, SIG_IGN);
     wmemset(scroll[0], 0, COLS + 1);
     struct utsname os = {0};
@@ -1517,6 +1626,11 @@ int main(int argc, char **argv)
         fputs("yde: Framebuffer or input unavailable\n", stderr);
         return 1;
     }
+    if (start_u2) {
+        mx = W - 80;
+        my = H - 60;
+        switch_theme();
+    } else wallpaper();
     puts("yde ready. Enter in the serial console returns.");
     fflush(stdout);
     int running = 1, result = 0, repaint = 1;
@@ -1528,7 +1642,8 @@ int main(int argc, char **argv)
             { keyboard, POLLIN, 0 }, { mouse, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 },
             { out_fd, POLLIN, 0 }
         };
-        repaint = poll(p, 4, visible ? 16 : 1000);
+        int delay = u2 && u2_flash ? 180 : u2 && !menu && top_win() == TERM ? 540 : 1000;
+        repaint = poll(p, 4, visible ? 16 : delay);
         if (repaint < 0) {
             if (errno == EINTR) continue;
             result = 1;

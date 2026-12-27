@@ -58,6 +58,9 @@ static int fetch_package(unsigned long op, const char *name)
         memcpy(data, bundle, bytes);
         n = bytes;
     } else {
+#ifdef NATIVE_DESKTOP
+        return error("Offline desktop repository. Check pacman -Sl for available packages.");
+#else
         if (net_init()) return error("Network offline. Check NAT and DHCP");
         vfs_output(2, deb ? "Downloading via host APT...\n" :
                    !strcmp(name, "qtpaint") ? "Downloading Usherb Qt package (SHA-256)...\n" :
@@ -74,6 +77,7 @@ static int fetch_package(unsigned long op, const char *name)
         } else {
             n = net_http("10.0.2.100", 8080, path, data, limit);
         }
+#endif
     }
     if (n < 0 && !strcmp(net_error(), "HTTP body exceeds buffer"))
         return error("Not enough space on the package disk");
@@ -116,6 +120,9 @@ long online_call(unsigned long op, unsigned long arg, unsigned long path)
     if (op == ADD_APT || op == ADD_PACMAN || op == CACHE_APT || op == CACHE_PACMAN)
         return fetch_package(op, (const char *)arg);
     if (op == GUI_REQUEST) {
+#ifdef NATIVE_DESKTOP
+        return -95;
+#else
         char host[16], url[96];
         const char *failure;
         if (!user_str(arg, sizeof url) || !user_writable(path, GUI_CAPACITY)) return -14;
@@ -124,6 +131,7 @@ long online_call(unsigned long op, unsigned long arg, unsigned long path)
         if (net_init() || net_vm_host(host)) return -100;
         int n = bridge_fetch(host, url, (unsigned char *)path, GUI_CAPACITY, &failure);
         return n > 0 ? n : -5;
+#endif
     }
     if (op == NET_STATUS) {
         if (net_init()) return error("Network offline");

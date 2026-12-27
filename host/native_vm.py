@@ -50,8 +50,6 @@ def build(memory):
     settings += 'bios.bootOrder = "hdd"\n'
     for port, name, cid in [(0, "Home", "5553484d"), (1, "Desktop", "55534454")]:
         image = BUILD / (name.lower() + ".img")
-        if name == "Home" and not image.exists():
-            continue
         image.rename(DEST / (name + "-flat.vmdk"))
         descriptor(name, cid)
         settings += (f'ide1:{port}.present = "TRUE"\n'

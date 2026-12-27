@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Single CPU. Preempt only on a user timer frame. Blocking kernel calls
  * suspend a saved syscall, never a kernel stack or a borrowed user pointer. */
+#include <stdint.h>
 #include "arch.h"
 #include "display.h"
 #include "packages.h"
@@ -803,12 +804,27 @@ void task_tick(struct regs *r)
     schedule(r);
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+/* QEMU debugcon. No buffers, file names or addresses are exported. */
+static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
+{
+    static unsigned calls;
+    if (calls++ >= 300000) return;
+    uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
+    for (unsigned i = 0; i < sizeof(record); ++i)
+        __asm__ volatile ("outb %0,$0xe9" :: "a"(((const unsigned char *)record)[i]));
+}
+#endif
+
 void syscall_dispatch(struct regs *r)
 {
     long nr = r->rax;
     current.timed = 0;
     current.wait_file = 0;
     long rc = invoke(r);
+#ifdef NATIVE_DIAGNOSTICS
+    diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202) ? r->rsi : 0);
+#endif
     if (rc == BLOCKED) {
         if (current.state == RUN) current.state = RETRY;
     } else {

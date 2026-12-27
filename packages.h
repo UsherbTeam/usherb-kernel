@@ -13,6 +13,7 @@ int pkg_mount(void);
 /* Optional IDE 1:1, after mapping [2048, 2880) MiB supervisor-only.
    Positive file count, zero for absent hardware, -1 for an invalid image. */
 int pkg_native_mount(void);
+void pkg_desktop_list(void);
 #endif
 int pkg_installed(const char *name);
 unsigned char *pkg_buffer(unsigned *limit);

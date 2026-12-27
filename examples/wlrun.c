@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,8 +49,13 @@ static int reap(pid_t pid)
 
 int main(int argc, char **argv)
 {
+    int gtk = argc > 1 && !strcmp(argv[1], "--gtk");
+    if (gtk) {
+        ++argv;
+        --argc;
+    }
     if (argc < 2 || !*argv[1]) {
-        fprintf(stderr, "Usage: wlrun PROGRAM [ARGS...]\n");
+        fprintf(stderr, "Usage: wlrun [--gtk] PROGRAM [ARGS...]\n");
         return 2;
     }
     struct stat st;
@@ -89,7 +95,8 @@ int main(int argc, char **argv)
         close(pair[0]);
         char fd[16];
         snprintf(fd, sizeof fd, "%d", pair[1]);
-        execl("/usr/bin/wlserver", "wlserver", fd, (char *)NULL);
+        if (gtk) unsetenv("LD_LIBRARY_PATH");
+        execl("/usr/bin/wlserver", "wlserver", fd, gtk ? "--gtk" : NULL, (char *)NULL);
         perror("wlrun: /usr/bin/wlserver");
         _exit(126);
     }
@@ -108,6 +115,15 @@ int main(int argc, char **argv)
             perror("wlrun: WAYLAND_SOCKET");
             _exit(1);
         }
+        if (gtk && (setenv("GDK_BACKEND", "wayland", 1) ||
+                    setenv("MOZ_ENABLE_WAYLAND", "1", 1) ||
+                    setenv("XDG_SESSION_TYPE", "wayland", 1) ||
+                    setenv("WAYLAND_DISPLAY", "wayland-0", 1) ||
+                    setenv("XDG_RUNTIME_DIR", "/tmp", 0) ||
+                    setenv("GSETTINGS_BACKEND", "memory", 0))) {
+            perror("wlrun: Wayland environment");
+            _exit(1);
+        }
         execv(program, argv + 1);
         perror("wlrun: cannot execute application");
         _exit(126);
@@ -115,6 +131,21 @@ int main(int argc, char **argv)
     if (app < 0) perror("wlrun: fork application");
     close(pair[0]);
     int result = app < 0 ? 1 : reap(app);
+    /* A browser helper can inherit the connected endpoint before the
+       toolkit sets close-on-exec. Retire our private compositor on exit. */
+    if (gtk) {
+        int status;
+        for (int i = 0; i < 50; ++i) {
+            pid_t done = waitpid(server, &status, WNOHANG);
+            if (done == server)
+                return result ? result : (!WIFEXITED(status) || WEXITSTATUS(status));
+            if (done < 0 && errno != EINTR) return 1;
+            usleep(10000);
+        }
+        kill(server, SIGKILL);
+        reap(server);
+        return result ? result : 1;
+    }
     int server_result = reap(server);
     return result ? result : server_result;
 }

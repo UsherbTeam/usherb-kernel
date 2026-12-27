@@ -12,11 +12,12 @@
 #include "string.h"
 
 #define MIB (1024UL * 1024UL)
-#define USER_LOW (4 * MIB)
 #ifdef NATIVE_DESKTOP
+#define USER_LOW (2 * MIB)
 #define INTERP_LOW (92 * MIB)
 #define IMAGE_END (96 * MIB)
 #else
+#define USER_LOW (4 * MIB)
 #define INTERP_LOW (14 * MIB)
 #define IMAGE_END (16 * MIB)
 #endif
@@ -171,7 +172,8 @@ static bool inspect_elf(struct elf *out, const uint8_t *image, size_t size,
             return false;
     }
 
-    uintptr_t low = interpreter ? INTERP_LOW : USER_LOW;
+    /* Accept fixed lld ET_EXEC images at 2 MiB while retaining the PIE base. */
+    uintptr_t low = interpreter ? INTERP_LOW : (h->type == ET_DYN ? 4 * MIB : USER_LOW);
     uintptr_t limit = interp ? INTERP_LOW : IMAGE_END;
     uintptr_t bias = h->type == ET_DYN ? low : 0;
     uintptr_t phdr = 0;
