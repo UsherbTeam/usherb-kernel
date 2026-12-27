@@ -10,9 +10,9 @@
 1. Войдите в GitHub с доступом к приватному репозиторию.
 2. Откройте [Boot GNU Bash on Usherb для ветки codex/usherb-console](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console).
    Выберите успешный запуск нужного выпуска.
-3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.5`
-   это `usherb-bash-x86_64-0.6.5`. Соответствующие исходники находятся
-   в `usherb-sources-0.6.5`. Срок хранения в Actions — 14 дней.
+3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.6`
+   это `usherb-bash-x86_64-0.6.6`. Соответствующие исходники находятся
+   в `usherb-sources-0.6.6`. Срок хранения в Actions — 14 дней.
 4. Распакуйте весь ZIP в новую папку. Сохраните структуру каталогов `build/` и `host/`.
 
 ### Обновление
@@ -66,6 +66,7 @@ sh run.sh
 | --- | --- |
 | `sh run.sh` | Терминал, программная эмуляция QEMU TCG, сеть через NAT |
 | `sh run.sh --window` | Окно QEMU, текст 80×25, графика 800×600, клавиатура и мышь PS/2 |
+| `sh run.sh --window --vmware-vga` | Эмуляция VMware SVGA II в QEMU для проверки того же драйвера, что в шаблоне Workstation |
 | `sh run.sh --kvm` | Ускорение CPU на Linux x86-64 при доступе к `/dev/kvm` |
 | `sh run.sh --offline` | Без сетевой карты и помощника загрузки пакетов |
 

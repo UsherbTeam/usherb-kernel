@@ -1,32 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Drive Nikita's ushell with PS/2, inspect guest pixels and launch two children."""
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
 
 from boot import boot, ROOT
-
-
-def pixel(frame, x, y):
-    pos = 3 * (800 * y + x)
-    return int.from_bytes(frame[pos:pos+3], "big")
+from qt import check_pixels, check_plot, pixel, save_frame, until
 
 
 def key(vm, code):
     vm.qmp("send-key", keys=[{"type": "qcode", "data": code}], **{"hold-time": 30})
     time.sleep(.09)
-
-
-def until(vm, label, check):
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        w, h, frame = vm.screenshot()
-        if (w, h) == (800, 600) and check(frame):
-            return
-        time.sleep(.06)
-    raise AssertionError(f"ushell did not show {label}")
 
 
 def menu(vm, selection):
@@ -58,8 +43,7 @@ def glyph(text):
     return lambda f: all(pixel(f, i, j) == c for i, j, c in expected)
 
 
-def test(vm):
-    vm.expect(timeout=45)
+def run_ushell(vm, capture="ushell"):
     vm.run("type -P ushell", "/usr/bin/ushell")
     vm.run("type -P ushow", "/usr/bin/ushow")
     old_mode = vm.screenshot()[:2]
@@ -100,41 +84,47 @@ def test(vm):
     mouse(False)
     motion(-50, 30)
     until(vm, "release", lambda f: moved(f) and pixel(f, 401, 180) == 0xffffff)
-    try:
-        vm.qmp("screendump", filename=str(ROOT / "build/ushell.png"), format="png")
-    except RuntimeError:
-        (ROOT / "build/ushell.ppm").write_bytes(Path("screen.ppm").read_bytes())
+    save_frame(vm, capture)
 
     menu(vm, 2)
     vm.expect(b"xdgtest: two windows. Press Enter to close Day.\r\n", timeout=40)
+    check_pixels(vm, "Night and Day", [(100, 164, 0x254583), (380, 296, 0xfa7953),
+                                       (600, 338, 0xffeb99)])
     key(vm, "ret")
     vm.expect(b"xdgtest: one window. Press Enter to close Night.\r\n", timeout=30)
+    check_pixels(vm, "uncovered Night", [(100, 164, 0x254583), (380, 296, 0x107b90),
+                                         (600, 338, 0)])
     key(vm, "ret")
     until(vm, "Wayland return", moved)
     menu(vm, 3)
-    vm.expect(b"Qt Plot ready. Press Enter to return.\r\n", timeout=60)
+    check_plot(vm)
     key(vm, "ret")
     until(vm, "Qt return", moved)
     menu(vm, 4)
     output = vm.expect(timeout=30)
-    if "exited unexpectedly" in output or vm.screenshot()[:2] != old_mode:
+    if "exited unexpectedly" in output:
         raise AssertionError(output)
     vm.run("echo ushell-status=$?", "ushell-status=0")
+    until(vm, "text console after ushell", any, old_mode)
     vm.process.stdin.write(b"ushow\n")
     vm.process.stdin.flush()
     vm.expect(ready, timeout=30)
+    until(vm, "ushow", lambda f: pixel(f, 23, 17) == 0x7c9cff and pixel(f, 401, 302) == 0xffffff)
     vm.process.stdin.write(b"\n")
     vm.process.stdin.flush()
     vm.expect()
     vm.run("echo serial-status=$?", "serial-status=0")
+    until(vm, "text console after ushow", any, old_mode)
 
 
-with tempfile.TemporaryDirectory() as work:
-    os.chdir(work)
-    with boot(None) as vm:
-        test(vm)
-    with boot(None, video="none") as vm:
-        vm.expect(timeout=45)
-        vm.run("ushell", "ushell: Framebuffer or input unavailable")
-        vm.run("echo status=$?", "status=1")
-    print("ushell: PS/2, Inter RU/EN, drag, xdg-shell, Qt, VGA restore and fallback passed.")
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as work:
+        os.chdir(work)
+        with boot(None) as vm:
+            vm.expect(timeout=45)
+            run_ushell(vm)
+        with boot(None, video="none") as vm:
+            vm.expect(timeout=45)
+            vm.run("ushell", "ushell: Framebuffer or input unavailable")
+            vm.run("echo status=$?", "status=1")
+        print("ushell: PS/2, Inter RU/EN, drag, xdg-shell, Qt, VGA restore and fallback passed.")

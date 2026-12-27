@@ -67,6 +67,14 @@ with tempfile.TemporaryDirectory() as work:
         vm.run("abi; echo status=$?", "status=132")
         vm.run("echo shell-ok", "shell-ok")
         vm.run("hello", "Hello, world!")
+    # The Linux fbdev probe dies with SIGILL while holding a mapping. The
+    # last reference must restore VGA and allow a fresh SVGA FIFO on reopen.
+    with boot("data.img", disk, video="vmware") as vm:
+        if "Graphics: VMware SVGA II" not in vm.expect(timeout=45):
+            raise AssertionError("Missing SVGA II during fbdev probe")
+        vm.run("fbabi; echo status=$?", "status=132")
+        vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
+        vm.run("echo shell-ok", "shell-ok")
     with disk.open("r+b") as f:
         f.seek(512)
         f.write(b"!")

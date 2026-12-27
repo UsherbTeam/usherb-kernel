@@ -25,7 +25,7 @@ jobs:
           mkdir -p build/graphics
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1 -C build/graphics
           cd build/graphics
-          for f in GRAPHICS.md examples/wmtest.c examples/wmfont.h framebuffer.c display.c input.c \
+          for f in GRAPHICS.md examples/wmtest.c examples/wmfont.h framebuffer.c display.c svga.c svga.h input.c \
                    Makefile host/boot_image.py ipc.inc runtime.c vfs.c examples/wlserver.c \
                    examples/xdgtest.c examples/qtplot.cpp examples/ushell.c examples/ushell_ui.h \
                    examples/ushell_font.h examples/Inter-OFL.txt; do test -s "$f"; done
@@ -66,7 +66,7 @@ jobs:
       - name: Test xdg-shell windows and Qt 5 pixels in QEMU
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
         run: make -k test-wayland test-qt test-ushell
-      - name: Test the VMware disk installer and two boots without CD in QEMU
+      - name: Test VMware SVGA II, ushell and Qt on two installed disk boots in QEMU
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
         run: make test-vmware
       - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
@@ -142,8 +142,10 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
-      - name: Include notices in the VMware bundle
-        run: cp -r notices build/vmware/
+      - name: Include notices and captured SVGA frames in the VMware bundle
+        run: |
+          cp -r notices build/vmware/
+          cp build/vmware-ushell.p* build/vmware-qtplot.p* build/vmware/
       - name: Upload the VMware Workstation BIOS installer and blank virtual disk
         uses: actions/upload-artifact@v7
         with:

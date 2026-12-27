@@ -2,6 +2,7 @@
 /* Single CPU. Preempt only on a user timer frame. Blocking kernel calls
  * suspend a saved syscall, never a kernel stack or a borrowed user pointer. */
 #include "arch.h"
+#include "display.h"
 #include "packages.h"
 #include "online.h"
 #include "kernel.h"
@@ -727,6 +728,8 @@ static void schedule(struct regs *r)
         save_fx(&current);
     }
     for (;;) {
+        /* Publish mmap writes on timer ticks even while every client sleeps. */
+        display_refresh();
         for (unsigned n = 1; n <= SLOTS; ++n) {
             unsigned next = (previous + n) % SLOTS;
             if (!ready(next)) continue;

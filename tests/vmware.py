@@ -11,6 +11,8 @@ import tempfile
 import time
 
 from boot import BANNER, ROOT, boot
+from qt import check_pixels, run_qtplot, until
+from ushell import key, run_ushell
 
 
 BUILD = ROOT / "build"
@@ -44,7 +46,10 @@ def check_bundle():
     settings = {
         "firmware": "bios", "bios.bootOrder": "cdrom,hdd",
         "guestOS": "other-64", "numvcpus": "1", "memsize": "2048",
-        "ethernet0.present": "FALSE", "mks.enable3d": "FALSE",
+        "ethernet0.present": "FALSE", "svga.present": "TRUE", "mks.enable3d": "FALSE",
+        "svga.autodetect": "FALSE", "svga.maxWidth": "800", "svga.maxHeight": "600",
+        "svga.vramSize": "16777216", "usb.present": "FALSE",
+        "ehci.present": "FALSE", "usb_xhci.present": "FALSE",
         "ide0:0.present": "TRUE", "ide0:0.fileName": "Usherb.vmdk",
         "ide1:0.present": "TRUE", "ide1:0.fileName": "install.iso",
         "ide1:0.deviceType": "cdrom-image", "ide1:0.startConnected": "TRUE",
@@ -131,6 +136,38 @@ def check_installed(disk, pristine):
             subprocess.run(["e2fsck", "-fn", "ext2.img"], check=True)
 
 
+def check_framebuffer(vm):
+    mode = vm.screenshot()[:2]
+    if mode == (800, 600):
+        raise AssertionError("Expected the VGA text console before fbtest")
+    vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
+    # Compare rendered text before and after the switch, not just its size.
+    # The cursor blinks on row three, outside the two rows we compare.
+    row = mode[0] * (mode[1] // 25) * 3
+    vm.run("clear")
+    until(vm, "clear VGA console", lambda f: not any(f[row:2*row]), mode)
+    vm.run("echo Text-mode", "Text-mode")
+    text = until(vm, "initial VGA glyphs", lambda f: any(f[row:2*row]), mode)[:2*row]
+
+    vm.process.stdin.write(b"fbtest\n")
+    vm.process.stdin.flush()
+    vm.expect(b"Framebuffer ready. Press Enter to return.\r\n", timeout=30)
+    check_pixels(vm, "SVGA edges, bars and ramps", [
+        (0, 0, 0xa8b2c2), (799, 599, 0xa8b2c2), (5, 5, 0x101824),
+        (64, 96, 0xffffff), (160, 96, 0xffff00), (256, 96, 0x00ffff),
+        (352, 96, 0x00ff00), (448, 96, 0xff00ff), (544, 96, 0xff0000),
+        (640, 96, 0x0000ff), (736, 96, 0x000000), (400, 350, 0x808080),
+        (400, 390, 0x800000), (400, 410, 0x008000), (400, 435, 0x000080),
+        (368, 520, 0x101010), (432, 520, 0xebebeb),
+    ])
+    key(vm, "ret")
+    vm.expect()
+    vm.run("echo fb-status=$?", "fb-status=0")
+    vm.run("clear")
+    vm.run("echo Text-mode", "Text-mode")
+    until(vm, "restored VGA glyphs", lambda f: f[:2*row] == text, mode)
+
+
 def test():
     check_bundle()
     # Exercise regeneration on a private copy of the builder and bundle.
@@ -179,12 +216,20 @@ def test():
             banner = vm.expect(timeout=60)
             if BANNER not in banner or "Filesystem unavailable" in banner:
                 raise AssertionError("HDD boot or ext2 mount failed")
+            if "Graphics: VMware SVGA II" not in banner:
+                raise AssertionError("Installed guest did not detect VMware SVGA II")
+            if first:
+                vm.check_keyboard_and_vga()
             vm.run("readlink /proc/1/exe", "/sbin/runit")
             if first:
                 vm.run("echo cold-boot-ok > /tmp/installed")
+                check_framebuffer(vm)
+                run_ushell(vm, capture="vmware-ushell")
+            else:
+                run_qtplot(vm, capture="vmware-qtplot")
             vm.run("cat /tmp/installed", "cold-boot-ok")
     check_installed(disk, pristine=False)
-    print("QEMU VMware VGA/IDE installer guards, disk layout and cold-boot persistence passed.")
+    print("QEMU VMware SVGA II/IDE installer guards, cold boots, PS/2, ushell and Qt passed.")
 
 
 if __name__ == "__main__":

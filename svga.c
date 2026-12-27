@@ -1,0 +1,212 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* VMware SVGA II legacy framebuffer. No DMA, IRQs, 3D or blitting.
+   The only command tells the host which pixels the guest has changed. */
+#include <stddef.h>
+#include "svga.h"
+#include "display.h"
+
+enum {
+    PCI_ADDRESS = 0xcf8, PCI_DATA = 0xcfc,
+    ID = 0, ENABLE = 1, WIDTH = 2, HEIGHT = 3, MAX_WIDTH = 4, MAX_HEIGHT = 5,
+    BPP = 7, PSEUDOCOLOR = 8, RED = 9, GREEN = 10, BLUE = 11, PITCH = 12,
+    FB_OFFSET = 14, VRAM_SIZE = 15, FB_SIZE = 16, CAPS = 17, MEM_SIZE = 19,
+    CONFIG_DONE = 20, SYNC = 21, BUSY = 22, MEM_REGS = 30,
+    EXTENDED_FIFO = 1 << 15, CMD_UPDATE = 1,
+    Q_MIN = 0, Q_MAX = 1, Q_NEXT = 2, Q_STOP = 3, Q_CAPS = 4,
+    Q_RESERVED = 14, Q_BUSY = 290, CAP_RESERVE = 1 << 6,
+    PAGE = 4096, WINDOW = 2 << 20, MIN_RING = 10 << 10
+};
+#define ID_2 0x90000002u
+
+_Static_assert(FB_STRIDE == FB_WIDTH * 4 && FB_BYTES <= WINDOW, "SVGA layout");
+
+static struct svga_info device;
+static uint16_t port;
+static unsigned first, next;
+static int extended, reserve, running;
+static volatile uint32_t *queue;
+
+static inline uint32_t in32(uint16_t p) {
+    uint32_t v;
+    __asm__ volatile ("inl %1,%0" : "=a"(v) : "Nd"(p) : "memory");
+    return v;
+}
+
+static inline void out32(uint16_t p, uint32_t v) {
+    __asm__ volatile ("outl %0,%1" :: "a"(v), "Nd"(p) : "memory");
+}
+
+/* SVGA II uses adjacent 32-bit I/O ports at BAR0 and BAR0 + 1. */
+static uint32_t reg(unsigned index) {
+    out32(port, index);
+    return in32(port + 1);
+}
+
+static void set(unsigned index, uint32_t value) {
+    out32(port, index);
+    out32(port + 1, value);
+}
+
+static uint32_t pci_read(unsigned address, unsigned offset) {
+    out32(PCI_ADDRESS, address | offset);
+    return in32(PCI_DATA);
+}
+
+static void pci_command(unsigned address, uint16_t command) {
+    out32(PCI_ADDRESS, address | 4);
+    /* Only the command halfword. PCI status bits are write-one-to-clear. */
+    __asm__ volatile ("outw %0,%1" :: "a"(command), "Nd"((uint16_t)PCI_DATA)
+                      : "memory");
+}
+
+static int discover(unsigned address) {
+    uint32_t io = pci_read(address, 0x10);
+    uint32_t fb = pci_read(address, 0x14);
+    uint32_t mem = pci_read(address, 0x18);
+    /* Firmware-assigned I/O BAR0 and 32-bit memory BAR1/BAR2 above RAM. */
+    if ((io & 15) != 1 || io < 0x1000 || io > 0xffff || ((fb | mem) & 7))
+        return -1;
+    uintptr_t vram = fb & ~15u, fifo = mem & ~15u;
+    if (vram < 0x80000000UL || (vram & (WINDOW - 1)) ||
+        fifo < 0x80000000UL || (fifo & (PAGE - 1))) return -1;
+
+    uint16_t command = pci_read(address, 4);
+    if ((command & 3) != 3) {
+        pci_command(address, command | 3);
+        if ((pci_read(address, 4) & 3) != 3) goto fail;
+    }
+    port = io & ~3u;
+    if (reg(ENABLE) & 1) goto fail;
+    set(ID, ID_2);
+    if (reg(ID) != ID_2 || reg(MAX_WIDTH) < FB_WIDTH ||
+        reg(MAX_HEIGHT) < FB_HEIGHT) goto fail;
+
+    uint32_t video = reg(VRAM_SIZE), bytes = reg(MEM_SIZE);
+    if (video < WINDOW || bytes < 4 * PAGE ||
+        vram + video > 0xfec00000UL || fifo + bytes > 0xfec00000UL ||
+        (vram < fifo + bytes && fifo < vram + video)) goto fail;
+
+    /* Use the PCI addresses and only complete pages of the FIFO aperture.
+       A basic FIFO has four registers. Extended devices can reserve more. */
+    bytes &= ~(PAGE - 1u);
+    if (bytes > WINDOW) bytes = WINDOW;
+    extended = !!(reg(CAPS) & EXTENDED_FIFO);
+    unsigned words = extended ? reg(MEM_REGS) : 4;
+    if (words > (bytes - MIN_RING) / 4) goto fail;
+    first = words * 4;
+    if (first < PAGE) first = PAGE;
+    device = (struct svga_info){ vram, fifo, bytes };
+    return 0;
+
+fail:
+    if ((command & 3) != 3) pci_command(address, command);
+    port = 0;
+    return -1;
+}
+
+int svga_probe(struct svga_info *out) {
+    if (!out) return -1;
+    if (!port) {
+        uint32_t saved = in32(PCI_ADDRESS);
+        /* Both QEMU PC and Workstation place the primary VGA on bus zero. */
+        for (unsigned fn = 0; fn < 32 * 8; ++fn) {
+            unsigned address = 0x80000000u | (fn << 8);
+            if (pci_read(address, 0) != 0x040515adu ||
+                (pci_read(address, 8) >> 16) != 0x0300) continue;
+            if (discover(address) == 0) break;
+        }
+        out32(PCI_ADDRESS, saved);
+    }
+    if (!port) return -1;
+    *out = device;
+    return 0;
+}
+
+/* At most one command is outstanding. Both offsets must equal our own
+   cursor between frames. Host-written offsets never index guest memory. */
+static int empty(void) {
+    return !(next & 3) && next >= first && next < device.fifo_bytes &&
+           queue[Q_MIN] == first && queue[Q_MAX] == device.fifo_bytes &&
+           queue[Q_NEXT] == next && queue[Q_STOP] == next;
+}
+
+static int sync_fifo(void) {
+    __asm__ volatile ("mfence" ::: "memory");
+    set(SYNC, 1);
+    out32(port, BUSY);
+    for (unsigned n = 0; n < 8192; ++n) {
+        if (!in32(port + 1)) return empty();
+        __asm__ volatile ("pause");
+    }
+    return 0;
+}
+
+void svga_leave(void) {
+    if (!queue) return;
+    running = 0;
+    set(CONFIG_DONE, 0);
+    set(ENABLE, 0);
+    queue = NULL;
+}
+
+static int valid_mode(void) {
+    uint32_t bytes = reg(FB_SIZE);
+    return (reg(ENABLE) & 1) && reg(CONFIG_DONE) == 1 &&
+           reg(WIDTH) == FB_WIDTH && reg(HEIGHT) == FB_HEIGHT &&
+           reg(BPP) == 32 && !reg(PSEUDOCOLOR) && reg(PITCH) == FB_STRIDE &&
+           reg(RED) == 0xff0000 && reg(GREEN) == 0xff00 && reg(BLUE) == 0xff &&
+           !reg(FB_OFFSET) && bytes >= FB_BYTES && bytes <= reg(VRAM_SIZE);
+}
+
+int svga_enter(volatile uint32_t *fifo) {
+    if (!port || queue || !fifo || ((uintptr_t)fifo & (PAGE - 1)) ||
+        (uintptr_t)fifo > UINTPTR_MAX - device.fifo_bytes ||
+        reg(ID) != ID_2 || (reg(ENABLE) & 1)) return -1;
+    set(CONFIG_DONE, 0);
+    queue = fifo;
+    next = first;
+    queue[Q_MIN] = first;
+    queue[Q_MAX] = device.fifo_bytes;
+    queue[Q_NEXT] = first;
+    queue[Q_STOP] = first;
+    if (extended) {
+        queue[Q_RESERVED] = 0;
+        queue[Q_BUSY] = 0;
+    }
+    __asm__ volatile ("mfence" ::: "memory");
+    set(WIDTH, FB_WIDTH);
+    set(HEIGHT, FB_HEIGHT);
+    set(BPP, 32);
+    set(ENABLE, 1);
+    set(CONFIG_DONE, 1);
+    if (!valid_mode() || !empty() || !sync_fifo()) {
+        svga_leave();
+        return -1;
+    }
+    reserve = extended && (queue[Q_CAPS] & CAP_RESERVE);
+    running = 1;
+    return 0;
+}
+
+void svga_update(void) {
+    static const uint32_t update[] = { CMD_UPDATE, 0, 0, FB_WIDTH, FB_HEIGHT };
+    if (!running) return;
+    /* Stop refreshing on a wedged device. The owner can still call leave. */
+    running = 0;
+    if (!empty()) return;
+    __asm__ volatile ("sfence" ::: "memory");
+    if (reserve) queue[Q_RESERVED] = sizeof update;
+    for (unsigned i = 0; i < sizeof update / sizeof update[0]; ++i) {
+        queue[next / 4] = update[i];
+        next += 4;
+        if (next == device.fifo_bytes) next = first;
+        /* Uncached writes are ordered on x86. Legacy hosts checkpoint
+           each word. A host supporting reservations gets one commit. */
+        if (!reserve) queue[Q_NEXT] = next;
+    }
+    if (reserve) {
+        queue[Q_NEXT] = next;
+        queue[Q_RESERVED] = 0;
+    }
+    running = sync_fifo();
+}

@@ -8,6 +8,7 @@ case $0 in
 esac
 CDPATH= cd -P -- "${here:-/}"
 window=no
+video=std
 network=yes
 qemu=${QEMU:-qemu-system-x86_64}
 disk=${DISK:-data.img}
@@ -17,6 +18,7 @@ iso=build/usherb.iso
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --window) window=yes ;;
+        --vmware-vga) video=vmware ;;
         --offline) network=no ;;
         --kvm)
             if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
@@ -30,7 +32,7 @@ while [ "$#" -gt 0 ]; do
             shift
             python3 host/packages.py "$manager" "$@"
             break ;;
-        *) echo "Usage: sh run.sh [--offline] [--window] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
+        *) echo "Usage: sh run.sh [--offline] [--window] [--vmware-vga] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
            exit 2 ;;
     esac
     shift
@@ -84,7 +86,7 @@ else
     set -- -nic none "$@"
 fi
 echo "Usherb Kernel / GNU Bash. Use halt before closing QEMU. Ctrl+C exits the terminal VM."
-exec "$qemu" -machine pc -vga std -accel "$accel" -cpu "$cpu" -m 2048M -boot order=d \
+exec "$qemu" -machine pc -vga "$video" -accel "$accel" -cpu "$cpu" -m 2048M -boot order=d \
     -cdrom "$iso" -drive "file=$disk,format=raw,if=ide,index=0" \
     -drive file=packages.img,format=raw,if=ide,index=1 \
     -monitor none "$@"

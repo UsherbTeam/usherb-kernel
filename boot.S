@@ -128,7 +128,7 @@ _start:
     movl $(16*1024*1024/4), %ecx
     rep stosl
 
-    /* Identity map RAM except the VGA and shared mapping apertures. */
+    /* Identity map RAM except VRAM, user fb, shared mappings and SVGA FIFO (320..350 MiB). */
     movl $(pdpt+7), pml4
     movl $(pd+7), pdpt
     movl $(pd+4096+3), pdpt+8
@@ -136,7 +136,7 @@ _start:
 .Lpage:
     cmpl $160, %ecx
     jb .Lidentity
-    cmpl $174, %ecx
+    cmpl $175, %ecx
     jb .Lnext
 .Lidentity:
     movl %ecx, %eax

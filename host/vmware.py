@@ -8,6 +8,9 @@ SECTORS = 327680
 SIZE = SECTORS * 512
 LABEL = b"USHERB-VM-TARGET-1"
 
+# Limit the display to the guest's fixed mode. The driver checks the PCI
+# ID (15ad:0405) and sets 32 bpp on the adapter. Leave USB controllers
+# off so input uses the BIOS keyboard and relative PS/2 mouse.
 VMX = b'''.encoding = "UTF-8"
 config.version = "8"
 virtualHW.version = "17"
@@ -17,7 +20,15 @@ firmware = "bios"
 numvcpus = "1"
 memsize = "2048"
 ethernet0.present = "FALSE"
+svga.present = "TRUE"
+svga.autodetect = "FALSE"
+svga.maxWidth = "800"
+svga.maxHeight = "600"
+svga.vramSize = "16777216"
 mks.enable3d = "FALSE"
+usb.present = "FALSE"
+ehci.present = "FALSE"
+usb_xhci.present = "FALSE"
 floppy0.present = "FALSE"
 ide0:0.present = "TRUE"
 ide0:0.fileName = "Usherb.vmdk"
