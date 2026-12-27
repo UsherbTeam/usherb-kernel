@@ -12,7 +12,7 @@ import time
 
 from boot import BANNER, ROOT, boot
 from qt import check_pixels, run_qtplot, until
-from ushell import key, run_ushell
+from yde import key, run_yde
 
 
 BUILD = ROOT / "build"
@@ -224,12 +224,12 @@ def test():
             if first:
                 vm.run("echo cold-boot-ok > /tmp/installed")
                 check_framebuffer(vm)
-                run_ushell(vm, capture="vmware-ushell")
+                run_yde(vm, capture="vmware-yde")
             else:
                 run_qtplot(vm, capture="vmware-qtplot")
             vm.run("cat /tmp/installed", "cold-boot-ok")
     check_installed(disk, pristine=False)
-    print("QEMU VMware SVGA II/IDE installer guards, cold boots, PS/2, ushell and Qt passed.")
+    print("QEMU VMware SVGA II/IDE installer guards, cold boots, PS/2, yde and Qt passed.")
 
 
 if __name__ == "__main__":

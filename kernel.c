@@ -284,9 +284,9 @@ void kernel_main(void) {
     console_write("Usherb Kernel " USHERB_VERSION " (x86_64)\n");
     if (!display_init()) {
         if (display_vmware())
-            console_write("Graphics: VMware SVGA II, 800x600. Try fbtest or ushell.\n");
+            console_write("Graphics: VMware SVGA II, 800x600. Try fbtest or yde.\n");
         else
-            console_write("Graphics: /dev/fb0 ready. Try fbtest in window mode.\n");
+            console_write("Graphics: /dev/fb0 ready. Try fbtest or yde in window mode.\n");
     }
     if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
     if (vfs_init() < 0)

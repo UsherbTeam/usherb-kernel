@@ -81,10 +81,10 @@ build/qtplot: examples/qtplot.cpp build/xdg-shell-client-protocol.h build/xdg-sh
 build/wlrun: examples/wlrun.c Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/ushell: examples/ushell.c examples/ushell_ui.h examples/ushell_font.h Makefile | build
+build/yde: examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/packages.tar: build/ushell
+build/packages.tar: build/yde
 
 # Host-side package extraction only, no maintainer scripts.
 build/packages.tar: build/qtplot build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
@@ -118,7 +118,7 @@ run: all
 run-serial: all
 	QEMU="$(QEMU)" DISK="$(DISK)" sh run.sh
 
-CHECKS := test-version test-boot test-abi test-wayland test-qt test-ushell
+CHECKS := test-version test-boot test-abi test-wayland test-qt test-yde
 .PHONY: $(CHECKS)
 test: $(CHECKS)
 $(CHECKS): test-%: build/usherb.iso
@@ -155,7 +155,7 @@ build/install.iso: build/install.elf build/empty.img build/usherb.iso boot/grub/
 .PHONY: vmware test-vmware
 vmware: build/install.iso
 	python3 host/vmware.py
-	cp build/install.iso VMWARE.md LICENSE build/vmware/
+	cp build/install.iso VMWARE.md LICENSE examples/YDE-FONTS.txt build/vmware/
 
 test-vmware: vmware
 	python3 tests/vmware.py

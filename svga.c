@@ -23,7 +23,7 @@ _Static_assert(FB_STRIDE == FB_WIDTH * 4 && FB_BYTES <= WINDOW, "SVGA layout");
 static struct svga_info device;
 static uint16_t port;
 static unsigned first, next;
-static int extended, reserve, running;
+static int extended, reserve, running, pending;
 static volatile uint32_t *queue;
 
 static inline uint32_t in32(uint16_t p) {
@@ -143,7 +143,8 @@ static int sync_fifo(void) {
 
 void svga_leave(void) {
     if (!queue) return;
-    running = 0;
+    if (pending) sync_fifo();  /* bounded drain before giving VGA back */
+    pending = running = 0;
     set(CONFIG_DONE, 0);
     set(ENABLE, 0);
     queue = NULL;
@@ -191,9 +192,14 @@ int svga_enter(volatile uint32_t *fifo) {
 void svga_update(void) {
     static const uint32_t update[] = { CMD_UPDATE, 0, 0, FB_WIDTH, FB_HEIGHT };
     if (!running) return;
-    /* Stop refreshing on a wedged device. The owner can still call leave. */
-    running = 0;
-    if (!empty()) return;
+    /* The VMware renderer can consume commands asynchronously. Never wait
+       in the scheduler or submit twice when a frame is still in flight. */
+    if (pending && reg(BUSY)) return;
+    pending = 0;
+    if (!empty()) {
+        running = 0;
+        return;
+    }
     __asm__ volatile ("sfence" ::: "memory");
     if (reserve) queue[Q_RESERVED] = sizeof update;
     for (unsigned i = 0; i < sizeof update / sizeof update[0]; ++i) {
@@ -208,5 +214,7 @@ void svga_update(void) {
         queue[Q_NEXT] = next;
         queue[Q_RESERVED] = 0;
     }
-    running = sync_fifo();
+    __asm__ volatile ("mfence" ::: "memory");
+    set(SYNC, 1);
+    pending = 1;
 }
