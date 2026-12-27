@@ -1,9 +1,9 @@
-# Usherb Kernel 0.5
+# Usherb Kernel 0.6
 
 Собственное ядро x86-64 с GNU Bash, диском ext2 и сетью через QEMU.
 Система загружается прямо в текстовую консоль. В образе нет ядра Linux.
 
-**[Запуск и сборка](VM.md) · [Импорт пакетов](PACKAGES.md) · [Сборки GitHub Actions](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console)**
+**[Запуск и сборка](VM.md) · [Графика](GRAPHICS.md) · [Импорт пакетов](PACKAGES.md) · [Сборки GitHub Actions](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console)**
 
 ## Быстрый старт
 
@@ -14,6 +14,10 @@
 ```sh
 sh run.sh
 ```
+
+Для вывода пикселей запустите `sh run.sh --window`. В Bash наберите `fbtest`.
+Появится цветовая шкала. Нажмите Enter, чтобы вернуться к тексту.
+[Описание /dev/fb0 и примеры на C и Python](GRAPHICS.md).
 
 В Bash внутри Usherb вы уже работаете как `root`. Вводите команды без `sudo`.
 

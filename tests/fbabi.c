@@ -3,7 +3,7 @@
  * of the kernel headers. Only the final UD2 should produce status 132. */
 #include <linux/fb.h>
 #include <asm/unistd.h>
-#include <asm/mman.h>
+#include <linux/mman.h>
 #include <asm/fcntl.h>
 
 #define CHECK(condition) do { if (!(condition)) sys(__NR_exit, __LINE__, 0, 0, 0, 0, 0); } while (0)

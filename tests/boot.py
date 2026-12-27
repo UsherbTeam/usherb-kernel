@@ -101,6 +101,12 @@ class Console:
                     raise AssertionError(f"{cmd} pixel {x},{y}: {frame[p:p+3]!r} expected {color}")
             if first is not None and frame != first:
                 raise AssertionError("mmap and write produced different images")
+            if first is None:
+                # A reference capture for developers using the release ZIP.
+                try:
+                    self.qmp("screendump", filename=str(ROOT / "build/fbtest.png"), format="png")
+                except RuntimeError:  # Older QEMU builds only support PPM.
+                    (ROOT / "build/fbtest.ppm").write_bytes(Path("screen.ppm").read_bytes())
             first = frame
             self.qmp("send-key", keys=[{"type": "qcode", "data": "ret"}],
                      **{"hold-time": 30})
