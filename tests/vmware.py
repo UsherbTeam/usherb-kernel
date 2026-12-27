@@ -89,7 +89,12 @@ def installer(disk, expected, choice=b"1", confirmation=b"INSTALL"):
         if choice == b"1":
             vm.expect(b"Type INSTALL to continue: ", timeout=15)
             type_line(confirmation)
-        vm.expect(expected, timeout=150)
+        # A refusal and a failed write are terminal results too. Report them
+        # immediately rather than waiting for the success timeout.
+        output = vm.expect((CANCELLED, REFUSED, COMPLETE,
+                            b"Installation failed. Disk may be incomplete.\r\n"), timeout=150)
+        if not output.endswith(expected.decode("ascii").replace("\r", "")):
+            raise AssertionError(f"Expected {expected!r}, got {output[-400:]!r}")
     if expected != COMPLETE and digest(disk) != before:
         raise AssertionError("A cancelled or refused installation changed the disk")
 

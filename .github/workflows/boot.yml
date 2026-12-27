@@ -53,8 +53,15 @@ jobs:
           python3 tests/zstd_stream.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test scheduling, threads, IPC, xdg-shell, Qt, framebuffer, Bash and ext2 in QEMU
-        run: make -k test test-vmware
+      - name: Test scheduling, threads, IPC, framebuffer, Bash and ext2 in QEMU
+        id: core
+        run: make -k test-version test-boot test-abi
+      - name: Test xdg-shell windows and Qt 5 pixels in QEMU
+        if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
+        run: make -k test-wayland test-qt
+      - name: Test the VMware disk installer and two boots without CD in QEMU
+        if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
+        run: make test-vmware
       - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
         run: |
           sh -n run.sh

@@ -789,7 +789,7 @@ void runtime_clear_user(void)
     flush();
 }
 
-int runtime_fork(unsigned slot, int child_pid)
+int runtime_fork(unsigned slot, int child_pid, word clear_tid)
 {
     if (slot == active || slot >= RUNTIME_SLOTS || spaces[slot].state.pid || child_pid <= 0 ||
         process_state(child_pid)) return -EAGAIN;
@@ -801,7 +801,7 @@ int runtime_fork(unsigned slot, int child_pid)
     child->state.pid = child_pid;
     threads[slot] = (struct thread_state){
         .fs = msr(FS_BASE), .gs = msr(GS_BASE), .mask = local.mask,
-        .owner = slot, .tid = child_pid
+        .owner = slot, .tid = child_pid, .clear_tid = clear_tid
     };
     child->state.children = (struct usage){0};
     if (current.fb_length) memcpy(child->pixels, parent->pixels, sizeof child->pixels);

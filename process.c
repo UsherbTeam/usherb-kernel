@@ -74,6 +74,7 @@ static char task_state(const struct task *t)
 
 int process_id(void) { return owner.pid; }
 int process_tid(void) { return current.pid; }
+unsigned process_slot(void) { return active; }
 int process_parent_id(void) { return current.leader ? tasks[owner.parent].pid : 0; }
 const char *process_path(void) { return executable; }
 const char *process_init_path(void) { return tasks[0].path; }
@@ -144,21 +145,21 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     return t;
 }
 
-static long fork_child(struct regs *r, word child_tid, int wait_exec)
+static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_exec)
 {
     if (active != current.leader || has_siblings()) return -11;
     unsigned slot = free_slot();
     if (slot == SLOTS) return -11;
     int id = new_pid();
-    int rc = runtime_fork(slot, id);
+    int rc = runtime_fork(slot, id, clear_tid);
     if (rc < 0) return rc;
     vfs_fork(slot);
     struct task *t = start_child(slot, slot, id, r);
     t->parent = active;
     strcpy(t->path, executable);
-    if (child_tid) {
+    if (set_tid) {
         runtime_switch(slot);
-        *(int *)child_tid = id;
+        memcpy((void *)set_tid, &id, sizeof id);
         runtime_switch(active);
     }
     if (wait_exec) {
@@ -215,6 +216,9 @@ static void activate(unsigned slot)
 static void finish(int status)
 {
     unsigned leader = current.leader;
+    /* A group exit also cancels syscalls blocked in sibling threads. */
+    for (unsigned i = 0; i < SLOTS; ++i)
+        if (tasks[i].state != FREE && tasks[i].leader == leader) vfs_release_send(i);
     if (!leader) {
         runtime_unmap_shared();
         vfs_close_all();
@@ -243,6 +247,7 @@ static void exit_thread(int status)
         finish(owner.state == LEADER_EXITED ? owner.status : status);
         return;
     }
+    vfs_release_send(active);
     runtime_thread_exit();
     if (active == current.leader) {
         current.status = status;
@@ -627,13 +632,16 @@ static long invoke(struct regs *r)
         return rc;
     }
     case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
-    case 56:
+    case 56: {
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
-        /* glibc fork uses clone with SIGCHLD and child TID flags */
-        if ((a & ~0x01200000UL) != 17 || b) return -22;
-        if ((a & 0x01000000) && !user_writable(d, 4)) return -14;
-        return fork_child(r, (a & 0x01000000) ? d : 0, 0);
-    case 57: case 58: return fork_child(r, 0, nr == 58);
+        /* glibc fork uses clone with SIGCHLD. Both independent flags
+         * refer to child_tid (r10), in the child's private address space. */
+        const word set = 0x01000000, clear = 0x00200000;
+        if ((a & ~(set | clear)) != 17 || b) return -22;
+        if ((a & (set | clear)) && !user_writable(d, sizeof(int))) return -14;
+        return fork_child(r, (a & set) ? d : 0, (a & clear) ? d : 0, 0);
+    }
+    case 57: case 58: return fork_child(r, 0, 0, nr == 58);
     case 59:
         if (active != current.leader || has_siblings()) return -16; /* EBUSY */
         return exec_tool(r);
@@ -702,6 +710,7 @@ static int ready(unsigned slot)
         long rc = t->wait_file && vfs_fd_token((int)t->frame.rdi) != t->wait_file ?
                   -9 : invoke(&t->frame);
         if (rc == BLOCKED) return 0;
+        vfs_release_send(slot); /* includes EBADF if the socket itself changed */
         t->wait_file = 0;
         t->frame.rax = rc;
         t->state = RUN;

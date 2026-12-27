@@ -38,6 +38,10 @@ struct rights {
     unsigned count;
     struct file *files[MAX_RIGHTS];
 };
+/* Blocking sendmsg holds one immutable ancillary batch per thread,
+ * including an empty one. A sibling may reuse the original fd numbers. */
+struct pending_send { int saved; struct rights batch; };
+
 struct endpoint {
     enum { UNUSED, FRESH, LISTENER, CONNECTED } state;
     struct endpoint *peer, *pending[BACKLOG];
@@ -59,6 +63,7 @@ struct pollset { unsigned used, cursor; struct watch watch[NWATCH]; };
 /* Identity mapped, supervisor-only. No scheduler switch occurs during a
  * VFS call. Copy iovec metadata out of userspace before writing any data. */
 struct ipc_pool {
+    struct pending_send pending[VFS_SLOTS];
     struct pollset sets[NSETS];
     struct channel pipes[NPIPE];
     struct endpoint endpoints[NSOCK];
@@ -76,6 +81,26 @@ static void release_file(struct file *f);
 static int inspect(const char *path, size_t *size);
 static int special(const char *path);
 extern int process_id(void);
+extern unsigned process_slot(void);
+
+static void retain_rights(const struct rights *r)
+{
+    for (unsigned i = 0; i < r->count; ++i) ++r->files[i]->refs;
+}
+
+static void release_rights(const struct rights *r)
+{
+    for (unsigned i = 0; i < r->count; ++i) release_file(r->files[i]);
+}
+
+void vfs_release_send(unsigned slot)
+{
+    if (slot >= VFS_SLOTS) return;
+    struct pending_send *pending = &ipc->pending[slot];
+    if (!pending->saved) return;
+    release_rights(&pending->batch);
+    memset(pending, 0, sizeof *pending);
+}
 
 static int would_block(struct file *f, unsigned flags)
 {
@@ -373,9 +398,7 @@ static struct endpoint *new_endpoint(void)
 
 static void clear_rx(struct endpoint *s)
 {
-    for (unsigned b = 0; b < s->batches; ++b)
-        for (unsigned i = 0; i < s->rights[b].count; ++i)
-            release_file(s->rights[b].files[i]);
+    for (unsigned b = 0; b < s->batches; ++b) release_rights(&s->rights[b]);
     s->batches = 0;
     s->rx.head = s->rx.length = 0;
 }
@@ -676,7 +699,7 @@ static void consume_stream(struct endpoint *s, size_t n, int delivered)
 {
     if (delivered) {
         struct rights *r = s->rights;
-        for (unsigned i = 0; i < r->count; ++i) release_file(r->files[i]);
+        release_rights(r);
         --s->batches;
         memmove(r, r + 1, s->batches * sizeof *r);
     }
@@ -703,12 +726,21 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
     int deliver = 0;
     if (writing) {
         if (!dest || s->no_write || dest->no_read) return -EPIPE;
-        if (m) TRY(collect_rights(m, &outgoing));
+        struct pending_send *pending = m ? &ipc->pending[process_slot()] : NULL;
+        if (pending && pending->saved) outgoing = pending->batch;
+        else if (m) TRY(collect_rights(m, &outgoing));
         size_t room = PIPE_SIZE - dest->rx.length;
-        /* Backpressure matches poll/epoll even when the descriptor queue
-         * fills before the byte ring. A retry never acquires extra refs. */
-        if (!room || dest->batches == MAX_BATCH)
-            return would_block(f, flags);
+        if (!room || dest->batches == MAX_BATCH) {
+            int rc = would_block(f, flags);
+            /* Only retain references on the first blocking return. Never
+             * pin on EAGAIN or look up fd numbers again after a retry. */
+            if (rc == VFS_RETRY && pending && !pending->saved) {
+                retain_rights(&outgoing);
+                pending->batch = outgoing;
+                pending->saved = 1;
+            }
+            return rc;
+        }
         if (total > room) total = room;
     } else {
         if (!s->rx.length) {
@@ -727,7 +759,9 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
     if (writing) {
         if (outgoing.count) {
             outgoing.skip = q->length;
-            for (unsigned i = 0; i < outgoing.count; ++i) ++outgoing.files[i]->refs;
+            /* The queue owns its own references. The scheduler releases
+             * any temporary pins once this syscall completes. */
+            retain_rights(&outgoing);
             dest->rights[dest->batches++] = outgoing;
         }
         q->length += total;
