@@ -3,6 +3,26 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "rtl8139.h" /* net_millis is the shared PIT-calibrated monotonic clock */
+#ifdef USHERB_INSTALLER
+#include "kernel.h"
+
+static void number(unsigned value)
+{
+    if (value >= 10) number(value / 10);
+    console_putc('0' + value % 10);
+}
+
+static int disk_error(const char *operation, unsigned lba)
+{
+    console_write("IDE ");
+    console_write(operation);
+    console_write(" failed at LBA ");
+    number(lba);
+    console_write(".\n");
+    return -2;
+}
+#endif
 
 enum {
     SECTOR = 512, DATA_SECTORS = 8192, PACKAGE_SECTORS = 131073,
@@ -29,14 +49,33 @@ static int wait_ata(int need_data)
     for (int i = 0; i < 4; ++i) (void)in8(0x3f6);
     /* A VM can be descheduled while the drive is completing its cache flush.
        Never replay a possibly completed write on timeout. */
-    uint8_t status = 0;
-    for (unsigned i = 0; i < 2000000; ++i) {
+    unsigned long deadline = 0;
+    uint8_t status;
+    for (unsigned i = 1; ; ++i) {
         status = in8(0x1f7);
         if (!status || status == 0xff) break;
-        if (status & 0x80) continue;  /* BSY */
-        if (status & 0x21) break;     /* DF or ERR */
-        if (!!(status & 8) == need_data) return 0;
+        if (!(status & 0x80)) {
+            if (status & 0x21) break;   /* DF or ERR */
+            if (!!(status & 8) == need_data) return 0;
+        }
+        /* Avoid touching the clock on the fast path. Limit a real stall
+           by elapsed time rather than the CPU's port-read throughput. */
+        if (!(i & 1023)) {
+            unsigned long now = net_millis();
+            if (!deadline) deadline = now + 5000;
+            if (now >= deadline) break;
+            __asm__ volatile ("pause");
+        }
     }
+#ifdef USHERB_INSTALLER
+    console_write("ATA status ");
+    number(status);
+    if ((status & 0x81) == 1) {
+        console_write(", error ");
+        number(in8(0x1f1));
+    }
+    console_write(".\n");
+#endif
     return -1;
 }
 
@@ -75,10 +114,12 @@ static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int
 #ifdef USHERB_INSTALLER
     if (slave) return -1;
 #endif
-    select_drive(slave);
-    if (wait_ata(0) < 0) return -1;
     uint8_t *p = data;
     while (count) {
+        /* Set the drive/head register for every command. The highest
+           LBA on these images fits in 24 bits, so its top nibble is zero. */
+        select_drive(slave);
+        if (wait_ata(0) < 0) return -1;
         unsigned batch = count > 128 ? 128 : count;
         out8(0x1f2, batch);
         out8(0x1f3, lba);
@@ -86,7 +127,12 @@ static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int
         out8(0x1f5, lba >> 16);
         out8(0x1f7, write ? 0x30 : 0x20);
         for (unsigned i = 0; i < batch; ++i) {
-            if (wait_ata(1) < 0) return -1;
+            if (wait_ata(1) < 0) {
+#ifdef USHERB_INSTALLER
+                disk_error(write ? "write DRQ" : "read DRQ", lba + i);
+#endif
+                return -1;
+            }
             size_t words = 256;
             if (write)
                 __asm__ volatile ("cld; rep outsw" : "+S"(p), "+c"(words)
@@ -194,7 +240,15 @@ static int matches(unsigned lba, unsigned count, const uint8_t *source)
         unsigned bytes = batch * SECTOR;
         if (raw_transfer(0, lba, batch, scratch, 0) < 0) return 0;
         if (source) {
-            if (memcmp(scratch, source, bytes)) return 0;
+            if (memcmp(scratch, source, bytes)) {
+                if (source != target) {
+                    const uint8_t *actual = (const uint8_t *)scratch;
+                    unsigned n = 0;
+                    while (n < bytes && actual[n] == source[n]) ++n;
+                    disk_error("readback", lba + n / SECTOR);
+                }
+                return 0;
+            }
             source += bytes;
         } else {
             for (unsigned i = 0; i < bytes / sizeof *scratch; ++i)
@@ -206,9 +260,21 @@ static int matches(unsigned lba, unsigned count, const uint8_t *source)
     return 1;
 }
 
-static int write_master(unsigned lba, unsigned count, const uint8_t *source)
+/* Flush each bounded range before reading it back. Never retry a write
+   after a timeout, even when the last sector might have reached disk. */
+static int write_verified(unsigned lba, unsigned count, const uint8_t *source)
 {
-    return raw_transfer(0, lba, count, (void *)source, 1);
+    while (count) {
+        unsigned n = 2048 - (lba % 2048);
+        if (n > count) n = count;
+        if (raw_transfer(0, lba, n, (void *)source, 1)) return disk_error("write", lba);
+        if (raw_flush(0)) return disk_error("flush", lba);
+        if (!matches(lba, n, source)) return disk_error("verify", lba);
+        count -= n;
+        lba += n;
+        source += n * SECTOR;
+    }
+    return 0;
 }
 
 int ide_install_prepared(void)
@@ -220,16 +286,13 @@ int ide_install_prepared(void)
 
     /* Keep sector zero unbootable until the rest has passed readback. */
     unsigned body = package_bytes / SECTOR - 1;
-    if (write_master(1, body, image + SECTOR) ||
-        write_master(DATA_LBA, DATA_SECTORS, empty) ||
-        write_master(MARKER_LBA, 1, installed) || raw_flush(0) ||
-        !matches(1, body, image + SECTOR) ||
-        !matches(DATA_LBA, DATA_SECTORS, empty) ||
-        !matches(MARKER_LBA, 1, installed) || !matches(0, 1, target))
-        return -2;
-
-    if (write_master(0, 1, image) || raw_flush(0) || !matches(0, 1, image))
-        return -2;
-    return 0;
+    console_write("[1/3] Copying and checking the system...\n");
+    if (write_verified(1, body, image + SECTOR)) return -2;
+    console_write("[2/3] Preparing the ext2 data area...\n");
+    if (write_verified(DATA_LBA, DATA_SECTORS, empty) ||
+        write_verified(MARKER_LBA, 1, installed)) return -2;
+    console_write("[3/3] Verifying the target and enabling BIOS boot...\n");
+    if (!matches(0, 1, target)) return disk_error("target check", 0);
+    return write_verified(0, 1, image);
 }
 #endif

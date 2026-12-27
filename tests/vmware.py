@@ -94,6 +94,10 @@ def installer(disk, expected, choice=b"1", confirmation=b"INSTALL"):
         output = vm.expect((CANCELLED, REFUSED, COMPLETE,
                             b"Installation failed. Disk may be incomplete.\r\n"), timeout=150)
         if not output.endswith(expected.decode("ascii").replace("\r", "")):
+            for dev in vm.qmp("query-blockstats"):
+                stats = dev.get("stats", {})
+                print(dev.get("device"), {k: stats.get(k) for k in (
+                    "rd_bytes", "wr_bytes", "flush_operations", "failed_wr_operations")})
             raise AssertionError(f"Expected {expected!r}, got {output[-400:]!r}")
     if expected != COMPLETE and digest(disk) != before:
         raise AssertionError("A cancelled or refused installation changed the disk")
