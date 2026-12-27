@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Boot a disposable data disk twice under QEMU. No KVM or host mounts needed."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+ISO = ROOT / "build/usherb.iso"
+PROMPT = b"root@usherb:/# "
+
+
+class Console:
+    def __init__(self, process, monitor):
+        self.process = process
+        self.monitor = monitor
+
+    def qmp(self, command, **arguments):
+        msg = {"execute": command, "arguments": arguments}
+        self.monitor.write(json.dumps(msg).encode() + b"\n")
+        while True:
+            response = json.loads(self.monitor.readline())
+            if "event" in response:
+                continue
+            if "error" in response:
+                raise RuntimeError(response)
+            return response["return"]
+
+    def expect(self, end=PROMPT):
+        data = bytearray()
+        deadline = time.monotonic() + 15
+        stream = self.process.stdout
+        while not data.endswith(end):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+                raise TimeoutError(f"waiting for {end!r}, received {data[-1024:]!r}")
+            chunk = os.read(stream.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError(f"VM terminated: {data[-1024:]!r}")
+            data.extend(chunk)
+        output = data.decode("ascii", "replace").replace("\r", "")
+        print(output, end="", flush=True)
+        return output
+
+    def run(self, cmd, result="", cwd="/"):
+        self.process.stdin.write(cmd.encode("ascii") + b"\n")
+        self.process.stdin.flush()
+        output = self.expect(f"root@usherb:{cwd}# ".encode())
+        # Check complete output lines, so echoed input cannot pass as a result.
+        if result and result not in output.splitlines()[1:-1]:
+            raise AssertionError(f"{cmd!r}: missing line {result!r} in {output!r}")
+        return output
+
+    def check_keyboard_and_vga(self):
+        for key in ("p", "w", "d", "ret"):
+            self.qmp("send-key", keys=[{"type": "qcode", "data": key}],
+                     **{"hold-time": 30})
+            time.sleep(0.08)
+        if "pwd\n/\n" not in self.expect():
+            raise AssertionError("PS/2 input did not execute pwd")
+        self.qmp("pmemsave", val=0xb8000, size=80 * 25 * 2, filename="vga.mem")
+        chars = Path("vga.mem").read_bytes()[::2]
+        if PROMPT + b"pwd" not in chars or b"Usherb Kernel" not in chars:
+            raise AssertionError("VGA text missing from video memory")
+        print("\nPS/2 keyboard and VGA text verified")
+
+
+@contextmanager
+def boot(disk):
+    args = [
+        "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-m", "32M",
+        "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
+        "-monitor", "none", "-serial", "stdio", "-no-reboot",
+        "-qmp", "unix:monitor.sock,server=on,wait=off",
+    ]
+    if disk:
+        args += ["-drive", f"file={disk},format=raw,if=ide,index=0"]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
+        try:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(10)
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        sock.connect("monitor.sock")
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if vm.poll() is not None or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                with sock.makefile("rwb", buffering=0) as monitor:
+                    assert "QMP" in json.loads(monitor.readline())
+                    console = Console(vm, monitor)
+                    console.qmp("qmp_capabilities")
+                    yield console
+                    console.qmp("quit")
+                    vm.wait(timeout=5)
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait()
+            Path("monitor.sock").unlink(missing_ok=True)
+
+
+def check_disk():
+    subprocess.run(["e2fsck", "-fn", "test.img"], check=True)
+
+
+def test():
+    subprocess.run(["sh", str(ROOT / "mkfs.sh"), "test.img"], check=True)
+    with boot("test.img") as vm:
+        assert "Filesystem unavailable" not in vm.expect()
+        vm.check_keyboard_and_vga()
+        vm.run("unamx\be", "Usherb")
+        vm.run("ls /", "etc/")
+        vm.run("cat /etc/os-release", "ID=usherb")
+        vm.run("mkdir /tmp/test")
+        cwd = "/tmp/test"
+        vm.run("cd /tmp//test/.", cwd=cwd)
+        vm.run("pwd", cwd, cwd)
+        vm.run("touch note", cwd=cwd)
+        vm.run("write note first", cwd=cwd)
+        vm.run("write note Hello Usherb", cwd=cwd)
+        vm.run("cat ../test/note", "Hello Usherb", cwd)
+        vm.run("cd ../..")
+        vm.run("touch /tmp/remove-me")
+        vm.run("ls /tmp", "remove-me")
+        vm.run("rm /tmp/remove-me")
+        assert "remove-me" not in vm.run("ls /tmp", "test/")
+    check_disk()
+    with boot("test.img") as vm:
+        assert "Filesystem unavailable" not in vm.expect()
+        vm.run("cat /tmp/test/note", "Hello Usherb")
+        vm.run("rm /tmp/test/note")
+        assert "note" not in vm.run("ls /tmp/test")
+    check_disk()
+    print("\nFile survived a cold boot. Both e2fsck checks passed.")
+    with boot(None) as vm:
+        assert "Filesystem unavailable" in vm.expect()
+        vm.run("echo console works", "console works")
+    print("\nBoot without data disk passed.")
+    # An unrecognized data disk must never be formatted or changed by the guest.
+    other = Path("other.img")
+    original = b'\x5a' * (4 * 1024 * 1024)
+    other.write_bytes(original)
+    with boot(other) as vm:
+        assert "Filesystem unavailable" in vm.expect()
+        vm.run("write /foo ignored")
+    assert other.read_bytes() == original
+    print("\nUnrecognized disk remained untouched.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as work:
+        os.chdir(work)
+        test()

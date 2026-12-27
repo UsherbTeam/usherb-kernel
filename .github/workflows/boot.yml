@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Build and boot Usherb
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and emulation tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential xorriso e2fsprogs qemu-system-x86 seabios
+      - name: Build BIOS ISO and new ext2 disk
+        run: make -j2
+      - name: Test VGA, keyboard, console and ext2 persistence
+        run: make test
+      - name: Upload the ISO and a clean, unused data disk
+        uses: actions/upload-artifact@v4
+        with:
+          name: usherb-x86_64
+          path: |
+            build/usherb.iso
+            data.img
+            README.md
+            LICENSE
+          if-no-files-found: error
+          retention-days: 14
