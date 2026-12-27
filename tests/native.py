@@ -63,6 +63,12 @@ def application(name):
 
 def versions():
     failed = []
+    try:
+        with session() as vm:
+            vm.run("ptytest", "PTY guest ABI passed", timeout=30)
+    except (TimeoutError, RuntimeError, AssertionError) as error:
+        print(repr(error), flush=True)
+        failed.append("ptytest")
     for name in ("kate", "dolphin", "konsole", "firefox"):
         print("Checking native", name, flush=True)
         try:

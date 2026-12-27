@@ -18,6 +18,10 @@ OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
            build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
            build/ide.o build/rtl8139.o build/e1000.o build/net.o build/bridge.o build/sha256.o build/online.o build/display.o build/svga.o build/framebuffer.o build/input.o
 
+ifeq ($(NATIVE_DESKTOP),1)
+OBJECTS += build/home.o
+endif
+
 .PHONY: all clean run run-serial test bump-patch
 all: build/usherb.iso $(DISK)
 

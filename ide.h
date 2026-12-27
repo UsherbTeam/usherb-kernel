@@ -5,9 +5,12 @@ int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 int ide_flush(int slave);
 int ide_bridge_key(unsigned char key[32]);
 #ifdef NATIVE_DESKTOP
-/* Separate read-only channel, never usable by ide_transfer/ide_flush. */
+/* Secondary slave is read-only and separate from the desktop data volume. */
 unsigned ide_native_sectors(void);
 int ide_native_read(unsigned lba, unsigned count, void *data);
+int ide_home_probe(void);
+int ide_home_transfer(unsigned lba, unsigned count, void *data, int write);
+int ide_home_flush(void);
 #endif
 #ifdef USHERB_INSTALLER
 _Noreturn void installer_main(void);

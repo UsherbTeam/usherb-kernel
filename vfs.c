@@ -7,6 +7,9 @@
 #include "framebuffer.h"
 #include "fb_draw.h"
 #include "fs.h"
+#ifdef NATIVE_DESKTOP
+#include "home.h"
+#endif
 #include "input.h"
 #include "kernel.h"
 #include "packages.h"
@@ -59,7 +62,7 @@ static int status(int fs_result)
 /* Duplicates and inherited descriptors share offsets and status flags.
  * Close-on-exec and the working directory belong to the calling process. */
 struct file {
-    unsigned refs, flags;
+    unsigned refs, flags, lock;
     uint64_t proc_tag;
     unsigned long token;
     enum kind kind;
@@ -83,7 +86,7 @@ struct desktop_files {
     struct context tasks[VFS_SLOTS];
     struct file open[NOPEN];
 };
-_Static_assert(sizeof(struct desktop_files) <= 2UL << 20, "desktop file tables");
+_Static_assert(sizeof(struct desktop_files) <= 1UL << 20, "desktop file tables");
 static struct desktop_files *const table = (void *)(308UL << 20);
 #define contexts (table->tasks)
 static struct file *const files = ((struct desktop_files *)(308UL << 20))->open;
@@ -115,11 +118,17 @@ unsigned long vfs_fd_token(int fd)
 
 #include "ipc.inc"
 #include "proc.inc"
+#ifdef NATIVE_DESKTOP
+#include "pty.inc"
+#endif
 
 static int file_readable(struct file *f)
 {
     if (!f) return -EBADF;
     if ((f->flags & 3) == 1) return 0;
+#ifdef NATIVE_DESKTOP
+    if (pt_fd(f)) return pt_readable(f);
+#endif
     if (f->kind == INPUT_NODE) return input_ready(f->device);
     if (f->kind == SOCKET_NODE) return socket_readable(f->socket);
     if (f->kind == EVENT_NODE) return f->counter != 0;
@@ -134,6 +143,9 @@ int vfs_readable(int fd) { return file_readable(get(fd)); }
 static short file_poll(struct file *f, short events)
 {
     if (!f) return NVAL;
+#ifdef NATIVE_DESKTOP
+    if (pt_fd(f)) return pt_poll(f, events);
+#endif
     if (f->kind == SOCKET_NODE) return socket_poll(f->socket, events);
     short result = 0;
     if (events & (IN | RDNORM)) {
@@ -165,7 +177,11 @@ static void release_file(struct file *f)
     if (!f || --f->refs) return;
     f->proc_tag = 0;
     f->token = 0;
+    f->lock = 0;
     unwatch(f);
+#ifdef NATIVE_DESKTOP
+    if (pt_fd(f)) pt_close(f);
+#endif
     if (f->kind == EPOLL_NODE) f->set->used = 0;
     if (f->kind == SOCKET_NODE) close_endpoint(f->socket);
     if (f->kind == SHM_NODE) ipc->shared[f->shm].open = 0;
@@ -211,8 +227,16 @@ void vfs_exec(void)
         if (current.fd[i].cloexec) drop(i);
 }
 
+#ifdef NATIVE_DESKTOP
+#include "sysv.inc"
+#endif
+
 void vfs_close_all(void)
 {
+#ifdef NATIVE_DESKTOP
+    sem_exit();
+    current.cwd[0] = 0;
+#endif
     for (int i = 0; i < NFD; ++i) drop(i);
 }
 
@@ -367,6 +391,10 @@ static const struct { const char *path; unsigned rdev; } terminals[] = {
 
 static unsigned tty_device(const char *path)
 {
+#ifdef NATIVE_DESKTOP
+    unsigned device = pt_device(path);
+    if (device) return device;
+#endif
     for (unsigned i = 0; i < COUNT(terminals); ++i)
         if (EQ(path, terminals[i].path)) return terminals[i].rdev;
     return 0;
@@ -409,6 +437,9 @@ static const char *link_target(const char *p)
  * Packages can add siblings, but never override built-ins or device/proc nodes. */
 static int base_dir(const char *p)
 {
+#ifdef NATIVE_DESKTOP
+    if (EQ(p, PTS_DIR)) return 1;
+#endif
     return proc_dir(p) || fd_dir(p) || EQ(p, INPUT_DIR) || EQ(p, "/dev") || EQ(p, "/proc") ||
            (archive_only && EQ(p, "/tmp")) ||
            EQ(p, "/usr") || EQ(p, "/run") || bin(p) || EQ(p, "/");
@@ -435,8 +466,18 @@ static int is_directory(const char *p)
     const char *target = link_target(p);
     if (target) p = target;
     if (*p != '/' || bound_name(p)) return -ENOTDIR;
+#ifdef NATIVE_DESKTOP
+    if (home_path(p)) {
+        unsigned long bytes;
+        int rc = home_stat(p, &bytes);
+        return rc < 0 ? rc : rc ? 0 : -ENOTDIR;
+    }
+#endif
     if (virtual_dir(p)) return 0;
     if (proc_tree(p)) return proc_kind(p) < 0 ? -ENOENT : -ENOTDIR;
+#ifdef NATIVE_DESKTOP
+    if (pt_child(p)) return pt_device(p) ? -ENOTDIR : -ENOENT;
+#endif
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     size_t unused;
     if (tty_device(p) || framebuffer(p) || command(p) || package_file(p, &unused))
@@ -523,12 +564,21 @@ static int inspect(const char *path, size_t *size)
     }
     if (bound_name(path)) return SOCKET_NODE;
     if (tty_device(path)) return TTY_NODE;
+#ifdef NATIVE_DESKTOP
+    if (pt_child(path)) return -ENOENT;
+#endif
     if (input_child(path)) return input_device(path) >= 0 ? INPUT_NODE : -ENOENT;
     if (EQ(path, "/dev/null")) return NULL_NODE;
     /* Reserve the device name even without a display: O_CREAT must never
      * fall through to the data disk. Merely looking up fb0 does not switch modes. */
     if (framebuffer(path)) return display_ready() ? FB_NODE : -ENODEV;
     if (command(path)) return COMMAND;
+#ifdef NATIVE_DESKTOP
+    if (home_path(path)) {
+        int rc = home_stat(path, size);
+        return rc < 0 ? rc : rc ? DIR_NODE : FILE_NODE;
+    }
+#endif
     if (package_file(path, size)) return PACKAGE_NODE;
     *size = 0;
     if (virtual_dir(path)) return DIR_NODE;
@@ -556,6 +606,13 @@ static int open_file(const char *p, unsigned flags)
     int type = inspect(p, &size);
     if (type == -ENOENT && (flags & CREATE) && !(flags & DIRECTORY)) {
         if (input_child(p) || proc_tree(p)) return -EROFS;
+#ifdef NATIVE_DESKTOP
+        if (pt_child(p)) return -EROFS;
+#endif
+#ifdef NATIVE_DESKTOP
+        if (home_path(p)) TRY(home_create(p, 0));
+        else
+#endif
         TRY(status(fs_touch(p)));
         /* A new inode is empty. Do not truncate it again or flush a second
            metadata transaction while opening a new redirected file. */
@@ -566,13 +623,29 @@ static int open_file(const char *p, unsigned flags)
     if ((flags & DIRECTORY) && type != DIR_NODE) return -ENOTDIR;
     if (type == DIR_NODE && (flags & 3)) return -EISDIR;
     if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
+#ifdef NATIVE_DESKTOP
+    if (type == TTY_NODE) {
+        unsigned device = pt_device(p);
+        if (device == 0x502) return pt_open(1, 0, flags);
+        if (device) return pt_open(0, device - 0x8800u, flags);
+        if (EQ(p, "/dev/tty")) {
+            int pair = pt_session();
+            if (pair >= 0) return pt_open(0, pair, flags);
+        }
+    }
+#endif
     if (type == COMMAND || type == SHM_NODE || type == SOCKET_NODE ||
         type == EPOLL_NODE || type == EVENT_NODE)
         return -EACCES;
     if ((flags & (3 | TRUNC)) &&
         (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_name(p)))) return -EROFS;
-    if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3))
+    if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3)) {
+#ifdef NATIVE_DESKTOP
+        if (home_path(p)) TRY(home_truncate(p, 0));
+        else
+#endif
         TRY(status(fs_write(p, "")));
+    }
     if (type == FB_NODE) {
         /* One display reference per open description, shared by dup and fork. */
         if ((flags & 3) == 3) return -EINVAL;
@@ -600,6 +673,9 @@ int vfs_init(void)
     memset(thread_names, 0, sizeof thread_names);
     memset(files, 0, NOPEN * sizeof *files);
     memset(ipc, 0, sizeof *ipc);
+#ifdef NATIVE_DESKTOP
+    memset(pts, 0, sizeof *pts);
+#endif
     memset(contexts, 0, sizeof contexts);
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
@@ -608,6 +684,20 @@ int vfs_init(void)
     archive_only = rc < 0;
     return rc;
 }
+
+#ifdef NATIVE_DESKTOP
+int vfs_is_home(int fd)
+{
+    struct file *f = get(fd);
+    return f && f->kind == FILE_NODE && (f->flags & 3) != 1 && home_path(f->path);
+}
+
+long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset)
+{
+    if (!vfs_is_home(fd)) return -EBADF;
+    return home_read(get(fd)->path, offset, target, bytes);
+}
+#endif
 
 int vfs_is_package(int fd)
 {
@@ -672,6 +762,9 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
     if (!count) return 0;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
+#ifdef NATIVE_DESKTOP
+    if (pt_fd(f)) return pt_io(f, buf, count, writing);
+#endif
     if (f->kind == INPUT_NODE) {
         long n = input_read(f->device, buf, count, 1);
         return n == -EAGAIN ? would_block(f, 0) : n;
@@ -712,6 +805,16 @@ static long transfer(int fd, char *buf, size_t count, int writing)
         return count;
     }
 
+#ifdef NATIVE_DESKTOP
+    if (f->kind == FILE_NODE && home_path(f->path)) {
+        unsigned long pos = f->pos;
+        if (writing && (f->flags & APPEND)) TRY(home_stat(f->path, &pos));
+        long result = writing ? home_write(f->path, pos, buf, count) :
+                                home_read(f->path, pos, buf, count);
+        if (result > 0) f->pos = pos + result;
+        return result;
+    }
+#endif
     char data[FS_MAX_FILE + 1];
     TRY(status(fs_read(f->path, data)));
     size_t len = strlen(data);
@@ -818,7 +921,12 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     } else type = inspect(p, &s.size);
     if (type < 0) return type;
     if (type == FILE_NODE || (type == DIR_NODE && !proc_tree(p) && !fd_dir(p) && !EQ(p, INPUT_DIR))) {
+#ifdef NATIVE_DESKTOP
+        int ino = home_path(p) ? home_ino(p) : fs_ino(p);
+        if (home_path(p)) s.dev = 8;
+#else
         int ino = fs_ino(p);
+#endif
         if (ino > 0) s.ino = (unsigned)ino;
         else if (type == DIR_NODE && virtual_dir(p))
             s.dev = base_dir(p) ? 3 : 4;
@@ -853,6 +961,14 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     default: s.mode = 0100644; break;
     }
     s.blocks = (type == PACKAGE_NODE || type == SHM_NODE) ? (s.size + 511) / 512 : (s.size ? 2 : 0);
+#ifdef NATIVE_DESKTOP
+    if (s.dev == 8) {
+        s.blksize = 32768;
+        s.blocks = (s.size + 511) / 512;
+        if (type == DIR_NODE && strncmp(p, "/tmp/", 5) == 0) s.mode = 0040700;
+        if (type == DIR_NODE && EQ(p, "/tmp")) s.mode = 0041777;
+    }
+#endif
     *out = s;
     return 0;
 }
@@ -901,6 +1017,17 @@ static int stat_extended(const char *p, unsigned flags, unsigned mask, unsigned 
 
 int vfs_list(const char *p, void (*emit)(const char *, int))
 {
+#ifdef NATIVE_DESKTOP
+    if (EQ(p, PTS_DIR)) {
+        emit("ptmx", 0);
+        for (int i = 0; i < PT_COUNT; ++i) {
+            char name[] = { '0' + i, 0 };
+            if (pt_active(i)) emit(name, 0);
+        }
+        return 0;
+    }
+    if (pt_child(p)) return pt_device(p) ? -ENOTDIR : -ENOENT;
+#endif
     if (EQ(p, INPUT_DIR)) {
         for (unsigned i = 0; i < COUNT(input_paths); ++i)
             emit(input_paths[i] + sizeof INPUT_DIR, 0);
@@ -918,6 +1045,13 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         return 0;
     }
     if (proc_tree(p)) return proc_kind(p) < 0 ? -ENOENT : -ENOTDIR;
+#ifdef NATIVE_DESKTOP
+    if (home_path(p)) {
+        TRY(home_list(p, emit));
+        list_sockets(p, emit);
+        return 0;
+    }
+#endif
     int rc = status(fs_list(p, emit));
     if (rc < 0) {
         if (!virtual_dir(p)) return rc;
@@ -937,6 +1071,9 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         for (unsigned i = 0; i < COUNT(terminals); ++i)
             emit(terminals[i].path + sizeof("/dev/") - 1, 0);
         emit("null", 0); emit("fd", 1); emit("input", 1);
+#ifdef NATIVE_DESKTOP
+        emit("ptmx", 0); emit("pts", 1);
+#endif
         if (display_ready()) emit("fb0", 0);
         emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
     }
@@ -948,6 +1085,9 @@ static struct {
     char *buf;
     size_t limit, used, index, skip;
     int full, in_dev, in_input;
+#ifdef NATIVE_DESKTOP
+    int in_pts;
+#endif
     const char *proc_dir;
 } listing;
 
@@ -961,6 +1101,15 @@ static void emit_entry(const char *name, int is_dir)
     if (span > listing.limit - listing.used) { listing.full = 1; return; }
     char *p = listing.buf + listing.used;
     const char *device = NULL;
+#ifdef NATIVE_DESKTOP
+    char slave[] = PTS_DIR "/0";
+    if (listing.in_dev && EQ(name, "ptmx")) device = "/dev/ptmx";
+    if (listing.in_pts && EQ(name, "ptmx")) device = PTS_DIR "/ptmx";
+    if (listing.in_pts && name[0] >= '0' && name[0] <= '9' && !name[1]) {
+        slave[sizeof slave - 2] = name[0];
+        device = slave;
+    }
+#endif
     if (listing.in_dev) {
         if (EQ(name, "fb0")) device = "/dev/fb0";
         if (EQ(name, "null")) device = "/dev/null";
@@ -973,6 +1122,9 @@ static void emit_entry(const char *name, int is_dir)
     }
     uint64_t ino = file_id(socket_entry ? socket_entry : (device ? device : name));
     if (listing.in_dev && EQ(name, "input")) ino = file_id(INPUT_DIR);
+#ifdef NATIVE_DESKTOP
+    if (listing.in_dev && EQ(name, "pts")) ino = file_id(PTS_DIR);
+#endif
     if (listing.proc_dir && name[0] != '.') {
         char full[64]; /* /proc, a decimal PID or self, and a fixed leaf */
         char *end = proc_text(full, listing.proc_dir);
@@ -1003,6 +1155,9 @@ static long entries(int fd, unsigned long buf, size_t count)
     listing.buf = (char *)buf;
     listing.in_dev = EQ(f->path, "/dev");
     listing.in_input = EQ(f->path, INPUT_DIR);
+#ifdef NATIVE_DESKTOP
+    listing.in_pts = EQ(f->path, PTS_DIR);
+#endif
     listing.proc_dir = (EQ(f->path, "/proc") || proc_dir(f->path)) ? f->path : NULL;
     listing.limit = count;
     listing.skip = f->pos;
@@ -1156,6 +1311,9 @@ static long terminal(int fd, unsigned request, unsigned long arg)
         return 0;
     }
     if (f->kind != TTY_NODE) return -ENOTTY;
+#ifdef NATIVE_DESKTOP
+    if (pt_fd(f)) return pt_ioctl(f, request, arg);
+#endif
     static const struct {
         unsigned input, output, control, local;
         unsigned char line, cc[19];
@@ -1188,6 +1346,10 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     memcpy((void *)arg, value, n);
     return 0;
 }
+
+#ifdef NATIVE_DESKTOP
+#include "home_vfs.inc"
+#endif
 
 long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
               unsigned long d, unsigned long e, unsigned long f)
@@ -1225,7 +1387,46 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 32: return control(fd, 0, 0); /* dup */
     case 33: return duplicate(fd, b, 0); /* dup2 */
     case 72: return control(fd, b, c); /* fcntl */
-    case 77: return shm_resize(file, b); /* ftruncate */
+#ifdef NATIVE_DESKTOP
+    case 29: return segment_get(a, b, c);
+    case 30: case 31: return segment_op(nr, a, b, c);
+    case 64: return sem_get(a, b, c);
+    case 65: case 66: return sem_op(nr, a, b, c, d);
+    case 73: return file_lock(file, b);
+    case 82: case 264: case 316: /* rename, renameat, renameat2 */
+        return home_move(nr, a, b, c, d, e);
+    case 137: case 138: { /* statfs, fstatfs */
+        char path[PATH];
+        if (nr == 137) {
+            TRY(user_path(CWD, a, 0, path, 0));
+        } else {
+            if (!file) return -EBADF;
+            strcpy(path, file->path);
+        }
+        return home_stats(path, b);
+    }
+    case 84: case 263: case 87: {
+        char path[PATH];
+        TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, 0));
+        if (home_path(path) && !bound_name(path)) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            return home_remove(path, nr == 84 || (nr == 263 && c));
+        }
+        if (nr == 84) return -EOPNOTSUPP;
+        break;
+    }
+    case 76: { /* truncate */
+        char path[PATH];
+        TRY(user_path(CWD, a, 0, path, 0));
+        return home_path(path) ? home_truncate(path, b) : -EOPNOTSUPP;
+    }
+#endif
+    case 77: /* ftruncate */
+#ifdef NATIVE_DESKTOP
+        if (file && file->kind == FILE_NODE && home_path(file->path))
+            return (file->flags & 3) ? home_truncate(file->path, b) : -EINVAL;
+#endif
+        return shm_resize(file, b);
     case 157: return proc_prctl(a, b); /* per-thread name */
     case 285: return shm_allocate(file, b, c, d); /* fallocate */
     case 213: return (int)a > 0 ? epoll_open(0) : -EINVAL;
@@ -1254,9 +1455,15 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 292: /* dup3 */
         if (fd == (int)b || (c & ~CLOEXEC)) return -EINVAL;
         return duplicate(fd, b, c & CLOEXEC);
-    case 2: case 4: case 6: case 21: case 80: case 83: case 85: case 87: case 89:
+    case 2: case 4: case 6: case 21: case 80: case 83: case 85: case 89:
+#ifndef NATIVE_DESKTOP
+    case 87:
+#endif
         break;
-    case 257: case 258: case 262: case 263: case 267: case 269: case 332: case 439:
+    case 257: case 258: case 262: case 267: case 269: case 332: case 439:
+#ifndef NATIVE_DESKTOP
+    case 263:
+#endif
         break;
     default: return -ENOSYS;
     }
@@ -1300,8 +1507,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (proc_tree(path)) return (target || inspect(path, &unused) >= 0) ? -EEXIST : -EROFS;
         if (bound_name(path)) return -EEXIST;
         if (input_child(path)) return input_device(path) >= 0 ? -EEXIST : -EROFS;
+#ifdef NATIVE_DESKTOP
+        if (pt_child(path)) return pt_device(path) ? -EEXIST : -EROFS;
+#endif
         if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
             package_file(path, &unused)) return -EEXIST;
+#ifdef NATIVE_DESKTOP
+        if (home_path(path)) return home_create(path, 1);
+#endif
         return status(fs_mkdir(path));
     }
     case 87: case 263: { /* unlink / unlinkat */
@@ -1310,6 +1523,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         struct binding *binding = bound_name(path);
         if (binding) { memset(binding, 0, sizeof *binding); return 0; }
         if (input_child(path)) return input_device(path) >= 0 ? -EACCES : -ENOENT;
+#ifdef NATIVE_DESKTOP
+        if (pt_child(path)) return pt_device(path) ? -EACCES : -ENOENT;
+#endif
         if (target || tty_device(path) || framebuffer(path) || command(path)) return -EACCES;
         size_t unused;
         if (package_file(path, &unused)) return -EROFS;

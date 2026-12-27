@@ -318,6 +318,34 @@ static long wait_child(int target, word status, unsigned options, word usage)
     return !found ? -10 : (options & 1) ? 0 : BLOCKED;
 }
 
+#ifdef NATIVE_DESKTOP
+/* The PTY may signal only its own foreground process group. A caught or
+   blocked signal needs a user signal frame, which is not supported yet. */
+int process_tty_signal(int sid, int pgrp, unsigned sig)
+{
+    if (sid <= 0 || pgrp <= 0 ||
+        (sig != 1 && sig != 2 && sig != 3 && sig != 20 && sig != 28)) return -22;
+    int seen = 0;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        struct task *t = &tasks[i];
+        if (!group_live(i) ||
+            runtime_call(124, t->pid, 0, 0, 0, 0, 0) != sid ||
+            runtime_call(121, t->pid, 0, 0, 0, 0, 0) != pgrp) continue;
+        int action = runtime_disposition(i, sig);
+        if (action < 0) {
+            if (!seen) seen = action;
+            continue;
+        }
+        seen = 1;
+        if (action || sig == 28) continue;
+        if (sig == 20) {
+            if (!t->stopped) t->stopped = t->changed = 1;
+        } else if (!t->fatal) t->fatal = sig;
+    }
+    return seen > 0 ? 0 : (seen ? seen : -3);
+}
+#endif
+
 static long send_signal(int target, unsigned sig)
 {
     if (!sig || sig > 64) return runtime_call(62, target, sig, 0, 0, 0, 0);

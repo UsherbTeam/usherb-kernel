@@ -4,6 +4,8 @@
 
 #ifdef NATIVE_DESKTOP
 #define VFS_SLOTS 32
+int vfs_is_home(int fd);
+long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
 #else
 #define VFS_SLOTS 8
 #endif

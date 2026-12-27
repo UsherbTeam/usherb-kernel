@@ -31,7 +31,7 @@ enum {
 };
 static const uint8_t installed[SECTOR] = "USHERB-VM-INSTALLED-1";
 
-/* Legacy ATA PIO. Only the primary channel has a write path. */
+/* Legacy ATA PIO. Optional secondary devices have separate bounds and probes. */
 enum { PRIMARY = 0x1f0, SECONDARY = 0x170 };
 static inline void out8(uint16_t port, uint8_t value)
 {
@@ -118,7 +118,7 @@ static unsigned drive_sectors(int slave)
 }
 
 #ifdef NATIVE_DESKTOP
-/* Optional IDE 1:1. The ATAPI CD on 1:0 stays untouched. Use the existing
+/* Optional IDE 1:1. No write commands are issued to this disk. Use the existing
    READ MULTIPLE block size when enabled, otherwise plain READ SECTORS. */
 static unsigned native_limit, native_block;
 
@@ -161,6 +161,71 @@ int ide_native_read(unsigned lba, unsigned count, void *data)
         lba += batch;
     }
     return 0;
+}
+
+/* IDE 1:0 may hold a CD or another disk. Require both the exact ATA
+   geometry and our entire marker sector before enabling any writes. */
+enum { HOME_SECTORS = 4194304 };
+static int home_device;
+
+static int home_select(void)
+{
+    select_device(SECONDARY, 0);
+    return wait_device(SECONDARY, 0) || (in8(SECONDARY + 6) & 0x10);
+}
+
+int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
+{
+    if (!home_device || !data || !count || lba >= HOME_SECTORS ||
+        count > HOME_SECTORS - lba || (write && (!lba || home_device != 2)))
+        return -1;
+    uint8_t *p = data;
+    while (count) {
+        if (home_select()) return -1;
+        unsigned batch = count < 128 ? count : 128;
+        out8(SECONDARY + 2, batch);
+        out8(SECONDARY + 3, lba);
+        out8(SECONDARY + 4, lba >> 8);
+        out8(SECONDARY + 5, lba >> 16);
+        out8(SECONDARY + 7, write ? 0x30 : 0x20);
+        for (unsigned i = 0; i < batch; ++i) {
+            if (wait_device(SECONDARY, 1)) return -1;
+            size_t words = SECTOR / 2;
+            if (write)
+                __asm__ volatile ("cld; rep outsw" : "+S"(p), "+c"(words)
+                                  : "d"((uint16_t)SECONDARY) : "memory");
+            else
+                __asm__ volatile ("cld; rep insw" : "+D"(p), "+c"(words)
+                                  : "d"((uint16_t)SECONDARY) : "memory");
+        }
+        if (wait_device(SECONDARY, 0)) return -1;
+        count -= batch;
+        lba += batch;
+    }
+    return 0;
+}
+
+int ide_home_probe(void)
+{
+    static const uint8_t expected[SECTOR] = "USHERB-HOME-1";
+    uint16_t id[256];
+    uint8_t tag[SECTOR];
+    home_device = 0;
+    if (identify(SECONDARY, 0, id) != HOME_SECTORS) return 0;
+    home_device = 1;
+    if (ide_home_transfer(0, 1, tag, 0) || memcmp(tag, expected, SECTOR)) {
+        home_device = 0;
+        return -1;
+    }
+    home_device = 2;
+    return 1;
+}
+
+int ide_home_flush(void)
+{
+    if (home_device != 2 || home_select()) return -1;
+    out8(SECONDARY + 7, 0xe7);
+    return wait_device(SECONDARY, 0);
 }
 #endif
 

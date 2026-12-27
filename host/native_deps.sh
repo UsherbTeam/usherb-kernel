@@ -18,6 +18,6 @@ apt-cache policy firefox
 sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-private-dev qt5-qmake \
   qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libwayland-dev libwayland-bin wayland-protocols \
   xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
-  libfreetype-dev fonts-dejavu-core dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2
+  libfreetype-dev fonts-dejavu-core xkb-data libxkbcommon0 adwaita-icon-theme dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2
 test -x /usr/lib/firefox/firefox
 dpkg-query -W firefox kate dolphin konsole

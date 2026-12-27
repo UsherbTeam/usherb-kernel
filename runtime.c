@@ -5,6 +5,9 @@
 #include "string.h"
 #include "vfs.h"
 #include "display.h"
+#ifdef NATIVE_DESKTOP
+#include "kernel.h"
+#endif
 
 typedef unsigned long word;
 extern int process_id(void);
@@ -163,11 +166,70 @@ static void update(word i, word dirty)
 #define MODE(x) ((unsigned)(((x) >> 52) & 63))
 #define META(mode) ((word)(mode) << 52)
 
+/* boot.S stages the variable-length Multiboot E820 map at 510 MiB.
+   Use only entire usable 2 MiB blocks above the PCI hole. The user high
+   mapping window and the high-RAM kernel alias have independent PDPT
+   entries, even for equal numeric virtual and physical addresses. */
+#define EXT_ALIAS (32UL << 30)
+#define EXT_FIRST (4UL << 30)
+#define EXT_END   (20UL << 30)
+#define EXT_BLOCKS ((EXT_END - EXT_FIRST) / BLOCK)
+#define E820_BASE (510UL << 20)
+static word *const upper_directory = (word *)(511UL << 20);
 static word recycled, virgin = FRAME_FIRST, available = FRAME_COUNT;
+static word total_frames = FRAME_COUNT;
+
+static void extend_memory(void)
+{
+    struct __attribute__((packed)) region {
+        unsigned size;
+        word start, bytes;
+        unsigned type;
+    };
+    unsigned length = *(const unsigned *)E820_BASE;
+    if (!length || length > 65536) return;
+    unsigned char *map = (unsigned char *)(E820_BASE + 128 * 1024);
+    memset(map, 0, EXT_BLOCKS);
+    for (word off = 0; off < length;) {
+        const struct region *r = (const struct region *)(E820_BASE + 4 + off);
+        if (length - off < sizeof *r || r->size < sizeof *r - 4 ||
+            r->size > length - off - 4 || r->bytes > ~0UL - r->start) return;
+        off += 4 + r->size;
+        word a = r->start, b = a + r->bytes;
+        if (!r->bytes || b <= EXT_FIRST || a >= EXT_END) continue;
+        if (a < EXT_FIRST) a = EXT_FIRST;
+        if (b > EXT_END) b = EXT_END;
+        if (r->type == 1) {
+            /* Round usable bounds inward. Reserved overlaps take precedence. */
+            for (word i = (a - EXT_FIRST + BLOCK - 1) / BLOCK;
+                 i < (b - EXT_FIRST) / BLOCK; ++i)
+                if (!map[i]) map[i] = 1;
+        } else {
+            for (word i = (a - EXT_FIRST) / BLOCK;
+                 i < (b - EXT_FIRST + BLOCK - 1) / BLOCK; ++i)
+                map[i] = 2;
+        }
+    }
+
+    word *l4 = (word *)(cr3() & PHYSICAL);
+    word *l3 = (word *)(l4[0] & PHYSICAL);
+    for (word j = 0; j < EXT_BLOCKS / 512; ++j)
+        if (l3[(EXT_ALIAS >> 30) + j]) return;
+    for (word i = 0; i < EXT_BLOCKS; ++i) {
+        upper_directory[i] = 0;
+        if (map[i] != 1) continue;
+        upper_directory[i] = (EXT_FIRST + i * BLOCK) | nx | 0x83;
+        available += BLOCK / PAGE;
+    }
+    for (word i = 0; i < EXT_BLOCKS; i += 512)
+        l3[(EXT_ALIAS >> 30) + i / 512] = (word)&upper_directory[i] | 3;
+    flush();
+    total_frames = available;
+}
 
 static word frame_alias(word frame)
 {
-    return frame;
+    return frame < EXT_FIRST ? frame : EXT_ALIAS + (frame - EXT_FIRST);
 }
 
 /* Kernel mode is nonpreemptible. Batch callers count their needs before
@@ -177,6 +239,16 @@ static word take_frame(void)
     word frame = recycled;
     if (frame) recycled = *(word *)frame_alias(frame);
     else {
+        if (virgin == FRAME_END) virgin = EXT_FIRST;
+        /* The caller reserved against available, which counts only
+           validated blocks. Skip firmware and PCI holes between them. */
+        while (virgin >= EXT_FIRST && virgin < EXT_END &&
+               !(upper_directory[(virgin - EXT_FIRST) / BLOCK] & 1))
+            virgin += BLOCK;
+        if (virgin >= EXT_END) {
+            console_write("Physical page accounting error\n");
+            machine_halt();
+        }
         frame = virgin;
         virgin += PAGE;
     }
@@ -660,6 +732,61 @@ static void trim_tables(word addr, word span)
     }
 }
 
+/* Mutable files must be read successfully before a MAP_FIXED replacement.
+   A nonpreemptible syscall may use this 4 MiB vector of staged frame numbers.
+   It covers up to 2 GiB of file data, well above the writable volume size. */
+static long map_home(word addr, word span, unsigned mode, int fd, word offset, word flags)
+{
+    word *staged = (word *)(506UL << 20);
+    word tables = table_cost(addr, span), count = 0;
+    long err = -ENOMEM;
+    if (offset > ~0UL - span) return -EOVERFLOW;
+    while (count * PAGE < span) {
+        if (count == (4UL << 20) / sizeof *staged || available <= tables) goto fail;
+        word page = take_frame();
+        word used = 0;
+        while (used < PAGE) {
+            long n = vfs_read_at(fd, (void *)(frame_alias(page) + used),
+                                 PAGE - used, offset + count * PAGE + used);
+            if (n < 0 || (word)n > PAGE - used) {
+                give_frame(page);
+                err = n < 0 ? n : -EIO;
+                goto fail;
+            }
+            if (!n) break;
+            used += n;
+        }
+        if (!used) {
+            give_frame(page);
+            break;
+        }
+        staged[count++] = page;
+        if (used < PAGE) {
+            clear_bytes(frame_alias(page) + used, PAGE - used);
+            break;
+        }
+    }
+    if (!count) return -EINVAL;
+    install_tables(addr, span);
+    for (word i = 0; i < span / PAGE; ++i) {
+        volatile word *p = leaf(addr + i * PAGE);
+        word old = *p & PHYSICAL;
+        if (old) {
+            give_frame(old);
+            --current.resident;
+        }
+        *p = native_entry(i < count ? staged[i] : 0, mode);
+    }
+    current.resident += count;
+    if (addr >= HIGH && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+        current.hint = addr + span;
+    flush();
+    return addr;
+fail:
+    while (count) give_frame(staged[--count]);
+    return err;
+}
+
 static long native_map(word addr, word span, unsigned mode, const unsigned char *file,
                        word bytes, word flags)
 {
@@ -816,6 +943,9 @@ static long map_private(word hint, word length, word prot, word flags,
     const unsigned char *file = NULL;
     if (flags & MAP_FIXED) record_peak(private_pages());
     if (!(flags & MAP_ANONYMOUS)) {
+#ifdef NATIVE_DESKTOP
+        if (vfs_is_home(fd)) return map_home(addr, span, ALLOCATED | prot, fd, offset, flags);
+#endif
         word size;
         file = vfs_mapping(fd, &size);
         if (!file) return -EBADF;
@@ -979,6 +1109,9 @@ static long limits(int pid, word resource, word next, word old)
     if (!process_state(pid)) return -ESRCH;
     if (resource >= 16) return -EINVAL;
     word pair[2] = {maximum[resource], maximum[resource]};
+#ifdef NATIVE_DESKTOP
+    if (resource == 5) pair[0] = pair[1] = total_frames * PAGE;
+#endif
     if (next) {
         if (!user_ok(next, sizeof pair)) return -EFAULT;
         if (memcmp((void *)next, pair, sizeof pair)) return -EPERM;
@@ -1133,7 +1266,7 @@ static long sys_info(word addr)
     word info[14] = {0};
     info[0] = uptime_ms() / 1000;
 #ifdef NATIVE_DESKTOP
-    info[4] = FRAME_COUNT * PAGE;
+    info[4] = total_frames * PAGE;
     info[5] = available * PAGE;
 #else
     info[4] = LAST - FIRST;
@@ -1182,7 +1315,20 @@ void runtime_init(void)
     if (!initialized) {
         /* First use, also on a warm reboot: GRUB scratch and old images
            cannot leak to a new task. Unused slots consume no boot time. */
-#ifndef NATIVE_DESKTOP
+#ifdef NATIVE_DESKTOP
+        nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
+        extend_memory();
+        char digits[24];
+        unsigned n = sizeof digits;
+        word mib = total_frames * PAGE >> 20;
+        do {
+            digits[--n] = '0' + mib % 10;
+            mib /= 10;
+        } while (mib);
+        console_write("Native memory pool: ");
+        while (n < sizeof digits) console_putc(digits[n++]);
+        console_write(" MiB\n");
+#else
         clear_bytes(backing(0), LAST - FIRST);
 #endif
         current.pid = process_id();
@@ -1381,6 +1527,15 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 #endif
         if (a >= SHM_USER) return change_shm(a, b, c, 0);
         return change_pages(a, b, c, 0);
+#ifdef NATIVE_DESKTOP
+    case 67: { /* shmdt */
+        if (a < SHM_USER || a - SHM_USER >= SHM_SLOTS * WINDOW || (a - SHM_USER) % WINDOW)
+            return -EINVAL;
+        const struct mapping *m = &current.shared[(a - SHM_USER) / WINDOW];
+        if (!m->length) return -EINVAL;
+        return change_shm(a, m->length, 0, 1);
+    }
+#endif
     case 11:
 #ifdef NATIVE_DESKTOP
         if (a >= HIGH) return change_pages(a, b, 0, 1);

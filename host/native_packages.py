@@ -87,7 +87,9 @@ class Volume:
 
 
 def collect():
+    from xkb import us_keymap
     volume = Volume()
+    volume.files["/usr/share/usherb/us.xkb"] = us_keymap()
     for name in PROGRAMS:
         path = MOZ / name if name == "firefox" else Path("/usr/bin") / name
         blob = volume.add(path)
@@ -95,7 +97,15 @@ def collect():
             raise ValueError(f"Expected an x86-64 ELF at {path}")
         print("Native ELF", name, installed(name), hashlib.sha256(blob).hexdigest())
         volume.dependencies(path)
+        if name == "firefox":
+            sp.run(["readelf", "-Wl", path], check=True)
+    volume.add(BUILD / "ptytest", "/usr/bin/ptytest")
     volume.tree(MOZ)
+    volume.add("/usr/share/glib-2.0/schemas/gschemas.compiled")
+    for icon in ("index.theme", "cursors/left_ptr", "cursors/xterm", "cursors/hand2"):
+        path = Path("/usr/share/icons/Adwaita") / icon
+        if path.is_file():
+            volume.add(path)
     volume.dependencies(MOZ / "libxul.so")
     for lib in ("libgtk-3.so.0", "libdbus-glib-1.so.2", "libasound.so.2", "libXt.so.6"):
         path = LIB / lib

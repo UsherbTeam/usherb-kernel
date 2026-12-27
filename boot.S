@@ -6,6 +6,7 @@
 .set PACKAGE_COPY, 352*1024*1024
 .set MAX_PACKAGE, 128*1024*1024
 #ifdef NATIVE_DESKTOP
+.set E820_COPY, 510*1024*1024
 .set MEM_MIB, 2880                /* includes supervisor app disk at 2048..2880 MiB */
 #else
 .set MEM_MIB, 2016
@@ -69,6 +70,27 @@ _start:
 .Lram_ok:
     addl $1024, %eax
     shll $10, %eax                /* end of contiguous RAM below the PCI hole */
+#ifdef NATIVE_DESKTOP
+    /* Save a bounded Multiboot memory map before replacing GRUB memory.
+       Without a valid map the native allocator uses low memory only. */
+    movl $0, E820_COPY
+    testl $0x40, (%ebx)
+    jz .Lno_map
+    movl 44(%ebx), %ecx
+    cmpl $65536, %ecx
+    ja .Lno_map
+    movl 48(%ebx), %esi
+    cmpl $0x500, %esi
+    jb .Lno_map
+    movl %eax, %edi
+    subl %ecx, %edi
+    cmpl %edi, %esi
+    ja .Lno_map
+    movl $(E820_COPY+4), %edi
+    movl %ecx, E820_COPY
+    rep movsb
+.Lno_map:
+#endif
     cmpl $1, 20(%ebx)
     jb .Lbad
     cmpl $2, 20(%ebx)
@@ -120,6 +142,9 @@ _start:
     move_module
     jmp .Lclear
 .Lbad:
+#ifdef NATIVE_DESKTOP
+    movl $0, E820_COPY
+#endif
     xorl %ebp, %ebp
     xorl %ebx, %ebx
 .Lclear:
@@ -140,7 +165,7 @@ _start:
     /* Metadata for process page tables, scheduler and exec arguments.
        The frame pool starting at 512 MiB is scrubbed on allocation. */
     movl $(480*1024*1024), %edi
-    movl $(32*1024*1024/4), %ecx
+    movl $(30*1024*1024/4), %ecx
     rep stosl
 #endif
 

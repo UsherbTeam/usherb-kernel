@@ -22,8 +22,10 @@ jobs:
       - name: Assemble a standalone VMware machine
         id: image
         run: |
+          gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/pty.c -o build/ptytest
           python3 host/native_packages.py build/desktop.img
-          python3 host/native_vm.py 3072
+          python3 host/home_disk.py build/home.img
+          python3 host/native_vm.py 6144
       - name: Execute each distribution ELF in Usherb without networking
         run: python3 tests/native.py
       - name: Exercise guest graphics with real input and capture the screen
