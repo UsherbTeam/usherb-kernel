@@ -46,10 +46,10 @@ build/packages.tar: host/packages.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
-	cd build/debs && git_version=$(LC_ALL=C apt-cache madison git:amd64 | \
-	    awk '$NF == "Packages" && $(NF-1) == "amd64" { print $3; exit }') && \
-	    test -n "$git_version" && apt-get download hello:amd64 busybox-static:amd64 libc6:amd64 \
-	    git:amd64="$git_version" libpcre2-8-0:amd64 zlib1g:amd64
+	cd build/debs && git_version=$$(LC_ALL=C apt-cache madison git:amd64 | \
+	    awk '$$NF == "Packages" && $$(NF-1) == "amd64" { print $$3; exit }') && \
+	    test -n "$$git_version" && apt-get download hello:amd64 busybox-static:amd64 libc6:amd64 \
+	    git:amd64="$$git_version" libpcre2-8-0:amd64 zlib1g:amd64
 	python3 host/packages.py build $@ build/debs/*.deb
 
 build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC) build/packages.tar
