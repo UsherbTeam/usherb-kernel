@@ -1097,12 +1097,15 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     if (proc_dir_entries(p, emit)) return 0;
     if (fd_dir(p)) {
+        /* A caller may close each returned fd before the next getdents64.
+           Count slots after "." and "..", including holes in the fd table. */
         for (int i = 0; i < NFD; ++i) if (get(i)) {
-            char num[4] = {0};
-            int n = i, j = 3;
-            do { num[--j] = '0' + n % 10; n /= 10; } while (n);
-            emit(num + j, 0);
+            char num[11];
+            proc_number(num, i);
+            proc_cookie = 2 + i;
+            emit(num, 0);
         }
+        proc_cookie = 0;
         return 0;
     }
     if (proc_tree(p)) return proc_kind(p) < 0 ? -ENOENT : -ENOTDIR;
@@ -1188,7 +1191,7 @@ static void emit_entry(const char *name, int is_dir)
     if (listing.in_dev && EQ(name, "pts")) ino = file_id(PTS_DIR);
 #endif
     if (listing.proc_dir && name[0] != '.') {
-        char full[64]; /* /proc, a decimal PID or self, and a fixed leaf */
+        char full[64]; /* proc task entries and short /proc/self/fd or /dev/fd links */
         char *end = proc_text(full, listing.proc_dir);
         *end++ = '/';
         strcpy(end, name);
@@ -1199,8 +1202,9 @@ static void emit_entry(const char *name, int is_dir)
     memcpy(p + 8, &listing.index, 8);
     memcpy(p + 16, &span, 2);
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
-    if (listing.proc_dir && (EQ(name, "self") || EQ(name, "thread-self") ||
-                             EQ(name, "exe") || EQ(name, "cwd")))
+    if (listing.proc_dir && name[0] != '.' &&
+        (fd_dir(listing.proc_dir) || EQ(name, "self") || EQ(name, "thread-self") ||
+         EQ(name, "exe") || EQ(name, "cwd")))
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
     memcpy(p + 19, name, n);
@@ -1220,7 +1224,8 @@ static long entries(int fd, unsigned long buf, size_t count)
 #ifdef NATIVE_DESKTOP
     listing.in_pts = EQ(f->path, PTS_DIR);
 #endif
-    listing.proc_dir = (EQ(f->path, "/proc") || proc_dir(f->path)) ? f->path : NULL;
+    listing.proc_dir = (EQ(f->path, "/proc") || fd_dir(f->path) || proc_dir(f->path))
+                       ? f->path : NULL;
     listing.limit = count;
     listing.skip = f->pos;
     listing.used = listing.index = listing.full = 0;

@@ -111,4 +111,9 @@ jobs:
         run: |
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libmozglue.so,libxul.so} | grep gMozCrashReason || true
-          python3 tests/native.py firefox
+          strings -el /usr/lib/x86_64-linux-gnu/libKF5Pty.so.5 | grep -i utemp || true
+          dpkg -L libutempter0 | grep /utempter$ || true
+          failed=0
+          printf '%s\n' kpty firefox konsole | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
+          cat build/{kpty,firefox,konsole}.log
+          exit "$failed"

@@ -43,6 +43,7 @@ def session(home=None, video="vmware"):
                 from collections import Counter
                 print("Syscall counts", Counter(events).most_common(10))
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
+                print("Process setup", [e for e in events if e[1] in (56,57,59,80,293,290) and e[2] != -4096][-60:])
                 print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
                       e[2] != -2})[:50], flush=True)
 
@@ -54,6 +55,7 @@ def resources():
         with session(disk) as vm:
             vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
     with session() as vm:
+        vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
         vm.run("pairtest", "pairtest OK", timeout=40)
         vm.run("waketest", "waketest OK", timeout=40)
@@ -169,6 +171,10 @@ if __name__ == "__main__":
         os.chdir(work)
         if sys.argv[1:] == ["resources"]:
             resources()
+        elif sys.argv[1:] == ["kpty"]:
+            with session() as vm:
+                vm.run("kptytest --no-utmp", "kptytest OK", timeout=50)
+                vm.run("kptytest", "kptytest OK", timeout=55)
         elif sys.argv[1:] == ["theme"]:
             from ushell2 import run_ushell2
             with session() as vm:
