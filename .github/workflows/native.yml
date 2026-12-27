@@ -118,13 +118,14 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
+        id: deps
         run: bash host/native_deps.sh
       - name: Read signed Steam bootstrap into the disposable VM builder only
         id: valve
         run: python3 host/steam_audit.py --diagnostic-object "$RUNNER_TEMP/valve.elf"
       - name: Assemble a diagnostic VM without publishing any disks
         id: diagnostic
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
           if [[ "${{ steps.valve.outcome }}" == success ]]; then
             export USHERB_ELF_AUDIT="$RUNNER_TEMP/valve.elf"

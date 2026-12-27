@@ -13,9 +13,23 @@ echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/usherb-mozilla.gpg] https://pa
 printf 'Package: firefox\nPin: origin packages.mozilla.org\nPin-Priority: 1001\n' |
   sudo tee /etc/apt/preferences.d/usherb-mozilla
 sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update -qq
+# A mirror can rotate Packages between the signed Release and index requests.
+# APT's per-file retries don't cover that case. Fetch a complete new set of
+# signed indexes and require success before installing anything.
+apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25)
+for delay in 0 15 45 90; do
+  if (( delay )); then
+    echo "Retrying signed distribution metadata in $delay seconds" >&2
+    sleep "$delay"
+  fi
+  if sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update -qq; then
+    break
+  elif (( delay == 90 )); then
+    exit 1
+  fi
+done
 apt-cache policy firefox
-sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends build-essential gcc-multilib ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
+sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential gcc-multilib ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
   libutempter0 libkf5pty-dev libkf5coreaddons-dev qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols \
   xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
   libfreetype-dev fonts-dejavu-core xkb-data libxkbcommon0 adwaita-icon-theme dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2
