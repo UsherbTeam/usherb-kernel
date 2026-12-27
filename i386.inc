@@ -6,10 +6,77 @@ extern long runtime_clock32(unsigned nr, word a, word b, word c);
 extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
 extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
+extern long vfs_compat_msg(int fd, word addr, unsigned flags, int writing);
 
 static long file_result32(int fd, long result)
 {
     if (result == BLOCKED) current.wait_file = vfs_fd_token(fd);
+    return result;
+}
+
+/* sockaddr_un, socklen_t, int[2] and ucred use identical layouts. VFS
+ * checks the actual buffers on every attempt. Never route a compat
+ * msghdr, iovec or cmsghdr through the amd64 message decoder. */
+static long socket32(unsigned nr, const uint32_t arg[6])
+{
+    int fd = (int32_t)arg[0];
+    word b = arg[1], c = arg[2], d = arg[3], e = arg[4], f = arg[5];
+    if (nr == 46 || nr == 47) return vfs_compat_msg(fd, b, c, nr == 46);
+
+    /* Limit options to the VFS scalar/ucred ABI. In particular, a time32
+       timeval must not be interpreted as two 64-bit words. */
+    if (nr == 54 || nr == 55) {
+        if (b != 1) return -92; /* ENOPROTOOPT */
+        if (nr == 54) {
+            if (c != 7 && c != 8 && c != 16) return -92;
+            if ((int32_t)e < 0) return -22;
+        } else if (c != 3 && c != 4 && c != 7 && c != 8 && c != 16 &&
+                   c != 17 && c != 30 && c != 38 && c != 39) return -92;
+    }
+    word len = 0;
+    if (nr == 51 || nr == 52 || ((nr == 43 || nr == 288) && b)) len = c;
+    if (nr == 45 && e) len = f;
+    if (nr == 55) len = e;
+    if (len) {
+        int32_t size;
+        if (!user_writable(len, sizeof size)) return -14;
+        memcpy(&size, (const void *)len, sizeof size);
+        if (size < 0) return -22;
+    }
+    if (nr == 44 && e && (int32_t)f < 0) return -22;
+    return vfs_call(nr, fd, b, c, d, e, f);
+}
+
+static long socketcall32(unsigned call, word vector)
+{
+    /* Linux i386 socketcall number -> VFS number and exact u32 count.
+       send and recv use sendto and recvfrom with a null address. */
+    static const struct { uint16_t nr; uint8_t words; } ops[] = {
+        [1] = {41, 3}, [2] = {49, 3}, [3] = {42, 3}, [4] = {50, 2},
+        [5] = {43, 3}, [6] = {51, 3}, [7] = {52, 3}, [8] = {53, 4},
+        [9] = {44, 4}, [10] = {45, 4}, [11] = {44, 6}, [12] = {45, 6},
+        [13] = {48, 2}, [14] = {54, 5}, [15] = {55, 5},
+        [16] = {46, 3}, [17] = {47, 3}, [18] = {288, 4}
+    };
+    if (call == 19 || call == 20) return -38; /* recvmmsg, sendmmsg */
+    if (!call || call >= sizeof ops / sizeof ops[0]) return -22;
+
+    /* For syscall 102 EBX holds the operation, not the fd expected by
+       ready(). Pin the arguments and check the open description here.
+       A newly allocated task always enters in RUN, never with an old retry. */
+    struct request32 { uint32_t args[6]; word token; };
+    static struct request32 pending[SLOTS];
+    struct request32 *p = &pending[active];
+    if (current.state == RETRY) {
+        if (!p->token || vfs_fd_token((int32_t)p->args[0]) != p->token) return -9;
+    } else {
+        word bytes = ops[call].words * sizeof(uint32_t);
+        if (!user_ok(vector, bytes)) return -14;
+        *p = (struct request32){0};
+        memcpy(p->args, (const void *)vector, bytes);
+    }
+    long result = socket32(ops[call].nr, p->args);
+    p->token = result == BLOCKED ? vfs_fd_token((int32_t)p->args[0]) : 0;
     return result;
 }
 
@@ -109,6 +176,18 @@ static long invoke32(struct regs *r)
     case 192: return runtime_call(9, a, b, c, d, (int)e, f << 12); /* mmap2 */
     case 219: return runtime_call(28, a, b, c, 0, 0, 0);
 
+    case 102: return socketcall32(a, b);
+    case 359: case 360: case 361: case 362: case 363:
+    case 364: case 365: case 366: case 367: case 368:
+    case 369: case 370: case 371: case 372: case 373: {
+        static const uint16_t direct[] = {
+            41, 53, 49, 42, 50,     /* socket, socketpair, bind, connect, listen */
+            288, 55, 54, 51, 52,   /* accept4, get/set option, local/peer name */
+            44, 46, 45, 47, 48     /* sendto, sendmsg, recvfrom, recvmsg, shutdown */
+        };
+        const uint32_t args[6] = {a, b, c, d, e, f};
+        return file_result32((int32_t)a, socket32(direct[nr - 359], args));
+    }
     case 3: case 4:
         return file_result32(a, vfs_call(nr == 4, a, b, c > max_io ? max_io : c, 0, 0, 0));
     case 145: case 146:

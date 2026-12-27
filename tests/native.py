@@ -123,7 +123,11 @@ def multilib():
         out = vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 clock32; echo rc=$?", "clock32 OK", timeout=60)
         if "rc=0" not in out.splitlines():
             raise AssertionError("i386 clock check exited with an error")
-    (MACHINE.parent / "glibc32-ok").touch()
+        (MACHINE.parent / "glibc32-ok").touch()
+        vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 socket32", "socket32 OK", timeout=40)
+        (MACHINE.parent / "socket32-ok").touch()
+        vm.run("crossmsg", "crossmsg OK", timeout=60)
+    (MACHINE.parent / "crossmsg-ok").touch()
 
 
 def check_valve_libraries():
@@ -192,15 +196,28 @@ def check_firefox_page(vm, direct):
     worker.start()
     try:
         if not direct:
-            time.sleep(12)
+            # The first surface may still be a splash. Wait for chrome
+            # (text and icons in the top rows), then let GTK focus the tab.
+            ready = time.monotonic() + 100
+            while time.monotonic() < ready:
+                w, h, frame = vm.screenshot()
+                strip = frame[:w * 80 * 3]
+                if (w, h) == (800, 600) and len(set(strip[i:i+3] for i in
+                                                      range(0, len(strip), 9))) >= 24:
+                    print("Firefox toolbar visible")
+                    break
+                time.sleep(1)
+            else:
+                raise AssertionError("Firefox did not draw the tab bar")
+            time.sleep(3)
             save_frame(vm, "native-firefox-before")
             key(vm, "l", "ctrl")
-            time.sleep(1)
+            time.sleep(2)
             type_text(vm, "/home/desktop/colour.html")
-            time.sleep(1)
+            time.sleep(3)
             save_frame(vm, "native-firefox-address")
             key(vm, "ret")
-        deadline = time.monotonic() + 75
+        deadline = time.monotonic() + 135
         while time.monotonic() < deadline:
             time.sleep(.5)
             if any(mark in tail for mark in (b"Halted.", b"native exit")):
@@ -211,6 +228,8 @@ def check_firefox_page(vm, direct):
             if width == 800 and height == 600 and all(
                     rgb.count(bytes.fromhex(color) * 32) > 300
                     for color in ("1bba98", "aa3d6c")):
+                if not direct:
+                    (MACHINE.parent / "firefox.frame-ok").touch()
                 print("Firefox rendered both CSS colours", "via URL" if direct else "via Ctrl+L")
                 (MACHINE.parent / ("firefox.url-ok" if direct else "firefox.input-ok")).touch()
                 return
@@ -247,13 +266,24 @@ def application(name, direct=False):
                     '<body style="margin:0;background:#1bba98">'
                     '<div style="background:#aa3d6c;height:50vh"></div>')
             vm.run(f"echo '{html}' > /home/desktop/colour.html && echo seeded", "seeded")
+            # Use Mozilla's own testing/profiles/common first-run setting
+            # on a temporary, offline disk only. No consent state is set.
+            # Do not change sandbox prefs or the distributed user profile.
+            profile = "/home/desktop/" + ("test-profile" if direct else ".mozilla-usherb")
+            vm.run(f"mkdir {profile} && echo created", "created")
+            for pref in ('"browser.preonboarding.enabled", false',
+                         '"datareporting.healthreport.uploadEnabled", false',
+                         '"startup.homepage_welcome_url", ""',
+                         '"startup.homepage_welcome_url.additional", ""',
+                         '"browser.startup.page", 0'):
+                vm.run(f"echo 'user_pref({pref});' >> {profile}/user.js && echo configured",
+                       "configured")
             if os.environ.get("WAYLAND_TEST_TRACE"):
                 vm.run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5")
                 vm.run("export MOZ_SANDBOX_LOGGING=1")
                 if not direct:
                     vm.run("export WAYLAND_DEBUG=server")
         if direct:
-            vm.run("mkdir /home/desktop/test-profile && echo created", "created")
             launched = time.monotonic()
             vm.process.stdin.write(b"firefox --no-remote --profile /home/desktop/test-profile "
                                    b"file:///home/desktop/colour.html\n")
@@ -309,9 +339,9 @@ def application(name, direct=False):
         colors = len(set(frame[i:i+3] for i in range(0, len(frame), 45)))
         print(name, "frame size", w, h, "sample colors", colors)
         marker = b"Usherb Wayland: first frame" if name == "firefox" else b"Usherb QPA: first frame"
-        if marker not in log or (w, h) != (800, 600) or colors < 8:
+        if marker not in log or (w, h) != (800, 600) or (colors < 8 and name != "firefox"):
             raise AssertionError(name + " failed to present its own window")
-        if not direct:
+        if not direct and colors >= 8:
             (MACHINE.parent / (name + ".frame-ok")).touch()
         if name != "firefox":
             exercise(vm, name, frame)

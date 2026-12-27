@@ -43,6 +43,17 @@ struct unix_address { uint16_t family; char path[UNIX_PATH]; };
 _Static_assert(sizeof(struct message) == 56 && sizeof(struct control_header) == 16 &&
                sizeof(struct unix_address) == 110, "x86-64 socket ABI");
 
+/* ABI selection is kernel state, never a user flag or padding byte. The
+ * queue contains file references and a sender PID, not wire-format cmsgs. */
+struct message_io { struct message hdr; int compat; };
+struct control32 { uint32_t length; int level, type; };
+#ifdef NATIVE_DESKTOP
+struct message32 { uint32_t name, namelen, iov, iovlen, control, controllen, flags; };
+struct vector32 { uint32_t base, len; };
+_Static_assert(sizeof(struct message32) == 28 && sizeof(struct vector32) == 8 &&
+               sizeof(struct control32) == 12, "Linux i386 socket ABI");
+#endif
+
 /* Streams keep an ancillary batch at its byte offset from the queue head.
  * Packet sockets keep one batch per record, including empty records and
  * records without descriptors. A batch owns all its queued references. */
@@ -774,10 +785,23 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     return 0;
 }
 
+static size_t control_size(int compat)
+{
+    return compat ? sizeof(struct control32) : sizeof(struct control_header);
+}
+
+static size_t control_space(size_t length, int compat)
+{
+    size_t mask = compat ? 3 : 7;
+    return (length + mask) & ~mask;
+}
+
 /* Parse control data before acquiring references. Linux accepts CMSG_LEN
  * without the final CMSG_SPACE padding, as used by libwayland-client. */
-static int collect_rights(const struct message *m, struct rights *r)
+static int collect_rights(const struct message_io *io, struct rights *r)
 {
+    const struct message *m = &io->hdr;
+    size_t header = control_size(io->compat);
     size_t left = m->controllen;
     if (left > 4096) return -EMSGSIZE;
     if (!left) return 0;
@@ -785,22 +809,26 @@ static int collect_rights(const struct message *m, struct rights *r)
     const char *p = (const char *)m->control;
     while (left) {
         struct control_header h;
-        if (left < sizeof h) return -EINVAL;
-        memcpy(&h, p, sizeof h);
-        if (h.length < sizeof h || h.length > left) return -EINVAL;
+        if (left < header) return -EINVAL;
+        if (io->compat) {
+            struct control32 c;
+            memcpy(&c, p, sizeof c);
+            h = (struct control_header){c.length, c.level, c.type};
+        } else memcpy(&h, p, sizeof h);
+        if (h.length < header || h.length > left) return -EINVAL;
         if (h.level != 1) return -EOPNOTSUPP;
-        size_t bytes = h.length - sizeof h;
+        size_t bytes = h.length - header;
         if (h.type == 2) { /* SCM_CREDENTIALS. Only the current identity is valid. */
             int creds[3];
             if (bytes != sizeof creds) return -EINVAL;
-            memcpy(creds, p + sizeof h, bytes);
+            memcpy(creds, p + header, bytes);
             if (creds[0] != process_id() || creds[1] || creds[2]) return -EPERM;
         } else if (h.type == 1) { /* SCM_RIGHTS */
             if (bytes % sizeof(int)) return -EINVAL;
             if (bytes / sizeof(int) > MAX_RIGHTS - r->count) return -EMSGSIZE;
             for (size_t i = 0; i < bytes; i += sizeof(int)) {
                 int fd;
-                memcpy(&fd, p + sizeof h + i, sizeof fd);
+                memcpy(&fd, p + header + i, sizeof fd);
                 struct file *f = get(fd);
                 if (!f) return -EBADF;
                 if (f->kind == EPOLL_NODE ||
@@ -809,7 +837,7 @@ static int collect_rights(const struct message *m, struct rights *r)
                 r->files[r->count++] = f;
             }
         } else return -EOPNOTSUPP;
-        size_t space = (h.length + 7) & ~7UL;
+        size_t space = control_space(h.length, io->compat);
         if (space >= left) break;
         left -= space;
         p += space;
@@ -837,32 +865,50 @@ static int reaches_socket(const struct rights *r, const struct endpoint *target,
     return 0;
 }
 
+/* Both ABIs use int payloads. Only cmsg_len and alignment differ. The
+ * caller checked room for a complete header before installing any fd. */
+static size_t put_control(char *dst, size_t capacity, int compat, int type,
+                          const void *payload, size_t bytes)
+{
+    size_t header = control_size(compat);
+    if (capacity < header) return 0;
+    size_t length = header + bytes;
+    if (length > capacity) length = capacity;
+    size_t used = control_space(length, compat);
+    if (used > capacity) used = capacity;
+    memset(dst, 0, used);
+    if (compat) {
+        struct control32 h = {(uint32_t)length, 1, type};
+        memcpy(dst, &h, sizeof h);
+    } else {
+        struct control_header h = {length, 1, type};
+        memcpy(dst, &h, sizeof h);
+    }
+    memcpy(dst + header, payload, length - header);
+    return used;
+}
+
 /* Return as many descriptors as fit, flag truncation, and never leak
  * undelivered references. Peeking installs fresh fds but keeps the batch. */
-static size_t deliver_control(struct endpoint *s, struct message *m, unsigned flags)
+static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigned flags)
 {
+    struct message *m = &io->hdr;
     const struct rights *r = s->rights;
+    size_t header = control_size(io->compat);
     size_t space = m->controllen, prefix = 0;
     char *dst = (char *)m->control;
     if (s->passcred) {
-        /* x86-64 struct ucred. All guest processes run as uid/gid zero. */
+        /* struct ucred: the sender TGID and the guest's root uid/gid. */
         int creds[3] = {r->sender, 0, 0};
-        struct control_header h = {sizeof h + sizeof creds, 1, 2};
-        if (space < h.length) m->flags |= MSG_CTRUNC;
-        if (space < sizeof h) return 0;
-        prefix = (h.length + 7) & ~7UL;
-        if (prefix > space) prefix = space;
-        if (h.length > space) h.length = space;
-        memset(dst, 0, prefix);
-        memcpy(dst, &h, sizeof h);
-        memcpy(dst + sizeof h, creds, h.length - sizeof h);
+        if (space < header + sizeof creds) m->flags |= MSG_CTRUNC;
+        if (space < header) return 0;
+        prefix = put_control(dst, space, io->compat, 2, creds, sizeof creds);
         dst += prefix;
         space -= prefix;
     }
     int ids[MAX_RIGHTS];
     unsigned count = 0;
-    while (count < r->count &&
-           sizeof(struct control_header) + (count + 1) * sizeof(int) <= space) {
+    while (count < r->count && header + (count + 1) * sizeof(int) <= space) {
         int fd = free_fd(0);
         if (fd < 0) break;
         struct file *file = r->files[count];
@@ -872,14 +918,7 @@ static size_t deliver_control(struct endpoint *s, struct message *m, unsigned fl
     }
     if (count < r->count) m->flags |= MSG_CTRUNC;
     if (!count) return prefix;
-    size_t bytes = count * sizeof(int);
-    struct control_header h = { sizeof h + bytes, 1, 1 };
-    size_t used = (h.length + 7) & ~7UL;
-    if (used > space) used = space;
-    memset(dst, 0, used);
-    memcpy(dst, &h, sizeof h);
-    memcpy(dst + sizeof h, ids, bytes);
-    return prefix + used;
+    return prefix + put_control(dst, space, io->compat, 1, ids, count * sizeof(int));
 }
 
 static void consume_socket(struct endpoint *s, size_t n, int delivered)
@@ -905,8 +944,9 @@ static void consume_socket(struct endpoint *s, size_t n, int delivered)
  * A stream may be partial but cannot cross an ancillary boundary. A record
  * must fit in full on send and is consumed as a unit even on a short read. */
 static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, size_t total,
-                      int writing, unsigned flags, struct message *m)
+                      int writing, unsigned flags, struct message_io *io)
 {
+    struct message *m = io ? &io->hdr : NULL;
     struct endpoint *s = f->socket;
     if (s->state != CONNECTED) return -ENOTCONN;
     /* Linux tolerates MSG_CMSG_CLOEXEC on sendmsg (e.g. Firefox's Wayland
@@ -930,7 +970,7 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         if (packet && total > PIPE_SIZE) return -EMSGSIZE;
         struct pending_send *pending = m ? &ipc->pending[process_slot()] : NULL;
         if (pending && pending->saved) outgoing = pending->batch;
-        else if (m) TRY(collect_rights(m, &outgoing));
+        else if (m) TRY(collect_rights(io, &outgoing));
         size_t room = PIPE_SIZE - dest->rx.length;
         if ((packet ? total > room : !room) || dest->batches == MAX_BATCH) {
             int rc = would_block(f, flags);
@@ -983,36 +1023,101 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         }
         q->length += total;
     } else {
-        if (m) m->controllen = deliver ? deliver_control(s, m, flags) : 0;
+        if (m) m->controllen = deliver ? deliver_control(s, io, flags) : 0;
         if (!(flags & MSG_PEEK)) consume_socket(s, consumed, deliver);
         if (flags & MSG_TRUNC) return consumed;
     }
     return total;
 }
 
-static long socket_message(struct file *f, unsigned long addr, unsigned flags, int writing)
+#ifdef NATIVE_DESKTOP
+static int message_vectors32(const struct message *m, int writing, size_t *bytes)
 {
-    struct message m;
-    if (!user_ok(addr, sizeof m) || (!writing && !user_writable(addr, sizeof m))) return -EFAULT;
-    memcpy(&m, (void *)addr, sizeof m);
-    if (writing && m.name && m.namelen) return -EISCONN;
+    if (m->iovlen > IOV_MAX) return -EMSGSIZE;
+    size_t n = m->iovlen * sizeof(struct vector32);
+    if (n && !user_ok(m->iov, n)) return -EFAULT;
+    *bytes = 0;
+    for (size_t i = 0; i < m->iovlen; ++i) {
+        struct vector32 v;
+        memcpy(&v, (const void *)(m->iov + i * sizeof v), sizeof v);
+        if (v.len > 0x7ffff000u - *bytes) return -EINVAL;
+        if (v.len && !(writing ? user_ok : user_writable)(v.base, v.len)) return -EFAULT;
+        ipc->vectors[i] = (struct vector){v.base, v.len};
+        *bytes += v.len;
+    }
+    return 0;
+}
+#endif
+
+/* Validate all output ranges and snapshot the iovecs before stream_io
+ * can consume bytes, install rights or write over overlapping user data. */
+static long message_transfer(struct file *f, struct message_io *io, unsigned flags,
+                             int writing)
+{
+    struct message *m = &io->hdr;
+    if (writing && m->name && m->namelen) return -EISCONN;
     if (!writing) {
-        if (m.controllen && !user_writable(m.control, m.controllen)) return -EFAULT;
-        if (m.namelen > sizeof(struct unix_address)) m.namelen = sizeof(struct unix_address);
-        if (m.name && m.namelen && !user_writable(m.name, m.namelen)) return -EFAULT;
-        m.flags = flags & MSG_CMSG_CLOEXEC;
+        if (m->controllen && !user_writable(m->control, m->controllen)) return -EFAULT;
+        if (m->namelen > sizeof(struct unix_address)) m->namelen = sizeof(struct unix_address);
+        if (m->name && m->namelen && !user_writable(m->name, m->namelen)) return -EFAULT;
+        m->flags = flags & MSG_CMSG_CLOEXEC;
     }
     size_t total;
-    TRY(vectors_copy(m.iov, m.iovlen, writing, &total));
-    long rc = stream_io(f, ipc->vectors, m.iovlen, total, writing, flags, &m);
+#ifdef NATIVE_DESKTOP
+    if (io->compat) TRY(message_vectors32(m, writing, &total));
+    else
+#endif
+        TRY(vectors_copy(m->iov, m->iovlen, writing, &total));
+    long rc = stream_io(f, ipc->vectors, m->iovlen, total, writing, flags, io);
     if (rc >= 0 && !writing) {
         /* Unbound AF_UNIX packet pairs have no sender pathname. */
-        m.namelen = m.name && f->socket->type == SOCK_STREAM ?
-            address_out(f->socket->peer_name, m.name, m.namelen) : 0;
-        memcpy((void *)addr, &m, sizeof m);
+        m->namelen = m->name && f->socket->type == SOCK_STREAM ?
+            address_out(f->socket->peer_name, m->name, m->namelen) : 0;
     }
     return rc;
 }
+
+static long socket_message(struct file *f, unsigned long addr, unsigned flags, int writing)
+{
+    struct message_io io = {0};
+    if (!user_ok(addr, sizeof io.hdr) || (!writing && !user_writable(addr, sizeof io.hdr)))
+        return -EFAULT;
+    memcpy(&io.hdr, (const void *)addr, sizeof io.hdr);
+    long rc = message_transfer(f, &io, flags, writing);
+    if (rc >= 0 && !writing) memcpy((void *)addr, &io.hdr, sizeof io.hdr);
+    return rc;
+}
+
+#ifdef NATIVE_DESKTOP
+long vfs_compat_msg(int fd, unsigned long addr, unsigned flags, int writing)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != SOCKET_NODE) return -ENOTSOCK;
+    struct message32 u;
+    if (addr > UINT32_MAX - (sizeof u - 1) || !user_ok(addr, sizeof u) ||
+        (!writing && !user_writable(addr, sizeof u))) return -EFAULT;
+    memcpy(&u, (const void *)addr, sizeof u);
+    struct message_io io = {
+        .compat = 1,
+        .hdr = { .name = u.name, .namelen = u.namelen, .iov = u.iov, .iovlen = u.iovlen,
+                 .control = u.control, .controllen = u.controllen }
+    };
+    long rc = message_transfer(f, &io, flags, writing);
+    if (rc >= 0 && !writing) {
+        /* All metadata stayed in the kernel. Return only Linux's output
+         * fields, never 64-bit addresses, padding or an internal ABI tag. */
+        u.namelen = io.hdr.namelen;
+        u.controllen = io.hdr.controllen;
+        u.flags = io.hdr.flags;
+        memcpy((void *)(addr + offsetof(struct message32, namelen)), &u.namelen, sizeof u.namelen);
+        memcpy((void *)(addr + offsetof(struct message32, controllen)), &u.controllen,
+               sizeof u.controllen);
+        memcpy((void *)(addr + offsetof(struct message32, flags)), &u.flags, sizeof u.flags);
+    }
+    return rc;
+}
+#endif
 
 static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsigned long d,
                         unsigned long e, unsigned long h)
