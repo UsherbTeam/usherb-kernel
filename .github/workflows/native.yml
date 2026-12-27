@@ -138,10 +138,17 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(firefox multilib kpty)
+          tests=(firefox firefox-url multilib kpty)
           if [[ "${{ steps.valve.outcome }}" == success ]]; then
             tests+=(valve)
           fi
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
+          # Actual lossless QMP frames from the empty offline profile.
+          for app in firefox-before firefox-address firefox-input firefox-url; do
+            frame="build/native-$app.png"
+            if [[ -s "$frame" && $(stat -c %s "$frame") -lt 190000 ]]; then
+              base64 -w 2048 "$frame" | sed "s/^/QMP-$app /"
+            fi
+          done
           exit "$failed"

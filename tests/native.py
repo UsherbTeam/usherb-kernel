@@ -162,35 +162,69 @@ def scheduler_snapshot(vm):
     print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows)
 
 
-def check_firefox_page(vm):
-    """Navigate from about:blank using the guest keyboard, with no network."""
+def check_firefox_page(vm, direct):
+    """Distinguish a URL passed on launch from navigation by keyboard."""
+    import threading
     from kde import type_text
-    time.sleep(3)
-    key(vm, "l", "ctrl")
-    time.sleep(.5)
-    type_text(vm, "/home/desktop/colour.html")
-    key(vm, "ret")
-    deadline = time.monotonic() + 40
+    name = "firefox-url" if direct else "firefox-input"
+    # QEMU writes to a bounded serial pipe. After first frame continue to
+    # consume the guest's Wayland diagnostics even while sending keys.
+    done = threading.Event()
+    tail = bytearray()
+
+    def drain():
+        while not done.is_set():
+            if select.select([vm.process.stdout], [], [], .1)[0]:
+                data = os.read(vm.process.stdout.fileno(), 8192)
+                if not data:
+                    return
+                tail.extend(data)
+                del tail[:-256000]
+
+    worker = threading.Thread(target=drain, daemon=True)
+    worker.start()
     try:
+        if not direct:
+            time.sleep(12)
+            save_frame(vm, "native-firefox-before")
+            key(vm, "l", "ctrl")
+            time.sleep(1)
+            type_text(vm, "/home/desktop/colour.html")
+            time.sleep(1)
+            save_frame(vm, "native-firefox-address")
+            key(vm, "ret")
+        deadline = time.monotonic() + 75
         while time.monotonic() < deadline:
             time.sleep(.5)
+            if any(mark in tail for mark in (b"Halted.", b"native exit")):
+                break
             width, height, rgb = vm.screenshot()
             # The HTML document paints two large swatches. A blank window,
             # browser error page or the uShell wallpaper cannot pass.
             if width == 800 and height == 600 and all(
                     rgb.count(bytes.fromhex(color) * 32) > 300
                     for color in ("1bba98", "aa3d6c")):
-                print("Firefox opened a local page via Ctrl+L and rendered both CSS colours")
-                (MACHINE.parent / "firefox.input-ok").touch()
+                print("Firefox rendered both CSS colours", "via URL" if direct else "via Ctrl+L")
+                (MACHINE.parent / ("firefox.url-ok" if direct else "firefox.input-ok")).touch()
                 return
         raise AssertionError("Firefox did not render the test document")
     finally:
-        save_frame(vm, "native-firefox-input")
+        done.set()
+        worker.join(timeout=2)
+        save_frame(vm, "native-" + name)
+        lines = tail.decode(errors="replace").splitlines()
+        for line in [line for line in lines if any(word in line.lower() for word in
+                     ("error", "warning", "assert", "fault", "failed", "halting",
+                      "wl_keyboard@", "native exit", "halted.", "rip="))][-60:]:
+            print(line[:380])
+        print("Guest after first frame", tail[-1400:].decode(errors="replace"))
+        if not (MACHINE.parent / ("firefox.url-ok" if direct else "firefox.input-ok")).exists():
+            scheduler_snapshot(vm)
 
 
-def application(name):
+def application(name, direct=False):
     with session() as vm:
-        print("Opening", name, "from YDE", flush=True)
+        print("Opening", name, "via URL" if direct else "from YDE", flush=True)
         if name != "firefox":
             from kde import prepare, exercise
             prepare(vm, name)
@@ -199,18 +233,24 @@ def application(name):
                     '<body style="margin:0;background:#1bba98">'
                     '<div style="background:#aa3d6c;height:50vh"></div>')
             vm.run(f"echo '{html}' > /home/desktop/colour.html && echo seeded", "seeded")
-            vm.run("export MOZ_LOG=timestamp,sync,Widget:4,WidgetWayland:4,nsAppRunner:4")
-            if os.environ.get("WAYLAND_TEST_TRACE"):
+            if os.environ.get("WAYLAND_TEST_TRACE") and not direct:
                 vm.run("export WAYLAND_DEBUG=server")
-        vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 800x600\n")
-        vm.process.stdin.flush()
-        vm.expect(READY, timeout=40)
-        time.sleep(.8)
-        key(vm, "f3")
-        for _ in range(("dolphin", "kate", "konsole", "firefox").index(name)):
-            key(vm, "down")
-        launched = time.monotonic()
-        key(vm, "ret")
+        if direct:
+            vm.run("mkdir /home/desktop/test-profile && echo created", "created")
+            launched = time.monotonic()
+            vm.process.stdin.write(b"firefox --no-remote --profile /home/desktop/test-profile "
+                                   b"file:///home/desktop/colour.html\n")
+            vm.process.stdin.flush()
+        else:
+            vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 800x600\n")
+            vm.process.stdin.flush()
+            vm.expect(READY, timeout=40)
+            time.sleep(.8)
+            key(vm, "f3")
+            for _ in range(("dolphin", "kate", "konsole", "firefox").index(name)):
+                key(vm, "down")
+            launched = time.monotonic()
+            key(vm, "ret")
         log = bytearray()
         end = time.monotonic() + (120 if name == "firefox" else 80)
         while time.monotonic() < end:
@@ -244,17 +284,18 @@ def application(name):
             print(name, "cold launch to first frame, seconds", round(time.monotonic()-launched, 2))
         time.sleep(2)
         w, h, frame = vm.screenshot()
-        save_frame(vm, "native-" + name)
+        save_frame(vm, "native-" + ("firefox-cli" if direct else name))
         colors = len(set(frame[i:i+3] for i in range(0, len(frame), 45)))
         print(name, "frame size", w, h, "sample colors", colors)
         marker = b"Usherb Wayland: first frame" if name == "firefox" else b"Usherb QPA: first frame"
         if marker not in log or (w, h) != (800, 600) or colors < 8:
             raise AssertionError(name + " failed to present its own window")
-        (MACHINE.parent / (name + ".frame-ok")).touch()
+        if not direct:
+            (MACHINE.parent / (name + ".frame-ok")).touch()
         if name != "firefox":
             exercise(vm, name, frame)
         else:
-            check_firefox_page(vm)
+            check_firefox_page(vm, direct)
             key(vm, "f4", "alt")
 
 
@@ -293,6 +334,8 @@ if __name__ == "__main__":
             resources()
         elif sys.argv[1:] == ["multilib"]:
             multilib()
+        elif sys.argv[1:] == ["firefox-url"]:
+            application("firefox", direct=True)
         elif sys.argv[1:] == ["valve"]:
             check_valve_libraries()
         elif sys.argv[1:] == ["kpty"]:
