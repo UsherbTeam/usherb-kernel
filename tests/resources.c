@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <poll.h>
+#include <sys/select.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -95,6 +97,21 @@ int main(void)
 {
     shared();
     fork_threads();
+    int pfd[2];
+    CHECK(pipe(pfd) == 0 && dup2(pfd[0], 511) == 511);
+    CHECK(write(pfd[1], "!", 1) == 1);
+    struct pollfd watch[512];
+    for (int i = 0; i < 512; ++i) watch[i] = (struct pollfd){-1, 0, 0};
+    watch[511] = (struct pollfd){511, POLLIN, 0};
+    CHECK(poll(watch, 512, 0) == 1 && (watch[511].revents & POLLIN));
+    fd_set readers;
+    FD_ZERO(&readers);
+    FD_SET(511, &readers);
+    struct timeval zero = {0};
+    CHECK(select(512, &readers, NULL, NULL, &zero) == 1 && FD_ISSET(511, &readers));
+    close(511);
+    close(pfd[0]);
+    close(pfd[1]);
     struct sysinfo info;
     CHECK(sysinfo(&info) == 0);
     size_t total = info.totalram * info.mem_unit;

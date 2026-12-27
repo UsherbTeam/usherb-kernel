@@ -444,7 +444,7 @@ static long poll_result(int ready, word timeout)
 static long poll_read(word addr, word n, word timeout)
 {
     struct poll_fd { int fd; short events, revents; } *fds = (void *)addr;
-    if (n > 256) return -22;
+    if (n > VFS_FD_LIMIT) return -22;
     if (n && !user_writable(addr, n * sizeof(*fds))) return -14;
     int ready = 0;
     for (unsigned i = 0; i < n; ++i) {
@@ -470,11 +470,11 @@ static long read_timeout(word addr, word units, word *ms)
 
 static long select_read(word n, word rd, word wr, word ex, word time, int nano)
 {
-    if (n > 256) return -22;
+    if (n > VFS_FD_LIMIT) return -22;
     word bytes = ((n+63)/64) * sizeof(word), timeout;
     int rc = read_timeout(time, nano ? 1000000000 : 1000000, &timeout);
     if (rc) return rc;
-    word addr[3] = {rd, wr, ex}, result[3][4] = {{0}};
+    word addr[3] = {rd, wr, ex}, result[3][(VFS_FD_LIMIT+63)/64] = {{0}};
     int masks[] = {1,4,2};
     for (int j = 0; j < 3; ++j)
         if (addr[j] && bytes && !user_writable(addr[j], bytes)) return -14;

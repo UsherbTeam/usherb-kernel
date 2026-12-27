@@ -4,10 +4,12 @@
 
 #ifdef NATIVE_DESKTOP
 #define VFS_SLOTS 88
+#define VFS_FD_LIMIT 512
 int vfs_is_home(int fd);
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
 #else
 #define VFS_SLOTS 8
+#define VFS_FD_LIMIT 256
 #endif
 /* Internal scheduler sentinel. Never return this value to userspace. */
 #define VFS_RETRY (-4096)

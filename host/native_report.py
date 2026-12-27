@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Report actual results. An installed package does not imply a rendered frame."""
+from pathlib import Path
+import os
+import shutil
+from native_packages import BUILD, PROGRAMS
+
+
+def report():
+    lines = ["Usherb Native " + Path("VERSION").read_text().strip(),
+             "Revision " + os.getenv("GITHUB_SHA", "local"),
+             "QEMU with VMware SVGA, four IDE volumes, networking disabled", "",
+             "Application   --version    First application frame"]
+    for name in PROGRAMS:
+        results = ["PASS" if (BUILD / (name + "." + step + "-ok")).is_file()
+                   else "UNCONFIRMED" for step in ("version", "frame")]
+        lines.append(f"{name:13} {results[0]:12} {results[1]}")
+    lines += ["", "PASS only covers the tested operation. It does not certify full application functionality.",
+              "UNCONFIRMED means the operation failed or did not complete during the probe."]
+    for item in BUILD.glob("ushell2.p*"):
+        shutil.copyfile(item, BUILD / "native" / item.name)
+    text = "\n".join(lines) + "\n"
+    (BUILD / "native/native-checks.txt").write_text(text)
+    print(text)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            print("~~~text\n" + text + "~~~", file=out)
+
+
+if __name__ == "__main__":
+    report()

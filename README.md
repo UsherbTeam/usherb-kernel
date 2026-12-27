@@ -5,9 +5,18 @@
 
 **[QEMU и сборка](VM.md) · [Установка в VMware](VMWARE.md) · [Графика](GRAPHICS.md) · [Импорт пакетов](PACKAGES.md) · [Сборки GitHub Actions](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console)**
 
-## Быстрый старт
+## VMware без скриптов на компьютере
 
-Для VMware Workstation выберите [установщик](VMWARE.md) `usherb-vmware-x86_64-0.6.8`.
+В [сборках Native desktop](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/native.yml?query=branch%3Acodex%2Fusherb-console)
+выберите **usherb-native-vmware-0.6.9**, распакуйте в пустую папку и откройте
+`Usherb.vmx`. После загрузки введите `ushell2 1280x720` для новой темы,
+`ushell` для прежней. F8 переключает обе темы без перезапуска терминала.
+В [инструкции Native](NATIVE.md) описаны диски, ограничения экспериментальных
+приложений и проверка ярлыков. В этой машине нет контейнерного сервиса.
+
+## Обычная сборка с установщиком и QEMU
+
+Для VMware Workstation выберите [установщик](VMWARE.md) `usherb-vmware-x86_64-0.6.9`.
 Распакуйте в новую папку. Перед открытием в VMware запустите на хосте
 `sh prepare-vmware.sh` (Linux) или `prepare-vmware.cmd` (Windows). Откройте
 созданный `Usherb.vmx`. В нём настроены SVGA II, NAT с E1000 и диск пакетов.
@@ -30,10 +39,10 @@
 `Installed: qtcalc`. Откройте **F1 → Приложения Qt** и выберите приложение.
 Для `pacman -S qtpaint` в Workstation нужен [помощник VMnet8](VMWARE.md).
 Тесты выполняются в QEMU с эмуляцией оборудования VMware.
-Для разработки графики скачайте исходники `usherb-graphics-dev-0.6.8` и откройте
+Для разработки графики скачайте исходники `usherb-graphics-dev-0.6.9` и откройте
 [карту файлов и пример добавления программы в ISO](GRAPHICS.md).
 
-Для QEMU скачайте архив `usherb-bash-x86_64-0.6.8`
+Для QEMU скачайте архив `usherb-bash-x86_64-0.6.9`
 из успешной сборки ветки `codex/usherb-console`. Распакуйте его и откройте папку с `run.sh`
 в Linux или WSL2. Понадобятся QEMU для x86-64 и Python 3.
 
@@ -125,7 +134,7 @@ make -j2
 make test
 ```
 
-Например, `make bump-patch` меняет `0.6.8` на `0.6.8`. После проверки
+Например, `make bump-patch` меняет `0.6.9` на `0.6.10`. После проверки
 включите изменённый `VERSION` в коммит выпуска.
 
 ## Как это работает
@@ -170,4 +179,4 @@ GRUB загружает ядро, статический GNU Bash и архив 
 Ядро и утилиты Usherb распространяются под [GPL-2.0-only](LICENSE).
 GRUB, runit, Bash и другие программы сохраняют свои лицензии. Вместе с образом
 сохраните уведомления из `notices/` и архив исходников из той же сборки,
-например `usherb-sources-0.6.8`.
+например `usherb-sources-0.6.9`.

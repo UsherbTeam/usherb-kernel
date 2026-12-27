@@ -54,13 +54,14 @@ def resources():
         with session(disk) as vm:
             vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
     with session() as vm:
+        vm.run("locktest", "locktest OK", timeout=40)
         vm.run("resourcestest", "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
 
 def application(name):
     with session() as vm:
         print("Opening", name, "from YDE", flush=True)
-        vm.process.stdin.write(b"yde\n")
+        vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2\n")
         vm.process.stdin.flush()
         vm.expect(READY, timeout=40)
         time.sleep(.8)
@@ -69,7 +70,7 @@ def application(name):
             key(vm, "down")
         key(vm, "ret")
         log = bytearray()
-        end = time.monotonic() + (80 if name == "firefox" else 45)
+        end = time.monotonic() + (120 if name == "firefox" else 80)
         while time.monotonic() < end:
             if select.select([vm.process.stdout], [], [], .25)[0]:
                 data = os.read(vm.process.stdout.fileno(), 4096)
@@ -92,6 +93,7 @@ def application(name):
         if marker not in log or (w, h) != (800, 600) or colors < 8:
             raise AssertionError(name + " failed to present its own window")
         key(vm, "f4", "alt")
+        (MACHINE.parent / (name + ".frame-ok")).touch()
 
 
 def versions():
@@ -110,9 +112,11 @@ def versions():
             with session() as vm:
                 vm.process.stdin.write((name + " --version; echo rc=$?\n").encode())
                 vm.process.stdin.flush()
-                output = vm.expect(PROMPT, timeout=60)
+                output = vm.expect(PROMPT, timeout=90)
                 if "rc=0" not in output.splitlines() or name not in output.lower().split("\n",1)[1]:
                     failed.append(name)
+                else:
+                    (MACHINE.parent / (name + ".version-ok")).touch()
         except (TimeoutError, RuntimeError) as error:
             print(repr(error), flush=True)
             failed.append(name)

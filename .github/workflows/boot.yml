@@ -29,7 +29,7 @@ jobs:
                    Makefile host/boot_image.py ipc.inc runtime.c vfs.c examples/wlserver.c \
                    e1000.c net.c examples/qtwindow.cpp examples/qtcalc.cpp examples/qtclock.cpp \
                    examples/qtpaint.cpp examples/xdgtest.c examples/qtplot.cpp examples/yde.c examples/yde_gfx.h \
-                   examples/yde_font.h examples/YDE-FONTS.txt; do test -s "$f"; done
+                   examples/yde_font.h examples/ushell2.png examples/ushell2.h examples/ushell2_wall.h examples/YDE-FONTS.txt; do test -s "$f"; done
           make -n build/usherb.elf > /dev/null
       - name: Upload graphics examples, driver sources and image build files
         uses: actions/upload-artifact@v7

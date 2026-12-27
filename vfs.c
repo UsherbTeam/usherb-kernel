@@ -27,11 +27,11 @@ enum {
 };
 enum {
 #ifdef NATIVE_DESKTOP
-    NFD = 512, NOPEN = 384,
+    NOPEN = 384,
 #else
-    NFD = 256, NOPEN = 96,
+    NOPEN = 96,
 #endif
-    PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
+    NFD = VFS_FD_LIMIT, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
@@ -82,9 +82,18 @@ struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; };
 static uint64_t generation[VFS_SLOTS], next_generation;
 #ifdef NATIVE_DESKTOP
 /* This supervisor-only gap is reserved by the native memory manager. */
+/* Half-open byte ranges, keyed by home inode and owning process.
+   A change can split one range into up to three. Stage it before commit. */
+enum { NLOCK = 384 };
+struct record_lock {
+    unsigned long first, end;
+    int ino, pid, type;
+};
 struct desktop_files {
     struct context tasks[VFS_SLOTS];
     struct file open[NOPEN];
+    unsigned nlocks;
+    struct record_lock locks[NLOCK], staged[NLOCK + 2];
 };
 _Static_assert(sizeof(struct desktop_files) <= 1UL << 20, "desktop file tables");
 static struct desktop_files *const table = (void *)(308UL << 20);
@@ -193,9 +202,19 @@ static void release_file(struct file *f)
     }
 }
 
+#ifdef NATIVE_DESKTOP
+static void close_record_locks(struct file *file);
+#endif
+
 static void drop(int fd)
 {
-    release_file(get(fd));
+    struct file *f = get(fd);
+#ifdef NATIVE_DESKTOP
+    /* POSIX process locks go away on ANY close of this inode, including
+       dup2 replacement and close-on-exec, independently of BSD flock. */
+    if (f && table->nlocks) close_record_locks(f);
+#endif
+    release_file(f);
     current.fd[fd] = (struct descriptor){0};
 }
 
@@ -675,6 +694,7 @@ int vfs_init(void)
     memset(ipc, 0, sizeof *ipc);
 #ifdef NATIVE_DESKTOP
     memset(pts, 0, sizeof *pts);
+    table->nlocks = 0;
 #endif
     memset(contexts, 0, sizeof contexts);
     strcpy(current.cwd, "/");
@@ -1386,7 +1406,12 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 293: return make_pipe(a, b); /* pipe2 */
     case 32: return control(fd, 0, 0); /* dup */
     case 33: return duplicate(fd, b, 0); /* dup2 */
-    case 72: return control(fd, b, c); /* fcntl */
+    case 72: /* fcntl */
+#ifdef NATIVE_DESKTOP
+        /* The third argument is a 64-bit pointer, not a scalar flag. */
+        if ((int)b >= 5 && (int)b <= 7) return record_lock(file, (int)b, c);
+#endif
+        return control(fd, b, c);
 #ifdef NATIVE_DESKTOP
     case 29: return segment_get(a, b, c);
     case 30: case 31: return segment_op(nr, a, b, c);

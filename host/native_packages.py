@@ -99,8 +99,21 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("ptytest", "hometest", "resourcestest"):
+    for binary in ("ptytest", "hometest", "resourcestest", "locktest"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
+    # KService can regenerate its local catalogue. KIO also ships helpers
+    # outside the standard plugin directory on Ubuntu.
+    helpers = [Path("/usr/bin/kbuildsycoca5")]
+    for binary in ("kioslave5", "kioworker"):
+        helpers.extend((LIB / "libexec").glob("**/" + binary))
+    for helper in helpers:
+        if helper.is_file():
+            volume.add(helper)
+            volume.dependencies(helper)
+    for name in KDE:
+        desktop = Path("/usr/share/applications") / f"org.kde.{name}.desktop"
+        if desktop.is_file():
+            volume.add(desktop)
     volume.tree(MOZ)
     for name in ("firefox-bin", "plugin-container"):
         path = MOZ / name
@@ -130,7 +143,7 @@ def collect():
             volume.tree(Path("/usr/share") / folder)
     for folder in ("platforminputcontexts", "imageformats", "iconengines",
                    "styles", "kf5/parts", "kf5/kio", "ktexteditor"):
-        for plugin in sorted((LIB / "qt5/plugins" / folder).glob("*.so")):
+        for plugin in sorted((LIB / "qt5/plugins" / folder).rglob("*.so")):
             volume.add(plugin)
             volume.dependencies(plugin)
     for name in ("DejaVuSans.ttf", "DejaVuSansMono.ttf", "DejaVuSans-Bold.ttf"):
@@ -142,7 +155,7 @@ def collect():
     volume.add("/usr/share/icons/hicolor/index.theme")
     volume.tree("/usr/share/terminfo/x", "xterm*")
     volume.tree("/usr/lib/terminfo/x", "xterm*")
-    volume.files["/etc/passwd"] = b"root:x:0:0:root:/root:/bin/bash\n"
+    volume.files["/etc/passwd"] = b"root:x:0:0:root:/home/desktop:/bin/bash\n"
     volume.files["/etc/group"] = b"root:x:0:\n"
     volume.files["/etc/nsswitch.conf"] = b"passwd: files\ngroup: files\nhosts: files dns\n"
     volume.files["/etc/hosts"] = b"127.0.0.1 localhost usherb\n"
