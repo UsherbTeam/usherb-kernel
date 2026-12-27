@@ -3,6 +3,7 @@
  * the parent, runs the child first and resumes the parent at child exit. */
 #include "arch.h"
 #include "packages.h"
+#include "online.h"
 #include "kernel.h"
 #include "runtime.h"
 #include "vfs.h"
@@ -72,7 +73,7 @@ static long exec_tool(struct regs *r)
 {
     static const char *const names[] = {
         "ls", "cat", "uname", "mkdir", "touch", "rm", "write", "clear",
-        "reboot", "halt", "pkg", NULL
+        "reboot", "halt", "pkg", "apt", "pacman", "net", NULL
     };
     char path[512];
     if (!user_str(r->rdi, sizeof path)) return -14;
@@ -157,6 +158,7 @@ void syscall_dispatch(struct regs *r)
     unsigned long d = r->r10, e = r->r8, f = r->r9;
     long rc;
     switch (nr) {
+    case SYS_ONLINE: rc = online_call(a, b, c); break;
     case 56: /* glibc fork uses clone with SIGCHLD and child TID flags */
         if ((a & ~0x01200000UL) != 17 || b) { rc = -22; break; }
         if ((a & 0x01000000) && !user_writable(d, 4)) { rc = -14; break; }

@@ -1,0 +1,554 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Single-flight IPv4 client for QEMU's default user network. No interrupt
+   handler shares these buffers. All wire fields are explicitly big-endian. */
+#include <stdint.h>
+#include "net.h"
+#include "rtl8139.h"
+#include "string.h"
+
+typedef uint8_t byte;
+enum { ETH = 14, IP = 20, TCP = 6, UDP = 17, MSS = 1460, WINDOW = 16384 };
+static const byte local[4] = {10, 0, 2, 15}, router[4] = {10, 0, 2, 2};
+static const byte resolver[4] = {10, 0, 2, 3};
+static byte mac[6], rx[1600], tx[1600];
+static uint16_t ip_id, port_counter;
+static int online;
+static const char *reason = "Network not initialized";
+
+const char *net_error(void) { return reason; }
+static int fail(const char *s) { reason = s; return -1; }
+
+static unsigned read16(const byte *p) { return p[0] * 256u + p[1]; }
+static uint32_t read32(const byte *p) { return read16(p) << 16 | read16(p + 2); }
+static void put16(byte *p, unsigned x) { p[0] = x >> 8; p[1] = x; }
+static void put32(byte *p, uint32_t x) { put16(p, x >> 16); put16(p + 2, x); }
+
+static unsigned sum(const byte *p, unsigned n, unsigned value)
+{
+    while (n >= 2) { value += read16(p); p += 2; n -= 2; }
+    if (n) value += *p << 8;
+    return value;
+}
+
+static unsigned checksum(const byte *p, unsigned n, unsigned seed)
+{
+    unsigned v = sum(p, n, seed);
+    while (v >> 16) v = (v & 65535) + (v >> 16);
+    return (~v) & 65535;
+}
+
+static unsigned pseudo(const byte *ip, unsigned length)
+{
+    return sum(ip + 12, 8, ip[9] + length);
+}
+
+int net_init(void)
+{
+    if (!online) {
+        if (nic_init(mac) < 0) return fail("RTL8139 unavailable");
+        ip_id = port_counter = (uint16_t)net_millis();
+        online = 1;
+    }
+    reason = "OK";
+    return 0;
+}
+
+static unsigned new_port(void) { return 49152u + (++port_counter & 16383u); }
+
+static int transmit(unsigned n)
+{
+    if (n < 60) { memset(tx + n, 0, 60 - n); n = 60; }
+    if (nic_send(tx, n) < 0) return fail("Ethernet transmit failed");
+    return 0;
+}
+
+static void ethernet(const byte *target, unsigned type)
+{
+    memcpy(tx, target, 6);
+    memcpy(tx + 6, mac, 6);
+    put16(tx + 12, type);
+}
+
+static int arp(const byte *ip, const byte *dest)
+{
+    static const byte broadcast[6] = {255,255,255,255,255,255};
+    ethernet(dest ? dest : broadcast, 0x0806);
+    byte *a = tx + ETH;
+    put16(a, 1); put16(a + 2, 0x0800);
+    a[4] = 6; a[5] = 4;
+    put16(a + 6, dest ? 2 : 1);
+    memcpy(a + 8, mac, 6);
+    memcpy(a + 14, local, 4);
+    if (dest) memcpy(a + 18, dest, 6);
+    else memset(a + 18, 0, 6);
+    memcpy(a + 24, ip, 4);
+    return transmit(ETH + 28);
+}
+
+/* Also answer requests while waiting on DNS or TCP. */
+static int receive(void)
+{
+    int n = nic_recv(rx, sizeof rx);
+    if (n < 0) return fail("Ethernet receive failed");
+    if (n < ETH) return 0;
+    if (read16(rx + 12) != 0x0806) return n;
+    const byte *a = rx + ETH;
+    if (n < ETH + 28 || read16(a) != 1 || read16(a + 2) != 0x0800 ||
+        a[4] != 6 || a[5] != 4 || memcmp(a + 24, local, 4) ||
+        memcmp(rx + 6, a + 8, 6)) return 0;
+    if (read16(a + 6) == 1) return arp(a + 14, a + 8);
+    return read16(a + 6) == 2 && !memcmp(a + 18, mac, 6) ? n : 0;
+}
+
+struct peer { byte ip[4], mac[6]; };
+
+static int route(struct peer *to)
+{
+    const byte *next = memcmp(to->ip, local, 3) ? router : to->ip;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        /* Some slirp versions only advertise the gateway's own MAC. */
+        if (attempt == 2) next = router;
+        if (arp(next, NULL) < 0) return -1;
+        unsigned long start = net_millis();
+        while (net_millis() - start < 600) {
+            int n = receive();
+            if (n < 0) return -1;
+            if (n >= ETH + 28 && read16(rx + 12) == 0x0806 &&
+                !memcmp(rx + ETH + 14, next, 4)) {
+                memcpy(to->mac, rx + ETH + 8, 6);
+                return 0;
+            }
+        }
+    }
+    return fail("No ARP response on QEMU user network");
+}
+
+static byte *ip_packet(const struct peer *to, unsigned protocol, unsigned n)
+{
+    ethernet(to->mac, 0x0800);
+    byte *ip = tx + ETH;
+    ip[0] = 0x45; ip[1] = 0;
+    put16(ip + 2, IP + n);
+    put16(ip + 4, ++ip_id);
+    put16(ip + 6, 0x4000);
+    ip[8] = 64; ip[9] = protocol;
+    put16(ip + 10, 0);
+    memcpy(ip + 12, local, 4);
+    memcpy(ip + 16, to->ip, 4);
+    put16(ip + 10, checksum(ip, IP, 0));
+    return ip + IP;
+}
+
+/* Return only complete, unfragmented datagrams for the active flow. */
+static int packet(const struct peer *from, unsigned protocol,
+                  unsigned remote, unsigned local_port, const byte **payload)
+{
+    int n = receive();
+    if (n <= 0) return n;
+    if (n < ETH + IP || read16(rx + 12) != 0x0800 || memcmp(rx, mac, 6)) return 0;
+    const byte *ip = rx + ETH;
+    unsigned ihl = (ip[0] & 15) * 4, length = read16(ip + 2);
+    if ((ip[0] >> 4) != 4 || ihl < IP || length > (unsigned)n - ETH ||
+        length < ihl + (protocol == TCP ? 20u : 8u) || ip[9] != protocol ||
+        (read16(ip + 6) & 0x3fff) || memcmp(ip + 12, from->ip, 4) ||
+        memcmp(ip + 16, local, 4) || checksum(ip, ihl, 0)) return 0;
+    const byte *p = ip + ihl;
+    length -= ihl;
+    if (read16(p) != remote || read16(p + 2) != local_port) return 0;
+    if (protocol == UDP && read16(p + 4) != length) return 0;
+    if ((protocol == TCP || read16(p + 6)) &&
+        checksum(p, length, pseudo(ip, length))) return 0;
+    *payload = p;
+    return (int)length;
+}
+
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+/* Build a DNS wire name, or return 1 for an IPv4 literal. */
+static int parse_host(const char *host, byte *name, byte ip[4])
+{
+    unsigned pos = 0, start = 0, count = 0, numeric = 1;
+    if (!host || !*host) return -1;
+    while (host[pos]) {
+        unsigned n = 0, value = 0;
+        while (host[pos] && host[pos] != '.') {
+            int c = lower((byte)host[pos]);
+            if (pos >= 253 || n == 63) return -1;
+            if (c >= '0' && c <= '9') value = value * 10 + c - '0';
+            else if ((c >= 'a' && c <= 'z') || c == '-') numeric = 0;
+            else return -1;
+            name[start + 1 + n++] = c;
+            ++pos;
+        }
+        if (!n) return -1;
+        name[start] = n;
+        start += n + 1;
+        if (count < 4) ip[count] = value;
+        if (numeric && (n > 3 || value > 255)) numeric = 2;
+        ++count;
+        if (host[pos]) ++pos;
+    }
+    name[start] = 0;
+    if (numeric) return numeric == 1 && count == 4 ? 1 : -1;
+    return 0;
+}
+
+/* Decompress into a length-prefixed name. Pointers only refer backwards;
+   cap the number of labels/hops as a second bound on work per answer. */
+static int dns_name(const byte *p, unsigned size, unsigned *cursor, byte out[256])
+{
+    unsigned pos = *cursor, end = 0, used = 0;
+    for (unsigned hops = 0; hops < 160 && pos < size; ++hops) {
+        unsigned n = p[pos++];
+        if ((n & 192) == 192) {
+            if (pos >= size) return -1;
+            unsigned dest = (n & 63) * 256 + p[pos];
+            if (dest >= pos - 1 || dest < 12) return -1;
+            if (!end) end = pos + 1;
+            pos = dest;
+            continue;
+        }
+        if (n > 63 || n > size - pos || used + 1 + n > 255) return -1;
+        out[used++] = n;
+        if (!n) { *cursor = end ? end : pos; return 0; }
+        while (n--) {
+            if (!p[pos]) return -1;
+            out[used++] = lower(p[pos++]);
+        }
+    }
+    return -1;
+}
+
+static int dns_answer(const byte *p, unsigned size, byte *wanted, byte ip[4])
+{
+    byte name[256];
+    unsigned pos = 12;
+    if (size < 12 || read16(p + 4) != 1 || (read16(p + 2) & 0xfa00) != 0x8000 ||
+        dns_name(p, size, &pos, name) || strcmp((char *)name, (char *)wanted) ||
+        size - pos < 4 || read32(p + pos) != 0x00010001)
+        return fail("Invalid or truncated DNS response");
+    if (p[3] & 15) return fail("DNS lookup failed");
+    pos += 4;
+    for (unsigned i = 0; i < read16(p + 6); ++i) {
+        if (dns_name(p, size, &pos, name) || size - pos < 10) break;
+        unsigned type = read16(p + pos), cls = read16(p + pos + 2);
+        unsigned len = read16(p + pos + 8);
+        pos += 10;
+        if (len > size - pos) break;
+        if (cls == 1 && !strcmp((char *)name, (char *)wanted)) {
+            if (type == 1 && len == 4) { memcpy(ip, p + pos, 4); return 0; }
+            if (type == 5) { /* CNAME */
+                unsigned next = pos;
+                if (dns_name(p, size, &next, wanted) || next != pos + len) break;
+            }
+        }
+        pos += len;
+    }
+    return fail("No IPv4 address in DNS reply");
+}
+
+int net_dns(const char *host, byte ip[4])
+{
+    byte name[256];
+    if (!ip) return fail("Missing address buffer");
+    int literal = parse_host(host, name, ip);
+    if (literal < 0) return fail("Invalid host name");
+    if (literal) { reason = "OK"; return 0; }
+    if (net_init()) return -1;
+    struct peer dns;
+    memcpy(dns.ip, resolver, 4);
+    if (route(&dns)) return -1;
+    unsigned port = new_port(), id = (uint16_t)(net_millis() + port);
+    unsigned namesize = strlen((char *)name) + 1;
+    unsigned n = 8 + 12 + namesize + 4;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        byte *udp = ip_packet(&dns, UDP, n);
+        put16(udp, port); put16(udp + 2, 53); put16(udp + 4, n); put16(udp + 6, 0);
+        byte *q = udp + 8;
+        memset(q, 0, 12);
+        put16(q, id); put16(q + 2, 0x0100); put16(q + 4, 1);
+        memcpy(q + 12, name, namesize);
+        put32(q + 12 + namesize, 0x00010001); /* IN A */
+        unsigned check = checksum(udp, n, pseudo(tx + ETH, n));
+        put16(udp + 6, check ? check : 0xffff);
+        if (transmit(ETH + IP + n)) return -1;
+        unsigned long start = net_millis();
+        while (net_millis() - start < 2000) {
+            const byte *answer;
+            int k = packet(&dns, UDP, 53, port, &answer);
+            if (k < 0) return -1;
+            if (k >= 20 && read16(answer + 8) == id)
+                return dns_answer(answer + 8, (unsigned)k - 8, name, ip);
+        }
+    }
+    return fail("DNS timed out");
+}
+
+enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
+struct connection {
+    struct peer peer;
+    unsigned server, client;
+    uint32_t seq, ack;
+};
+
+static int segment(struct connection *c, unsigned flags,
+                   const byte *data, unsigned length)
+{
+    unsigned h = flags & SYN ? 24 : 20;
+    if (length > MSS + 20 - h) return fail("TCP segment too large");
+    byte *tcp = ip_packet(&c->peer, TCP, h + length);
+    put16(tcp, c->client); put16(tcp + 2, c->server);
+    put32(tcp + 4, c->seq); put32(tcp + 8, c->ack);
+    tcp[12] = (h / 4) << 4;
+    tcp[13] = flags;
+    put16(tcp + 14, WINDOW);
+    put32(tcp + 16, 0);
+    if (flags & SYN) { tcp[20] = 2; tcp[21] = 4; put16(tcp + 22, MSS); }
+    if (length) memcpy(tcp + h, data, length);
+    put16(tcp + 16, checksum(tcp, h + length, pseudo(tx + ETH, h + length)));
+    return transmit(ETH + IP + h + length);
+}
+
+struct incoming {
+    uint32_t seq, ack;
+    unsigned flags, length;
+    const byte *data;
+};
+
+static int incoming(struct connection *c, struct incoming *s)
+{
+    const byte *p;
+    int n = packet(&c->peer, TCP, c->server, c->client, &p);
+    if (n <= 0) return n;
+    unsigned size = (p[12] >> 4) * 4;
+    if (size < 20 || size > (unsigned)n) return 0;
+    s->seq = read32(p + 4); s->ack = read32(p + 8);
+    s->flags = p[13]; s->data = p + size;
+    s->length = (unsigned)n - size;
+    return 1;
+}
+
+static int connect_tcp(struct connection *c)
+{
+    c->client = new_port();
+    c->seq = (uint32_t)net_millis() * 250u + (c->client << 16);
+    c->ack = 0;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (segment(c, SYN, NULL, 0)) return -1;
+        unsigned long start = net_millis();
+        while (net_millis() - start < 1500) {
+            struct incoming s;
+            int rc = incoming(c, &s);
+            if (rc < 0) return -1;
+            if (!rc || !(s.flags & ACK) || s.ack != c->seq + 1) continue;
+            if (s.flags & RST) return fail("TCP connection refused");
+            if (!(s.flags & SYN)) continue;
+            c->seq++;
+            c->ack = s.seq + 1;
+            return segment(c, ACK, NULL, 0);
+        }
+    }
+    return fail("TCP connect timed out");
+}
+
+struct response {
+    byte *out;
+    unsigned capacity, used, expected, header_size;
+    int ready, sized;
+    char header[8192];
+};
+
+static int same_header(const char *field, const char *want)
+{
+    while (*field && lower((byte)*field) == *want) { ++field; ++want; }
+    return !*field && !*want;
+}
+
+static int parse_headers(struct response *r)
+{
+    char *p = r->header;
+    char *end = strchr(p, '\r');
+    if (!end || end - p < 12 || end[1] != '\n' ||
+        (strncmp(p, "HTTP/1.0 ", 9) && strncmp(p, "HTTP/1.1 ", 9)) ||
+        (p[12] != '\r' && p[12] != ' ')) return fail("Invalid HTTP response");
+    if (memcmp(p + 9, "200", 3)) {
+        static char status[] = "HTTP status 000";
+        for (int i = 0; i < 3; ++i) {
+            if (p[9 + i] < '0' || p[9 + i] > '9') return fail("Invalid HTTP status");
+            status[12 + i] = p[9 + i];
+        }
+        return fail(status);
+    }
+    p = end + 2;
+    while (*p != '\r') {
+        end = strchr(p, '\r');
+        if (!end || end[1] != '\n') return fail("Invalid HTTP header");
+        *end = 0;
+        char *value = strchr(p, ':');
+        if (!value || value == p) return fail("Invalid HTTP field");
+        *value++ = 0;
+        while (*value == ' ' || *value == '\t') ++value;
+        char *last = end;
+        while (last > value && (last[-1] == ' ' || last[-1] == '\t')) *--last = 0;
+        if (same_header(p, "content-length")) {
+            if (r->sized || !*value) return fail("Invalid HTTP length");
+            r->sized = 1;
+            for (; *value; ++value) {
+                unsigned d = (unsigned)(*value - '0');
+                if (d > 9) return fail("Invalid HTTP length");
+                if (d > r->capacity || r->expected > (r->capacity - d) / 10)
+                    return fail("HTTP body exceeds buffer");
+                r->expected = r->expected * 10 + d;
+            }
+        } else if (same_header(p, "transfer-encoding") ||
+                   (same_header(p, "content-encoding") && !same_header(value, "identity"))) {
+            return fail("Unsupported HTTP encoding");
+        }
+        p = end + 2;
+    }
+    r->ready = 1;
+    return 0;
+}
+
+/* Consume a contiguous TCP stream. Even the CRLF separator may span packets. */
+static int consume(struct response *r, const byte *data, unsigned n)
+{
+    while (!r->ready && n) {
+        if (r->header_size == sizeof r->header - 1) return fail("HTTP headers too large");
+        if (!*data) return fail("Invalid HTTP header");
+        r->header[r->header_size++] = *data++;
+        --n;
+        if (r->header_size >= 4 &&
+            !memcmp(r->header + r->header_size - 4, "\r\n\r\n", 4)) {
+            r->header[r->header_size] = 0;
+            if (parse_headers(r)) return -1;
+        }
+    }
+    if (n) {
+        if (n > r->capacity - r->used) return fail("HTTP body exceeds buffer");
+        if (r->sized && n > r->expected - r->used) return fail("HTTP body longer than declared");
+        memcpy(r->out + r->used, data, n);
+        r->used += n;
+    }
+    return 0;
+}
+
+static void close_tcp(struct connection *c, int got_fin)
+{
+    if (segment(c, FIN | ACK, NULL, 0) || got_fin) return;
+    c->seq++;
+    unsigned long start = net_millis();
+    while (net_millis() - start < 300) {
+        struct incoming s;
+        int rc = incoming(c, &s);
+        if (rc < 0 || (rc && (s.flags & RST))) return;
+        if (!rc) continue;
+        if ((s.flags & FIN) && s.seq + s.length == c->ack) {
+            c->ack++;
+            segment(c, ACK, NULL, 0);
+            return;
+        }
+    }
+}
+
+/* A single bounded HTTP/1.0 request. Retransmit its original sequence
+   number until acknowledged. Duplicate ACKs ask the peer to fill gaps,
+   so we never commit out-of-order bytes to the caller's buffer. */
+static int exchange(struct connection *c, const byte *request, unsigned size,
+                    struct response *r)
+{
+    unsigned long start = net_millis(), progress = start, sent = start;
+    unsigned tries = 1;
+    uint32_t first = c->seq;
+    int confirmed = 0;
+    if (segment(c, ACK | PSH, request, size)) return -1;
+    c->seq += size;
+    for (;;) {
+        unsigned long now = net_millis();
+        if (now - start > 240000 ||
+            now - progress > (r->header_size ? 15000UL : 120000UL))
+            return fail("HTTP response timed out");
+        if (!confirmed && now - sent >= 1500) {
+            if (++tries > 4) return fail("HTTP request timed out");
+            c->seq = first;
+            if (segment(c, ACK | PSH, request, size)) return -1;
+            c->seq += size;
+            sent = now;
+        }
+        struct incoming s;
+        int rc = incoming(c, &s);
+        if (rc < 0) return -1;
+        if (!rc) continue;
+        if (s.flags & RST) return fail("Connection reset by peer");
+        if (!(s.flags & ACK) || s.ack - first > size) continue;
+        if (s.ack == c->seq) confirmed = 1;
+        if (s.flags & SYN) {
+            if (segment(c, ACK, NULL, 0)) return -1;
+            continue;
+        }
+        if (!s.length && !(s.flags & FIN)) continue;
+        uint32_t skip = c->ack - s.seq;
+        if (skip > s.length) {
+            if (segment(c, ACK, NULL, 0)) return -1;
+            continue;
+        }
+        if (s.length > skip) {
+            unsigned n = s.length - skip;
+            if (consume(r, s.data + skip, n)) return -1;
+            c->ack += n;
+            progress = now;
+        }
+        int fin = s.flags & FIN;
+        if (fin) c->ack++;
+        int complete = r->ready && r->sized && r->used == r->expected;
+        if (fin || complete) {
+            if (!r->ready || (r->sized && !complete)) return fail("Incomplete HTTP response");
+            close_tcp(c, fin);
+            return (int)r->used;
+        }
+        if (segment(c, ACK, NULL, 0)) return -1;
+    }
+}
+
+static char *append(char *p, const char *s)
+{
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+int net_http(const char *host, unsigned port, const char *path, byte *out, unsigned capacity)
+{
+    struct connection c;
+    if (!port || port > 65535 || !path || *path != '/' || !out || capacity > 0x7fffffffu)
+        return fail("Invalid HTTP request");
+    for (unsigned i = 0; path[i]; ++i)
+        if (i >= 1024 || (byte)path[i] < 33 || (byte)path[i] > 126)
+            return fail("Invalid HTTP path");
+    if (net_dns(host, c.peer.ip) || net_init() || route(&c.peer)) return -1;
+    c.server = port;
+    /* At most 1024 path bytes, 254 host bytes and under 100 framing bytes. */
+    char request[MSS];
+    char *p = append(request, "GET ");
+    p = append(p, path);
+    p = append(p, " HTTP/1.0\r\nHost: ");
+    p = append(p, host);
+    if (port != 80) {
+        *p++ = ':';
+        unsigned divisor = 1;
+        while (port / divisor >= 10) divisor *= 10;
+        do {
+            *p++ = '0' + (port / divisor) % 10;
+            divisor /= 10;
+        } while (divisor);
+    }
+    p = append(p, "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    if (connect_tcp(&c)) return -1;
+    struct response response = {.out = out, .capacity = capacity};
+    int result = exchange(&c, (const byte *)request, (unsigned)(p - request), &response);
+    if (result < 0) {
+        const char *error = reason;
+        segment(&c, RST | ACK, NULL, 0);
+        reason = error;
+    } else reason = "OK";
+    return result;
+}

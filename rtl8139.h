@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef USHERB_RTL8139_H
+#define USHERB_RTL8139_H
+
+/* Single CPU, synchronous calls. Ethernet buffers exclude the four-byte FCS.
+   init/send return 0 on success. recv returns frame size or 0 if idle.
+   All three return -1 for offline, invalid input or device failure. */
+int nic_init(unsigned char mac[6]);
+int nic_send(const void *frame, unsigned length);
+int nic_recv(void *frame, unsigned capacity);
+
+/* Milliseconds since first use, including while interrupts are masked. */
+unsigned long net_millis(void);
+
+#endif

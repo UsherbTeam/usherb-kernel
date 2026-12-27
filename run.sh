@@ -8,11 +8,15 @@ case $0 in
 esac
 CDPATH= cd -P -- "${here:-/}"
 window=no
+network=yes
+qemu=${QEMU:-qemu-system-x86_64}
+disk=${DISK:-data.img}
 accel=tcg
 iso=build/usherb.iso
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --window) window=yes ;;
+        --offline) network=no ;;
         --kvm)
             if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
                 echo "KVM is unavailable. Omit --kvm for software emulation." >&2
@@ -24,7 +28,7 @@ while [ "$#" -gt 0 ]; do
             shift
             python3 host/packages.py "$manager" "$@"
             break ;;
-        *) echo "Usage: sh run.sh [--window] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
+        *) echo "Usage: sh run.sh [--offline] [--window] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
            exit 2 ;;
     esac
     shift
@@ -35,7 +39,7 @@ else
     set -- -display none -serial stdio
 fi
 if [ -s build/local.iso ]; then iso=build/local.iso; fi
-if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+if ! command -v "$qemu" >/dev/null 2>&1; then
     echo "Install QEMU first, then run: sh run.sh" >&2
     echo "Arch: sudo pacman -S --needed qemu-desktop" >&2
     echo "Debian/Ubuntu: sudo apt install qemu-system-x86 seabios" >&2
@@ -45,7 +49,8 @@ if [ ! -s build/usherb.iso ]; then
     echo "Missing build/usherb.iso. Extract the full usherb-bash-x86_64 ZIP or build from source with make." >&2
     exit 1
 fi
-if [ ! -e data.img ] && [ ! -L data.img ]; then
+case $disk in *,*) echo "Commas in disk paths are unsupported." >&2; exit 1 ;; esac
+if [ ! -e "$disk" ] && [ ! -L "$disk" ]; then
     if [ ! -f build/empty.img ]; then
         echo "Missing build/empty.img. Extract the full ZIP or run make." >&2
         exit 1
@@ -55,16 +60,29 @@ if [ ! -e data.img ] && [ ! -L data.img ]; then
     trap 'rm -f "$temp"' EXIT
     trap 'exit 1' INT TERM HUP
     cp build/empty.img "$temp"
-    ln "$temp" ./data.img
+    ln -- "$temp" "$disk"
     rm -f "$temp"
     trap - EXIT INT TERM HUP
 fi
-if [ -L data.img ] || [ ! -f data.img ] || [ ! -w data.img ] ||
-   [ "$(wc -c < data.img)" -ne 4194304 ]; then
+if [ -L "$disk" ] || [ ! -f "$disk" ] || [ ! -w "$disk" ] ||
+   [ "$(wc -c < "$disk")" -ne 4194304 ]; then
     echo "Expected a writable 4 MiB regular file data.img. Existing disk left untouched." >&2
     exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Install Python 3 to initialize the Usherb package disk." >&2
+    exit 1
+fi
+python3 -B host/serve.py --init
+if [ "$network" = yes ]; then
+    # guestfwd starts one fixed helper per connection. No listening host port.
+    set -- -netdev "user,id=wan,guestfwd=tcp:10.0.2.100:8080-cmd:python3 -B host/serve.py" \
+           -device rtl8139,netdev=wan "$@"
+else
+    set -- -nic none "$@"
+fi
 echo "Usherb Kernel / GNU Bash. Use halt before closing QEMU. Ctrl+C exits the terminal VM."
-exec qemu-system-x86_64 -machine pc -accel "$accel" -m 256M -boot order=d \
-    -cdrom "$iso" -drive file=data.img,format=raw,if=ide,index=0 \
-    -nic none -monitor none "$@"
+exec "$qemu" -machine pc -accel "$accel" -m 256M -boot order=d \
+    -cdrom "$iso" -drive "file=$disk,format=raw,if=ide,index=0" \
+    -drive file=packages.img,format=raw,if=ide,index=1 \
+    -monitor none "$@"

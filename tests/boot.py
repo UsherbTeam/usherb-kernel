@@ -48,10 +48,10 @@ class Console:
         print(output, end="", flush=True)
         return output
 
-    def run(self, cmd, result="", cwd="/"):
+    def run(self, cmd, result="", cwd="/", timeout=15):
         self.process.stdin.write(cmd.encode("ascii") + b"\n")
         self.process.stdin.flush()
-        output = self.expect(f"root@usherb:{cwd}# ".encode())
+        output = self.expect(f"root@usherb:{cwd}# ".encode(), timeout=timeout)
         # Check complete output lines, so echoed input cannot pass as a result.
         if "recovery console" in output or "CPU fault vector=" in output:
             raise AssertionError("Bash left user mode unexpectedly")
@@ -142,9 +142,15 @@ def test():
             raise AssertionError("Ctrl+D should discard an overlong command")
         # Run the distribution ELF files, not a shell function or kernel applet.
         packages = vm.run("pkg list")
-        for pkg in ("hello", "libc6", "busybox-static"):
+        for pkg in ("hello", "libc6", "busybox-static", "git", "libpcre2-8-0", "zlib1g"):
             if f"\napt {pkg} " not in packages:
                 raise AssertionError(f"Package missing: {pkg}")
+        vm.run("type -P git", "/usr/bin/git")
+        if not re.search(r"\ngit version 2\.[0-9]+\.", vm.run("git --version")):
+            raise AssertionError("Ubuntu Git did not start")
+        if "/git-core\n" not in vm.run("git --exec-path"):
+            raise AssertionError("Git cannot determine its exec path")
+        vm.run("net status", "Network offline")
         vm.run("type -P hello", "/usr/bin/hello")
         vm.run("busybox echo static-ok", "static-ok")
         vm.run("hello", "Hello, world!")
@@ -162,7 +168,7 @@ def test():
         vm.run('echo "${#guard} ${guard: -2}"', "8000 42")
         vm.run("pkg add apt bad/name 2>/dev/null || echo rejected", "rejected")
         vm.run("uname -m", "x86_64")
-        vm.run("uname -r", "0.3")
+        vm.run("uname -r", "0.4")
         vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
         vm.run("cat < /tmp/log", "two")
         vm.run("cat - < /tmp/log", "one")
@@ -200,7 +206,7 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        if "Usherb Kernel 0.3" not in vm.run("reboot"):
+        if "Usherb Kernel 0.4" not in vm.run("reboot"):
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")

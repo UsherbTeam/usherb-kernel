@@ -7,7 +7,7 @@ permissions:
 jobs:
   qemu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 16
+    timeout-minutes: 22
     steps:
       - name: Fetch the exact source archive for this commit
         env:
@@ -22,11 +22,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential xorriso e2fsprogs qemu-system-x86 seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
           /bin/bash-static --version
           file /bin/bash-static
+      - name: Test the private package helper and disk safeguards
+        run: python3 tests/broker.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test static and dynamic ELF, GNU Bash, VGA and ext2 persistence
+      - name: Test Git, static and dynamic ELF, GNU Bash, VGA and ext2 persistence
         run: make test
-      - name: Test host APT and Pacman imports and offline restart
+      - name: Test RTL8139, DNS, live APT and Pacman imports and offline restart
         run: |
           cp data.img build/empty.img
           sh -n run.sh
@@ -92,6 +94,7 @@ jobs:
             build/empty.img
             run.sh
             host/packages.py
+            host/serve.py
             PACKAGES.md
             README.md
             VM.md

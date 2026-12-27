@@ -2,6 +2,7 @@
 /* A small multi-call program. Runs in user mode with the same syscall ABI
  * that Bash uses, without a C library. */
 #include <stddef.h>
+#include "online.h"
 #include <stdint.h>
 
 static long call(long n, long a, long b, long c)
@@ -86,57 +87,51 @@ static int cat(const char *path)
     return failed;
 }
 
-/* Record requests on the guest data disk. Only the explicit host sync command
- * performs downloads. No shell text from the guest is run by the host. */
+/* Commands run as the guest's root. Downloads are delegated to the
+ * selected host manager through the kernel's fixed package endpoint. */
 static int package(int argc, char **argv)
 {
-    static const char request[] = "/etc/usherb.request";
-    if (argc == 2 && equal(argv[1], "list")) return cat("/etc/usherb.packages");
-    if (argc == 2 && equal(argv[1], "pending")) return cat(request);
-    if (argc == 2 && equal(argv[1], "clear")) {
-        long fd = call(2, (long)request, 01101, 0644);
-        if (fd < 0) return error("pkg", request);
-        call(3, fd, 0, 0);
-        return 0;
-    }
-    if (argc != 4 || !equal(argv[1], "add") ||
-        (!equal(argv[2], "apt") && !equal(argv[2], "pacman"))) {
-        send(2, "Usage: pkg list | pending | clear | add apt NAME | add pacman NAME\n");
-        return 2;
-    }
-    char record[80];
-    unsigned n = 0;
-    for (const char *s = argv[2]; *s; ++s) record[n++] = *s;
-    record[n++] = ' ';
-    const char *name = argv[3];
-    for (unsigned i = 0; ; ++i) {
-        char c = name[i];
-        if (!c && i) break;
-        if (i >= 63 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                        (i && (c == '.' || c == '-' || c == '+' || c == '_')))) {
-            send(2, "pkg: invalid package name\n");
-            return 2;
-        }
-        record[n++] = c;
-    }
-    record[n++] = '\n';
-    long fd = call(2, (long)request, 02101, 0644); /* append */
-    if (fd < 0) return error("pkg", request);
-    long result = call(1, fd, (long)record, n);
-    call(3, fd, 0, 0);
-    if (result != (long)n) return error("pkg", request);
-    return send(1, "Queued. Stop the VM, then run sh run.sh --sync on the host.\n");
+    const char *cmd = argv[0];
+    if ((argc == 2 && ((equal(cmd, "pkg") && equal(argv[1], "list")) ||
+                       (equal(cmd, "pacman") && equal(argv[1], "-Q")))) ||
+        (argc == 3 && equal(cmd, "apt") && equal(argv[1], "list") &&
+         equal(argv[2], "--installed"))) return cat("/etc/usherb.packages");
+    if (argc == 3 && equal(cmd, "apt") && equal(argv[1], "install"))
+        return call(SYS_ONLINE, ADD_APT, (long)argv[2], 0) < 0;
+    if (argc == 3 && equal(cmd, "pacman") && equal(argv[1], "-S"))
+        return call(SYS_ONLINE, ADD_PACMAN, (long)argv[2], 0) < 0;
+    if (argc == 4 && equal(cmd, "pkg") && equal(argv[1], "add") &&
+        (equal(argv[2], "apt") || equal(argv[2], "pacman")))
+        return call(SYS_ONLINE, equal(argv[2], "apt") ? ADD_APT : ADD_PACMAN,
+                    (long)argv[3], 0) < 0;
+    send(2, "Usherb: apt install NAME | pacman -S NAME | pkg list\n");
+    return 2;
+}
+
+static int network(int argc, char **argv)
+{
+    if (argc == 1 || (argc == 2 && equal(argv[1], "status")))
+        return call(SYS_ONLINE, NET_STATUS, 0, 0) < 0;
+    if (argc == 3 && equal(argv[1], "dns"))
+        return call(SYS_ONLINE, NET_DNS, (long)argv[2], 0) < 0;
+    if ((argc == 3 || argc == 4) && equal(argv[1], "get"))
+        return call(SYS_ONLINE, NET_GET, (long)argv[2],
+                    (long)(argc == 4 ? argv[3] : "/")) < 0;
+    send(2, "Usage: net status | net dns HOST | net get HOST [PATH]\n");
+    return 2;
 }
 
 static int utility(int argc, char **argv)
 {
     const char *cmd = argv[0];
-    if (equal(cmd, "pkg")) return package(argc, argv);
+    if (equal(cmd, "net")) return network(argc, argv);
+    if (equal(cmd, "pkg") || equal(cmd, "apt") || equal(cmd, "pacman"))
+        return package(argc, argv);
     if (equal(cmd, "uname")) {
         if (argc == 1 || (argc == 2 && equal(argv[1], "-s"))) return send(1, "Usherb\n");
         if (argc == 2 && equal(argv[1], "-m")) return send(1, "x86_64\n");
-        if (argc == 2 && equal(argv[1], "-r")) return send(1, "0.3\n");
-        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb 0.3 x86_64\n");
+        if (argc == 2 && equal(argv[1], "-r")) return send(1, "0.4\n");
+        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb 0.4 x86_64\n");
         send(2, "Usage: uname [-s|-m|-r|-a]\n");
         return 2;
     }

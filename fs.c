@@ -2,6 +2,7 @@
 /* Usherb's ext2 subset. One trusted, single-group disk made by mkfs.sh.
  * The shell is the sole writer. All disk structures are little-endian. */
 #include "fs.h"
+#include "ide.h"
 #include "kernel.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -85,40 +86,9 @@ static union page super_page, group_page, block_map, inode_map;
 #define SB (super_page.super)
 #define GD (group_page.group)
 
-/* ATA PIO on the legacy primary IDE master. Poll with a finite timeout. */
-static inline void out8(uint16_t port, uint8_t value)
+static int disk_error(void)
 {
-    __asm__ volatile ("outb %0,%1" :: "a"(value), "Nd"(port));
-}
-
-static inline uint8_t in8(uint16_t port)
-{
-    uint8_t value;
-    __asm__ volatile ("inb %1,%0" : "=a"(value) : "Nd"(port));
-    return value;
-}
-
-static int wait_ata(int need_data)
-{
-    for (int i = 0; i < 4; ++i) (void)in8(0x3f6);
-    /* A VM can be descheduled while the drive is completing its cache flush.
-       Never replay a possibly completed write on timeout. */
-    uint8_t status = 0;
-    for (unsigned i = 0; i < 2000000; ++i) {
-        status = in8(0x1f7);
-        if (!status || status == 0xff) break;
-        if (status & 0x80) continue;  /* BSY */
-        if (status & 0x21) break;     /* DF or ERR */
-        if (!!(status & 8) == need_data) return 0;
-    }
-    if (mounted) {
-        const char *digits = "0123456789abcdef";
-        console_write(need_data ? "IDE data wait failed, status 0x" :
-                                  "IDE completion failed, status 0x");
-        console_putc(digits[status >> 4]);
-        console_putc(digits[status & 15]);
-        console_write(". Disk taken offline.\n");
-    }
+    if (mounted) console_write("IDE error. Data disk taken offline.\n");
     mounted = 0;
     return IO;
 }
@@ -126,27 +96,7 @@ static int wait_ata(int need_data)
 static int transfer(unsigned block, union page *page, int write)
 {
     if (!block || block >= BLOCKS || (write && !mounted)) return FORMAT;
-    for (unsigned half = 0; half < 2; ++half) {
-        unsigned sector = block * 2 + half;
-        uint8_t *ptr = page->data + half * 512;
-        size_t count = 256;
-        out8(0x1f6, 0xe0);
-        for (int i = 0; i < 4; ++i) (void)in8(0x3f6);
-        out8(0x1f2, 1);
-        out8(0x1f3, sector);
-        out8(0x1f4, sector >> 8);
-        out8(0x1f5, 0);
-        out8(0x1f7, write ? 0x30 : 0x20);
-        TRY(wait_ata(1));
-        if (write)
-            __asm__ volatile ("cld; rep outsw" : "+S"(ptr), "+c"(count)
-                              : "d"((uint16_t)0x1f0) : "memory");
-        else
-            __asm__ volatile ("cld; rep insw" : "+D"(ptr), "+c"(count)
-                              : "d"((uint16_t)0x1f0) : "memory");
-        TRY(wait_ata(0));
-    }
-    return 0;
+    return ide_transfer(0, 2 * block, 2, page->data, write) < 0 ? disk_error() : 0;
 }
 
 /* Block 1 is the first bit of the block bitmap. Inodes also start at 1. */
@@ -182,7 +132,6 @@ static int save_inode(unsigned ino, const struct inode *node)
 int fs_mount(void)
 {
     mounted = 0;
-    out8(0x3f6, 2);  /* disable IDE interrupts */
     TRY(transfer(1, &super_page, 0));
     if (SB.magic != 0xef53 || SB.state != 1 || SB.first != 1 || SB.log_block ||
         SB.blocks != BLOCKS || SB.bpg < BLOCKS || SB.inodes != INODES ||
@@ -405,8 +354,7 @@ static int sync_maps(void)
     TRY(transfer(4, &inode_map, 1));
     TRY(transfer(2, &group_page, 1));
     TRY(transfer(1, &super_page, 1));
-    out8(0x1f7, 0xe7);  /* FLUSH CACHE */
-    return wait_ata(0);
+    return ide_flush(0) < 0 ? disk_error() : 0;
 }
 
 enum operation { WRITE, TOUCH, MKDIR, REMOVE };

@@ -11,9 +11,8 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none \
           -I. -MMD -MP
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
-           build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o
-VM := $(QEMU) -machine pc -m 256M -boot order=d -cdrom build/usherb.iso \
-      -drive file=$(DISK),format=raw,if=ide,index=0 -nic none -monitor none
+           build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
+           build/ide.o build/rtl8139.o build/net.o build/online.o
 
 .PHONY: all clean run run-serial test
 all: build/usherb.iso $(DISK)
@@ -45,7 +44,8 @@ build/usherb.elf: build/kernel.elf
 # Host-side package extraction only, no maintainer scripts.
 build/packages.tar: host/packages.py Makefile | build
 	mkdir -p build/debs
-	cd build/debs && apt-get download hello:amd64 busybox-static:amd64 libc6:amd64
+	cd build/debs && apt-get download hello:amd64 busybox-static:amd64 libc6:amd64 \
+	    git:amd64 libpcre2-8-0:amd64 zlib1g:amd64
 	python3 host/packages.py build $@ build/debs/*.deb
 
 build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC) build/packages.tar
@@ -62,10 +62,10 @@ $(DISK):
 	sh mkfs.sh "$@"
 
 run: all
-	$(VM) -serial stdio
+	QEMU="$(QEMU)" DISK="$(DISK)" sh run.sh --window
 
 run-serial: all
-	$(VM) -display none -serial stdio
+	QEMU="$(QEMU)" DISK="$(DISK)" sh run.sh
 
 test: build/usherb.iso
 	python3 tests/boot.py

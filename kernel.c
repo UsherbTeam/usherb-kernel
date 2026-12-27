@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "kernel.h"
 #include "packages.h"
+#include "net.h"
 #include "arch.h"
 #include "runtime.h"
 #include "vfs.h"
@@ -280,10 +281,12 @@ void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
-    console_write("Usherb Kernel 0.3 (x86_64)\n");
+    console_write("Usherb Kernel 0.4 (x86_64)\n");
     if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
     if (vfs_init() < 0)
         console_write("Filesystem unavailable. Running without a data disk.\n");
+    if (pkg_mount() < 0) console_write("Package disk invalid. Live installs disabled.\n");
+    if (net_init() == 0) console_write("RTL8139 ready. Try net status or pkg list.\n");
     if (start_bash() < 0) console_write("Could not load GNU Bash.\n");
     console_write("Usherb recovery console\n");
     shell_run();

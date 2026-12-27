@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path, PurePosixPath
 import re
+import struct
 import subprocess as sp
 import sys
 import tarfile
@@ -15,8 +16,11 @@ from urllib.parse import unquote, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 LIMIT = 24 * 1024 * 1024
+DELTA_LIMIT = 12 * 1024 * 1024
+DOWNLOAD_LIMIT = 128 * 1024 * 1024
+GIT_LIBS = {"apt": ("libpcre2-8-0", "zlib1g"), "pacman": ("pcre2", "zlib")}
 MANIFEST = "etc/usherb.packages"
-RESERVED = set("bash sh pkg uname cat ls mkdir touch rm write clear halt reboot".split())
+RESERVED = set("bash sh pkg net apt pacman uname cat ls mkdir touch rm write clear halt reboot".split())
 NAME = re.compile(r"[a-z0-9][a-z0-9+._-]{0,62}")
 SAFE = re.compile(r"[a-zA-Z0-9_+.-]+")
 CORE_LIBS = {"ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libpthread.so.0",
@@ -57,14 +61,27 @@ def pacman_record(opts, repo, name, version, url):
     raise ValueError(f"No matching {repo}/{name} in the local Pacman sync database")
 
 
+def validate(manager, name):
+    require(manager in ("apt", "pacman") and isinstance(name, str) and NAME.fullmatch(name),
+            "Invalid package request")
+
+
 def fetch(manager, name, work):
-    require(NAME.fullmatch(name) and manager in ("apt", "pacman"), "Invalid package request")
+    validate(manager, name)
     folder = Path(tempfile.mkdtemp(dir=work))
-    print("Downloading", manager, name, flush=True)
+    print("Downloading", manager, name, file=sys.stderr, flush=True)
     if manager == "apt":
-        sp.run(["apt-get", "download", "--", name + ":amd64"], cwd=folder, check=True)
+        # APT checks package hashes against the host's authenticated indexes.
+        # Keep stdout free for the binary transport when called by serve.py.
+        sp.run(["apt-get", "-o", "APT::Get::AllowUnauthenticated=false",
+                "-o", "Acquire::AllowInsecureRepositories=false",
+                "-o", "Acquire::Retries=1", "-o", "Acquire::http::Timeout=30",
+                "-o", "Acquire::https::Timeout=30", "download", "--", name + ":amd64"],
+               cwd=folder, stdout=sys.stderr, check=True)
         files = list(folder.glob("*.deb"))
-        require(len(files) == 1, "APT did not return one .deb")
+        require(len(files) == 1 and files[0].is_file() and not files[0].is_symlink(),
+                "APT did not return one .deb")
+        require(files[0].stat().st_size <= DOWNLOAD_LIMIT, "APT archive too large")
         return files[0]
     # Resolve with the user's current Pacman sync database, without installing
     # or upgrading any host packages. Accept HTTPS and verify the database hash.
@@ -72,15 +89,18 @@ def fetch(manager, name, work):
     opts = ["--config", config] if config else []
     info = command("pacman", *opts, "-Spdd", "--print-format", "%n|%v|%r|%l|%a|%h", "--", name)
     pkg, version, repo, url, arch, digest = info.split("|")
-    require(pkg == name and urlparse(url).scheme == "https", "Select an HTTPS Pacman mirror")
+    mirror = urlparse(url)
+    require(pkg == name and mirror.scheme == "https" and mirror.hostname,
+            "Select an HTTPS Pacman mirror for the requested package")
     if not re.fullmatch("[a-f0-9]{64}", digest) or arch == "%a":
         arch, digest = pacman_record(opts, repo, name, version, url)
     require(arch == "x86_64" and re.fullmatch("[a-f0-9]{64}", digest),
             "Need an x86_64 package with a SHA-256 entry in the Pacman database")
     target = folder / "package.pkg.tar.zst"
-    sp.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
-            "--max-time", "120", "--max-filesize", str(128 * 1024 * 1024),
+    sp.run(["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+            "--max-time", "120", "--max-filesize", str(DOWNLOAD_LIMIT),
             "-o", target, "--", url], check=True)
+    require(target.stat().st_size <= DOWNLOAD_LIMIT, "Pacman archive too large")
     with target.open("rb") as src:
         sha = hashlib.sha256()
         for block in iter(lambda: src.read(65536), b""):
@@ -89,20 +109,100 @@ def fetch(manager, name, work):
     return target
 
 
-def elf_path(member):
+def library_path(name):
+    prefix = "lib64/" if name == "ld-linux-x86-64.so.2" else "lib/x86_64-linux-gnu/"
+    return prefix + name
+
+
+def elf_path(member, package=None):
     p = PurePosixPath(member.name)
     if p.is_absolute() or ".." in p.parts or not SAFE.fullmatch(p.name):
+        return None
+    if package == "git":
+        # Either end of the /usr/bin/git <-> git-core/git hard link may
+        # carry the payload. Both map to a single in-guest executable.
+        if (p.name == "git" and str(p.parent) in
+                ("bin", "usr/bin", "usr/lib/git-core", "usr/libexec/git-core")
+                and member.mode & 0o111):
+            return "usr/bin/git", True
         return None
     if str(p.parent) in ("bin", "usr/bin"):
         if p.name not in RESERVED and member.mode & 0o111:
             return str(p), True
     if str(p.parent) in ("lib", "lib64", "usr/lib", "usr/lib64",
                         "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu"):
-        if p.name == "ld-linux-x86-64.so.2":
-            return "lib64/" + p.name, False
         if ".so" in p.name:
-            return "lib/x86_64-linux-gnu/" + p.name, False
+            return library_path(p.name), False
     return None
+
+
+def soname(data):
+    """Read ELF64 DT_SONAME from the dynamic table without running the binary."""
+    offset, = struct.unpack_from("<Q", data, 32)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    if stride < 56 or count > 512 or offset + stride * count > len(data):
+        return None
+    segments = []
+    strings = index = None
+    for i in range(count):
+        kind, _, pos, addr, _, size = struct.unpack_from("<IIQQQQ", data, offset + stride * i)
+        if pos + size > len(data):
+            continue
+        if kind == 1:  # PT_LOAD maps virtual addresses to file offsets
+            segments.append((pos, addr, size))
+        elif kind == 2:  # PT_DYNAMIC
+            for j in range(pos, pos + size - 15, 16):
+                tag, value = struct.unpack_from("<QQ", data, j)
+                if tag == 0:
+                    break
+                if tag == 5:
+                    strings = value
+                elif tag == 14:
+                    index = value
+    if strings is None or index is None:
+        return None
+    for pos, addr, size in segments:
+        delta = strings + index - addr
+        if 0 <= delta < size:
+            start = pos + delta
+            end = data.find(b"\0", start, min(pos + size, start + 100))
+            if end > start and data[start:end].isascii():
+                name = data[start:end].decode("ascii")
+                if SAFE.fullmatch(name) and ".so" in name:
+                    return library_path(name)
+    return None
+
+
+def runtime_files(package, found, links):
+    """Materialize one regular file per runtime library, never archive links."""
+    result = {}
+    libraries = {}
+    for key, (executable, data) in found.items():
+        if executable:
+            result[key] = (True, data)
+        else:
+            libraries.setdefault(data, set()).add(key)
+    for alias, target in links.items():
+        # Resolve links only within the selected archive members.
+        for _ in range(32):
+            if target in found:
+                executable, data = found[target]
+                if not executable:
+                    libraries[data].add(alias)
+                break
+            if target not in links:
+                break
+            target = links[target]
+    for data, paths in libraries.items():
+        # Prefer the loader's actual name. A versioned link also works for
+        # old objects that do not carry a DT_SONAME entry.
+        path = soname(data) or min(paths, key=lambda x: (
+            not bool(re.search(r"\.so\.[0-9]+$", x)), len(x), x))
+        if package in ("libc6", "glibc") and PurePosixPath(path).name not in CORE_LIBS:
+            continue
+        require(path not in result, f"Conflicting objects for {path}")
+        result[path] = (False, data)
+    return result
 
 
 def read_package(path):
@@ -120,26 +220,32 @@ def read_package(path):
     with sp.Popen(unpack, stdout=sp.PIPE) as proc:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
             for member in archive:
-                if not deb and member.name.lstrip("./") == "PKGINFO" and member.isfile():
-                    require(member.size < 65536, "Oversized metadata")
+                if not deb and str(PurePosixPath(member.name)) == ".PKGINFO" and member.isfile():
+                    require(name is None and member.size < 65536, "Invalid Pacman metadata")
                     metadata = dict(line.split(" = ", 1) for line in
                                     archive.extractfile(member).read().decode().splitlines() if " = " in line)
                     name, version, arch = (metadata.get(k) for k in ("pkgname", "pkgver", "arch"))
                     continue
-                dest = elf_path(member)
+                dest = elf_path(member, name)
                 if not dest:
                     continue
                 key, executable = dest
-                if member.issym() and not executable:
-                    links[key] = str(PurePosixPath(key).parent / PurePosixPath(member.linkname).name)
+                require(name, "Missing package metadata before ELF payload")
+                if member.issym() or member.islnk():
+                    target = PurePosixPath(member.linkname).name
+                    if not executable and SAFE.fullmatch(target) and ".so" in target:
+                        links[key] = library_path(target)
                     continue
-                if not member.isfile() or not (64 <= member.size <= 12 * 1024 * 1024):
+                if not member.isfile() or not (64 <= member.size <= DELTA_LIMIT):
                     continue
-                if name in ("libc6", "glibc") and PurePosixPath(key).name not in CORE_LIBS:
+                if name in ("libc6", "glibc") and executable:
                     continue
                 data = archive.extractfile(member).read()
                 if not (data.startswith(b"\x7fELF\x02\x01\x01") and data[18:20] == b"\x3e\x00"
                         and data[16:18] in (b"\x02\x00", b"\x03\x00")):
+                    continue
+                if key in found:
+                    require(found[key] == (executable, data), f"Conflicting ELF file {key}")
                     continue
                 total += len(data)
                 require(total <= LIMIT, "ELF payload exceeds 24 MiB")
@@ -151,9 +257,7 @@ def read_package(path):
     require(arch == ("amd64" if deb else "x86_64"), "Only x86-64 packages are supported")
     require(name and NAME.fullmatch(name) and version and re.fullmatch(r"[a-zA-Z0-9_.:+~-]+", version),
             "Invalid package metadata")
-    for key, target in links.items():
-        if target in found and key not in found:
-            found[key] = found[target]
+    found = runtime_files(name, found, links)
     require(found, f"{name}: no supported ELF files")
     return ("apt" if deb else "pacman"), name, version, found
 
@@ -181,8 +285,10 @@ def save(tar, files, manifest):
     require(tar.stat().st_size <= LIMIT, "Image too large (maximum 24 MiB)")
 
 
-def append(files, manifest, archive):
+def append(files, manifest, archive, expected=None):
     manager, name, version, entries = read_package(archive)
+    if expected is not None:
+        require((manager, name) == expected, "Downloaded package does not match request")
     label = f"{manager} {name} {version}"
     if label in manifest:
         return
@@ -191,7 +297,29 @@ def append(files, manifest, archive):
                 f"Conflicting package file {path}. Start from the base image to change versions.")
     files.update(entries)
     manifest.append(label)
-    print(label, "=>", ", ".join(sorted(entries)))
+    print(label, "=>", ", ".join(sorted(entries)), file=sys.stderr)
+
+
+def add_request(files, manifest, manager, name, work):
+    validate(manager, name)
+    dependencies = GIT_LIBS[manager] if name == "git" else ()
+    for package in (name, *dependencies):
+        if any(row.startswith(f"{manager} {package} ") for row in manifest):
+            continue
+        append(files, manifest, fetch(manager, package, work), expected=(manager, package))
+
+
+def download_delta(manager, name, work):
+    """Build one bounded USTAR response using only the selected host manager."""
+    validate(manager, name)
+    files, manifest = {}, []
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        folder = Path(tmp)
+        add_request(files, manifest, manager, name, folder)
+        image = folder / "delta.tar"
+        save(image, files, manifest)
+        require(image.stat().st_size <= DELTA_LIMIT, "Package delta exceeds 12 MiB")
+        return image.read_bytes()
 
 
 def requests(args):
@@ -226,10 +354,7 @@ def sync(args):
                 "/boot/packages.tar", tar], check=True)
         files, manifest = load_base(tar)
         for manager, name in pairs:
-            if any(row.startswith(f"{manager} {name} ") for row in manifest):
-                print(name, "already present")
-                continue
-            append(files, manifest, fetch(manager, name, folder))
+            add_request(files, manifest, manager, name, folder)
         tar.unlink()
         save(tar, files, manifest)
         image = folder / "new.iso"

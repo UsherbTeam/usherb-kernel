@@ -2,12 +2,13 @@
 /* Index an uncompressed POSIX ustar module once. The image is kept in
  * supervisor memory. The host writes only regular files, never links. */
 #include "arch.h"
+#include "ide.h"
 #include "packages.h"
 #include "fs.h"
 #include "string.h"
 #include <stdint.h>
 
-enum { SECTOR = 512, MAX_FILES = 192 };
+enum { SECTOR = 512, MAX_FILES = 384 };
 extern uint32_t package_bytes;
 static struct entry {
     char path[101];
@@ -16,6 +17,9 @@ static struct entry {
     int executable;
 } items[MAX_FILES];
 static unsigned count;
+static unsigned char manifest[8192];
+static unsigned manifest_size;
+#define MANIFEST "/etc/usherb.packages"
 
 static long octal(const unsigned char *p, unsigned n)
 {
@@ -44,18 +48,22 @@ static int safe_name(const unsigned char *p)
     return 0;
 }
 
-int pkg_init(void)
+/* Keep staged entries past 'count' until the entire archive is valid. */
+static int index_tar(const unsigned char *p, unsigned long left)
 {
-    const unsigned char *p = (const unsigned char *)(104UL << 20);
-    unsigned long left = package_bytes;
-    unsigned n = 0;
-    count = 0;
-    if (!left) return 0;
-    if (left > (24UL << 20)) return -1;
+    unsigned n = count, info_len = 0;
+    const unsigned char *info = NULL;
+    if (left % SECTOR) return -1;
     while (left >= SECTOR) {
         if (!p[0]) {
             if (left < 2 * SECTOR) return -1;
             for (unsigned i = 0; i < 2 * SECTOR; ++i) if (p[i]) return -1;
+            if (!info || !info_len || info[info_len - 1] != '\n') return -1;
+            for (unsigned i = 0; i < info_len; ++i)
+                if (info[i] != '\n' && (info[i] < 32 || info[i] > 126)) return -1;
+            memcpy(manifest + manifest_size, info, info_len);
+            manifest_size += info_len;
+            manifest[manifest_size] = 0;
             count = n;
             return 0;
         }
@@ -72,12 +80,34 @@ int pkg_init(void)
         struct entry *e = &items[n];
         e->path[0] = '/';
         strcpy(e->path + 1, (const char *)p);
-        for (unsigned j = 0; j < n; ++j)
-            if (!strcmp(e->path, items[j].path)) return -1;
         e->data = p + SECTOR;
         e->size = (unsigned long)len;
         e->executable = (mode & 0111) != 0;
-        ++n;
+        int meta = !strcmp(e->path, MANIFEST);
+        if (meta) {
+            if (info || e->executable || e->size >= sizeof manifest - manifest_size) return -1;
+            info = e->data;
+            info_len = e->size;
+            e->data = manifest;
+        } else {
+            const char *file;
+            if (e->executable && !strncmp(e->path, "/usr/bin/", 9)) file = e->path + 9;
+            else if (e->executable && !strncmp(e->path, "/bin/", 5)) file = e->path + 5;
+            else if (!e->executable && !strncmp(e->path, "/lib64/", 7)) file = e->path + 7;
+            else if (!e->executable && !strncmp(e->path, "/lib/x86_64-linux-gnu/", 22))
+                file = e->path + 22;
+            else return -1;
+            if (!*file || strchr(file, '/')) return -1;
+        }
+        unsigned j;
+        for (j = 0; j < n; ++j) {
+            if (strcmp(e->path, items[j].path)) continue;
+            if (j >= count || (!meta && (e->size != items[j].size ||
+                e->executable != items[j].executable ||
+                memcmp(e->data, items[j].data, e->size)))) return -1;
+            break;
+        }
+        if (j == n) ++n;
         p += step;
         left -= step;
     }
@@ -94,7 +124,7 @@ static struct entry *find(const char *path)
 const unsigned char *pkg_lookup(const char *path, unsigned long *size)
 {
     struct entry *e = find(path);
-    if (size) *size = e ? e->size : 0;
+    if (size) *size = !e ? 0 : e->data == manifest ? manifest_size : e->size;
     return e ? e->data : NULL;
 }
 
@@ -145,4 +175,100 @@ void pkg_list(const char *dir, void (*emit)(const char *, int))
         name[len] = 0;
         emit(name, slash != NULL);
     }
+}
+
+int pkg_init(void)
+{
+    if (!package_bytes) return 0;
+    if (package_bytes > (24UL << 20)) return -1;
+    return index_tar((const unsigned char *)(104UL << 20), package_bytes);
+}
+
+/* Append-only primary slave. Commit the catalog last, so an interrupted
+ * payload write cannot become a package at next boot. Never reformat here. */
+#define STORE ((unsigned char *)(224UL << 20))
+enum { CAPACITY = 24 << 20, DELTA = 12 << 20, SLOTS = 62 };
+static struct catalog {
+    char magic[16];
+    struct record { uint32_t length, checksum; } record[SLOTS];
+} disk;
+_Static_assert(sizeof disk == SECTOR, "package catalog size");
+static unsigned used, slots;
+static int writable;
+
+static uint32_t checksum(const unsigned char *data, unsigned length)
+{
+    uint32_t h = 2166136261u;
+    while (length--) h = (h ^ *data++) * 16777619u;
+    return h;
+}
+
+int pkg_mount(void)
+{
+    static const char magic[16] = "USHERB-PKG-1";
+    if (ide_transfer(1, 0, 1, &disk, 0) < 0) return 0; /* optional */
+    if (memcmp(magic, disk.magic, sizeof magic)) return -1;
+    for (; slots < SLOTS; ++slots) {
+        struct record r = disk.record[slots];
+        unsigned len = r.length;
+        if (!len) break;
+        if (len > DELTA || len > CAPACITY - used || len % SECTOR ||
+            ide_transfer(1, 1 + used / SECTOR, len / SECTOR, STORE + used, 0) < 0 ||
+            checksum(STORE + used, len) != r.checksum || index_tar(STORE + used, len) < 0)
+            return -1;
+        used += len;
+    }
+    for (unsigned i = slots; i < SLOTS; ++i)
+        if (disk.record[i].length || disk.record[i].checksum) return -1;
+    writable = 1;
+    return 1;
+}
+
+unsigned char *pkg_buffer(unsigned *limit)
+{
+    *limit = CAPACITY - used;
+    if (*limit > DELTA) *limit = DELTA;
+    if (slots == SLOTS) *limit = 0;
+    return writable ? STORE + used : NULL;
+}
+
+static int contains(const char *p, const char *name)
+{
+    size_t n = strlen(name);
+    while (*p) {
+        const char *end = strchr(p, '\n');
+        if (!end) break;
+        const char *start = strchr(p, ' ');
+        if (start && start < end && (size_t)(end - start) > n + 1 &&
+            !strncmp(start + 1, name, n) && start[n + 1] == ' ') return 1;
+        p = end + 1;
+    }
+    return 0;
+}
+
+int pkg_installed(const char *name)
+{
+    return contains((const char *)manifest, name);
+}
+
+int pkg_store(unsigned length, const char *name)
+{
+    unsigned limit, old_count = count, old_size = manifest_size;
+    unsigned char *data = pkg_buffer(&limit);
+    if (!data || !length || length > limit || index_tar(data, length) < 0) return -1;
+    if (contains((const char *)manifest + old_size, name)) {
+        disk.record[slots] = (struct record){length, checksum(data, length)};
+        if (ide_transfer(1, 1 + used / SECTOR, length / SECTOR, data, 1) == 0 &&
+            ide_flush(1) == 0 && ide_transfer(1, 0, 1, &disk, 1) == 0 &&
+            ide_flush(1) == 0) {
+            ++slots;
+            used += length;
+            return 0;
+        }
+        writable = 0;
+    }
+    count = old_count;
+    manifest_size = old_size;
+    manifest[old_size] = 0;
+    return writable ? -1 : -2;
 }
