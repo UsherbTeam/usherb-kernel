@@ -80,7 +80,9 @@ struct runtime {
 
 #ifdef NATIVE_DESKTOP
 #define HIGH (4UL << 30)
-#define TOP (20UL << 30)
+/* Large sparse reservations (including browser JIT arenas) do not
+   allocate physical RAM until user pages are touched. */
+#define TOP (48UL << 30)
 #define DIRECTORIES ((TOP - HIGH) >> 21)
 #endif
 
@@ -245,7 +247,8 @@ _Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame p
    Use only entire usable 2 MiB blocks above the PCI hole. The user high
    mapping window and the high-RAM kernel alias have independent PDPT
    entries, even for equal numeric virtual and physical addresses. */
-#define EXT_ALIAS (32UL << 30)
+#define EXT_ALIAS (64UL << 30)
+_Static_assert(EXT_ALIAS >= TOP, "upper RAM alias must stay outside the user range");
 #define EXT_FIRST (4UL << 30)
 #define EXT_END   (20UL << 30)
 #define EXT_BLOCKS ((EXT_END - EXT_FIRST) / BLOCK)

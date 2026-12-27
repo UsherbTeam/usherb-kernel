@@ -46,6 +46,8 @@ def session(home=None, video="vmware", expect_home=True):
                 from collections import Counter
                 if hasattr(vm, "fault_pid"):
                     print("Faulting thread tail", [e[1:] for e in events if e[0] == vm.fault_pid][-60:])
+                print("mmap ENOMEM (pid, requested MiB, low 16 bits)",
+                      [(p, opt) for p, nr, status, opt in events if nr == 0x7ff9][-20:])
                 print("Syscall counts", Counter(events).most_common(10))
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
                 print("Mapping and IPC", [e for e in events if e[1] in (25,42,49,50,53,54,55,77,288,319) and e[2] != -4096][-35:])
@@ -82,7 +84,8 @@ def resources():
         vm.run("echo bash64-restored", "bash64-restored")
         vm.run("stackattrstest", "stackattrs OK", timeout=40)
         vm.run("shmwindow", "shmwindow OK", timeout=60)
-        vm.run("wlsession", "wlsession OK", timeout=60)
+        from subsurface import run_subsurface
+        run_subsurface(vm)
         vm.run("memopstest", "memopstest OK", timeout=50)
         vm.run("spawntest", "spawntest OK", timeout=50)
         vm.run("sigstack", "sigstack OK", timeout=40)
@@ -213,9 +216,16 @@ def check_firefox_page(vm, direct):
         worker.join(timeout=2)
         save_frame(vm, "native-" + name)
         lines = tail.decode(errors="replace").splitlines()
+        if os.environ.get("WAYLAND_TEST_TRACE"):
+            events = [msg for msg in lines if any(x in msg for x in
+                      ("wl_surface@", "wl_callback@", "wl_buffer@"))]
+            print("Post-frame attaches:", sum(".attach(" in msg for msg in events))
+            for line in events[:10] + events[-10:]:
+                print(line[:200])
         for line in [line for line in lines if any(word in line.lower() for word in
                      ("error", "warning", "assert", "fault", "failed", "halting",
-                      "wl_keyboard@", "native exit", "halted.", "rip="))][-60:]:
+                      "childprocesslifecycle", "forkservice", "sandbox", "i/process",
+                      "d/process", "native exit", "halted.", "rip="))][-70:]:
             print(line[:380])
         print("Guest after first frame", tail[-1400:].decode(errors="replace"))
         if not (MACHINE.parent / ("firefox.url-ok" if direct else "firefox.input-ok")).exists():
@@ -233,8 +243,11 @@ def application(name, direct=False):
                     '<body style="margin:0;background:#1bba98">'
                     '<div style="background:#aa3d6c;height:50vh"></div>')
             vm.run(f"echo '{html}' > /home/desktop/colour.html && echo seeded", "seeded")
-            if os.environ.get("WAYLAND_TEST_TRACE") and not direct:
-                vm.run("export WAYLAND_DEBUG=server")
+            if os.environ.get("WAYLAND_TEST_TRACE"):
+                vm.run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5")
+                vm.run("export MOZ_SANDBOX_LOGGING=1")
+                if not direct:
+                    vm.run("export WAYLAND_DEBUG=server")
         if direct:
             vm.run("mkdir /home/desktop/test-profile && echo created", "created")
             launched = time.monotonic()
@@ -277,6 +290,10 @@ def application(name, direct=False):
             match = re.search(rb"User fault [^\n]*? pid=(0x[0-9a-fA-F]+)", log)
             if match:
                 vm.fault_pid = int(match.group(1), 16)
+        for line in log[:-5200].decode(errors="replace").splitlines():
+            if any(k in line.lower() for k in ("childprocesslifecycle", "forkservice",
+                    "sandbox", "i/process", "d/process", "failed", "error", "warning")):
+                print(line[:380])
         print(log[-5200:].decode(errors="replace"), flush=True)
         if b"first frame" not in log:
             scheduler_snapshot(vm)
@@ -340,6 +357,8 @@ if __name__ == "__main__":
             check_valve_libraries()
         elif sys.argv[1:] == ["kpty"]:
             with session() as vm:
+                from subsurface import run_subsurface
+                run_subsurface(vm)
                 vm.run("shmwindow", "shmwindow OK", timeout=60)
                 vm.run("sigstack", "sigstack OK", timeout=40)
                 vm.run("stackattrstest", "stackattrs OK", timeout=40)

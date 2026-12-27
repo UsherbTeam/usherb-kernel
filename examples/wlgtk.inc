@@ -71,7 +71,7 @@ static void pointer_focus(void)
 {
     struct surface *s, *target = NULL;
     wl_list_for_each_reverse(s, &seat.server->stack, link) {
-        if (!s->dying && seat.x >= s->x && seat.x < s->x + s->width &&
+        if (!s->dying && visible(s) && !s->no_input && seat.x >= s->x && seat.x < s->x + s->width &&
             seat.y >= s->y && seat.y < s->y + s->height) {
             target = s;
             break;
@@ -245,14 +245,18 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
     if (version >= 2) wl_seat_send_name(r, "seat0");
 }
 
-/* Subsurfaces share the parent's coordinate system. The private compositor
-   presents each submitted software buffer immediately. */
+/* Subsurfaces default to synchronized publication on parent commit. */
 static void sub_destroyed(struct wl_resource *r)
 {
     struct surface *s = wl_resource_get_user_data(r);
     if (!s) return;
+    wl_list_remove(&s->sibling);
+    wl_list_init(&s->sibling);
     s->sub = NULL;
     s->parent = NULL;
+    free(s->cached_pixels);
+    s->cached_pixels = NULL;
+    s->cached = s->desync = s->below = s->move = s->cached_input = 0;
     unmap(s);
 }
 
@@ -261,18 +265,57 @@ static void sub_position(struct wl_client *c, struct wl_resource *r, int32_t x, 
     (void)c;
     struct surface *s = wl_resource_get_user_data(r);
     if (!s) return;
-    s->relative_x = x < -W ? -W : x > W ? W : x;
-    s->relative_y = y < -H ? -H : y > H ? H : y;
+    s->next_x = x < -W ? -W : x > W ? W : x;
+    s->next_y = y < -H ? -H : y > H ? H : y;
+    s->move = 1;
 }
 
-static void sub_order(struct wl_client *c, struct wl_resource *r, struct wl_resource *sibling)
+static void sub_order(struct wl_resource *r, struct wl_resource *other, int above)
 {
-    (void)c; (void)r; (void)sibling;
+    struct surface *s = wl_resource_get_user_data(r);
+    struct surface *ref = wl_resource_get_user_data(other);
+    if (!s || !s->parent) return;
+    if (s == ref || !ref || (s->parent != ref && (!ref->sub || ref->parent != s->parent))) {
+        wl_resource_post_error(r, WL_SUBSURFACE_ERROR_BAD_SURFACE, "not a sibling");
+        return;
+    }
+    wl_list_remove(&s->sibling);
+    if (s->parent == ref) {
+        s->below = !above;
+        wl_list_insert(above ? &ref->children : ref->children.prev, &s->sibling);
+    } else {
+        s->below = ref->below;
+        wl_list_insert(above ? &ref->sibling : ref->sibling.prev, &s->sibling);
+    }
+}
+
+static void sub_above(struct wl_client *c, struct wl_resource *r, struct wl_resource *ref)
+{
+    (void)c;
+    sub_order(r, ref, 1);
+}
+
+static void sub_below(struct wl_client *c, struct wl_resource *r, struct wl_resource *ref)
+{
+    (void)c;
+    sub_order(r, ref, 0);
 }
 
 static void sub_sync(struct wl_client *c, struct wl_resource *r)
 {
-    (void)c; (void)r;
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s) s->desync = 0;
+}
+
+static void sub_desync(struct wl_client *c, struct wl_resource *r)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+    if (!s || s->desync) return;
+    s->desync = 1;
+    if (!synchronized_child(s) && (s->cached || s->cached_input ||
+                                  !wl_list_empty(&s->committed_frames)))
+        publish(s, c);
 }
 
 static void get_subsurface(struct wl_client *c, struct wl_resource *r, uint32_t id,
@@ -280,8 +323,8 @@ static void get_subsurface(struct wl_client *c, struct wl_resource *r, uint32_t 
 {
     static const struct wl_subsurface_interface impl = {
         .destroy = destroy, .set_position = sub_position,
-        .place_above = sub_order, .place_below = sub_order,
-        .set_sync = sub_sync, .set_desync = sub_sync
+        .place_above = sub_above, .place_below = sub_below,
+        .set_sync = sub_sync, .set_desync = sub_desync
     };
     struct surface *s = wl_resource_get_user_data(surface);
     struct surface *p = wl_resource_get_user_data(parent);
@@ -294,6 +337,7 @@ static void get_subsurface(struct wl_client *c, struct wl_resource *r, uint32_t 
     s->sub = wl_resource_create(c, &wl_subsurface_interface, 1, id);
     if (!s->sub) { wl_client_post_no_memory(c); return; }
     s->parent = p;
+    wl_list_insert(p->children.prev, &s->sibling);
     wl_resource_set_implementation(s->sub, &impl, s, sub_destroyed);
 }
 

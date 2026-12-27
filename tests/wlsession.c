@@ -43,6 +43,7 @@ static int connect_path(const char *dir)
 
 struct globals {
     struct wl_compositor *compositor;
+    struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
     struct xdg_wm_base *wm;
     struct wl_output *output;
@@ -55,6 +56,8 @@ static void global(void *data, struct wl_registry *registry, uint32_t id,
     struct globals *g = data;
     if (!strcmp(name, "wl_compositor") && version >= 4)
         g->compositor = wl_registry_bind(registry, id, &wl_compositor_interface, 4);
+    if (!strcmp(name, "wl_subcompositor"))
+        g->subcompositor = wl_registry_bind(registry, id, &wl_subcompositor_interface, 1);
     if (!strcmp(name, "wl_shm"))
         g->shm = wl_registry_bind(registry, id, &wl_shm_interface, 1);
     if (!strcmp(name, "xdg_wm_base"))
@@ -82,7 +85,49 @@ static void released(void *data, struct wl_buffer *buffer)
     ((struct globals *)data)->released = 1;
 }
 
-static void client(int report)
+enum { CW = 96, CH = 64, CHILD_BYTES = CW * CH * 4 };
+
+struct overlay {
+    struct wl_output *output;
+    struct wl_surface *surface;
+    struct wl_subsurface *sub;
+    struct wl_buffer *buffer;
+    int entered, frames;
+};
+
+static void child_enter(void *data, struct wl_surface *surface, struct wl_output *output)
+{
+    (void)surface;
+    struct overlay *child = data;
+    CHECK(output == child->output);
+    child->entered = 1;
+}
+
+static void child_leave(void *data, struct wl_surface *surface, struct wl_output *output)
+{
+    (void)surface; (void)output;
+    ((struct overlay *)data)->entered = 0;
+}
+
+static void child_frame(void *data, struct wl_callback *callback, uint32_t time)
+{
+    (void)time;
+    ++((struct overlay *)data)->frames;
+    wl_callback_destroy(callback);
+}
+
+/* In --pixels mode the QMP harness sends a newline on the serial console
+ * after reading the display. The Wayland client never accesses fb0. */
+static void capture(const char *phase)
+{
+    fprintf(stderr, "wlsession capture %s\n", phase);
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    char c;
+    CHECK(poll(&input, 1, 30000) == 1 && (input.revents & POLLIN));
+    CHECK(read(STDIN_FILENO, &c, 1) == 1 && c == '\n');
+}
+
+static void client(int report, int pixels)
 {
     const char *dir = getenv("XDG_RUNTIME_DIR");
     struct stat st;
@@ -109,7 +154,7 @@ static void client(int report)
         registry[i] = wl_display_get_registry(d[i]);
         CHECK(registry[i] && !wl_registry_add_listener(registry[i], &events, &g[i]));
         CHECK(wl_display_roundtrip(d[i]) >= 0);
-        CHECK(g[i].wm && g[i].shm && g[i].compositor && g[i].output);
+        CHECK(g[i].wm && g[i].shm && g[i].compositor && g[i].output && g[i].subcompositor);
         CHECK(wl_display_roundtrip(d[i]) >= 0);
     }
 
@@ -150,6 +195,7 @@ static void client(int report)
      * Force the server to map it before extending the backing memfd. */
     enum { W = 800, H = 600, BYTES = W * H * 4, FIRST = 24 * 24 * 4,
            PAGE = 4096, MAX_POOL = 4 << 20 };
+    _Static_assert(2 * CHILD_BYTES <= MAX_POOL - BYTES, "disjoint child buffers");
     int fd = memfd_create("wlsession", MFD_CLOEXEC);
     CHECK(fd >= 0 && !ftruncate(fd, FIRST));
     unsigned char *p = mmap(NULL, FIRST, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -162,7 +208,16 @@ static void client(int report)
     CHECK(!ftruncate(fd, MAX_POOL));
     p = mremap(p, FIRST, MAX_POOL, MREMAP_MAYMOVE);
     CHECK(p != MAP_FAILED && p[FIRST-1] == 0x4a && !p[MAX_POOL-1]);
-    p[MAX_POOL-1] = 0x91;
+    /* Non-overlapping shm buffers. The XRGB parent is fully opaque, so
+     * placing it above the earlier child would hide both child colors. */
+    uint32_t *background = (uint32_t *)(p + MAX_POOL - BYTES);
+    uint32_t *stripe = (uint32_t *)p;
+    for (int i = 0; i < W * H; ++i) background[i] = 0x0022344f;
+    for (int i = 0; i < CW * CH; ++i) {
+        stripe[i] = i % CW < 16 ? 0x00f5ad36 : 0x0035d4c6;
+        stripe[CW * CH + i] = 0x00d7568f;
+    }
+    p[MAX_POOL-1] = 0x91; /* unused X component */
     unsigned char *alias = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, PAGE);
     CHECK(alias != MAP_FAILED);
     CHECK(mremap(alias, PAGE, MAX_POOL, MREMAP_MAYMOVE) == MAP_FAILED);
@@ -179,15 +234,58 @@ static void client(int report)
     struct wl_buffer *b = wl_shm_pool_create_buffer(pool, MAX_POOL - BYTES,
                                                    W, H, 4*W, WL_SHM_FORMAT_XRGB8888);
     CHECK(b && !wl_buffer_add_listener(b, &buffer_events, g));
+    /* Firefox commits children before the first parent attach. Exercise
+     * default sync and explicit desync with disjoint buffers in one pool. */
+    static const struct wl_surface_listener child_events = {
+        .enter = child_enter, .leave = child_leave
+    };
+    static const struct wl_callback_listener frame_events = { .done = child_frame };
+    struct overlay child[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        struct overlay *o = &child[i];
+        o->output = g[0].output;
+        o->buffer = wl_shm_pool_create_buffer(pool, i * CHILD_BYTES, CW, CH,
+                                              4 * CW, WL_SHM_FORMAT_XRGB8888);
+        o->surface = wl_compositor_create_surface(g[0].compositor);
+        CHECK(o->buffer && o->surface && !wl_surface_add_listener(o->surface, &child_events, o));
+        o->sub = wl_subcompositor_get_subsurface(g[0].subcompositor, o->surface, s);
+        CHECK(o->sub);
+        if (i) wl_subsurface_set_desync(o->sub);
+        wl_surface_attach(o->surface, o->buffer, 0, 0);
+        wl_surface_damage_buffer(o->surface, 0, 0, CW, CH);
+        struct wl_callback *frame = wl_surface_frame(o->surface);
+        CHECK(frame && !wl_callback_add_listener(frame, &frame_events, o));
+        wl_surface_commit(o->surface);
+    }
     wl_shm_pool_destroy(pool);
+    /* A display sync may complete but the synchronized frame must wait. */
+    CHECK(wl_display_roundtrip(d[0]) >= 0 && !child[0].frames);
+
+    wl_subsurface_set_position(child[0].sub, 142, 118);
+    wl_subsurface_set_position(child[1].sub, 524, 361);
     wl_surface_attach(s, b, 0, 0);
     wl_surface_damage_buffer(s, 0, 0, W, H);
     wl_surface_commit(s);
     CHECK(wl_display_roundtrip(d[0]) >= 0 && g[0].released);
+    for (int i = 0; i < 2; ++i) CHECK(child[i].entered && child[i].frames == 1);
+
+    /* A position is parent state. Neither another child commit nor a new
+     * parent buffer should be needed to move the cached, synchronized child. */
+    wl_subsurface_set_position(child[0].sub, 310, 406);
+    CHECK(wl_display_roundtrip(d[0]) >= 0);
+    if (pixels) capture("pending");
+    wl_surface_commit(s);
+    CHECK(wl_display_roundtrip(d[0]) >= 0);
+    if (pixels) capture("moved");
     CHECK(wl_display_roundtrip(d[1]) >= 0);
     for (int i = 1; i >= 0; --i) {
         if (i == 0) {
             CHECK(wl_display_roundtrip(d[0]) >= 0);
+            for (int j = 0; j < 2; ++j) {
+                wl_subsurface_destroy(child[j].sub);
+                wl_surface_destroy(child[j].surface);
+                wl_buffer_destroy(child[j].buffer);
+            }
             xdg_toplevel_destroy(top);
             xdg_surface_destroy(x);
             wl_surface_destroy(s);
@@ -196,6 +294,7 @@ static void client(int report)
         wl_output_release(g[i].output);
         xdg_wm_base_destroy(g[i].wm);
         wl_shm_destroy(g[i].shm);
+        wl_subcompositor_destroy(g[i].subcompositor);
         wl_compositor_destroy(g[i].compositor);
         wl_registry_destroy(registry[i]);
         CHECK(wl_display_roundtrip(d[i]) >= 0);
@@ -209,13 +308,14 @@ static void client(int report)
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && !strcmp(argv[1], "--client")) {
-        client(atoi(argv[2]));
+    if (argc == 3 && (!strcmp(argv[1], "--client") || !strcmp(argv[1], "--client-pixels"))) {
+        client(atoi(argv[2]), !strcmp(argv[1], "--client-pixels"));
         return 0;
     }
     const char *base = getenv("XDG_RUNTIME_DIR");
     int report[2];
-    CHECK(argc == 1 && base && !pipe(report));
+    int pixels = argc == 2 && !strcmp(argv[1], "--pixels");
+    CHECK((argc == 1 || pixels) && base && !pipe(report));
     pid_t launcher = fork();
     CHECK(launcher >= 0);
     if (!launcher) {
@@ -225,7 +325,7 @@ int main(int argc, char **argv)
         CHECK(!setenv("WAYLAND_SOCKET", "-1", 1));
         CHECK(!setenv("WAYLAND_DISPLAY_COMPOSITOR", "unused", 1));
         execl("/usr/bin/wlrun", "wlrun", "--gtk", "/usr/bin/wlsession",
-              "--client", arg, (char *)NULL);
+              pixels ? "--client-pixels" : "--client", arg, (char *)NULL);
         perror("wlsession: exec wlrun");
         _exit(1);
     }

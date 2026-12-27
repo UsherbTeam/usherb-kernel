@@ -30,7 +30,11 @@ struct surface {
     struct surface *parent;
     int relative_x, relative_y, cursor, popup, popup_width, popup_height;
     struct wl_listener buffer_gone;
-    struct wl_list frames, link;
+    struct wl_list frames, committed_frames, link, children, sibling;
+    int desync, below, applied, move, next_x, next_y;
+    int no_input, input_pending, input_empty, cached_input, cached_empty;
+    int cached, cached_w, cached_h, cached_alpha, cached_dx, cached_dy;
+    uint32_t *cached_pixels;
     int attached, role, configured, waiting, reconfigure, dying;
     uint32_t serial;
     int x, y, dx, dy, width, height, alpha;
@@ -94,17 +98,54 @@ static uint32_t over(uint32_t src, uint32_t dst)
     return rgb;
 }
 
+/* A parent may get its first buffer after its children, as in GTK. Keep
+ * siblings with their own top-level regardless of attachment order. */
+static int visible(struct surface *s)
+{
+    while (s && s->sub && s->pixels) s = s->parent;
+    return s && s->pixels;
+}
+
+static void stack_tree(struct surface *s, struct wl_list *list)
+{
+    struct surface *child;
+    wl_list_for_each(child, &s->children, sibling) {
+        child->x = s->x + child->relative_x;
+        child->y = s->y + child->relative_y;
+        if (child->pixels && child->below) stack_tree(child, list);
+    }
+    wl_list_remove(&s->link);
+    wl_list_insert(list->prev, &s->link);
+    wl_list_for_each(child, &s->children, sibling)
+        if (child->pixels && !child->below) stack_tree(child, list);
+}
+
+static void arrange(struct compositor *server)
+{
+    struct surface *root[MAX_SURFACES], *s;
+    unsigned n = 0;
+    wl_list_for_each(s, &server->stack, link)
+        if (!s->sub) root[n++] = s;
+    for (unsigned i = 0; i < n; ++i) stack_tree(root[i], &server->stack);
+}
+
+static void pointer_focus(void);
+
 static void repaint(struct compositor *server)
 {
     static uint32_t image[W * H];
     memset(image, 0, sizeof image);
     struct surface *s;
     wl_list_for_each(s, &server->stack, link) {
-        for (int j = 0; j < s->height; ++j) {
-            uint32_t *row = image + (s->y + j) * W + s->x;
-            const uint32_t *src = s->pixels + j * s->width;
-            if (!s->alpha) memcpy(row, src, s->width * 4);
-            else for (int x = 0; x < s->width; ++x) row[x] = over(src[x], row[x]);
+        if (!visible(s)) continue;
+        int left = s->x < 0 ? -s->x : 0;
+        int right = W - s->x < s->width ? W - s->x : s->width;
+        if (right <= left) continue;
+        for (int j = s->y < 0 ? -s->y : 0; j < s->height && s->y + j < H; ++j) {
+            uint32_t *row = image + (s->y + j) * W + (s->x + left);
+            const uint32_t *src = s->pixels + j * s->width + left;
+            if (!s->alpha) memcpy(row, src, (right-left) * 4);
+            else for (int x = 0; x < right-left; ++x) row[x] = over(src[x], row[x]);
         }
     }
     if (gtk_mode) cursor(image);
@@ -130,9 +171,8 @@ static void unmap(struct surface *s)
 /* libwayland checks the pool extent. Check each RGB row, and retain our own
  * copy before releasing the client's buffer. Closing a window may uncover
  * pixels that the client has long since overwritten in its shm pool. */
-static int present(struct surface *s)
+static int cache_buffer(struct surface *s)
 {
-    struct compositor *server = s->server;
     struct wl_shm_buffer *b = wl_shm_buffer_get(s->pending);
     if (!b) return -1;
     int w = wl_shm_buffer_get_width(b), h = wl_shm_buffer_get_height(b);
@@ -147,6 +187,27 @@ static int present(struct surface *s)
        visible rectangle using the original buffer's row pitch. */
     if (w > W) w = W;
     if (h > H) h = H;
+    uint32_t *copy = realloc(s->cached_pixels, w*h*4);
+    if (!copy) return -1;
+    s->cached_pixels = copy;
+    wl_shm_buffer_begin_access(b);
+    const unsigned char *src = wl_shm_buffer_get_data(b);
+    for (int j = 0; j < h; ++j)
+        memcpy(copy + j*w, src + (size_t)j*stride, w*4);
+    wl_shm_buffer_end_access(b);
+    s->cached_alpha = format == WL_SHM_FORMAT_ARGB8888;
+    s->cached_w = w;
+    s->cached_h = h;
+    s->cached_dx = s->dx;
+    s->cached_dy = s->dy;
+    s->cached = 1;
+    return 0;
+}
+
+static int present(struct surface *s)
+{
+    struct compositor *server = s->server;
+    int w = s->cached_w, h = s->cached_h;
     long x = s->x, y = s->y;
     if (gtk_mode && s->parent) {
         x = s->parent->x + s->relative_x;
@@ -159,21 +220,16 @@ static int present(struct surface *s)
         x = 72 + 220 * (n % 3);
         y = 84 + 144 * (n % 4);
     }
-    x += s->dx;
-    y += s->dy;
+    x += s->cached_dx;
+    y += s->cached_dy;
     if (server->front == MAP_FAILED) server->front = framebuffer();
     if (server->front == MAP_FAILED) return -1;
 
     int first = !s->pixels;
-    uint32_t *copy = realloc(s->pixels, w*h*4);
-    if (!copy) return -1;
-    s->pixels = copy;
-    wl_shm_buffer_begin_access(b);
-    const unsigned char *src = wl_shm_buffer_get_data(b);
-    for (int j = 0; j < h; ++j)
-        memcpy(copy + j*w, src + (size_t)j*stride, w*4);
-    wl_shm_buffer_end_access(b);
-    s->alpha = format == WL_SHM_FORMAT_ARGB8888;
+    free(s->pixels);
+    s->pixels = s->cached_pixels;
+    s->cached_pixels = NULL;
+    s->alpha = s->cached_alpha;
     s->x = x < 0 ? 0 : x > W-w ? W-w : x;
     s->y = y < 0 ? 0 : y > H-h ? H-h : y;
     s->width = w;
@@ -184,11 +240,7 @@ static int present(struct surface *s)
         wl_resource_for_each(output, &server->outputs)
             if (owns(output, s)) wl_surface_send_enter(s->resource, output);
     }
-    if (first) input_focus(s, 1);
-    repaint(server);
-    if (gtk_mode && !server->presented && s->top)
-        fprintf(stderr, "Usherb Wayland: first frame %dx%d\n", w, h);
-    if (!gtk_mode || s->top) server->presented = 1;
+    if (first && s->top) input_focus(s, 1);
     return 0;
 }
 
@@ -266,6 +318,73 @@ static void configure(struct surface *s)
     xdg_surface_send_configure(s->xdg, s->serial);
 }
 
+static int synchronized_child(struct surface *s)
+{
+    for (; s && s->sub; s = s->parent)
+        if (!s->desync) return 1;
+    return 0;
+}
+
+/* Sync children publish their cached buffer with their parent. A frame
+ * request is eligible only after a commit on its own surface. */
+static int apply_tree(struct surface *s, int inherited)
+{
+    if (s->cached_input) {
+        s->no_input = s->cached_empty;
+        s->cached_input = 0;
+    }
+    if (s->cached) {
+        if (s->cached < 0) unmap(s);
+        else if (present(s)) return -1;
+        s->cached = 0;
+    }
+    s->applied = 1;
+    struct surface *c;
+    wl_list_for_each(c, &s->children, sibling) {
+        if (c->move) {
+            c->relative_x = c->next_x;
+            c->relative_y = c->next_y;
+            c->move = 0;
+        }
+        if ((inherited || !c->desync) && apply_tree(c, 1)) return -1;
+    }
+    return 0;
+}
+
+static void publish(struct surface *s, struct wl_client *client)
+{
+    struct compositor *server = s->server;
+    if (apply_tree(s, 0)) {
+        server->failed = 1;
+        wl_client_post_implementation_error(client, "framebuffer unavailable");
+        return;
+    }
+    if (gtk_mode) {
+        arrange(server);
+        pointer_focus();
+    }
+    if (server->front != MAP_FAILED && !s->cursor) repaint(server);
+    if (s->pixels && (s->top || !gtk_mode)) {
+        if (gtk_mode && !server->presented)
+            fprintf(stderr, "Usherb Wayland: first frame %dx%d\n", s->width, s->height);
+        server->presented = 1;
+    }
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    for (unsigned i = 0; i < MAX_SURFACES; ++i) {
+        struct surface *c = &server->surfaces[i];
+        if (!c->applied || !c->resource || c->dying) continue;
+        c->applied = 0;
+        if (!c->pixels && !c->cursor) continue;
+        while (!wl_list_empty(&c->committed_frames)) {
+            struct wl_resource *cb = wl_resource_from_link(c->committed_frames.next);
+            wl_callback_send_done(cb, ms);
+            wl_resource_destroy(cb);
+        }
+    }
+}
+
 static void commit(struct wl_client *client, struct wl_resource *surface)
 {
     struct surface *s = wl_resource_get_user_data(surface);
@@ -290,26 +409,26 @@ static void commit(struct wl_client *client, struct wl_resource *surface)
         return;
     }
     if (s->pending) {
-        if (!s->cursor && present(s)) {
+        if (!s->cursor && cache_buffer(s)) {
             s->server->failed = 1;
-            wl_client_post_implementation_error(client, "expected a fitting RGB32 shm buffer and fb0");
+            wl_client_post_implementation_error(client, "expected a fitting RGB32 shm buffer");
             return;
         }
         wl_buffer_send_release(s->pending);
     } else if (s->attached) {
-        unmap(s);
+        free(s->cached_pixels);
+        s->cached_pixels = NULL;
+        s->cached = -1;
     }
     forget_buffer(s);
-    if (!s->pixels && !s->cursor) return;
-
-    struct timespec now = {0};
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    uint32_t ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
-    while (!wl_list_empty(&s->frames)) {
-        struct wl_resource *cb = wl_resource_from_link(s->frames.next);
-        wl_callback_send_done(cb, ms);
-        wl_resource_destroy(cb);
+    if (s->input_pending) {
+        s->cached_input = 1;
+        s->cached_empty = s->input_empty;
+        s->input_pending = 0;
     }
+    wl_list_insert_list(s->committed_frames.prev, &s->frames);
+    wl_list_init(&s->frames);
+    if (!synchronized_child(s)) publish(s, client);
 }
 
 static void drop_surface(struct wl_resource *surface)
@@ -317,18 +436,32 @@ static void drop_surface(struct wl_resource *surface)
     struct surface *s = wl_resource_get_user_data(surface);
     forget_buffer(s);
     unmap(s);
-    if (s->sub) wl_resource_set_user_data(s->sub, NULL);
+    free(s->cached_pixels);
+    s->cached_pixels = NULL;
+    if (s->sub) {
+        wl_list_remove(&s->sibling);
+        wl_resource_set_user_data(s->sub, NULL);
+    }
     for (unsigned i = 0; i < MAX_SURFACES; ++i) {
         struct surface *child = &s->server->surfaces[i];
-        if (child->parent == s) child->parent = NULL;
+        if (child->parent == s) {
+            if (child->sub) {
+                wl_list_remove(&child->sibling);
+                wl_list_init(&child->sibling);
+            }
+            child->parent = NULL;
+        }
     }
     s->resource = NULL;
     s->wm = s->xdg = s->top = s->sub = NULL;
     /* The slot and its frame list stay alive during arbitrary-order
      * destruction by libwayland on disconnect. */
-    if (!s->dying && !s->server->disconnected)
+    if (!s->dying && !s->server->disconnected) {
         while (!wl_list_empty(&s->frames))
             wl_resource_destroy(wl_resource_from_link(s->frames.next));
+        while (!wl_list_empty(&s->committed_frames))
+            wl_resource_destroy(wl_resource_from_link(s->committed_frames.next));
+    }
 }
 
 static void destroy_surface(struct wl_client *client, struct wl_resource *surface)
@@ -363,11 +496,30 @@ static void object_hint(struct wl_client *client, struct wl_resource *surface,
     (void)client; (void)surface; (void)region;
 }
 
+/* A child can request pass-through pointer input with an empty region.
+ * Copy that property at request time since GTK destroys the region early.
+ * Nonempty regions still use rectangular surface hit testing. */
+static void add_region(struct wl_client *client, struct wl_resource *r,
+                       int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    (void)client; (void)x; (void)y;
+    if (w > 0 && h > 0) wl_resource_set_user_data(r, r);
+}
+
+static void input_region(struct wl_client *client, struct wl_resource *surface,
+                         struct wl_resource *region)
+{
+    (void)client;
+    struct surface *s = wl_resource_get_user_data(surface);
+    s->input_pending = 1;
+    s->input_empty = region && !wl_resource_get_user_data(region);
+}
+
 static void create_region(struct wl_client *client, struct wl_resource *resource, uint32_t id)
 {
     (void)resource;
     static const struct wl_region_interface impl = {
-        .destroy = destroy, .add = rectangle, .subtract = rectangle
+        .destroy = destroy, .add = add_region, .subtract = rectangle
     };
     struct wl_resource *r = wl_resource_create(client, &wl_region_interface, 1, id);
     if (r) wl_resource_set_implementation(r, &impl, NULL, NULL);
@@ -392,7 +544,7 @@ static void create_surface(struct wl_client *client, struct wl_resource *resourc
 {
     static const struct wl_surface_interface impl = {
         .destroy = destroy_surface, .attach = attach, .damage = rectangle, .frame = frame,
-        .set_opaque_region = object_hint, .set_input_region = object_hint, .commit = commit,
+        .set_opaque_region = object_hint, .set_input_region = input_region, .commit = commit,
         .set_buffer_transform = transform, .set_buffer_scale = scale, .damage_buffer = rectangle
     };
     struct compositor *server = wl_resource_get_user_data(resource);
@@ -401,6 +553,9 @@ static void create_surface(struct wl_client *client, struct wl_resource *resourc
         if (s->resource) continue;
         *s = (struct surface){ .server = server };
         wl_list_init(&s->frames);
+        wl_list_init(&s->committed_frames);
+        wl_list_init(&s->children);
+        wl_list_init(&s->sibling);
         s->buffer_gone.notify = buffer_gone;
         s->resource = wl_resource_create(client, &wl_surface_interface,
                                          wl_resource_get_version(resource), id);

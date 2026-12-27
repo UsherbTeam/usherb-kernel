@@ -1055,6 +1055,8 @@ void syscall_dispatch(struct regs *r)
 #endif
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
+    if (nr == 9 && rc == -12)
+        diagnostic(current.pid, 0x7ff9, rc, (r->rsi + (1UL << 20) - 1) >> 20);
     diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202 || nr == 144) ?
                r->rsi : (nr == 54 || nr == 55 || nr == 46 || nr == 47) ? r->rdx :
                (nr == 41 || nr == 157) ? r->rdi : nr == 9 ? r->r10 : 0);
