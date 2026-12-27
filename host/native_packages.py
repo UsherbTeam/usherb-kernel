@@ -151,6 +151,10 @@ def collect():
     # supplied by wl_keyboard. Include the distribution's layout rules.
     volume.tree("/usr/share/X11/xkb")
     volume.tree(MOZ)
+    # Firefox reads application defaults before user preferences. Keep its
+    # signed executables, security configuration and user.js untouched.
+    volume.files["/usr/lib/firefox/browser/defaults/preferences/usherb.js"] = (
+        Path("examples/firefox-defaults.js").read_bytes())
     for name in ("firefox-bin", "plugin-container"):
         path = MOZ / name
         if path.is_file():

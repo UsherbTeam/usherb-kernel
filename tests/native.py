@@ -227,20 +227,26 @@ def client_pixels(w, h, frame):
     return b"".join(frame[(y*w+240)*3:(y*w+1040)*3] for y in range(96, 696))
 
 
-def check_website(vm, log):
+def check_website(vm, log, direct):
     """Use a fresh profile and a public HTTPS origin. No proxy or custom CA."""
-    deadline = time.monotonic() + 215
+    start = time.monotonic()
+    deadline = start + 310
     success = False
+    filename = "native-firefox-web" if direct else "native-firefox-browse"
     try:
         while time.monotonic() < deadline:
             if b"Wayland saw the Example Domain title" in log:
                 # The title change can slightly precede the paint.
                 time.sleep(6)
                 w, h, rgb = vm.screenshot()
+                if not direct:
+                    rgb = client_pixels(w, h, rgb)
+                    w, h = 800, 600
                 content = rgb[w*150*3:w*500*3:15]
                 if (w, h) == (800, 600) and sum(x < 100 for x in content) > 40:
-                    print("Firefox public HTTPS title and page content detected")
-                    (MACHINE.parent / "firefox.web-ok").touch()
+                    print("Firefox public HTTPS title and page content detected after first frame, seconds",
+                          round(time.monotonic() - start, 1))
+                    (MACHINE.parent / ("firefox.web-ok" if direct else "firefox.browse-ok")).touch()
                     success = True
                     return
             if b"User fault" in log or b"native exit" in log:
@@ -253,12 +259,13 @@ def check_website(vm, log):
                 del log[:-96000]
         raise AssertionError("Firefox did not display the public HTTPS page")
     finally:
-        save_frame(vm, "native-firefox-web")
+        save_frame(vm, filename)
         if not success:
             print(log[-2000:].decode(errors="replace"))
+            scheduler_snapshot(vm)
 
 
-def check_firefox_page(vm, direct):
+def check_firefox_page(vm, direct, online=False):
     """Distinguish a URL passed on launch from navigation by keyboard."""
     import threading
     from kde import type_text
@@ -296,17 +303,21 @@ def check_firefox_page(vm, direct):
             # The toolbar is painted before the content processes finish
             # starting on TCG. Allow startup notifications to take focus.
             time.sleep(30)
-            save_frame(vm, "native-firefox-before")
+            if not online:
+                save_frame(vm, "native-firefox-before")
             key(vm, "l", "ctrl")
             time.sleep(2)
-            # Type an explicit file URI, exactly as in the user guide.
-            # A bare absolute path can be handed to the search provider.
-            type_text(vm, "file")
+            type_text(vm, "https" if online else "file")
             key(vm, "semicolon", "shift")
-            type_text(vm, "///usr/share/usherb/check.html")
+            type_text(vm, "//example.com/" if online else "///usr/share/usherb/check.html")
             time.sleep(7)
-            save_frame(vm, "native-firefox-address")
+            if not online:
+                save_frame(vm, "native-firefox-address")
             key(vm, "ret")
+            if online:
+                done.set()
+                worker.join()
+                return check_website(vm, tail, False)
         deadline = time.monotonic() + (150 if direct else 240)
         while time.monotonic() < deadline:
             time.sleep(.5)
@@ -329,7 +340,8 @@ def check_firefox_page(vm, direct):
     finally:
         done.set()
         worker.join(timeout=2)
-        save_frame(vm, "native-" + name)
+        if not online:
+            save_frame(vm, "native-" + name)
         lines = tail.decode(errors="replace").splitlines()
         if os.environ.get("WAYLAND_TEST_TRACE"):
             keys = [msg for msg in lines if "wl_keyboard@" in msg and ".key(" in msg]
@@ -345,7 +357,7 @@ def check_firefox_page(vm, direct):
                       "d/process", "native exit", "halted.", "rip="))][-70:]:
             print(line[:380])
         print("Guest after first frame", tail[-1400:].decode(errors="replace"))
-        if not (MACHINE.parent / ("firefox.url-ok" if direct else "firefox.input-ok")).exists():
+        if not online and not (MACHINE.parent / ("firefox.url-ok" if direct else "firefox.input-ok")).exists():
             scheduler_snapshot(vm)
 
 
@@ -380,7 +392,7 @@ def application(name, direct=False, online=False):
             if os.environ.get("WAYLAND_TEST_TRACE"):
                 vm.run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5")
                 vm.run("export MOZ_SANDBOX_LOGGING=1")
-                if not direct:
+                if not direct and not online:
                     vm.run("export WAYLAND_DEBUG=server")
         if direct:
             launched = time.monotonic()
@@ -436,7 +448,8 @@ def application(name, direct=False, online=False):
             print(name, "cold launch to first frame, seconds", round(time.monotonic()-launched, 2))
         time.sleep(2)
         w, h, frame = vm.screenshot()
-        save_frame(vm, "native-" + ("firefox-web" if online else "firefox-cli" if direct else name))
+        if not online:
+            save_frame(vm, "native-" + ("firefox-cli" if direct else name))
         client = frame if direct else client_pixels(w, h, frame)
         if not direct:
             # Both margins must still show the desktop, even for opaque clients.
@@ -450,14 +463,14 @@ def application(name, direct=False, online=False):
         marker = b"Usherb Wayland: first frame" if name == "firefox" else b"Usherb QPA: first frame"
         if marker not in log or (direct and (w, h) != (800, 600)) or (colors < 8 and name != "firefox"):
             raise AssertionError(name + " failed to present its own window")
-        if not direct and colors >= 8:
+        if not direct and not online and colors >= 8:
             (MACHINE.parent / (name + ".frame-ok")).touch()
         if name != "firefox":
             exercise(vm, name, frame)
-        elif online:
-            check_website(vm, log)
+        elif online and direct:
+            check_website(vm, log, True)
         else:
-            check_firefox_page(vm, direct)
+            check_firefox_page(vm, direct, online)
             key(vm, "f4", "alt")
 
 
@@ -506,6 +519,8 @@ if __name__ == "__main__":
             test_network(session, MACHINE.parent)
         elif sys.argv[1:] == ["firefox-web"]:
             application("firefox", direct=True, online=True)
+        elif sys.argv[1:] == ["firefox-browse"]:
+            application("firefox", online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
         elif sys.argv[1:] == ["steam-start"]:

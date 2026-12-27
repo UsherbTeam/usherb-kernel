@@ -617,7 +617,7 @@ static void metadata(struct wl_client *c, struct wl_resource *r, const char *tex
     (void)c; (void)r;
     /* The isolated browser check needs one known title. Never log browsing
        history, URLs or arbitrary strings from the display client. */
-    if (getenv("USHERB_WEB_TEST") && text && !strncmp(text, "Example Domain", 14))
+    if (getenv("USHERB_WEB_TEST") && text && strstr(text, "Example Domain"))
         fputs("Wayland saw the Example Domain title\n", stderr);
 }
 

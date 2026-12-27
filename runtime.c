@@ -861,9 +861,21 @@ int user_ok(word addr, word size)
 
 int user_str(word addr, word max)
 {
-    for (word n = 0; n < max; ++n, ++addr) {
-        if ((!n || addr >= SHM_USER || !(addr % PAGE)) && !user_ok(addr, 1)) return 0;
-        if (!*(const char *)addr) return 1;
+    while (max) {
+        if (!user_ok(addr, 1)) return 0;
+        /* Private Linux mappings above 4 GiB have page granularity too.
+           Only shared objects and the framebuffer can end mid-page. */
+        word n = PAGE - addr % PAGE;
+#ifdef NATIVE_DESKTOP
+        if (addr >= LAST && addr < HIGH) n = 1;
+#else
+        if (addr >= LAST) n = 1;
+#endif
+        if (n > max) n = max;
+        for (word j = 0; j < n; ++j)
+            if (!((const char *)addr)[j]) return 1;
+        addr += n;
+        max -= n;
     }
     return 0;
 }

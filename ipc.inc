@@ -96,6 +96,8 @@ enum { NSETS = 8, NWATCH = 64 };
 #endif
 struct poll_event { unsigned events; uint64_t data; } __attribute__((packed));
 _Static_assert(sizeof(struct poll_event) == 12, "x86-64 epoll_event");
+/* EPOLLET remains unsupported, so the high bit is available internally. */
+enum { WATCH_ONESHOT = 1u << 30, WATCH_DISARMED = 1u << 31 };
 struct watch { struct file *file; int fd; struct poll_event event; };
 struct pollset { unsigned used, cursor, count; struct watch watch[NWATCH]; };
 
@@ -1295,7 +1297,7 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
     if (op != 2) {
         if (!user_ok(addr, sizeof event)) return -EFAULT;
         memcpy(&event, (const void *)addr, sizeof event);
-        if (event.events & ~(IN | OUT | ERR | HUP | RDNORM | WRNORM | RDHUP | 2u))
+        if (event.events & ~(IN | OUT | ERR | HUP | RDNORM | WRNORM | RDHUP | 2u | WATCH_ONESHOT))
             return -EOPNOTSUPP;
     }
     struct pollset *set = e->set;
@@ -1320,10 +1322,12 @@ static int epoll_scan(struct pollset *set, unsigned long dst, int limit)
     for (unsigned i = 0; i < set->count; ++i) {
         struct watch *w = &set->watch[index];
         if (++index == set->count) index = 0;
+        if (w->event.events & WATCH_DISARMED) continue;
         struct poll_event out = w->event;
         out.events = file_poll(w->file, out.events);
         if (!out.events) continue;
         if (!limit) return 1; /* polling the epoll descriptor itself */
+        if (w->event.events & WATCH_ONESHOT) w->event.events = WATCH_DISARMED;
         memcpy((void *)dst, &out, sizeof out);
         dst += sizeof out;
         set->cursor = index;

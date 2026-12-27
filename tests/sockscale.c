@@ -130,6 +130,12 @@ static void rotate(void)
     CHECK(4, !epoll_ctl(ep, EPOLL_CTL_DEL, p[1], NULL));
     CHECK(4, !close(p[0]) && !close(p[2]));
     CHECK(4, epoll_wait(ep, out, 4, 0) == 1 && out->data.u32 == 3);
+    struct epoll_event once = {.events = EPOLLOUT | EPOLLONESHOT, .data.u64 = 123};
+    for (int i = 0; i < 2; ++i) {
+        CHECK(i, !epoll_ctl(ep, EPOLL_CTL_MOD, p[3], &once));
+        CHECK(i, epoll_wait(ep, out, 4, 0) == 1 && out->data.u64 == 123);
+        CHECK(i, epoll_wait(ep, out, 4, 0) == 0);
+    }
     CHECK(4, !close(p[1]) && !close(p[3]) && epoll_wait(ep, out, 4, 0) == 0);
     CHECK(4, !close(ep));
 }

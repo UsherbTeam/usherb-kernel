@@ -31,6 +31,8 @@ def report():
               + ("PASS" if (BUILD / "https-ok").is_file() else "UNCONFIRMED"),
               "Firefox public HTTPS                    "
               + ("PASS" if (BUILD / "firefox.web-ok").is_file() else "UNCONFIRMED"),
+              "Firefox HTTPS via F3 and Ctrl+L         "
+              + ("PASS" if (BUILD / "firefox.browse-ok").is_file() else "UNCONFIRMED"),
               "Two native windows, drag and activation "
               + ("PASS" if (BUILD / "windows-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
