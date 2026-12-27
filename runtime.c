@@ -1,16 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "runtime.h"
 #include "string.h"
+#include "vfs.h"
 
 typedef unsigned long word;
 extern int process_id(void);
 
 enum {
-    EPERM = 1, ESRCH = 3, EIO = 5, EAGAIN = 11, ENOMEM = 12,
-    EFAULT = 14, EINVAL = 22, ENOSYS = 38,
+    EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
+    EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38,
     PAGE = 4096, FIRST = 4 << 20, LAST = 96 << 20,
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 80 << 20,
-    PAGES = (LAST - FIRST) / PAGE,
+    PAGES = (LAST - FIRST) / PAGE, SNAPSHOT = 128 << 20,
+    PTE_DIRTY = 1 << 6,
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
 };
 
@@ -25,7 +27,10 @@ struct runtime {
 };
 
 static struct runtime current, parent;
-static word ptes[PAGES] __attribute__((aligned(PAGE)));
+/* The CPU updates dirty bits even when Usherb itself writes guest memory. */
+static volatile word ptes[PAGES] __attribute__((aligned(PAGE)));
+static unsigned char saved_dirty[PAGES];
+static int zero_baseline;
 static word nx, boot_time, elapsed;
 
 static word msr(unsigned number)
@@ -55,14 +60,14 @@ static void flush(void)
 
 /* Supervisor can still snapshot the whole guest, including PROT_NONE,
    with CR0.WP clear. User access is controlled independently for each page. */
-static void update(word i)
+static void update(word i, word dirty)
 {
     unsigned mode = current.pages[i];
     word flags = 1;
     if (mode & (READ | WRITE | EXEC)) flags |= 4;
     if (mode & WRITE) flags |= 2;
     if (!(mode & EXEC)) flags |= nx;
-    ptes[i] = (FIRST + i * PAGE) | flags;
+    ptes[i] = (FIRST + i * PAGE) | flags | (dirty & PTE_DIRTY);
 }
 
 int user_ok(word addr, word size)
@@ -99,27 +104,93 @@ static long put(word addr, const void *value, word size)
     return 0;
 }
 
-static long map_anon(word length, word prot, word flags, word offset)
+/* Copy full machine words for page-sized transfers, then the short EOF tail. */
+static void copy_bytes(word dst, word src, word count)
 {
-    /* MAP_PRIVATE | MAP_ANONYMOUS, optionally MAP_STACK or MAP_NORESERVE. */
-    if ((flags & ~0x24000UL) != 0x22 || offset) return -ENOSYS;
-    if (!length || (prot & ~7UL)) return -EINVAL;
-    if (length > MAP_END - MAP_START) return -ENOMEM;
-    word count = (length + PAGE - 1) / PAGE, run = 0;
+    word qwords = count / 8;
+    __asm__ volatile ("cld; rep movsq" : "+D"(dst), "+S"(src), "+c"(qwords)
+                      :: "memory", "cc");
+    if (count % 8) memcpy((void *)dst, (const void *)src, count % 8);
+}
+
+static void clear_bytes(word dst, word count)
+{
+    word qwords = count / 8;
+    __asm__ volatile ("cld; rep stosq" : "+D"(dst), "+c"(qwords)
+                      : "a"(0UL) : "memory", "cc");
+    if (count % 8) memset((void *)dst, 0, count % 8);
+}
+
+enum {
+    MAP_PRIVATE = 0x02, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
+    MAP_32BIT = 0x40, MAP_DENYWRITE = 0x800, MAP_EXECUTABLE = 0x1000,
+    MAP_NORESERVE = 0x4000, MAP_POPULATE = 0x8000, MAP_STACK = 0x20000,
+    MAP_FIXED_NOREPLACE = 0x100000
+};
+
+static int vacant(word addr, word count)
+{
+    word first = (addr - FIRST) / PAGE;
+    for (word i = first; i < first + count; ++i)
+        if (current.pages[i]) return 0;
+    return 1;
+}
+
+static long placement(word hint, word count, word flags)
+{
+    word last = MAP_END - count * PAGE;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (hint % PAGE) return -EINVAL;
+        if (hint < MAP_START || hint > last) return -ENOMEM;
+        if ((flags & MAP_FIXED_NOREPLACE) && !vacant(hint, count)) return -EEXIST;
+        return hint;
+    }
+    hint -= hint % PAGE;
+    if (hint >= MAP_START && hint <= last && vacant(hint, count)) return hint;
+    word run = 0;
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i) {
         run = current.pages[i] ? 0 : run + 1;
-        if (run != count) continue;
-        word start = i + 1 - count;
-        for (word j = start; j <= i; ++j) {
-            current.pages[j] = ALLOCATED | prot;
-            update(j);
-        }
-        flush();
-        word address = FIRST + start * PAGE;
-        memset((void *)address, 0, count * PAGE);
-        return (long)address;
+        if (run == count) return FIRST + (i + 1 - count) * PAGE;
     }
     return -ENOMEM;
+}
+
+/* Eager private mappings. ld.so first reserves the object's complete span,
+   then overlays its PT_LOAD segments and anonymous BSS with MAP_FIXED.
+   No file storage or supervisor mapping is ever exposed directly to ring 3. */
+static long map_private(word hint, word length, word prot, word flags,
+                        int fd, word offset)
+{
+    const word supported = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED |
+        MAP_FIXED_NOREPLACE | MAP_32BIT | MAP_DENYWRITE | MAP_EXECUTABLE |
+        MAP_STACK | MAP_NORESERVE | MAP_POPULATE;
+    if (!(flags & MAP_PRIVATE) || (flags & ~supported)) return -ENOSYS;
+    if (!length || (prot & ~7UL) || offset % PAGE) return -EINVAL;
+    if (length > MAP_END - MAP_START) return -ENOMEM;
+    word pages = (length + PAGE - 1) / PAGE;
+    word span = pages * PAGE;
+    long result = placement(hint, pages, flags);
+    if (result < 0) return result;
+
+    word addr = (word)result, bytes = 0;
+    if (!(flags & MAP_ANONYMOUS)) {
+        word size;
+        const unsigned char *file = vfs_mapping(fd, &size);
+        if (!file) return -EBADF;
+        if (offset >= size) return -EINVAL;
+        bytes = size - offset < span ? size - offset : span;
+        copy_bytes(addr, (word)(file + offset), bytes);
+    }
+    /* Include the final page's available file bytes. A reservation extending
+       beyond EOF is zero-filled, as this kernel has no SIGBUS delivery. */
+    clear_bytes(addr + bytes, span - bytes);
+    word first = (addr - FIRST) / PAGE;
+    for (word j = 0; j < pages; ++j) {
+        current.pages[first + j] = ALLOCATED | prot;
+        update(first + j, j * PAGE < bytes ? PTE_DIRTY : 0);
+    }
+    flush();
+    return result;
 }
 
 static long change_pages(word addr, word length, word prot, int unmap)
@@ -135,7 +206,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
             if (!current.pages[i]) return -ENOMEM;
     for (word i = start; i < end; ++i) {
         current.pages[i] = unmap ? 0 : ALLOCATED | prot;
-        update(i);
+        update(i, ptes[i]);
     }
     flush();
     return 0;
@@ -297,7 +368,7 @@ void runtime_init(void)
         word addr = FIRST + i * PAGE;
         if (addr < MAP_START || addr >= MAP_END)
             current.pages[i] = ALLOCATED | READ | WRITE | EXEC;
-        update(i);
+        update(i, ptes[i]);
     }
     /* Boot has already set U/S in the two upper levels. All table pages
        and this array are identity-mapped, below the guest region. */
@@ -310,17 +381,51 @@ void runtime_init(void)
     flush();
 }
 
+/* A clean PTE denotes a page known to contain only zeroes. A dirty page
+   may contain any data, including an ELF segment that is now read-only.
+   Changing permissions never discards this history. CR3 reloads invalidate
+   stale TLB entries after clearing hardware-maintained dirty bits. */
+void runtime_user_zeroed(void)
+{
+    for (word i = 0; i < PAGES; ++i) ptes[i] &= ~(word)PTE_DIRTY;
+    flush();
+    zero_baseline = 1;
+}
+
+void runtime_clear_user(void)
+{
+    if (!zero_baseline) {
+        clear_bytes(FIRST, LAST - FIRST);
+    } else {
+        for (word i = 0; i < PAGES; ++i)
+            if (ptes[i] & PTE_DIRTY) clear_bytes(FIRST + i * PAGE, PAGE);
+    }
+    runtime_user_zeroed();
+}
+
+/* One synchronous child. The saved dirty map is independent of the child's
+   page table, since exec may erase all of its previous memory. */
 void runtime_save(void)
 {
     current.fs = msr(FS_BASE);
     parent = current;
+    for (word i = 0; i < PAGES; ++i) {
+        saved_dirty[i] = zero_baseline ? ptes[i] & PTE_DIRTY : PTE_DIRTY;
+        if (saved_dirty[i])
+            copy_bytes(SNAPSHOT + i * PAGE, FIRST + i * PAGE, PAGE);
+    }
 }
 
 void runtime_restore(void)
 {
     current = parent;
     set_fs(current.fs);
-    for (word i = 0; i < PAGES; ++i) update(i);
+    for (word i = 0; i < PAGES; ++i) {
+        word addr = FIRST + i * PAGE;
+        if (saved_dirty[i]) copy_bytes(addr, SNAPSHOT + i * PAGE, PAGE);
+        else if (ptes[i] & PTE_DIRTY) clear_bytes(addr, PAGE);
+        update(i, saved_dirty[i]);
+    }
     flush();
 }
 
@@ -331,15 +436,14 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     int pid = process_id();
     unsigned root = 0;
     word zero = 0;
-    (void)e;
     switch (nr) {
-    case 9: return map_anon(b, c, d, f);
+    case 9: return map_private(a, b, c, d, (int)e, f);
     case 10: return change_pages(a, b, c, 0);
     case 11: return change_pages(a, b, 0, 1);
     case 12: /* brk returns the unchanged break on failure */
         if (a >= HEAP && a <= MAP_START) {
             if (a > current.heap)
-                memset((void *)current.heap, 0, a - current.heap);
+                clear_bytes(current.heap, a - current.heap);
             current.heap = a;
         }
         return current.heap;
@@ -353,7 +457,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return b ? -ENOSYS : 0;
     case 63: {
         static const char name[6][65] = {
-            "Usherb", "usherb", "0.2", "Usherb Kernel", "x86_64", "(none)"
+            "Usherb", "usherb", "0.3", "Usherb Kernel", "x86_64", "(none)"
         };
         return put(a, name, sizeof name);
     }

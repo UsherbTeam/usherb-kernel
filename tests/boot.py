@@ -32,9 +32,9 @@ class Console:
                 raise RuntimeError(response)
             return response["return"]
 
-    def expect(self, end=PROMPT):
+    def expect(self, end=PROMPT, timeout=15):
         data = bytearray()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + timeout
         stream = self.process.stdout
         while not data.endswith(end):
             remaining = deadline - time.monotonic()
@@ -140,8 +140,25 @@ def test():
         overlong = vm.expect()
         if "Line discarded." not in overlong or "\nmust-not-run\n" in overlong:
             raise AssertionError("Ctrl+D should discard an overlong command")
+        # Run the distribution ELF files, not a shell function or kernel applet.
+        packages = vm.run("pkg list")
+        for pkg in ("hello", "libc6", "busybox-static"):
+            if f"\napt {pkg} " not in packages:
+                raise AssertionError(f"Package missing: {pkg}")
+        vm.run("type -P hello", "/usr/bin/hello")
+        vm.run("busybox echo static-ok", "static-ok")
+        vm.run("hello", "Hello, world!")
+        vm.run('hello --greeting="dynamic-ok"', "dynamic-ok")
+        vm.run("write /usr/bin/hello BAD 2>/dev/null || echo read-only", "read-only")
+        vm.run("hello", "Hello, world!")
+        vm.run('printf -v guard "%08000d" 42')
+        vm.run('busybox echo repeated > /tmp/guard')
+        vm.run('hello > /tmp/hello.out')
+        vm.run("cat /tmp/hello.out", "Hello, world!")
+        vm.run('echo "${#guard} ${guard: -2}"', "8000 42")
+        vm.run("pkg add apt bad/name 2>/dev/null || echo rejected", "rejected")
         vm.run("uname -m", "x86_64")
-        vm.run("uname -r", "0.2")
+        vm.run("uname -r", "0.3")
         vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
         vm.run("cat < /tmp/log", "two")
         vm.run("cat - < /tmp/log", "one")
@@ -179,7 +196,7 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        if "Usherb Kernel 0.2" not in vm.run("reboot"):
+        if "Usherb Kernel 0.3" not in vm.run("reboot"):
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")

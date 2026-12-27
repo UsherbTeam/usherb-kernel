@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef USHERB_ARCH_H
 #define USHERB_ARCH_H
+#include <stdint.h>
 
 /* Order matches the stack frame in syscall_entry. rcx is userspace RIP,
    r11 is the saved flags word. The handler may replace the whole frame. */
@@ -12,6 +13,11 @@ struct regs {
 void syscall_dispatch(struct regs *r);
 int start_bash(void);
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]);
+
+/* All argument strings must already be copied out of userspace. */
+int launch_program(const char *path, unsigned argc, const char *const argv[],
+                   const char *const env[]);
+extern uint32_t package_bytes;
 
 extern void (*const fault_handlers[32])(void);
 void irq_wake(void);

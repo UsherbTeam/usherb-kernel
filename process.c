@@ -2,15 +2,13 @@
 /* Single CPU, one foreground child. No simultaneous execution: fork snapshots
  * the parent, runs the child first and resumes the parent at child exit. */
 #include "arch.h"
+#include "packages.h"
 #include "kernel.h"
 #include "runtime.h"
 #include "vfs.h"
 #include "string.h"
 
 #define MIB (1024UL * 1024)
-#define USER_START (4 * MIB)
-#define USER_SIZE (92 * MIB)
-#define SAVED_PARENT (128 * MIB)
 #define TOOLS (82 * MIB)
 #define TOOL_ARG (TOOLS + 0x10000)
 #define TOOL_TOP (83 * MIB)
@@ -23,12 +21,9 @@ extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[
 
 int process_id(void) { return child ? 2 : 1; }
 
-static void copy_space(unsigned long dst, unsigned long src)
-{
-    size_t count = USER_SIZE / 8;
-    __asm__ volatile ("cld; rep movsq"
-                      : "+S"(src), "+D"(dst), "+c"(count) :: "memory");
-}
+static char executable[512] = "/bin/bash", parent_exe[512];
+
+const char *process_path(void) { return executable; }
 
 static long fork_child(struct regs *r)
 {
@@ -37,7 +32,7 @@ static long fork_child(struct regs *r)
     __asm__ volatile ("fxsave64 %0" : "=m"(fx));
     runtime_save();
     vfs_save();
-    copy_space(SAVED_PARENT, USER_START);
+    strcpy(parent_exe, executable);
     child = 1;
     return 0;
 }
@@ -51,7 +46,7 @@ static void finish(struct regs *r, unsigned code)
     }
     runtime_restore();
     vfs_restore();
-    copy_space(USER_START, SAVED_PARENT);
+    strcpy(executable, parent_exe);
     __asm__ volatile ("fxrstor64 %0" :: "m"(fx) : "memory");
     *r = parent;
     r->rax = 2;
@@ -77,7 +72,7 @@ static long exec_tool(struct regs *r)
 {
     static const char *const names[] = {
         "ls", "cat", "uname", "mkdir", "touch", "rm", "write", "clear",
-        "reboot", "halt", NULL
+        "reboot", "halt", "pkg", NULL
     };
     char path[512];
     if (!user_str(r->rdi, sizeof path)) return -14;
@@ -86,8 +81,9 @@ static long exec_tool(struct regs *r)
     if (!strncmp(path, "/bin/", 5)) cmd = path + 5;
     else if (!strncmp(path, "/usr/bin/", 9)) cmd = path + 9;
     else return -2;
-    if (!strcmp(cmd, "bash") || !strcmp(cmd, "sh")) {
-        /* Bash can replace the current image. Preserve both argument vectors
+    int shell = !strcmp(cmd, "bash") || !strcmp(cmd, "sh");
+    if (shell || pkg_exec(path)) {
+        /* An ELF program replaces the current image. Preserve both argument vectors
            outside userspace until the new initial stack has been built. */
         const char *vec[2][MAX_ARGS] = {{0}};
         char values[8192];
@@ -109,8 +105,14 @@ static long exec_tool(struct regs *r)
             }
         }
         if (!argc) return -22;
-        if (argc == 1) vec[0][argc++] = "--noediting";
-        return launch_bash(argc, vec[0], vec[1]);
+        if (shell && argc == 1) vec[0][argc++] = "--noediting";
+        char previous[512];
+        strcpy(previous, executable);
+        strcpy(executable, path);
+        int rc = shell ? launch_bash(argc, vec[0], vec[1]) :
+                        launch_program(path, argc, vec[0], vec[1]);
+        strcpy(executable, previous); /* exec only returns on failure */
+        return rc;
     }
     unsigned match = 0;
     while (names[match] && strcmp(names[match], cmd)) ++match;
@@ -136,6 +138,7 @@ static long exec_tool(struct regs *r)
                     (unsigned long)_binary_applets_bin_start;
     if (length > TOOL_ARG - TOOLS) return -8;
     vfs_exec();
+    strcpy(executable, path);
     memcpy((void *)TOOLS, _binary_applets_bin_start, length);
     char **args = (char **)TOOL_ARG;
     char *text = (char *)(args + argc + 1);

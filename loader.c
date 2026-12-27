@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Initial static Linux/amd64 process. There is no ELF interpreter here.
-   A static PIE, if used, must contain its own startup relocation code. */
+/* Load Linux/amd64 executables and their optional ELF interpreter.
+   Relocations run in userspace, either in ld.so or the static PIE itself. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include "arch.h"
+#include "packages.h"
 #include "runtime.h"
 #include "vfs.h"
 #include "kernel.h"
@@ -12,6 +13,7 @@
 
 #define MIB (1024UL * 1024UL)
 #define USER_LOW (4 * MIB)
+#define INTERP_LOW (12 * MIB)
 #define IMAGE_END (16 * MIB)
 #define USER_END (96 * MIB)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -19,7 +21,7 @@
 extern uint32_t bash_bytes;
 extern _Noreturn void enter_user(uintptr_t ip, uintptr_t sp);
 
-struct elf_header {
+struct __attribute__((packed)) elf_header {
     uint8_t ident[16];
     uint16_t type, machine;
     uint32_t version;
@@ -28,7 +30,7 @@ struct elf_header {
     uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
 };
 
-struct program_header {
+struct __attribute__((packed)) program_header {
     uint32_t type, flags;
     uint64_t offset, vaddr, paddr, filesz, memsz, align;
 };
@@ -38,7 +40,21 @@ _Static_assert(sizeof(struct program_header) == 56, "ELF64 phdr size");
 _Static_assert(sizeof(struct regs) == 128 && offsetof(struct regs, rsp) == 72,
                "syscall stack layout");
 
-enum { ET_EXEC = 2, ET_DYN = 3, EM_X86_64 = 62, PT_LOAD = 1, PT_INTERP = 3, PF_X = 1 };
+enum {
+    ET_EXEC = 2, ET_DYN = 3, EM_X86_64 = 62, PT_LOAD = 1, PT_INTERP = 3,
+    PF_X = 1, PF_W = 2, PF_R = 4, PAGE = 4096,
+    IMAGE_PAGES = (IMAGE_END - USER_LOW) / PAGE, MAPPED = 8,
+    MAX_POINTERS = 128, ARG_BYTES = 128 * 1024,
+    ENOENT = 2, E2BIG = 7, ENOEXEC = 8
+};
+
+struct elf {
+    const uint8_t *image;
+    const struct program_header *segments;
+    unsigned count;
+    uintptr_t bias, phdr, entry;
+    const char *interp;
+};
 
 static uintptr_t stack_string(uintptr_t *sp, const char *s) {
     size_t size = strlen(s) + 1;
@@ -54,7 +70,7 @@ static uint64_t startup_word(uint32_t cpu_ecx) {
         for (int i = 0; i < 10; ++i) {
             uint64_t value;
             unsigned char ok;
-            __asm__ volatile ("rdrand %0; setc %1" : "=r"(value), "=qm"(ok));
+            __asm__ volatile ("rdrand %0; setc %1" : "=r"(value), "=qm"(ok) :: "cc");
             if (ok) return value;
         }
     }
@@ -75,20 +91,19 @@ int start_bash(void) {
     return launch_bash(COUNT(args) - 1, args, env);
 }
 
-static uintptr_t initial_stack(uintptr_t entry, uintptr_t phdr, unsigned phnum,
-                               unsigned argc, const char *const argv[],
-                               const char *const env[]) {
+static uintptr_t initial_stack(const char *path, const struct elf *program,
+                               uintptr_t base, unsigned argc, const char *const argv[],
+                               unsigned envc, const char *const env[]) {
     uintptr_t sp = USER_END;
-    uintptr_t execfn = stack_string(&sp, "/bin/bash");
-    /* Two bounded vectors, each including a NULL sentinel. */
-    uintptr_t pointers[128];
-    unsigned count = 0;
-    for (unsigned i = 0; i < argc; ++i)
-        pointers[count++] = stack_string(&sp, argv[i]);
-    pointers[count++] = 0;
-    for (unsigned i = 0; env[i]; ++i)
-        pointers[count++] = stack_string(&sp, env[i]);
-    pointers[count++] = 0;
+    uintptr_t execfn = stack_string(&sp, path);
+    uintptr_t pointers[MAX_POINTERS];
+    unsigned count = argc + envc + 2;
+    pointers[count - 1] = 0;
+    for (unsigned i = envc; i-- > 0;)
+        pointers[argc + 1 + i] = stack_string(&sp, env[i]);
+    pointers[argc] = 0;
+    for (unsigned i = argc; i-- > 0;)
+        pointers[i] = stack_string(&sp, argv[i]);
     uintptr_t platform = stack_string(&sp, "x86_64");
 
     uint32_t eax = 1, ecx, edx;
@@ -99,8 +114,8 @@ static uintptr_t initial_stack(uintptr_t entry, uintptr_t phdr, unsigned phnum,
     random[1] = startup_word(ecx);
 
     const uintptr_t auxv[] = {
-        3, phdr, 4, sizeof(struct program_header), 5, phnum,  /* PHDR, PHENT, PHNUM */
-        6, 4096, 7, 0, 8, 0, 9, entry,                     /* PAGESZ, BASE, FLAGS, ENTRY */
+        3, program->phdr, 4, sizeof(struct program_header), 5, program->count,
+        6, PAGE, 7, base, 8, 0, 9, program->entry,         /* PAGESZ, BASE, FLAGS, ENTRY */
         11, 0, 12, 0, 13, 0, 14, 0,                       /* UID, EUID, GID, EGID */
         15, platform, 16, edx, 17, 100,                    /* PLATFORM, HWCAP, CLKTCK */
         23, 0, 25, sp, 26, 0, 31, execfn,                  /* SECURE, RANDOM, HWCAP2, EXECFN */
@@ -114,66 +129,145 @@ static uintptr_t initial_stack(uintptr_t entry, uintptr_t phdr, unsigned phnum,
     return sp;
 }
 
-static int fail(const char *reason) {
-    console_write("Bash ELF: ");
-    console_write(reason);
-    console_putc('\n');
-    return -1;
-}
-
-int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
-    /* The module was moved out of the way by the 32-bit bootstrap. */
-    const uint8_t *image = (const uint8_t *)USER_END;
-    const struct elf_header *h = (const struct elf_header *)image;
-    size_t size = bash_bytes;
-    if (!size) return fail("expected one module <= 8 MiB and a 256 MiB VM");
+/* Validate both images completely before discarding the caller's address
+   space. Archive entries may start at arbitrary byte offsets. */
+static bool inspect_elf(struct elf *out, const uint8_t *image, size_t size,
+                        bool interpreter) {
+    const struct elf_header *h = (const void *)image;
     if (size < sizeof(*h) || memcmp(h->ident, "\177ELF\002\001\001", 7) ||
         h->machine != EM_X86_64 || h->version != 1 || h->ehsize != sizeof(*h) ||
-        (h->type != ET_EXEC && h->type != ET_DYN))
-        return fail("expected an x86-64 executable");
+        (h->type != ET_EXEC && h->type != ET_DYN) ||
+        (interpreter && h->type != ET_DYN))
+        return false;
 
     const size_t table_size = h->phnum * sizeof(struct program_header);
     if (!h->phnum || h->phnum > 128 || h->phentsize != sizeof(struct program_header) ||
         h->phoff > size || (h->phoff & 7) || table_size > size - h->phoff)
-        return fail("bad program header table");
+        return false;
     const struct program_header *p = (const void *)(image + h->phoff);
-    uintptr_t bias = h->type == ET_DYN ? USER_LOW : 0;
+    const char *interp = NULL;
+    for (unsigned i = 0; i < h->phnum; ++i) {
+        if (p[i].type != PT_INTERP) continue;
+        size_t n = p[i].filesz;
+        if (interpreter || interp || n < 2 || n > 512 || p[i].offset > size ||
+            n > size - p[i].offset)
+            return false;
+        interp = (const char *)image + p[i].offset;
+        if (*interp != '/' || interp[n - 1] || strlen(interp) != n - 1)
+            return false;
+    }
+
+    uintptr_t low = interpreter ? INTERP_LOW : USER_LOW;
+    uintptr_t limit = interp ? INTERP_LOW : IMAGE_END;
+    uintptr_t bias = h->type == ET_DYN ? low : 0;
     uintptr_t phdr = 0;
     bool entry_valid = false;
     for (unsigned i = 0; i < h->phnum; ++i) {
         const struct program_header *s = &p[i];
-        if (s->type == PT_INTERP) return fail("use a static Bash build");
         if (s->type != PT_LOAD) continue;
         if (s->filesz > s->memsz || s->offset > size ||
-            s->filesz > size - s->offset || s->vaddr < USER_LOW - bias ||
-            s->vaddr >= IMAGE_END - bias || s->memsz > IMAGE_END - bias - s->vaddr)
-            return fail("segment outside image bounds");
+            s->filesz > size - s->offset || s->vaddr < low - bias ||
+            s->vaddr >= limit - bias || s->memsz > limit - bias - s->vaddr)
+            return false;
         if (s->align > 1 && ((s->align & (s->align - 1)) ||
             ((s->vaddr + bias - s->offset) & (s->align - 1))))
-            return fail("invalid segment alignment");
+            return false;
         for (unsigned j = 0; j < i; ++j) {
             if (p[j].type == PT_LOAD && s->memsz && p[j].memsz &&
                 p[j].vaddr < s->vaddr + s->memsz && s->vaddr < p[j].vaddr + p[j].memsz)
-                return fail("overlapping load segments");
+                return false;
         }
         if (h->phoff >= s->offset && h->phoff + table_size <= s->offset + s->filesz)
             phdr = bias + s->vaddr + h->phoff - s->offset;
         if ((s->flags & PF_X) && h->entry >= s->vaddr && h->entry - s->vaddr < s->filesz)
             entry_valid = true;
     }
-    if (!entry_valid || !phdr) return fail("entry or PHDR is not loadable");
+    if (!entry_valid || !phdr) return false;
+    *out = (struct elf){ image, p, h->phnum, bias, phdr, h->entry + bias, interp };
+    return true;
+}
+
+/* ELF flags X/W/R become Linux PROT_READ/WRITE/EXEC. Adjacent segments
+   sharing a page need the union of their permissions on that page. */
+static void copy_segments(const struct elf *elf, uint8_t modes[]) {
+    for (unsigned i = 0; i < elf->count; ++i) {
+        const struct program_header *s = &elf->segments[i];
+        if (s->type != PT_LOAD || !s->memsz) continue;
+        uintptr_t addr = elf->bias + s->vaddr;
+        memcpy((void *)addr, elf->image + s->offset, s->filesz);
+        unsigned flags = s->flags;
+        uint8_t prot = ((flags & PF_R) >> 2) | (flags & PF_W) | ((flags & PF_X) << 2);
+        size_t end = (addr + s->memsz - USER_LOW + PAGE - 1) / PAGE;
+        for (size_t j = (addr - USER_LOW) / PAGE; j < end; ++j)
+            modes[j] |= MAPPED | prot;
+    }
+}
+
+static void protect_segments(const uint8_t modes[]) {
+    for (size_t i = 0; i < IMAGE_PAGES;) {
+        size_t first = i;
+        uint8_t mode = modes[i++];
+        while (i < IMAGE_PAGES && modes[i] == mode) ++i;
+        if (!(mode & MAPPED)) continue;
+        if (runtime_call(10, USER_LOW + first * PAGE, (i - first) * PAGE,
+                         mode & 7, 0, 0, 0) < 0) {
+            /* runtime_init preallocates this range. The previous address
+               space is already gone, so never return to stale user code. */
+            console_write("ELF: image protection failed\n");
+            machine_halt();
+        }
+    }
+}
+
+static int launch(const char *path, const uint8_t *image, size_t size,
+                  unsigned argc, const char *const argv[], const char *const env[]) {
+    struct elf program, linker = {0};
+    if (!inspect_elf(&program, image, size, false)) return -ENOEXEC;
+    if (program.interp) {
+        unsigned long bytes;
+        const uint8_t *ld = pkg_lookup(program.interp, &bytes);
+        if (!ld) return -ENOENT;
+        if (!inspect_elf(&linker, ld, bytes, true)) return -ENOEXEC;
+    }
+
+    if (argc > MAX_POINTERS - 2) return -E2BIG;
+    size_t total = strlen(path) + 1;
+    for (unsigned i = 0; i < argc; ++i) total += strlen(argv[i]) + 1;
+    unsigned envc = 0;
+    while (env[envc]) {
+        if (argc + envc + 2 >= MAX_POINTERS) return -E2BIG;
+        total += strlen(env[envc++]) + 1;
+    }
+    if (total > ARG_BYTES) return -E2BIG;
 
     runtime_init();
     vfs_exec();
-    /* Zero all user-visible memory, including ELF BSS and bootloader data. */
-    uintptr_t dst = USER_LOW, words = (USER_END - USER_LOW) / 8;
-    __asm__ volatile ("rep stosq" : "+D"(dst), "+c"(words) : "a"(0UL) : "memory");
-    for (unsigned i = 0; i < h->phnum; ++i) {
-        if (p[i].type == PT_LOAD)
-            memcpy((void *)(bias + p[i].vaddr), image + p[i].offset, p[i].filesz);
+    runtime_clear_user();
+    uint8_t modes[IMAGE_PAGES] = {0};
+    copy_segments(&program, modes);
+    if (program.interp) copy_segments(&linker, modes);
+    protect_segments(modes);
+    uintptr_t sp = initial_stack(path, &program, linker.bias, argc, argv, envc, env);
+    enter_user(program.interp ? linker.entry : program.entry, sp);
+}
+
+int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
+    if (!bash_bytes) {
+        console_write("Bash ELF: expected a Bash module <= 8 MiB, optional archive "
+                      "<= 24 MiB and a 256 MiB VM\n");
+        return -1;
     }
-    uintptr_t entry = h->entry + bias;
-    enter_user(entry, initial_stack(entry, phdr, h->phnum, argc, argv, env));
+    launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, argc, argv, env);
+    console_write("Bash ELF: could not start /bin/bash\n");
+    return -1;
+}
+
+int launch_program(const char *path, unsigned argc, const char *const argv[],
+                   const char *const env[]) {
+    unsigned long bytes;
+    const uint8_t *image = pkg_lookup(path, &bytes);
+    if (!image) return -ENOENT;
+    return launch(path, image, bytes, argc, argv, env);
 }
 
 static void hex(uintptr_t value) {

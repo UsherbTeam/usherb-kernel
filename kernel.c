@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "kernel.h"
+#include "packages.h"
 #include "arch.h"
 #include "runtime.h"
 #include "vfs.h"
@@ -279,7 +280,8 @@ void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
-    console_write("Usherb Kernel 0.2 (x86_64)\n");
+    console_write("Usherb Kernel 0.3 (x86_64)\n");
+    if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
     if (vfs_init() < 0)
         console_write("Filesystem unavailable. Running without a data disk.\n");
     if (start_bash() < 0) console_write("Could not load GNU Bash.\n");

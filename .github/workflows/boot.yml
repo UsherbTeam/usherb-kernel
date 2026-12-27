@@ -7,7 +7,7 @@ permissions:
 jobs:
   qemu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 16
     steps:
       - name: Fetch the exact source archive for this commit
         env:
@@ -18,18 +18,33 @@ jobs:
       - name: Install build and emulation tools
         run: |
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential xorriso e2fsprogs qemu-system-x86 seabios grub-pc-bin grub-common mtools bash-static
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+          sudo apt-get install -y --no-install-recommends build-essential xorriso e2fsprogs qemu-system-x86 seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
           /bin/bash-static --version
           file /bin/bash-static
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test GNU Bash scripts, keyboard, VGA and ext2 persistence
+      - name: Test static and dynamic ELF, GNU Bash, VGA and ext2 persistence
         run: make test
-      - name: Boot the release twice through the shell launcher
+      - name: Test host APT and Pacman imports and offline restart
         run: |
           cp data.img build/empty.img
           sh -n run.sh
+          # Isolated Pacman database on an Ubuntu runner, with no system upgrades.
+          arch="$RUNNER_TEMP/arch"
+          mkdir -p "$arch/db/sync" "$arch/cache" "$arch/keys"
+          export USHERB_PACMAN_CONFIG="$arch/pacman.conf"
+          mirror=https://geo.mirror.pkgbuild.com/core/os/x86_64
+          curl --retry 3 --max-time 60 -fsSL "$mirror/core.db" -o "$arch/db/sync/core.db"
+          cat > "$USHERB_PACMAN_CONFIG" <<EOF
+          [options]
+          Architecture = x86_64
+          DBPath = $arch/db
+          CacheDir = $arch/cache
+          GPGDir = $arch/keys
+          [core]
+          Server = $mirror
+          EOF
           python3 tests/launcher.py
       - name: Collect matching source packages and notices
         run: |
@@ -39,11 +54,19 @@ jobs:
             cp -L /usr/share/doc/$pkg/copyright notices/"$pkg".copyright
           done
           cp "$RUNNER_TEMP/usherb.tar.gz" sources/
-          # Only Bash and GRUB are copied from installed binary packages.
-          # The host compiler's libc6-dev version does not identify Bash's static libc.
+          # Include the exact package sources and copyright notices used in the ISO.
           dpkg-query -W -f='${source:Package}=${source:Version}\n' bash-static grub-pc-bin > notices/source-versions
           dpkg-query -W -f='${Built-Using}\n${Static-Built-Using}\n' bash-static |
             tr ',' '\n' | sed -nE 's/^ *([a-z0-9.+-]+) *\(= ([^)]*)\) *$/\1=\2/p' >> notices/source-versions
+          for deb in build/debs/*.deb; do
+            pkg=$(dpkg-deb -f "$deb" Package)
+            src=$(dpkg-deb -f "$deb" Source)
+            version=$(dpkg-deb -f "$deb" Version)
+            echo "${src%% *}=${version}" | sed "s/^=/$pkg=/" >> notices/source-versions
+            dpkg-deb -x "$deb" "$RUNNER_TEMP/$pkg"
+            doc="$RUNNER_TEMP/$pkg/usr/share/doc/$pkg/copyright"
+            if [ -f "$doc" ]; then cp -L "$doc" "notices/$pkg.copyright"; fi
+          done
           for pkg in glibc ncurses; do
             if ! grep -q "^$pkg=" notices/source-versions; then
               echo "$pkg/noble" >> notices/source-versions
@@ -68,6 +91,8 @@ jobs:
             build/usherb.iso
             build/empty.img
             run.sh
+            host/packages.py
+            PACKAGES.md
             README.md
             VM.md
             notices/

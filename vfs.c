@@ -1,18 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-task Linux x86-64 file ABI over the text-only Usherb ext2 driver. */
+/* Linux x86-64 file ABI for ext2 text files and read-only package images. */
 #include "vfs.h"
 #include "fs.h"
 #include "kernel.h"
+#include "packages.h"
 #include "string.h"
 #include <stdint.h>
 
 #include "runtime.h"
 extern int tty_read(char *dst, unsigned long count);
+extern const char *process_path(void);
 
 enum {
     ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
     ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
-    EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
+    EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EROFS = 30, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
 };
 enum {
@@ -20,7 +22,7 @@ enum {
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
-enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE };
+enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE, PACKAGE_NODE };
 
 /* These queues live in kernel memory across a synchronous child. Counts are
  * open descriptions, so dup and inheritance only affect file.refs. */
@@ -214,7 +216,7 @@ static int control(int fd, int cmd, int arg)
 
 static const char *const commands[] = {
     "bash", "sh", "ls", "uname", "cat", "mkdir", "touch", "rm", "write",
-    "clear", "reboot", "halt"
+    "clear", "reboot", "halt", "pkg"
 };
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
@@ -232,7 +234,7 @@ static int command(const char *p)
 
 static const char *link_target(const char *p)
 {
-    if (EQ(p, "/proc/self/exe")) return "/bin/bash";
+    if (EQ(p, "/proc/self/exe")) return process_path();
     if (EQ(p, "/proc/self/cwd")) return current.cwd;
     unsigned fd = 0;
     if (EQ(p, "/dev/stdin")) fd = 0;
@@ -252,12 +254,39 @@ static const char *link_target(const char *p)
     return get(fd) ? get(fd)->path : NULL;
 }
 
+/* These paths are part of the kernel's namespace even without a data disk.
+ * Packages can add siblings, but never override built-ins or device/proc nodes. */
+static int base_dir(const char *p)
+{
+    return proc_dir(p) || fd_dir(p) || EQ(p, "/dev") || EQ(p, "/proc") ||
+           EQ(p, "/usr") || bin(p) || EQ(p, "/");
+}
+
+static int special(const char *p)
+{
+    return EQ(p, "/dev") || EQ(p, "/proc") ||
+           !strncmp(p, "/dev/", 5) || !strncmp(p, "/proc/", 6);
+}
+
+static int virtual_dir(const char *p)
+{
+    return base_dir(p) || (!special(p) && !command(p) && pkg_is_dir(p));
+}
+
+static const unsigned char *package_file(const char *p, unsigned long *size)
+{
+    if (*p != '/' || special(p) || base_dir(p) || command(p)) return NULL;
+    return pkg_lookup(p, size);
+}
+
 static int is_directory(const char *p)
 {
-    if (proc_dir(p) || fd_dir(p) || EQ(p, "/dev") || EQ(p, "/proc") ||
-        EQ(p, "/usr") || bin(p) || EQ(p, "/")) return 0;
     const char *target = link_target(p);
-    return status(fs_is_dir(target ? target : p));
+    if (target) p = target;
+    if (virtual_dir(p)) return 0;
+    size_t unused;
+    if (command(p) || package_file(p, &unused)) return -ENOTDIR;
+    return status(fs_is_dir(p));
 }
 
 const char *vfs_cwd(void) { return current.cwd; }
@@ -322,7 +351,9 @@ static int inspect(const char *path, size_t *size)
     if (EQ(path, "/dev/tty")) return TTY_NODE;
     if (EQ(path, "/dev/null")) return NULL_NODE;
     if (command(path)) return COMMAND;
-    if (proc_dir(path) || fd_dir(path)) return DIR_NODE;
+    if (package_file(path, size)) return PACKAGE_NODE;
+    *size = 0;
+    if (virtual_dir(path)) return DIR_NODE;
     char buf[FS_MAX_FILE + 1];
     int rc = status(fs_read(path, buf));
     if (rc == -EISDIR) return DIR_NODE;
@@ -351,6 +382,7 @@ static int open_file(const char *p, unsigned flags)
     if (type == DIR_NODE && (flags & 3)) return -EISDIR;
     if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
     if (type == COMMAND) return -EACCES;
+    if (type == PACKAGE_NODE && (flags & (3 | TRUNC))) return -EROFS;
     if (type == FILE_NODE && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
     f->refs = 1;
@@ -373,6 +405,17 @@ int vfs_init(void)
     return fs_mount();
 }
 
+/* Only immutable archive data may back file mappings. The mapping is
+ * independent of the shared descriptor offset and survives close(). */
+const unsigned char *vfs_mapping(int fd, unsigned long *size)
+{
+    struct file *f = get(fd);
+    if (!size) return NULL;
+    *size = 0;
+    if (!f || f->kind != PACKAGE_NODE) return NULL;
+    return pkg_lookup(f->path, size);
+}
+
 static long transfer(int fd, char *buf, size_t count, int writing)
 {
     struct file *f = get(fd);
@@ -388,6 +431,18 @@ static long transfer(int fd, char *buf, size_t count, int writing)
             return 7;
         }
         for (size_t i = 0; i < count; ++i) console_putc(buf[i]);
+        return count;
+    }
+
+    if (f->kind == PACKAGE_NODE) {
+        size_t length;
+        const unsigned char *data = vfs_mapping(fd, &length);
+        if (!data) return -EIO;
+        if (writing) return -EROFS;
+        if (f->pos >= length) return 0;
+        if (count > length - f->pos) count = length - f->pos;
+        memcpy(buf, data + f->pos, count);
+        f->pos += count;
         return count;
     }
 
@@ -483,8 +538,10 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     if (type < 0) return type;
     if (type == FILE_NODE || (type == DIR_NODE && !proc_dir(p) && !fd_dir(p))) {
         int ino = fs_ino(p);
-        if (ino < 0) return status(ino);
-        s.ino = (unsigned)ino;
+        if (ino > 0) s.ino = (unsigned)ino;
+        else if (type == DIR_NODE && virtual_dir(p))
+            s.dev = base_dir(p) ? 3 : 4;
+        else return status(ino);
     } else {
         /* Synthetic devices and commands have their own inode namespace. */
         s.dev = 3;
@@ -495,10 +552,15 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
     case COMMAND: s.mode = 0100755; break;
+    case PACKAGE_NODE:
+        s.dev = 4;
+        s.mode = pkg_exec(p) ? 0100555 : 0100444;
+        s.blksize = 4096;
+        break;
     case LINK_NODE: s.mode = 0120777; break;
     default: s.mode = 0100644; break;
     }
-    s.blocks = s.size ? 2 : 0;
+    s.blocks = type == PACKAGE_NODE ? (s.size + 511) / 512 : (s.size ? 2 : 0);
     memcpy((void *)dst, &s, sizeof s);
     return 0;
 }
@@ -518,7 +580,15 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         }
         return 0;
     }
-    TRY(status(fs_list(p, emit)));
+    int rc = status(fs_list(p, emit));
+    if (rc < 0) {
+        if (!virtual_dir(p)) return rc;
+        /* Root and /usr normally get these directories from the ext2 disk. */
+        if (EQ(p, "/")) {
+            emit("bin", 1); emit("dev", 1); emit("proc", 1); emit("usr", 1);
+        } else if (EQ(p, "/usr")) emit("bin", 1);
+    }
+    if (!special(p)) pkg_list(p, emit);
     if (bin(p))
         for (unsigned i = 0; i < COUNT(commands); ++i) emit(commands[i], 0);
     if (EQ(p, "/dev")) {
@@ -679,28 +749,39 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return attributes(path, b, nr == 6 || (nr == 262 && (c & 0x100)));
     case 21: case 269: case 439: { /* access / faccessat / faccessat2 */
         size_t size;
-        int kind = inspect(target ? target : path, &size);
+        const char *p = target ? target : path;
+        int kind = inspect(p, &size);
         if (kind < 0) return kind;
-        if ((b & 1) && kind != DIR_NODE && kind != COMMAND) return -EACCES;
+        if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
+            !(kind == PACKAGE_NODE && pkg_exec(p))) return -EACCES;
         if ((b & 2) && kind == COMMAND) return -EACCES;
+        if ((b & 2) && (kind == PACKAGE_NODE ||
+            (kind == DIR_NODE && virtual_dir(p) && fs_is_dir(p)))) return -EROFS;
         return 0;
     }
     case 80: /* chdir */
         TRY(is_directory(path));
         strcpy(current.cwd, target ? target : path);
         return 0;
-    case 83: case 258: /* mkdir / mkdirat */
-        if (target || command(path) || proc_dir(path) || fd_dir(path)) return -EEXIST;
+    case 83: case 258: { /* mkdir / mkdirat */
+        size_t unused;
+        if (target || command(path) || virtual_dir(path) ||
+            package_file(path, &unused)) return -EEXIST;
         return status(fs_mkdir(path));
-    case 87: case 263: /* unlink / unlinkat */
+    }
+    case 87: case 263: { /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
         if (target || command(path)) return -EACCES;
+        size_t unused;
+        if (package_file(path, &unused)) return -EROFS;
+        if (virtual_dir(path)) return -EISDIR;
         /* Descriptors are backed by paths. Until unlink can retain a detached
            inode, do not let an old descriptor overwrite a replacement file. */
         for (unsigned i = 0; i < NOPEN; ++i)
             if (files[i].refs && files[i].kind == FILE_NODE && EQ(files[i].path, path))
                 return -EBUSY;
         return status(fs_remove(path));
+    }
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
         if (!target) {
             size_t unused;

@@ -11,7 +11,7 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none \
           -I. -MMD -MP
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
-           build/loader.o build/runtime.o build/vfs.o build/process.o build/applets.o
+           build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o
 VM := $(QEMU) -machine pc -m 256M -boot order=d -cdrom build/usherb.iso \
       -drive file=$(DISK),format=raw,if=ide,index=0 -nic none -monitor none
 
@@ -42,10 +42,16 @@ build/usherb.elf: build/kernel.elf
 	$(OBJCOPY) -O elf32-i386 $< $@
 	grub-file --is-x86-multiboot $@
 
-build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC)
+# Host-side package extraction only, no maintainer scripts.
+build/packages.tar: host/packages.py Makefile | build
+	mkdir -p build/debs
+	cd build/debs && apt-get download hello:amd64 busybox-static:amd64 libc6:amd64
+	python3 host/packages.py build $@ build/debs/*.deb
+
+build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC) build/packages.tar
 	mkdir -p build/iso/boot/grub
 	cp boot/grub/grub.cfg build/iso/boot/grub/
-	cp build/usherb.elf build/iso/boot/
+	cp build/usherb.elf build/packages.tar build/iso/boot/
 	LC_ALL=C readelf -h "$(BASH_STATIC)" | grep -q 'X86-64'
 	! LC_ALL=C readelf -l "$(BASH_STATIC)" | grep -q INTERP
 	cp "$(BASH_STATIC)" build/iso/boot/bash

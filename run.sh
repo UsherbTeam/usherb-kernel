@@ -7,11 +7,34 @@ case $0 in
     *) here=. ;;
 esac
 CDPATH= cd -P -- "${here:-/}"
-case "${1-}" in
-    '') set -- -display none -serial stdio ;;
-    --window) set -- -serial none ;;
-    *) echo "Usage: sh run.sh [--window]" >&2; exit 2 ;;
-esac
+window=no
+accel=tcg
+iso=build/usherb.iso
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --window) window=yes ;;
+        --kvm)
+            if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+                echo "KVM is unavailable. Omit --kvm for software emulation." >&2
+                exit 1
+            fi
+            accel=kvm ;;
+        --sync|--apt|--pacman)
+            manager=${1#--}
+            shift
+            python3 host/packages.py "$manager" "$@"
+            break ;;
+        *) echo "Usage: sh run.sh [--window] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
+           exit 2 ;;
+    esac
+    shift
+done
+if [ "$window" = yes ]; then
+    set -- -serial none
+else
+    set -- -display none -serial stdio
+fi
+if [ -s build/local.iso ]; then iso=build/local.iso; fi
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
     echo "Install QEMU first, then run: sh run.sh" >&2
     echo "Arch: sudo pacman -S --needed qemu-desktop" >&2
@@ -42,6 +65,6 @@ if [ -L data.img ] || [ ! -f data.img ] || [ ! -w data.img ] ||
     exit 1
 fi
 echo "Usherb Kernel / GNU Bash. Use halt before closing QEMU. Ctrl+C exits the terminal VM."
-exec qemu-system-x86_64 -machine pc -accel tcg -m 256M -boot order=d \
-    -cdrom build/usherb.iso -drive file=data.img,format=raw,if=ide,index=0 \
+exec qemu-system-x86_64 -machine pc -accel "$accel" -m 256M -boot order=d \
+    -cdrom "$iso" -drive file=data.img,format=raw,if=ide,index=0 \
     -nic none -monitor none "$@"

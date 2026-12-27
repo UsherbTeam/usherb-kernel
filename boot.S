@@ -3,6 +3,9 @@
 .set MB_FLAGS, 3                  /* align modules and supply memory sizes */
 .set MODULE_COPY, 96*1024*1024
 .set MAX_MODULE, 8*1024*1024
+.set PACKAGE_COPY, 104*1024*1024
+.set MAX_PACKAGE, 24*1024*1024
+.set SCRATCH, 128*1024*1024       /* before any parent snapshot exists */
 .set MEM_MIB, 224                 /* also map space for a fork snapshot */
 
 .section .multiboot,"a",@progbits
@@ -11,44 +14,106 @@
 
 .section .boot,"ax",@progbits
 .code32
+/* No stack or BSS yet. Move ECX bytes ESI -> EDI, clobbering EAX. */
+.macro move_module
+    cmpl %esi, %edi
+    jbe .Lforward\@
+    leal (%esi,%ecx), %eax
+    cmpl %eax, %edi
+    jae .Lforward\@
+    leal -1(%esi,%ecx), %esi
+    leal -1(%edi,%ecx), %edi
+    std
+.Lforward\@:
+    rep movsb
+    cld
+.endm
+
 .global _start
 _start:
     cli
     cld
-    /* Flat data segments are part of the Multiboot v1 entry contract.
-       Save the module before touching BSS, stacks or user memory. */
-    xorl %ebp, %ebp
+    /* Read both Multiboot descriptors before moving anything. GRUB gives
+       us flat data segments, but its own stack and tables may not survive. */
     cmpl $0x2badb002, %eax
-    jne .Lclear
+    jne .Lbad
     movl (%ebx), %eax
     andl $9, %eax
     cmpl $9, %eax
-    jne .Lclear
-    cmpl $((MEM_MIB - 1) * 1024), 8(%ebx)
-    jb .Lclear
+    jne .Lbad
+    movl 8(%ebx), %eax
+    cmpl $((MEM_MIB - 1) * 1024), %eax
+    jb .Lbad
+    addl $1024, %eax
+    shll $10, %eax                /* end of contiguous RAM on our 256 MiB PC */
     cmpl $1, 20(%ebx)
-    jne .Lclear
+    jb .Lbad
+    cmpl $2, 20(%ebx)
+    ja .Lbad
     movl 24(%ebx), %edx
+    testl %edx, %edx
+    jz .Lbad
+    leal -32(%eax), %ecx
+    cmpl %ecx, %edx
+    ja .Lbad
     movl (%edx), %esi
-    movl 4(%edx), %ecx
-    cmpl %esi, %ecx
-    jbe .Lclear
-    subl %esi, %ecx
-    cmpl $MAX_MODULE, %ecx
-    ja .Lclear
-    movl %ecx, %ebp
+    movl 4(%edx), %ebp
+    cmpl %eax, %ebp
+    ja .Lbad
+    cmpl %esi, %ebp
+    jbe .Lbad
+    subl %esi, %ebp
+    cmpl $MAX_MODULE, %ebp
+    ja .Lbad
+    cmpl $2, 20(%ebx)
+    je .Lsecond
+    xorl %ebx, %ebx
+    xorl %edx, %edx
+    jmp .Lbash
+
+.Lsecond:
+    movl 20(%edx), %ebx
+    movl 16(%edx), %edx
+    testl %edx, %edx
+    jz .Lbad
+    cmpl %eax, %ebx
+    ja .Lbad
+    cmpl %edx, %ebx
+    jbe .Lbad
+    subl %edx, %ebx
+    cmpl $MAX_PACKAGE, %ebx
+    ja .Lbad
+    /* ESI/EBP: Bash base and length. EDX/EBX: archive base and length.
+       If Bash would overwrite unread package bytes, stage it at 128 MiB.
+       A <=24 MiB archive starting below 104 MiB cannot reach this area. */
+    cmpl $PACKAGE_COPY, %edx
+    jae .Lbash
+    leal (%edx,%ebx), %eax
+    cmpl $MODULE_COPY, %eax
+    jbe .Lbash
+    movl $SCRATCH, %edi
+    movl %ebp, %ecx
+    move_module
+    movl %edx, %esi
+    movl $PACKAGE_COPY, %edi
+    movl %ebx, %ecx
+    move_module
+    movl $SCRATCH, %esi
+    xorl %edx, %edx              /* archive is already in place */
+.Lbash:
     movl $MODULE_COPY, %edi
-    cmpl %esi, %edi
-    jbe .Lcopy
-    cmpl 4(%edx), %edi
-    jae .Lcopy
-    /* A higher destination must be copied back to front on overlap. */
-    leal -1(%esi,%ecx), %esi
-    leal -1(%edi,%ecx), %edi
-    std
-.Lcopy:
-    rep movsb
-    cld
+    movl %ebp, %ecx
+    move_module
+    testl %edx, %edx
+    jz .Lclear
+    movl %edx, %esi
+    movl $PACKAGE_COPY, %edi
+    movl %ebx, %ecx
+    move_module
+    jmp .Lclear
+.Lbad:
+    xorl %ebp, %ebp
+    xorl %ebx, %ebx
 .Lclear:
     movl $bss_start, %edi
     movl $bss_end, %ecx
@@ -56,6 +121,7 @@ _start:
     xorl %eax, %eax
     rep stosb
     movl %ebp, bash_bytes
+    movl %ebx, package_bytes
 
     /* Identity map [0,224 MiB) with 2 MiB leaves. Only 4..96 MiB are
        accessible from ring 3. Upper levels must allow user traversal. */
@@ -277,6 +343,8 @@ tss:  .skip 104
 user_rsp: .skip 8
 .global bash_bytes
 bash_bytes: .skip 4
+.global package_bytes
+package_bytes: .skip 4
 .balign 16
 .skip 16384
 fault_stack_top:

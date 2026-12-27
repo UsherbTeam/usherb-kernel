@@ -8,13 +8,13 @@ import tempfile
 from boot import Console, ROOT
 
 
-def start(folder, expected=None):
-    cmd = ["sh", str(folder / "run.sh")]
+def start(folder, expected=None, *flags):
+    cmd = ["sh", str(folder / "run.sh"), *flags]
     with subprocess.Popen(cmd, cwd=folder.parent, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as vm:
         try:
             terminal = Console(vm, None)
-            banner = terminal.expect()
+            banner = terminal.expect(timeout=150)
             if "Filesystem unavailable" in banner or "recovery console" in banner:
                 raise RuntimeError(banner)
             terminal.run('[[ -n "$BASH_VERSION" ]] && echo bash-ok', "bash-ok")
@@ -22,6 +22,16 @@ def start(folder, expected=None):
                 terminal.run("cat /tmp/launch", expected)
             else:
                 terminal.run("echo persisted > /tmp/launch")
+                terminal.run("pkg add apt tree")
+                terminal.run("pkg add pacman which")
+                terminal.run("pkg pending", "pacman which")
+            if expected:
+                terminal.run("hello", "Hello, world!")
+                terminal.run("which hello", "/usr/bin/hello")
+                output = terminal.run("tree --version")
+                if "tree v" not in output.lower():
+                    raise RuntimeError(output)
+                terminal.run("pkg clear")
         finally:
             vm.terminate()
             try:
@@ -34,10 +44,12 @@ def start(folder, expected=None):
 with tempfile.TemporaryDirectory() as work:
     folder = Path(work) / "Usherb Kernel"
     (folder / "build").mkdir(parents=True)
-    for name in ("run.sh", "build/usherb.iso", "build/empty.img"):
+    (folder / "host").mkdir()
+    for name in ("run.sh", "host/packages.py", "build/usherb.iso", "build/empty.img"):
         shutil.copyfile(ROOT / name, folder / name)
     disk = folder / "data.img"
     start(folder)
+    start(folder, "persisted", "--sync")
     start(folder, "persisted")
     subprocess.run(["e2fsck", "-fn", disk], check=True)
     disk.write_bytes(b"unexpected data")

@@ -6,6 +6,10 @@
 long runtime_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                   unsigned long d, unsigned long e, unsigned long f);
 void runtime_init(void);
+/* After runtime_init, clear memory before installing ELF images or stack.
+   If a caller already zeroed the full region use runtime_user_zeroed instead. */
+void runtime_clear_user(void);
+void runtime_user_zeroed(void);
 void runtime_save(void);
 void runtime_restore(void);
 int user_ok(unsigned long addr, unsigned long size);

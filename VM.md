@@ -4,6 +4,8 @@
 разделов не требуются. Ядро загружается с ISO при каждом старте, а все
 изменения файлов остаются на отдельном виртуальном диске.
 
+Для работы с программами из пакетов после запуска откройте [гайд по APT и Pacman](PACKAGES.md).
+
 ## 1. Получите готовую сборку
 
 1. Войдите в GitHub с доступом к приватному репозиторию
@@ -15,7 +17,7 @@
    Второй архив **usherb-sources** содержит исходники этой сборки.
    Срок хранения архивов в Actions составляет 14 дней.
 4. Распакуйте ZIP в новую пустую папку. Внутри вы найдёте
-   `run.sh`, `build/usherb.iso`, `build/empty.img`, руководство и файлы лицензий.
+   `run.sh`, `host/packages.py`, `build/usherb.iso`, `build/empty.img`, руководство и файлы лицензий.
    Перед обновлением сохраните копию своего диска `data.img`.
 5. Откройте терминал в распакованной папке, где лежит `run.sh`.
 
@@ -115,7 +117,7 @@ Universe. Для клонирования приватного проекта н
 
 ```sh
 sudo apt update
-sudo apt install git build-essential bash-static grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 qemu-system-gui seabios python3
+sudo apt install git build-essential bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 qemu-system-gui seabios python3
 git clone --branch codex/usherb-console https://github.com/UsherbTeam/usherb-kernel.git usherb-vm
 cd usherb-vm
 make -j2
@@ -123,7 +125,8 @@ make test
 make run
 ```
 
-Для запуска в терминале используйте `make run-serial`. Для другого пути к
+При первой сборке необходим интернет. APT скачает пакеты hello, busybox-static
+и libc6 без установки их на хост. Для запуска в терминале используйте `make run-serial`. Для другого пути к
 статическому бинарнику задайте `make BASH_STATIC=/путь/к/bash-static`. Обычный
 динамически связанный `/bin/bash` не подходит. В Arch удобнее использовать
 готовый архив либо собирать в Ubuntu. Команда `make clean` сохраняет диск.

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Load trusted amd64 packages as data. Never run maintainer scripts."""
+import hashlib
+import io
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build"
+LIMIT = 24 * 1024 * 1024
+MANIFEST = "etc/usherb.packages"
+RESERVED = set("bash sh pkg uname cat ls mkdir touch rm write clear halt reboot".split())
+NAME = re.compile(r"[a-z0-9][a-z0-9+._-]{0,62}")
+SAFE = re.compile(r"[a-zA-Z0-9_+.-]+")
+CORE_LIBS = {"ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libpthread.so.0",
+             "libresolv.so.2", "libdl.so.2", "librt.so.1", "libutil.so.1"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def command(*args, cwd=None):
+    return sp.check_output(args, cwd=cwd, text=True, env={**os.environ, "LC_ALL": "C"}).strip()
+
+
+def fetch(manager, name, work):
+    require(NAME.fullmatch(name) and manager in ("apt", "pacman"), "Invalid package request")
+    folder = Path(tempfile.mkdtemp(dir=work))
+    print("Downloading", manager, name, flush=True)
+    if manager == "apt":
+        sp.run(["apt-get", "download", "--", name + ":amd64"], cwd=folder, check=True)
+        files = list(folder.glob("*.deb"))
+        require(len(files) == 1, "APT did not return one .deb")
+        return files[0]
+    # Resolve with the user's current Pacman sync database, without installing
+    # or upgrading any host packages. Accept HTTPS and verify the database hash.
+    config = os.environ.get("USHERB_PACMAN_CONFIG")
+    opts = ["--config", config] if config else []
+    info = command("pacman", *opts, "-Spdd", "--print-format", "%n|%v|%a|%l|%h", "--", name)
+    pkg, version, arch, url, digest = info.split("|")
+    require(pkg == name and arch == "x86_64" and urlparse(url).scheme == "https"
+            and re.fullmatch("[a-f0-9]{64}", digest), "Need an HTTPS x86_64 Pacman mirror with SHA-256")
+    target = folder / "package.pkg.tar.zst"
+    sp.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+            "--max-time", "120", "--max-filesize", str(128 * 1024 * 1024),
+            "-o", target, "--", url], check=True)
+    with target.open("rb") as src:
+        sha = hashlib.sha256()
+        for block in iter(lambda: src.read(65536), b""):
+            sha.update(block)
+    require(sha.hexdigest() == digest, "Pacman archive checksum mismatch")
+    return target
+
+
+def elf_path(member):
+    p = PurePosixPath(member.name)
+    if p.is_absolute() or ".." in p.parts or not SAFE.fullmatch(p.name):
+        return None
+    if str(p.parent) in ("bin", "usr/bin"):
+        if p.name not in RESERVED and member.mode & 0o111:
+            return str(p), True
+    if str(p.parent) in ("lib", "lib64", "usr/lib", "usr/lib64",
+                        "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu"):
+        if p.name == "ld-linux-x86-64.so.2":
+            return "lib64/" + p.name, False
+        if ".so" in p.name:
+            return "lib/x86_64-linux-gnu/" + p.name, False
+    return None
+
+
+def read_package(path):
+    deb = path.name.endswith(".deb")
+    require(deb or path.name.endswith(".pkg.tar.zst"), "Expected .deb or .pkg.tar.zst")
+    if deb:
+        name, version, arch = [command("dpkg-deb", "-f", path, field)
+                               for field in ("Package", "Version", "Architecture")]
+        unpack = ["dpkg-deb", "--fsys-tarfile", path]
+    else:
+        name = version = arch = None
+        unpack = ["zstd", "-dc", "--", path]
+    found, links = {}, {}
+    total = 0
+    with sp.Popen(unpack, stdout=sp.PIPE) as proc:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if not deb and member.name.lstrip("./") == "PKGINFO" and member.isfile():
+                    require(member.size < 65536, "Oversized metadata")
+                    metadata = dict(line.split(" = ", 1) for line in
+                                    archive.extractfile(member).read().decode().splitlines() if " = " in line)
+                    name, version, arch = (metadata.get(k) for k in ("pkgname", "pkgver", "arch"))
+                    continue
+                dest = elf_path(member)
+                if not dest:
+                    continue
+                key, executable = dest
+                if member.issym() and not executable:
+                    links[key] = str(PurePosixPath(key).parent / PurePosixPath(member.linkname).name)
+                    continue
+                if not member.isfile() or not (64 <= member.size <= 12 * 1024 * 1024):
+                    continue
+                if name in ("libc6", "glibc") and PurePosixPath(key).name not in CORE_LIBS:
+                    continue
+                data = archive.extractfile(member).read()
+                if not (data.startswith(b"\x7fELF\x02\x01\x01") and data[18:20] == b"\x3e\x00"
+                        and data[16:18] in (b"\x02\x00", b"\x03\x00")):
+                    continue
+                total += len(data)
+                require(total <= LIMIT, "ELF payload exceeds 24 MiB")
+                found[key] = (executable, data)
+        # dpkg-deb may still be streaming the final archive padding.
+        while proc.stdout.read(65536):
+            pass
+        require(proc.wait() == 0, "Could not read package")
+    require(arch == ("amd64" if deb else "x86_64"), "Only x86-64 packages are supported")
+    require(name and NAME.fullmatch(name) and version and re.fullmatch(r"[a-zA-Z0-9_.:+~-]+", version),
+            "Invalid package metadata")
+    for key, target in links.items():
+        if target in found and key not in found:
+            found[key] = found[target]
+    require(found, f"{name}: no supported ELF files")
+    return ("apt" if deb else "pacman"), name, version, found
+
+
+def load_base(tar):
+    with tarfile.open(tar, "r:") as archive:
+        files = {f.name: (bool(f.mode & 0o111), archive.extractfile(f).read())
+                 for f in archive if f.isfile()}
+    return files, files.pop(MANIFEST)[1].decode().splitlines()
+
+
+def save(tar, files, manifest):
+    entries = dict(files)
+    entries[MANIFEST] = (False, ("\n".join(sorted(manifest)) + "\n").encode())
+    require(len(entries) <= 192, "Too many package files (maximum 192)")
+    with tarfile.open(tar, "w", format=tarfile.USTAR_FORMAT) as out:
+        for path, (executable, data) in sorted(entries.items()):
+            require(len(path) <= 99 and not path.startswith("/") and
+                    all(SAFE.fullmatch(x) and x not in (".", "..") for x in path.split("/")),
+                    "Invalid image path")
+            header = tarfile.TarInfo(path)
+            header.mode = 0o555 if executable else 0o444
+            header.size = len(data)
+            out.addfile(header, io.BytesIO(data))
+    require(tar.stat().st_size <= LIMIT, "Image too large (maximum 24 MiB)")
+
+
+def append(files, manifest, archive):
+    manager, name, version, entries = read_package(archive)
+    label = f"{manager} {name} {version}"
+    if label in manifest:
+        return
+    for path, entry in entries.items():
+        require(path not in files or files[path] == entry,
+                f"Conflicting package file {path}. Start from the base image to change versions.")
+    files.update(entries)
+    manifest.append(label)
+    print(label, "=>", ", ".join(sorted(entries)))
+
+
+def requests(args):
+    if args == ["sync"]:
+        disk = ROOT / "data.img"
+        require(not disk.is_symlink() and disk.is_file() and disk.stat().st_size == 4194304,
+                "No valid Usherb data.img")
+        orders = command("debugfs", "-R", "cat /etc/usherb.request", disk)
+        require(0 < len(orders) <= 1024, "No pending package requests")
+        pairs = [line.split() for line in orders.splitlines()]
+    else:
+        require(len(args) >= 2, "Supply a manager and a package name")
+        pairs = [[args[0], n] for n in args[1:]]
+    require(0 < len(pairs) <= 16, "Request 1 to 16 packages at a time")
+    for pair in pairs:
+        require(len(pair) == 2 and pair[0] in ("apt", "pacman") and NAME.fullmatch(pair[1]),
+                "Invalid package request")
+    return list(dict.fromkeys(tuple(pair) for pair in pairs))
+
+
+def sync(args):
+    pairs = requests(args)
+    base = BUILD / "usherb.iso"
+    custom = BUILD / "local.iso"
+    require(base.is_file(), "Missing build/usherb.iso")
+    require(not (args[0] == "sync" and len(args) != 1), "Usage: sh run.sh --sync")
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        folder = Path(tmp)
+        old = custom if custom.is_file() else base
+        tar = folder / "packages.tar"
+        sp.run(["xorriso", "-osirrox", "on", "-indev", old, "-extract",
+                "/boot/packages.tar", tar], check=True)
+        files, manifest = load_base(tar)
+        for manager, name in pairs:
+            if any(row.startswith(f"{manager} {name} ") for row in manifest):
+                print(name, "already present")
+                continue
+            append(files, manifest, fetch(manager, name, folder))
+        tar.unlink()
+        save(tar, files, manifest)
+        image = folder / "new.iso"
+        sp.run(["xorriso", "-abort_on", "FAILURE", "-indev", base, "-outdev", image,
+                "-overwrite", "on", "-map", tar, "/boot/packages.tar",
+                "-boot_image", "any", "replay", "-commit", "-end"], check=True)
+        image.replace(custom)
+
+
+def main(args):
+    if args and args[0] == "build":
+        files, manifest = {}, []
+        for source in args[2:]:
+            append(files, manifest, Path(source).resolve())
+        save(Path(args[1]), files, manifest)
+    else:
+        sync(args)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, tarfile.TarError, sp.CalledProcessError) as exc:
+        sys.exit(f"Package import failed: {exc}")

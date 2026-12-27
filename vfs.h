@@ -10,6 +10,7 @@ const char *vfs_cwd(void);
 int vfs_resolve(const char *arg, char *out); /* out must hold 512 bytes */
 int vfs_list(const char *path, void (*emit)(const char *name, int is_dir));
 void vfs_output(int fd, const char *text);
+const unsigned char *vfs_mapping(int fd, unsigned long *size);
 long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
               unsigned long d, unsigned long e, unsigned long f);
 
