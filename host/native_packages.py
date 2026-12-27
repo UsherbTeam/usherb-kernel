@@ -103,7 +103,7 @@ def collect():
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
-                   "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale",
+                   "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it
@@ -185,6 +185,7 @@ def collect():
         volume.add(QPA, "/usr/lib/usherb-qt5/platforms/libqusherb.so")
         volume.dependencies(QPA)
     volume.add("/usr/share/icons/hicolor/index.theme")
+    volume.files["/usr/share/usherb/check.html"] = Path("examples/check.html").read_bytes()
     volume.tree("/usr/share/terminfo/x", "xterm*")
     volume.tree("/usr/lib/terminfo/x", "xterm*")
     volume.files["/etc/passwd"] = b"root:x:0:0:root:/home/desktop:/bin/bash\n"

@@ -166,13 +166,13 @@ _start:
 
 #ifdef NATIVE_DESKTOP
     /* .bss [500,504), scheduler and exec [504,510). VFS clears
-       [512,540) separately. Keep the 510 MiB E820 copy untouched. */
+       [512,560) separately. Keep the 510 MiB E820 copy untouched. */
     movl $(500*1024*1024), %edi
     movl $(10*1024*1024/4), %ecx
     rep stosl
     /* Match SPACE_BASE and SPACE_LIMIT in runtime.c. */
-    movl $(640*1024*1024), %edi
-    movl $(84*1024*1024/4), %ecx
+    movl $(NATIVE_SPACES_MIB*1024*1024), %edi
+    movl $(NATIVE_SPACES_SIZE_MIB*1024*1024/4), %ecx
     rep stosl
 #endif
 

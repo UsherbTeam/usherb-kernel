@@ -7,7 +7,7 @@ enum {
     SHM_PAGE = 4096,
 #ifdef NATIVE_DESKTOP
     SHM_COUNT = 256, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
-    SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 64,
+    SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 320,
 #else
     SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
     SHM_BYTES = 16 << 20, NSOCK = 24,
@@ -68,7 +68,7 @@ struct rights {
 struct pending_send { int saved; struct rights batch; };
 
 struct endpoint {
-    enum { UNUSED, FRESH, LISTENER, CONNECTED } state;
+    enum { UNUSED, FRESH, LISTENER, CONNECTED, CLOSING } state;
     unsigned type;
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
@@ -84,7 +84,7 @@ struct binding { char path[UNIX_PATH]; struct endpoint *owner; };
 struct shared_file { unsigned open, maps, seals, first; size_t length; };
 
 #ifdef NATIVE_DESKTOP
-enum { NSETS = 32, NWATCH = VFS_FD_LIMIT };
+enum { NSETS = 64, NWATCH = VFS_FD_LIMIT };
 /* Keep the per-task SEM_UNDO arrays in the IPC reserve, outside .bss. */
 enum { SEM_SETS = 32, SEM_MAX = 8 };
 struct sem_set {
@@ -109,6 +109,11 @@ struct ipc_pool {
     struct channel pipes[NPIPE];
     struct endpoint endpoints[NSOCK];
     struct binding bindings[NSOCK];
+    /* Each worklist admits an endpoint at most once per traversal. */
+    const struct endpoint *walk[NSOCK];
+    struct endpoint *closing[NSOCK];
+    unsigned char seen[NSOCK];
+    unsigned nclosing;
     struct shared_file shared[SHM_COUNT];
     struct vector vectors[IOV_MAX];
 };
@@ -531,16 +536,32 @@ static void clear_rx(struct endpoint *s)
     s->rx.head = s->rx.length = 0;
 }
 
+static void queue_close(struct endpoint *s)
+{
+    if (s->state == UNUSED || s->state == CLOSING) return;
+    s->state = CLOSING;
+    ipc->closing[ipc->nclosing++] = s;
+}
+
 static void close_endpoint(struct endpoint *s)
 {
-    /* A pending server endpoint can only be CONNECTED, never a listener.
-     * Queued socket rights are checked for cycles before insertion. */
-    while (s->waiting) close_endpoint(s->pending[--s->waiting]);
-    for (unsigned i = 0; i < NSOCK; ++i)
-        if (ipc->bindings[i].owner == s) ipc->bindings[i].owner = NULL;
-    if (s->peer) s->peer->peer = NULL;
-    clear_rx(s);
-    s->state = UNUSED;
+    /* Dropping the last queued reference in clear_rx can finalize another
+     * socket. Nested finalizers only enqueue. Keep the consumed prefix until
+     * all releases finish, so nclosing stays nonzero throughout this drain.
+     * No endpoint is allocated and no other task runs during the drain. */
+    unsigned queued = ipc->nclosing;
+    queue_close(s);
+    if (queued) return;
+    for (unsigned n = 0; n < ipc->nclosing; ++n) {
+        s = ipc->closing[n];
+        while (s->waiting) queue_close(s->pending[--s->waiting]);
+        for (unsigned i = 0; i < NSOCK; ++i)
+            if (ipc->bindings[i].owner == s) ipc->bindings[i].owner = NULL;
+        if (s->peer) s->peer->peer = NULL;
+        clear_rx(s);
+        s->state = UNUSED;
+    }
+    ipc->nclosing = 0;
 }
 
 static int install_socket(struct endpoint *s, unsigned flags)
@@ -551,9 +572,13 @@ static int install_socket(struct endpoint *s, unsigned flags)
     *f = (struct file){ .kind = SOCKET_NODE, .refs = 1, .socket = s,
                         .flags = 2 | (flags & NONBLOCK) };
     unsigned index = s - ipc->endpoints;
-    strcpy(f->path, "socket:[00]");
-    f->path[8] += index / 10;
-    f->path[9] += index % 10;
+    _Static_assert(NSOCK <= 1000, "socket decimal names");
+    strcpy(f->path, "socket:[");
+    char *digits = f->path + 8;
+    if (index >= 100) *digits++ = '0' + index / 100;
+    *digits++ = '0' + index / 10 % 10;
+    *digits++ = '0' + index % 10;
+    strcpy(digits, "]");
     current.fd[fd] = (struct descriptor){ f, !!(flags & CLOEXEC) };
     return fd;
 }
@@ -845,22 +870,31 @@ static int collect_rights(const struct message_io *io, struct rights *r)
     return 0;
 }
 
-/* Endpoints do not own their peers. Only queued rights retain connected
- * sockets. Reject a new edge if any transitively held socket is the target.
- * The visited set also bounds recursion by the number of endpoints. */
-static int reaches_socket(const struct rights *r, const struct endpoint *target,
-                          unsigned char seen[NSOCK])
+/* Only queued file references retain connected sockets. Peer pointers do
+ * not. Mark at insertion to bound the worklist even for repeated rights. */
+static void queue_sockets(const struct rights *r, unsigned *count)
 {
     for (unsigned i = 0; i < r->count; ++i) {
         const struct file *f = r->files[i];
         if (f->kind != SOCKET_NODE) continue;
         const struct endpoint *s = f->socket;
-        if (s == target) return 1;
         unsigned index = s - ipc->endpoints;
-        if (seen[index]) continue;
-        seen[index] = 1;
+        if (ipc->seen[index]) continue;
+        ipc->seen[index] = 1;
+        ipc->walk[(*count)++] = s;
+    }
+}
+
+static int reaches_socket(const struct rights *r, const struct endpoint *target)
+{
+    unsigned count = 0;
+    memset(ipc->seen, 0, sizeof ipc->seen);
+    queue_sockets(r, &count);
+    for (unsigned i = 0; i < count; ++i) {
+        const struct endpoint *s = ipc->walk[i];
+        if (s == target) return 1;
         for (unsigned j = 0; j < s->batches; ++j)
-            if (reaches_socket(&s->rights[j], target, seen)) return 1;
+            queue_sockets(&s->rights[j], &count);
     }
     return 0;
 }
@@ -983,10 +1017,7 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
             }
             return rc;
         }
-        if (outgoing.count) {
-            unsigned char seen[NSOCK] = {0};
-            if (reaches_socket(&outgoing, dest, seen)) return -ELOOP;
-        }
+        if (outgoing.count && reaches_socket(&outgoing, dest)) return -ELOOP;
         if (total > room) total = room;
     } else {
         if (!socket_has_data(s)) {

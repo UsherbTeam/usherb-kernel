@@ -106,8 +106,8 @@ struct space {
 /* boot.S clears this reserved slab, after the shared-memory pool.
  * Each process leader owns an address space. Threads reuse their leader's
  * directories and page tables without copying them. */
-#define SPACE_BASE (640UL << 20)
-#define SPACE_LIMIT (724UL << 20)
+#define SPACE_BASE (NATIVE_SPACES_MIB * (1UL << 20))
+#define SPACE_LIMIT (SPACE_BASE + NATIVE_SPACES_SIZE_MIB * (1UL << 20))
 #define spaces ((struct space *)SPACE_BASE)
 _Static_assert(VFS_SHM_END <= SPACE_BASE, "shared data overlaps page tables");
 _Static_assert(SPACE_BASE + sizeof(struct space) * RUNTIME_SLOTS <= SPACE_LIMIT,

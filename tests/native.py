@@ -90,6 +90,7 @@ def resources():
         vm.run("spawntest", "spawntest OK", timeout=50)
         vm.run("sigstack", "sigstack OK", timeout=40)
         vm.run("threadscale", "threadscale OK", timeout=90)
+        vm.run("sockscale", "sockscale OK", timeout=60)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -209,12 +210,12 @@ def check_firefox_page(vm, direct):
                 time.sleep(1)
             else:
                 raise AssertionError("Firefox did not draw the tab bar")
-            time.sleep(3)
+            time.sleep(8)
             save_frame(vm, "native-firefox-before")
             key(vm, "l", "ctrl")
             time.sleep(2)
             type_text(vm, "/home/desktop/colour.html")
-            time.sleep(3)
+            time.sleep(5)
             save_frame(vm, "native-firefox-address")
             key(vm, "ret")
         deadline = time.monotonic() + 135
@@ -262,18 +263,19 @@ def application(name, direct=False):
             from kde import prepare, exercise
             prepare(vm, name)
         else:
-            html = ('<!doctype html><title>Usherb</title>'
-                    '<body style="margin:0;background:#1bba98">'
-                    '<div style="background:#aa3d6c;height:50vh"></div>')
-            vm.run(f"echo '{html}' > /home/desktop/colour.html && echo seeded", "seeded")
-            # Use Mozilla's own testing/profiles/common first-run setting
-            # on a temporary, offline disk only. No consent state is set.
+            vm.run("cat /usr/share/usherb/check.html > /home/desktop/colour.html && echo seeded",
+                   "seeded")
+            # Mozilla testing/profiles/common/user.js and Firefox 162's
+            # remote/shared/RecommendedPreferences.sys.mjs (422-430).
+            # Only on temporary offline snapshots. No consent state is set.
             # Do not change sandbox prefs or the distributed user profile.
             profile = "/home/desktop/" + ("test-profile" if direct else ".mozilla-usherb")
             vm.run(f"mkdir {profile} && echo created", "created")
             for pref in ('"browser.preonboarding.enabled", false',
                          '"datareporting.healthreport.uploadEnabled", false',
-                         '"startup.homepage_welcome_url", ""',
+                         '"telemetry.fog.test.localhost_port", -1',
+                         '"termsofuse.bypassNotification", true',
+                         '"startup.homepage_welcome_url", "about:blank"',
                          '"startup.homepage_welcome_url.additional", ""',
                          '"browser.startup.page", 0'):
                 vm.run(f"echo 'user_pref({pref});' >> {profile}/user.js && echo configured",
@@ -397,6 +399,7 @@ if __name__ == "__main__":
                 vm.run("sigstack", "sigstack OK", timeout=40)
                 vm.run("stackattrstest", "stackattrs OK", timeout=40)
                 vm.run("threadscale", "threadscale OK", timeout=90)
+                vm.run("sockscale", "sockscale OK", timeout=60)
                 vm.run("kptytest --no-utmp", "kptytest OK", timeout=50)
                 vm.run("kptytest", "kptytest OK", timeout=55)
         elif sys.argv[1:] == ["theme"]:

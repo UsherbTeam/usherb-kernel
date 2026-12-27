@@ -7,6 +7,10 @@
 /* Match the Linux x86-64 GDT indexes exported by set_thread_area. */
 #define TLS32_FIRST 12
 #define TLS32_COUNT 3
+/* Supervisor-only page tables. The boot clear and frame allocator
+   must agree on their extent even when IPC or task capacity changes. */
+#define NATIVE_SPACES_MIB 660
+#define NATIVE_SPACES_SIZE_MIB 84
 #endif
 
 #ifndef __ASSEMBLER__

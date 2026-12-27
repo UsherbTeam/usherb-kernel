@@ -27,7 +27,7 @@ enum {
 };
 enum {
 #ifdef NATIVE_DESKTOP
-    NOPEN = 384,
+    NOPEN = 1024,
 #else
     NOPEN = 96,
 #endif
