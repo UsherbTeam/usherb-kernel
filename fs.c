@@ -2,6 +2,7 @@
 /* Usherb's ext2 subset. One trusted, single-group disk made by mkfs.sh.
  * The shell is the sole writer. All disk structures are little-endian. */
 #include "fs.h"
+#include "kernel.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -100,12 +101,23 @@ static inline uint8_t in8(uint16_t port)
 static int wait_ata(int need_data)
 {
     for (int i = 0; i < 4; ++i) (void)in8(0x3f6);
-    for (unsigned i = 0; i < 100000; ++i) {
-        uint8_t status = in8(0x1f7);
+    /* A VM can be descheduled while the drive is completing its cache flush.
+       Never replay a possibly completed write on timeout. */
+    uint8_t status = 0;
+    for (unsigned i = 0; i < 2000000; ++i) {
+        status = in8(0x1f7);
         if (!status || status == 0xff) break;
         if (status & 0x80) continue;  /* BSY */
         if (status & 0x21) break;     /* DF or ERR */
         if (!!(status & 8) == need_data) return 0;
+    }
+    if (mounted) {
+        const char *digits = "0123456789abcdef";
+        console_write(need_data ? "IDE data wait failed, status 0x" :
+                                  "IDE completion failed, status 0x");
+        console_putc(digits[status >> 4]);
+        console_putc(digits[status & 15]);
+        console_write(". Disk taken offline.\n");
     }
     mounted = 0;
     return IO;

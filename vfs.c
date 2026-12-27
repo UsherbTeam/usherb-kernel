@@ -375,6 +375,9 @@ static int open_file(const char *p, unsigned flags)
     int type = inspect(p, &size);
     if (type == -ENOENT && (flags & CREATE) && !(flags & DIRECTORY)) {
         TRY(status(fs_touch(p)));
+        /* A new inode is empty. Do not truncate it again or flush a second
+           metadata transaction while opening a new redirected file. */
+        flags &= ~TRUNC;
         type = FILE_NODE;
     } else if (type < 0) return type;
     else if ((flags & CREATE) && (flags & EXCL)) return -EEXIST;
@@ -383,7 +386,7 @@ static int open_file(const char *p, unsigned flags)
     if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
     if (type == COMMAND) return -EACCES;
     if (type == PACKAGE_NODE && (flags & (3 | TRUNC))) return -EROFS;
-    if (type == FILE_NODE && (flags & TRUNC) && (flags & 3))
+    if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
     f->refs = 1;
     f->flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC);
