@@ -76,6 +76,18 @@ class ArchMirror(unittest.TestCase):
             raise data
         return Response(url, data)
 
+    def test_snapshot_only_for_missing_neofetch(self):
+        older = mirror.NEOFETCH_ARCHIVE
+        self.files[older + "extra.db"] = index(entry("neofetch", "7.1.0-2"), entry("other"))
+        self.files[older + "neofetch-7.1.0-2-any.pkg.tar.zst"] = PAYLOAD
+        path, version, arch = mirror.fetch("neofetch", self.work)
+        self.assertEqual((path.read_bytes(), version, arch), (PAYLOAD, "7.1.0-2", "any"))
+        with self.assertRaisesRegex(ValueError, "No matching"):
+            mirror.fetch("other", self.work)
+        self.files[older + "neofetch-7.1.0-2-any.pkg.tar.zst"] = b"wrong"
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            mirror.fetch("neofetch", self.work)
+
     def test_both_repos_and_scoped_cache(self):
         self.files[EXTRA + "extra.db"] = index(entry("neofetch-doc"), entry("neofetch", "7.1.0-1"),
                                                entry("python", "3.14.2-1", "x86_64"))

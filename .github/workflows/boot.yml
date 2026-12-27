@@ -62,6 +62,15 @@ jobs:
           [extra]
           Server = $extra
           EOF
+          # Match the built-in provider's dated Neofetch source in this
+          # isolated Pacman configuration, after current repositories.
+          if ! pacman --config "$USHERB_PACMAN_CONFIG" -Si neofetch >/dev/null 2>&1; then
+            snapshot=https://archive.archlinux.org/repos/2024/06/01/extra/os/x86_64
+            curl --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 -fsSL \
+              "$snapshot/extra.db" -o "$arch/db/sync/snapshot.db"
+            printf '[snapshot]\nServer = %s\n' "$snapshot" >> "$USHERB_PACMAN_CONFIG"
+            pacman --config "$USHERB_PACMAN_CONFIG" -Si neofetch
+          fi
           python3 tests/arch_python.py
           python3 tests/launcher.py
       - name: Collect matching source packages and notices

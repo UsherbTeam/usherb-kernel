@@ -19,6 +19,9 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, Request
 
 BASE = "https://geo.mirror.pkgbuild.com/{}/os/x86_64/"
+# Last-resort snapshot for the retired Neofetch script only. Never mix
+# historical libraries with the current repositories.
+NEOFETCH_ARCHIVE = "https://archive.archlinux.org/repos/2024/06/01/extra/os/x86_64/"
 DB_LIMIT = 32 << 20
 PACKAGE_LIMIT = 128 << 20
 EXPANDED_LIMIT = 256 << 20
@@ -111,9 +114,9 @@ def download(url, dst, limit, too_large):
     raise ValueError(FAILED)
 
 
-def database(repo, work):
+def database(repo, work, base):
     # Reuse the compressed index for dependencies in this request only.
-    path = work / (repo + ".db")
+    path = work / ("neofetch.db" if base == NEOFETCH_ARCHIVE else repo + ".db")
     if path.is_symlink():
         raise ValueError(UNAVAILABLE)
     if path.exists():
@@ -123,7 +126,7 @@ def database(repo, work):
     with tempfile.TemporaryDirectory(dir=work) as staging:
         fresh = Path(staging) / path.name
         with fresh.open("wb") as tmp:
-            download(BASE.format(repo) + repo + ".db", tmp, DB_LIMIT, UNAVAILABLE)
+            download(base + repo + ".db", tmp, DB_LIMIT, UNAVAILABLE)
         fresh.replace(path)
     return path
 
@@ -196,15 +199,18 @@ def fetch(name, work):
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise ValueError("Invalid package request")
     work = Path(work)
-    for repo in ("core", "extra"):
-        record = lookup(database(repo, work), name)
+    mirrors = [(repo, BASE.format(repo)) for repo in ("core", "extra")]
+    if name == "neofetch":
+        mirrors.append(("extra", NEOFETCH_ARCHIVE))
+    for repo, base in mirrors:
+        record = lookup(database(repo, work, base), name)
         if record is None:
             continue
         filename, version, arch, expected, size = record
         with tempfile.NamedTemporaryFile(dir=work, suffix=".pkg.tar.zst", delete=False) as dst:
             path = Path(dst.name)
             try:
-                length, digest = download(BASE.format(repo) + filename, dst, PACKAGE_LIMIT,
+                length, digest = download(base + filename, dst, PACKAGE_LIMIT,
                                           "Pacman archive too large")
                 if digest != expected or (size is not None and length != size):
                     raise ValueError("Pacman archive checksum mismatch")
