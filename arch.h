@@ -10,6 +10,8 @@ struct regs {
     unsigned long rbx, rbp, r12, r13, r14, r15;
 };
 
+void process_fault(unsigned vector);
+_Noreturn void resume_parent(const struct regs *frame);
 void syscall_dispatch(struct regs *r);
 int start_bash(void);
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]);

@@ -506,6 +506,21 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a && put(a, &now, 8)) return -EFAULT;
         return now;
     }
+    case 202: { /* futex: single runnable thread, no sleeping peers */
+        unsigned op = (unsigned)b & ~128u; /* FUTEX_PRIVATE_FLAG */
+        if (op != 0 && op != 1 && op != 9 && op != 10) return -ENOSYS;
+        if ((a & 3) || ((op == 9 || op == 10) && !(unsigned)f)) return -EINVAL;
+        if (!user_ok(a, 4)) return -EFAULT;
+        if (op == 1 || op == 10) return 0; /* WAKE / WAKE_BITSET */
+        if (*(const unsigned *)a != (unsigned)c) return -EAGAIN;
+        if (d) {
+            if (!user_ok(d, 16)) return -EFAULT;
+            const long *ts = (const long *)d;
+            if (ts[0] < 0 || (word)ts[1] >= 1000000000) return -EINVAL;
+            if (!ts[0] && !ts[1]) return -110; /* ETIMEDOUT */
+        }
+        return -ENOSYS; /* no scheduler for blocking waits yet */
+    }
     case 218: /* set_tid_address: no siblings can observe the exit store */
         if (a && !user_writable(a, 4)) return -EFAULT;
         return pid;

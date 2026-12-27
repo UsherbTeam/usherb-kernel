@@ -56,6 +56,28 @@ static void finish(struct regs *r, unsigned code)
     wait_status = (code & 255) << 8;
 }
 
+/* Only a failed user child can be discarded. The saved Bash syscall
+ * frame, address space and file table are restored exactly as on exit. */
+void process_fault(unsigned vector)
+{
+    if (!child) return;
+    unsigned signal;
+    switch (vector) {
+    case 0: case 16: case 19: signal = 8; break; /* SIGFPE */
+    case 6: signal = 4; break;                   /* SIGILL */
+    case 12: case 13: case 14: signal = 11; break;
+    case 17: signal = 7; break;
+    default: return;
+    }
+    struct regs saved;
+    console_write("\nUser program stopped: ");
+    console_write(executable);
+    console_write("\n");
+    finish(&saved, 0);
+    wait_status = signal;
+    resume_parent(&saved);
+}
+
 static long wait_child(long pid, unsigned long status, unsigned long usage)
 {
     if (child || !pending || (pid > 0 && pid != 2)) return -10;

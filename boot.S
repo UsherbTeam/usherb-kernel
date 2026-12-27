@@ -252,6 +252,18 @@ syscall_entry:
     pushq %rax
     movq %rsp, %rdi
     call syscall_dispatch
+    jmp syscall_return
+
+/* Resume the saved syscall frame of a parent after a child fault. */
+.global resume_parent
+resume_parent:
+    movq %rdi, %rsi
+    leaq stack_top-128(%rip), %rsp
+    movq %rsp, %rdi
+    movl $16, %ecx
+    cld
+    rep movsq
+syscall_return:
     movq 72(%rsp), %rax
     movq %rax, user_rsp(%rip)
     popq %rax

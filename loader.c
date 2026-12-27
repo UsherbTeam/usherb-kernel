@@ -297,6 +297,7 @@ static void hex(uintptr_t value) {
 }
 
 _Noreturn void arch_fault(const uintptr_t *frame, uintptr_t cr2) {
+    if ((frame[3] & 3) == 3) process_fault(frame[0]);
     console_write("\nCPU fault vector="); hex(frame[0]);
     console_write(" error="); hex(frame[1]);
     console_write("\nrip="); hex(frame[2]);

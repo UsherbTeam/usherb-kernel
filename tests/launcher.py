@@ -48,7 +48,6 @@ def start(folder, expected=None, *flags):
             terminal.run("hello", "Hello, world!")
             if "git version " not in terminal.run("git --version"):
                 raise AssertionError("Git unavailable after package imports")
-            terminal.run("jq -n '6 * 7'", "42")
             terminal.run("type -P python", "/usr/bin/python")
             if not re.search(r"\nPython 3\.[0-9]+\.", terminal.run("python --version", timeout=40)):
                 raise AssertionError("Python did not start")
@@ -56,6 +55,7 @@ def start(folder, expected=None, *flags):
             terminal.run("python3 /tmp/calc.py", "42", timeout=45)
             terminal.run("python -c 'import json; print(json.dumps([2, 3]))'", "[2, 3]", timeout=45)
             terminal.run("pacman -S python", "Already installed: python")
+            terminal.run("jq -n '6 * 7'", "42")
             terminal.run("which hello", "/usr/bin/hello")
             output = terminal.run("tree --version")
             if "tree v" not in output.lower():
