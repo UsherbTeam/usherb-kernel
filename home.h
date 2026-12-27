@@ -13,6 +13,9 @@ int home_path(const char *p);
 int home_stat(const char *p, unsigned long *size);
 int home_ino(const char *p);
 unsigned home_mode(unsigned id);
+/* 0 for a marked session directory, -EEXIST for any unmarked entry.
+   Only create a missing directory on an explicit first session request. */
+int home_session_dir(const char *p, int create);
 int home_chmod(const char *p, unsigned mode);
 int home_create(const char *p, int directory, unsigned mode);
 int home_unlink(const char *p, int directory);

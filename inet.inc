@@ -1,0 +1,809 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by net.c. One CPU, no blocking on the wire and no user pointers
+   retained across calls. Only client IPv4 unicast, MTU 1500, no fragments. */
+enum {
+    CLIENTS = 128, ARP_SLOTS = 128, BUFSIZE = 65536, DATAGRAM = 1472, QUEUE = 16,
+    STREAM = 1, DGRAM = 2,
+    IDLE, RESOLVING, SYN_SENT, ESTABLISHED, FAILED,
+    IN = 1, OUT = 4, ERR = 8, HUP = 16, RDHUP = 8192
+};
+
+struct ring {
+    unsigned head, size;
+    byte data[BUFSIZE];
+};
+
+struct datagram {
+    byte ip[4];
+    unsigned port, length;
+    byte data[DATAGRAM];
+};
+struct packets {
+    unsigned head, size;
+    struct datagram q[QUEUE];
+};
+
+struct client {
+    unsigned type, phase, port, remote;
+    struct peer peer;
+    int error, bound_ip, detached, rd, wr;
+    unsigned long until;
+    union {
+        struct { struct packets in, out; } udp;
+        struct {
+            /* output contains the unacknowledged prefix and then unsent
+               bytes. FIN consumes a sequence number but no buffer space. */
+            struct ring input, output;
+            byte ahead[BUFSIZE]; /* out-of-order bytes indexed like input */
+            uint32_t una, next, end;
+            unsigned flight, mss, window, congestion, advertised, tries, duplicates;
+            int sent_fin, ack_fin, got_fin, pending_fin;
+            unsigned long retry, probe;
+        } tcp;
+    };
+};
+
+struct neighbor {
+    uint32_t ip;
+    unsigned attempts;
+    int failed;
+    unsigned long expires;
+    byte hw[6];
+};
+
+struct inet_pool {
+    struct client slots[CLIENTS];
+    struct neighbor arp[ARP_SLOTS];
+};
+_Static_assert(sizeof(struct inet_pool) <= (32UL << 20), "IPv4 reserve");
+static struct inet_pool *const pool = (void *)(744UL << 20);
+static unsigned clients, cursor;
+
+static unsigned smaller(unsigned a, unsigned b) { return a < b ? a : b; }
+
+static struct client *client(int id)
+{
+    if ((unsigned)id >= CLIENTS) return NULL;
+    struct client *s = &pool->slots[id];
+    return s->type && !s->detached ? s : NULL;
+}
+
+static void release_client(struct client *s)
+{
+    s->type = 0;
+    --clients;
+}
+
+static void broken(struct client *s, int error)
+{
+    if (s->detached) {
+        release_client(s);
+        return;
+    }
+    s->error = error;
+    if (s->type == STREAM) s->phase = FAILED;
+    else s->udp.out.size = 0;
+}
+
+static void inet_invalidate(void)
+{
+    inet_was_online = 0;
+    memset(pool->arp, 0, sizeof pool->arp);
+    for (unsigned i = 0; i < CLIENTS; ++i) {
+        struct client *s = &pool->slots[i];
+        if (s->type && s->phase != FAILED &&
+            (s->phase != IDLE || (s->type == DGRAM && s->udp.out.size)))
+            broken(s, 101); /* ENETUNREACH */
+    }
+}
+
+/* The synchronous kernel client uses a different ephemeral range and
+   skips explicit binds, so packets can never be delivered to both APIs. */
+static int port_used(unsigned type, unsigned port)
+{
+    for (unsigned i = 0; i < CLIENTS; ++i) {
+        const struct client *s = &pool->slots[i];
+        if (s->type && (!type || s->type == type) && s->port == port) return 1;
+    }
+    return 0;
+}
+
+static unsigned ephemeral(unsigned type)
+{
+    for (unsigned i = 0; i <= CLIENTS; ++i) {
+        unsigned port = 32768 + (++port_counter & 16383u);
+        if (!port_used(type, port)) return port;
+    }
+    return 0;
+}
+
+static int reachable(const byte *ip)
+{
+    if (!online || lease_expired() || !ip) return 0;
+    uint32_t dest = read32(ip), self = read32(local);
+    return unicast(dest) && dest != self && dest != (self & mask) &&
+           dest != (self | ~mask);
+}
+
+/* Resolve a next hop once for all flows. A reply is accepted only for an
+   outstanding request, after receive_frame verified the target and SHA. */
+static void learn(void)
+{
+    const byte *a = rx + ETH;
+    if (memcmp(rx, mac, 6) || (a[8] & 1) || (!read32(a + 8) && !read16(a + 12))) return;
+    for (unsigned i = 0; i < ARP_SLOTS; ++i) {
+        struct neighbor *n = &pool->arp[i];
+        if (n->ip != read32(a + 14) || !n->attempts) continue;
+        memcpy(n->hw, a + 8, 6);
+        n->attempts = 0;
+        n->expires = net_millis() + 60000;
+        break;
+    }
+}
+
+static int resolve_peer(struct peer *to, unsigned long now)
+{
+    uint32_t dest = read32(to->ip);
+    uint32_t hop = ((dest ^ read32(local)) & mask) ? read32(router) : dest;
+    struct neighbor *n = NULL, *empty = NULL;
+    for (unsigned i = 0; i < ARP_SLOTS; ++i) {
+        struct neighbor *p = &pool->arp[i];
+        if (p->ip == hop) { n = p; break; }
+        /* A cancelled connection may leave a pending lookup behind. */
+        if (!p->ip || ((!p->attempts || now > p->expires + 5000) &&
+                       (!empty || p->expires < empty->expires))) empty = p;
+    }
+    if (!n) {
+        if (!empty) return -105; /* ENOBUFS */
+        n = empty;
+        *n = (struct neighbor){.ip = hop};
+    }
+    if (now < n->expires) {
+        if (n->attempts) return -11;
+        if (n->failed) return -113;
+        memcpy(to->mac, n->hw, 6);
+        return 0;
+    }
+    if (n->attempts >= 4) {
+        /* Report the same failure to all flows waiting on the router. */
+        n->attempts = 0;
+        n->failed = 1;
+        n->expires = now + 1000;
+        return -113; /* EHOSTUNREACH */
+    }
+    byte address[4];
+    put32(address, hop);
+    ++n->attempts;
+    n->failed = 0;
+    n->expires = now + 500;
+    if (arp(address, NULL)) return -101;
+    return -11;
+}
+
+static void ring_copy(struct ring *r, unsigned offset, void *data, unsigned len, int write)
+{
+    unsigned at = (r->head + offset) % BUFSIZE;
+    unsigned first = smaller(len, BUFSIZE - at);
+    if (!len) return;
+    if (write) {
+        memcpy(r->data + at, data, first);
+        if (len > first) memcpy(r->data, (byte *)data + first, len - first);
+    } else {
+        memcpy(data, r->data + at, first);
+        if (len > first) memcpy((byte *)data + first, r->data, len - first);
+    }
+}
+
+static void discard(struct ring *r, unsigned n)
+{
+    r->head = (r->head + n) % BUFSIZE;
+    r->size -= n;
+}
+
+static unsigned receive_window(const struct client *s)
+{
+    return smaller(65535, BUFSIZE - s->tcp.input.size);
+}
+
+static uint32_t next_seq(const struct client *s)
+{
+    return s->tcp.una + s->tcp.flight + (s->tcp.sent_fin && !s->tcp.ack_fin);
+}
+
+static int emit_tcp(struct client *s, uint32_t seq, unsigned flags,
+                    unsigned offset, unsigned length)
+{
+    unsigned h = flags & SYN ? 24 : 20;
+    if (length > MSS + 20 - h || offset > s->tcp.output.size ||
+        length > s->tcp.output.size - offset) return -1;
+    byte *p = ip_packet(&s->peer, TCP, h + length);
+    put16(p, s->port); put16(p + 2, s->remote);
+    put32(p + 4, seq); put32(p + 8, s->tcp.next);
+    p[12] = (h / 4) << 4; p[13] = flags;
+    s->tcp.advertised = receive_window(s);
+    put16(p + 14, s->tcp.advertised);
+    put32(p + 16, 0);
+    if (flags & SYN) { p[20] = 2; p[21] = 4; put16(p + 22, MSS); }
+    ring_copy(&s->tcp.output, offset, p + h, length, 0);
+    put16(p + 16, checksum(p, h + length, pseudo(tx + ETH, h + length)));
+    if (transmit(ETH + IP + h + length)) { broken(s, 101); return -1; }
+    return 0;
+}
+
+static void acknowledge(struct client *s)
+{
+    emit_tcp(s, next_seq(s), ACK, 0, 0);
+}
+
+static void arm(struct client *s, unsigned long now)
+{
+    s->tcp.retry = now + (500UL << smaller(s->tcp.tries, 3));
+}
+
+/* One timer for the oldest unacknowledged sequence. Do not extend it
+   just because the application appended more data or a duplicate ACK
+   arrived. Limit the number of frames emitted for each scheduling turn. */
+static void drive_tcp(struct client *s, unsigned long now)
+{
+    if (s->phase == RESOLVING) {
+        int result = resolve_peer(&s->peer, now);
+        if (result == -11) return;
+        if (result < 0) { broken(s, -result); return; }
+        s->phase = SYN_SENT;
+        arm(s, now);
+        emit_tcp(s, s->tcp.una, SYN, 0, 0);
+        return;
+    }
+    if (s->phase != SYN_SENT && s->phase != ESTABLISHED) return;
+    if (s->tcp.retry && now >= s->tcp.retry) {
+        if (++s->tcp.tries > 6) { broken(s, 110); return; }
+        arm(s, now);
+        if (s->phase == SYN_SENT) emit_tcp(s, s->tcp.una, SYN, 0, 0);
+        else if (s->tcp.flight) {
+            s->tcp.congestion = s->tcp.mss;
+            unsigned n = smaller(s->tcp.flight, s->tcp.mss);
+            emit_tcp(s, s->tcp.una, ACK | PSH, 0, smaller(n, s->tcp.window ? s->tcp.window : 1));
+        } else emit_tcp(s, s->tcp.una, FIN | ACK, 0, 0);
+        return;
+    }
+    if (s->phase != ESTABLISHED || s->tcp.sent_fin) return;
+    struct ring *q = &s->tcp.output;
+    if (q->size == s->tcp.flight && !s->wr) return;
+    if (!s->tcp.window) {
+        if (now >= s->tcp.probe) {
+            s->tcp.probe = now + 1000;
+            emit_tcp(s, s->tcp.una - 1, ACK, 0, 0);
+        }
+        return;
+    }
+    unsigned limit = smaller(s->tcp.window, s->tcp.congestion);
+    for (unsigned i = 0; i < 8 && s->tcp.flight < limit; ++i) {
+        unsigned off = s->tcp.flight;
+        unsigned n = smaller(smaller(q->size - off, limit - off), s->tcp.mss);
+        if (!n) {
+            if (s->wr) {
+                if (emit_tcp(s, next_seq(s), FIN | ACK, 0, 0)) return;
+                s->tcp.sent_fin = 1;
+                if (!s->tcp.retry) arm(s, now);
+            }
+            return;
+        }
+        if (emit_tcp(s, next_seq(s), ACK | PSH, off, n)) return;
+        s->tcp.flight += n;
+        if (!s->tcp.retry) arm(s, now);
+    }
+}
+
+/* Parse only the MSS option we negotiated. Unknown options have a length,
+   NOP and end-of-list do not. No window scaling without mutual agreement. */
+static unsigned peer_mss(const byte *p, unsigned header)
+{
+    unsigned mss = 536; /* RFC 9293 IPv4 default */
+    for (unsigned i = 20; i < header;) {
+        unsigned kind = p[i++];
+        if (!kind) break;
+        if (kind == 1) continue;
+        if (i == header || p[i] < 2 || p[i] - 1u > header - i) return 0;
+        if (kind == 2) {
+            if (p[i] != 4 || !read16(p + i + 1)) return 0;
+            mss = smaller(MSS, read16(p + i + 1));
+        }
+        i += p[i] - 1;
+    }
+    return mss;
+}
+
+static void advance_ack(struct client *s, uint32_t ack, unsigned window)
+{
+    uint32_t n = ack - s->tcp.una;
+    if ((int32_t)n < 0) return;
+    s->tcp.window = window;
+    if (!n) return;
+    unsigned bytes = smaller(n, s->tcp.flight);
+    discard(&s->tcp.output, bytes);
+    s->tcp.flight -= bytes;
+    if (n > bytes) s->tcp.ack_fin = 1;
+    s->tcp.una = ack;
+    s->tcp.duplicates = s->tcp.tries = 0;
+    s->tcp.congestion = smaller(65535, s->tcp.congestion + smaller(bytes, s->tcp.mss));
+    if (s->tcp.flight || (s->tcp.sent_fin && !s->tcp.ack_fin)) arm(s, net_millis());
+    else s->tcp.retry = 0;
+}
+
+/* Data not yet cumulatively ACKed occupies the free tail of the same ring.
+   Reading older data moves head and size in opposite directions, preserving
+   the absolute positions of all pending bytes, even through wraparound. */
+static void reassemble(struct client *s, unsigned offset, const byte *data,
+                       unsigned n, int fin)
+{
+    struct ring *q = &s->tcp.input;
+    unsigned window = receive_window(s);
+    if (fin && offset + n < window && !s->tcp.pending_fin) {
+        s->tcp.end = s->tcp.next + offset + n;
+        s->tcp.pending_fin = 1;
+    }
+    n = smaller(n, window - offset);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = (q->head + q->size + offset + i) % BUFSIZE;
+        if (!s->tcp.ahead[j]) {
+            q->data[j] = data[i];
+            s->tcp.ahead[j] = 1;
+        }
+    }
+    while (q->size < BUFSIZE) {
+        if (s->tcp.pending_fin && s->tcp.next == s->tcp.end) {
+            s->tcp.got_fin = 1;
+            ++s->tcp.next;
+            break;
+        }
+        unsigned j = (q->head + q->size) % BUFSIZE;
+        if (!s->tcp.ahead[j]) break;
+        s->tcp.ahead[j] = 0;
+        ++q->size;
+        ++s->tcp.next;
+    }
+    if (s->rd) discard(q, q->size);
+}
+
+static void tcp_input(struct client *s, const byte *p, unsigned len)
+{
+    unsigned h = (p[12] >> 4) * 4;
+    if (h < 20 || h > len) return;
+    unsigned flags = p[13], window = read16(p + 14);
+    uint32_t seq = read32(p + 4), ack = read32(p + 8);
+    if (s->phase == SYN_SENT) {
+        if (!(flags & ACK) || ack != s->tcp.una + 1) return;
+        if (flags & RST) { broken(s, 111); return; } /* ECONNREFUSED */
+        if (!(flags & SYN) || (flags & FIN)) return;
+        unsigned mss = peer_mss(p, h);
+        if (!mss) return;
+        s->tcp.mss = mss;
+        s->tcp.congestion = smaller(10 * mss, 14600);
+        s->tcp.next = seq + 1;
+        s->tcp.una = ack;
+        s->tcp.window = window;
+        s->tcp.tries = 0;
+        s->tcp.retry = 0;
+        s->phase = ESTABLISHED;
+        if (len > h) reassemble(s, 0, p + h, len - h, 0);
+        acknowledge(s);
+        return;
+    }
+    if (s->phase != ESTABLISHED) return;
+    if (flags & RST) {
+        if (seq == s->tcp.next) broken(s, 104); /* ECONNRESET */
+        else if (seq - s->tcp.next < receive_window(s)) acknowledge(s);
+        return;
+    }
+    if (flags & SYN) { acknowledge(s); return; } /* including lost final ACK */
+    if (!(flags & ACK)) return;
+    unsigned n = len - h;
+    uint32_t off = seq - s->tcp.next;
+    if ((int32_t)off < 0) {
+        uint32_t skip = s->tcp.next - seq;
+        if (skip > n || (skip == n && !(flags & FIN))) {
+            acknowledge(s);
+            return;
+        }
+        h += skip;
+        n -= skip;
+        off = 0;
+    }
+    if ((off && off >= receive_window(s)) || (int32_t)(ack - next_seq(s)) > 0) {
+        acknowledge(s);
+        return;
+    }
+    /* A gap in a run of data can be repaired before the timeout. */
+    if (!n && !off && !(flags & FIN) && s->tcp.flight > s->tcp.mss &&
+        ack == s->tcp.una && window && s->tcp.window == window &&
+        ++s->tcp.duplicates == 3) s->tcp.retry = net_millis() + 1;
+    advance_ack(s, ack, window);
+    if (n || (flags & FIN)) {
+        if (!s->tcp.got_fin) reassemble(s, off, p + h, n, flags & FIN);
+        acknowledge(s);
+    }
+}
+
+static struct datagram *enqueue(struct packets *q)
+{
+    if (q->size >= QUEUE) return NULL;
+    return &q->q[(q->head + q->size++) % QUEUE];
+}
+
+static void pop_packet(struct packets *q)
+{
+    q->head = (q->head + 1) % QUEUE;
+    --q->size;
+}
+
+static void drive_udp(struct client *s, unsigned long now)
+{
+    struct packets *q = &s->udp.out;
+    for (unsigned i = 0; i < 4 && q->size; ++i) {
+        struct datagram *d = &q->q[q->head];
+        struct peer to;
+        memcpy(to.ip, d->ip, 4);
+        int result = resolve_peer(&to, now);
+        if (result == -11) return;
+        if (result < 0) { broken(s, -result); return; }
+        unsigned length = 8 + d->length;
+        byte *p = ip_packet(&to, UDP, length);
+        put16(p, s->port); put16(p + 2, d->port);
+        put16(p + 4, length); put16(p + 6, 0);
+        memcpy(p + 8, d->data, d->length);
+        unsigned check = checksum(p, length, pseudo(tx + ETH, length));
+        put16(p + 6, check ? check : 0xffff);
+        if (transmit(ETH + IP + length)) { broken(s, 101); return; }
+        pop_packet(q);
+    }
+}
+
+/* All local ports are exclusive within their protocol. A connected UDP
+   socket has the same peer filtering as a TCP socket. */
+static struct client *find_client(unsigned type, unsigned port,
+                                  const byte *ip, unsigned remote)
+{
+    if (!port || !remote) return NULL;
+    for (unsigned i = 0; i < CLIENTS; ++i) {
+        struct client *s = &pool->slots[i];
+        if (s->type != type || s->port != port) continue;
+        if (s->remote && (s->remote != remote || memcmp(ip, s->peer.ip, 4))) return NULL;
+        return s;
+    }
+    return NULL;
+}
+
+/* ICMP destination unreachable: only act on a matching connected flow.
+   For TCP, only reject a pending SYN with its exact quoted sequence. */
+static void unreachable(const byte *p, unsigned len)
+{
+    if (len < 8 + IP + 8 || p[0] != 3 || checksum(p, len, 0)) return;
+    const byte *ip = p + 8;
+    if (ip[0] != 0x45 || memcmp(ip + 12, local, 4) ||
+        checksum(ip, IP, 0) || (read16(ip + 6) & 0x3fff)) return;
+    if (ip[9] != TCP && ip[9] != UDP) return;
+    const byte *q = ip + IP;
+    struct client *s = find_client(ip[9] == TCP ? STREAM : DGRAM,
+                                   read16(q), ip + 16, read16(q + 2));
+    if (!s || !s->remote) return;
+    if (s->type == STREAM && (s->phase != SYN_SENT || read32(q + 4) != s->tcp.una)) return;
+    if (p[1] == 3) broken(s, 111);
+    else if (p[1] == 0) broken(s, 101);
+    else if (p[1] == 1) broken(s, 113);
+    else if (p[1] == 4) broken(s, 90);
+}
+
+static void inet_input(unsigned n)
+{
+    if (!clients || n < ETH || memcmp(rx, mac, 6)) return;
+    unsigned ether = read16(rx + 12);
+    if (ether == 0x0806 && n >= ETH + 28) { learn(); return; }
+    if (ether != 0x0800 || n < ETH + IP) return;
+    const byte *ip = rx + ETH;
+    unsigned h = (ip[0] & 15) * 4, total = read16(ip + 2);
+    if ((ip[0] >> 4) != 4 || h < IP || total > n - ETH || total > 1500 ||
+        total < h || !ip[8] || (read16(ip + 6) & 0xbfff) || checksum(ip, h, 0) ||
+        memcmp(ip + 16, local, 4) || !unicast(read32(ip + 12))) return;
+    const byte *p = ip + h;
+    unsigned length = total - h;
+    if (ip[9] == 1) { unreachable(p, length); return; }
+    if (ip[9] != TCP && ip[9] != UDP) return;
+    int tcp = ip[9] == TCP;
+    if (length < (tcp ? 20u : 8u)) return;
+    if (!tcp && read16(p + 4) != length) return;
+    if ((tcp || read16(p + 6)) && checksum(p, length, pseudo(ip, length))) return;
+    struct client *s = find_client(tcp ? STREAM : DGRAM, read16(p + 2),
+                                   ip + 12, read16(p));
+    if (!s) return;
+    if (tcp) tcp_input(s, p, length);
+    else if (!s->rd) {
+        struct datagram *d = enqueue(&s->udp.in);
+        if (!d) return;
+        memcpy(d->ip, ip + 12, 4);
+        d->port = read16(p);
+        d->length = length - 8;
+        memcpy(d->data, p + 8, d->length);
+    }
+}
+
+void inet_pump(void)
+{
+    if (!clients) return;
+    if (!online) {
+        /* A synchronous transfer may have noticed a NIC failure first. */
+        if (inet_was_online) inet_invalidate();
+        return;
+    }
+    if (lease_expired() || !nic_connected()) {
+        inet_invalidate();
+        online = 0;
+        return;
+    }
+    for (unsigned i = 0; i < 48 && online; ++i) {
+        int n = receive();
+        if (n < 0) { inet_invalidate(); return; }
+        if (!n) break;
+    }
+    unsigned long now = net_millis();
+    /* Bound the amount of output work per pass. Rotate the first client
+       even under continuous input or a saturated sender. */
+    unsigned start = cursor;
+    for (unsigned i = 0; i < CLIENTS && online; ++i) {
+        unsigned id = (start + i) % CLIENTS;
+        struct client *s = &pool->slots[id];
+        if (!s->type) continue;
+        if (s->detached && now >= s->until) release_client(s);
+        else if (s->type == DGRAM) {
+            drive_udp(s, now);
+            if (s->type && s->detached && !s->udp.out.size) release_client(s);
+        } else {
+            if (s->detached && s->tcp.got_fin && s->tcp.ack_fin &&
+                s->until > now + 2000) s->until = now + 2000;
+            drive_tcp(s, now);
+        }
+        cursor = (id + 1) % CLIENTS;
+        if (net_millis() - now >= 2) break;
+    }
+    if (!online) inet_invalidate();
+}
+
+int inet_dns_server(byte ip[4])
+{
+    if (!ip) return -22;
+    if (!online || lease_expired()) return -101;
+    memcpy(ip, resolver, 4);
+    return 0;
+}
+
+int inet_open(int type)
+{
+    if (type != STREAM && type != DGRAM) return -94;
+    for (unsigned i = 0; i < CLIENTS; ++i) {
+        struct client *s = &pool->slots[i];
+        if (s->type) continue;
+        memset(s, 0, sizeof *s);
+        s->type = type;
+        s->phase = IDLE;
+        ++clients;
+        return i;
+    }
+    return -105;
+}
+
+int inet_bind(int id, const byte ip[4], unsigned port)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->port || port > 65535) return -22;
+    int specific = ip && read32(ip);
+    if (specific && (!online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
+    if (!port) port = ephemeral(s->type);
+    if (!port || port_used(s->type, port)) return -98;
+    s->port = port;
+    s->bound_ip = specific;
+    return 0;
+}
+
+/* Return positive errno here only: consumed by getsockopt(SO_ERROR). */
+int inet_error(int id)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    int err = s->error;
+    s->error = 0;
+    return err;
+}
+
+int inet_connect(int id, const byte ip[4], unsigned port)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (!ip || !port || port > 65535) return -22;
+    if (s->type == STREAM && s->phase != IDLE) {
+        if (s->phase == FAILED) return s->error ? -inet_error(id) : -107;
+        int same = s->remote == port && !memcmp(s->peer.ip, ip, 4);
+        if (s->phase == ESTABLISHED) return same ? 0 : -106; /* EISCONN */
+        return same ? -115 : -114;
+    }
+    if (!reachable(ip)) return -101;
+    if (!s->port) s->port = ephemeral(s->type);
+    if (!s->port) return -99;
+    if (s->type == DGRAM && (s->remote != port || memcmp(ip, s->peer.ip, 4)))
+        s->udp.in.size = 0;
+    s->remote = port;
+    memcpy(s->peer.ip, ip, 4);
+    s->error = 0;
+    if (s->type == DGRAM) {
+        s->phase = ESTABLISHED;
+        return 0;
+    }
+    s->phase = RESOLVING;
+    unsigned long now = net_millis();
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    s->tcp.una = lo ^ hi ^ (s->port << 16) ^ (uint32_t)now;
+    drive_tcp(s, now);
+    return s->error ? -inet_error(id) : -115;
+}
+
+int inet_name(int id, int peer, byte ip[4], unsigned *port)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (!ip || !port) return -22;
+    if (peer && s->phase != ESTABLISHED) return -107;
+    *port = peer ? s->remote : s->port;
+    if (peer) memcpy(ip, s->peer.ip, 4);
+    else if (s->bound_ip || s->remote) memcpy(ip, local, 4);
+    else memset(ip, 0, 4);
+    return 0;
+}
+
+int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned port)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->error) return -inet_error(id);
+    if (s->wr || s->phase == FAILED) return -32;
+    if (len && !data) return -14;
+    if (s->type == DGRAM) {
+        if (!ip) {
+            if (!s->remote) return -89; /* EDESTADDRREQ */
+            ip = s->peer.ip;
+            port = s->remote;
+        }
+        if (!port || port > 65535) return -22;
+        if (len > DATAGRAM) return -90;
+        if (!reachable(ip)) return -101;
+        if (!s->port) s->port = ephemeral(DGRAM);
+        if (!s->port) return -11;
+        struct datagram *d = enqueue(&s->udp.out);
+        if (!d) return -11;
+        memcpy(d->ip, ip, 4);
+        d->port = port;
+        d->length = len;
+        if (len) memcpy(d->data, data, len);
+        drive_udp(s, net_millis());
+        return s->error ? -inet_error(id) : (int)len;
+    }
+    if (s->phase == IDLE) return -107;
+    if (s->phase != ESTABLISHED) return -11;
+    if (!len) return 0;
+    struct ring *q = &s->tcp.output;
+    unsigned n = smaller(len, BUFSIZE - q->size);
+    if (!n) return -11;
+    ring_copy(q, q->size, (void *)data, n, 1);
+    q->size += n;
+    drive_tcp(s, net_millis());
+    return s->error ? -inet_error(id) : (int)n;
+}
+
+int inet_available(int id)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->type == STREAM) return s->tcp.input.size;
+    struct packets *q = &s->udp.in;
+    return q->size ? (int)q->q[q->head].length : 0;
+}
+
+int inet_recv(int id, void *data, unsigned len, byte *ip, unsigned *port, unsigned flags)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (flags & ~(2u | 32u | 64u | 256u | 0x4000u | 0x40000000u)) return -95;
+    if (len && !data) return -14;
+    int peek = flags & 2, truncate = flags & 32;
+    if (s->type == DGRAM) {
+        struct packets *q = &s->udp.in;
+        if (s->error) return -inet_error(id);
+        if (!q->size) return s->rd ? 0 : -11;
+        struct datagram *d = &q->q[q->head];
+        unsigned n = smaller(len, d->length);
+        if (n) memcpy(data, d->data, n);
+        if (ip) memcpy(ip, d->ip, 4);
+        if (port) *port = d->port;
+        if (!peek) pop_packet(q);
+        return truncate ? d->length : n;
+    }
+    if (s->phase == IDLE) return -107;
+    struct ring *q = &s->tcp.input;
+    if (!q->size) {
+        if (s->error) return -inet_error(id);
+        if (len && !s->rd && !s->tcp.got_fin && s->phase != FAILED) return -11;
+    }
+    unsigned n = smaller(len, q->size);
+    if (ip) memcpy(ip, s->peer.ip, 4);
+    if (port) *port = s->remote;
+    if (!truncate) ring_copy(q, 0, data, n, 0);
+    if (n && !peek) {
+        discard(q, n);
+        if (s->phase == ESTABLISHED && (!s->tcp.advertised ||
+            receive_window(s) >= s->tcp.advertised + MSS)) acknowledge(s);
+    }
+    return n;
+}
+
+int inet_events(int id)
+{
+    const struct client *s = client(id);
+    if (!s) return -9;
+    int events = s->error ? ERR : 0;
+    if (s->rd) events |= IN | RDHUP;
+    if (s->type == DGRAM) {
+        if (s->udp.in.size) events |= IN;
+        if (s->udp.out.size < QUEUE) events |= OUT;
+        return events;
+    }
+    if (s->phase == FAILED) return events | IN | OUT | HUP | RDHUP;
+    if (s->phase == IDLE) return events | OUT | HUP;
+    if (s->phase != ESTABLISHED) return events;
+    if (s->tcp.input.size) events |= IN;
+    if (s->tcp.got_fin) events |= IN | RDHUP;
+    if (s->tcp.output.size < BUFSIZE || s->wr) events |= OUT;
+    if (s->wr && (s->rd || s->tcp.got_fin)) events |= HUP;
+    return events;
+}
+
+int inet_shutdown(int id, unsigned how)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (how > 2) return -22;
+    if (s->phase != ESTABLISHED) return -107;
+    if (how != 1) {
+        s->rd = 1;
+        if (s->type == DGRAM) s->udp.in.size = 0;
+        else {
+            discard(&s->tcp.input, s->tcp.input.size);
+            acknowledge(s);
+        }
+    }
+    if (how != 0) {
+        s->wr = 1;
+        if (s->type == STREAM) drive_tcp(s, net_millis());
+    }
+    return s->error ? -inet_error(id) : 0;
+}
+
+void inet_close(int id)
+{
+    struct client *s = client(id);
+    if (!s) return;
+    if (s->type == DGRAM) {
+        if (!s->udp.out.size) { release_client(s); return; }
+    } else {
+        if (s->phase != ESTABLISHED) { release_client(s); return; }
+        if (s->tcp.input.size) {
+            emit_tcp(s, next_seq(s), RST | ACK, 0, 0);
+            release_client(s);
+            return;
+        }
+    }
+    /* Closing a descriptor must not discard queued bytes. Retain the port
+       and transport state for bounded retransmission and duplicate FINs. */
+    s->detached = s->rd = s->wr = 1;
+    unsigned long now = net_millis();
+    s->until = now + (s->type == DGRAM ? 3000 : 15000);
+    if (s->type == STREAM) drive_tcp(s, now);
+}

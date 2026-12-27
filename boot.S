@@ -174,6 +174,9 @@ _start:
     movl $(NATIVE_SPACES_MIB*1024*1024), %edi
     movl $(NATIVE_SPACES_SIZE_MIB*1024*1024/4), %ecx
     rep stosl
+    movl $(NATIVE_NET_MIB*1024*1024), %edi
+    movl $(NATIVE_NET_SIZE_MIB*1024*1024/4), %ecx
+    rep stosl
 #endif
 
     /* Leave 320..352 MiB for shared mappings, SVGA FIFO and NIC MMIO.

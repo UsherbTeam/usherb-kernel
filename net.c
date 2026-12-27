@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-flight IPv4 client for QEMU and VMware NAT. No interrupt handler
-   shares these buffers. All wire fields are explicitly big-endian. */
+/* IPv4 for QEMU and VMware NAT. One non-preemptible kernel context
+   owns the frame buffers. All wire fields are explicitly big-endian. */
 #include <stdint.h>
 #include "net.h"
 #include "rtl8139.h"
@@ -44,7 +44,21 @@ static unsigned pseudo(const byte *ip, unsigned length)
     return sum(ip + 12, 8, ip[9] + length);
 }
 
-static unsigned new_port(void) { return 49152u + (++port_counter & 16383u); }
+#ifdef NATIVE_DESKTOP
+static int inet_was_online;
+static int port_used(unsigned type, unsigned port);
+static void inet_input(unsigned n);
+static void inet_invalidate(void);
+#endif
+
+static unsigned new_port(void)
+{
+    unsigned port = 49152u + (++port_counter & 16383u);
+#ifdef NATIVE_DESKTOP
+    while (port_used(0, port)) port = 49152u + (++port_counter & 16383u);
+#endif
+    return port;
+}
 
 static int lease_expired(void)
 {
@@ -85,7 +99,7 @@ static int arp(const byte *ip, const byte *dest)
 }
 
 /* Also answer requests while waiting on DNS or TCP. */
-static int receive(void)
+static int receive_frame(void)
 {
     int n = nic_recv(rx, sizeof rx);
     if (n < 0) {
@@ -100,6 +114,17 @@ static int receive(void)
         memcmp(rx + 6, a + 8, 6)) return 0;
     if (read16(a + 6) == 1) return arp(a + 14, a + 8);
     return read16(a + 6) == 2 && !memcmp(a + 18, mac, 6) ? n : 0;
+}
+
+static int receive(void)
+{
+    int n = receive_frame();
+#ifdef NATIVE_DESKTOP
+    /* Blocking HTTP and DNS use distinct ports. Dispatch their other
+       input too, so background browser connections keep making progress. */
+    if (online && n > 0) inet_input((unsigned)n);
+#endif
+    return n;
 }
 
 struct peer { byte ip[4], mac[6]; };
@@ -313,10 +338,16 @@ int net_init(void)
 {
     /* No background worker. Reacquire on the next operation after expiry. */
     if (online && !nic_connected()) {
+#ifdef NATIVE_DESKTOP
+        inet_invalidate();
+#endif
         online = 0;
         return fail("Network link down");
     }
     if (!online || lease_expired()) {
+#ifdef NATIVE_DESKTOP
+        inet_invalidate();
+#endif
         if (!online) {
             if (nic_init(mac) < 0) return fail("Ethernet adapter or link unavailable");
             ip_id = port_counter = (uint16_t)net_millis();
@@ -333,6 +364,9 @@ int net_init(void)
             expires = 0;
         }
         online = 1;
+#ifdef NATIVE_DESKTOP
+        inet_was_online = 1;
+#endif
     }
     reason = "OK";
     return 0;
@@ -461,6 +495,9 @@ int net_dns(const char *host, byte ip[4])
 }
 
 enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16 };
+#ifdef NATIVE_DESKTOP
+#include "inet.inc"
+#endif
 struct connection {
     struct peer peer;
     unsigned server, client;

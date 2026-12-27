@@ -61,6 +61,7 @@ struct rights {
     union { size_t skip, packet_length; };
     unsigned count;
     int sender; /* sending TGID, independent of the connection's SO_PEERCRED */
+    int sender_uid;
     struct file *files[MAX_RIGHTS];
 };
 /* Blocking sendmsg holds one immutable ancillary batch per thread,
@@ -72,13 +73,13 @@ struct endpoint {
     unsigned type;
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
-    int no_read, no_write, peer_pid, listener_pid;
+    int no_read, no_write, peer_pid, listener_pid, peer_uid;
     int passcred;
     char name[UNIX_PATH], peer_name[UNIX_PATH];
     struct rights rights[MAX_BATCH];
     struct channel rx;
 };
-struct binding { char path[UNIX_PATH]; struct endpoint *owner; };
+struct binding { char path[UNIX_PATH]; int uid; struct endpoint *owner; };
 /* open counts distinct open descriptions. dup, SCM_RIGHTS and fork
    retain the description via file.refs. Mappings pin the object separately. */
 struct shared_file { unsigned open, maps, seals, first; size_t length; };
@@ -88,7 +89,7 @@ enum { NSETS = 64, NWATCH = VFS_FD_LIMIT };
 /* Keep the per-task SEM_UNDO arrays in the IPC reserve, outside .bss. */
 enum { SEM_SETS = 32, SEM_MAX = 8 };
 struct sem_set {
-    int id, key, count, value[SEM_MAX], undo[VFS_SLOTS][SEM_MAX];
+    int id, key, uid, count, value[SEM_MAX], undo[VFS_SLOTS][SEM_MAX];
 };
 #else
 enum { NSETS = 8, NWATCH = 64 };
@@ -104,6 +105,7 @@ struct ipc_pool {
     struct pending_send pending[VFS_SLOTS];
 #ifdef NATIVE_DESKTOP
     struct sem_set sems[SEM_SETS];
+    unsigned char ip_scratch[65536]; /* scatter/gather, only during a VFS call */
 #endif
     struct pollset sets[NSETS];
     struct channel pipes[NPIPE];
@@ -504,6 +506,7 @@ static void list_sockets(const char *dir, void (*emit)(const char *, int))
     size_t n = strlen(dir);
     for (unsigned i = 0; i < NSOCK; ++i) {
         const char *path = ipc->bindings[i].path;
+        if (ipc->bindings[i].uid != process_uid()) continue;
         if (!*path || strncmp(path, dir, n)) continue;
         if (n > 1 && path[n] != '/') continue;
         const char *name = path + n + (n > 1);
@@ -590,6 +593,9 @@ static void link_endpoints(struct endpoint *a, struct endpoint *b, int peer_pid)
     b->peer = a;
     a->peer_pid = peer_pid;
     b->peer_pid = process_id();
+    /* socketpair or a same-identity pathname connection. Capture the
+       credentials even if the peer later exits or its PID is reused. */
+    a->peer_uid = b->peer_uid = process_uid();
     strcpy(a->peer_name, b->name);
     strcpy(b->peer_name, a->name);
 }
@@ -644,6 +650,7 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
     if (s->state != FRESH || *s->name) return -EINVAL;
     char path[PATH];
     TRY(socket_path(addr, len, path));
+    if (!may_change(path)) return -EACCES;
     if (special(path) || EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
         return -EACCES;
     size_t size;
@@ -656,6 +663,7 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
         strcpy(b->path, path);
         strcpy(s->name, path);
         b->owner = s;
+        b->uid = process_uid();
         return 0;
     }
     return -ENOSPC;
@@ -678,6 +686,8 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     TRY(socket_path(addr, len, path));
     struct binding *b = bound_name(path);
     if (!b) return -ENOENT;
+    /* Sharing an AF_UNIX connection also permits SCM_RIGHTS. */
+    if (b->uid != process_uid()) return -EACCES;
     struct endpoint *listener = b->owner;
     if (!listener || listener->state != LISTENER) return -ECONNREFUSED;
     if (listener->waiting >= listener->backlog) return would_block(f, 0);
@@ -796,7 +806,10 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     case 16: out[0] = s->passcred; break; /* SO_PASSCRED */
     case 17: /* SO_PEERCRED */
         if (s->state != CONNECTED) return -ENOTCONN;
-        out[0] = s->peer_pid; bytes = sizeof out; break; /* uid/gid 0 */
+        out[0] = s->peer_pid;
+        out[1] = out[2] = s->peer_uid;
+        bytes = sizeof out;
+        break;
     case 30: out[0] = s->state == LISTENER; break;
     case 39: out[0] = 1; break; /* SO_DOMAIN */
     default: return -ENOPROTOOPT;
@@ -847,7 +860,8 @@ static int collect_rights(const struct message_io *io, struct rights *r)
             int creds[3];
             if (bytes != sizeof creds) return -EINVAL;
             memcpy(creds, p + header, bytes);
-            if (creds[0] != process_id() || creds[1] || creds[2]) return -EPERM;
+            if (creds[0] != process_id() || creds[1] != process_uid() ||
+                creds[2] != process_uid()) return -EPERM;
         } else if (h.type == 1) { /* SCM_RIGHTS */
             if (bytes % sizeof(int)) return -EINVAL;
             if (bytes / sizeof(int) > MAX_RIGHTS - r->count) return -EMSGSIZE;
@@ -932,8 +946,7 @@ static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigne
     size_t space = m->controllen, prefix = 0;
     char *dst = (char *)m->control;
     if (s->passcred) {
-        /* struct ucred: the sender TGID and the guest's root uid/gid. */
-        int creds[3] = {r->sender, 0, 0};
+        int creds[3] = {r->sender, r->sender_uid, r->sender_uid};
         if (space < header + sizeof creds) m->flags |= MSG_CTRUNC;
         if (space < header) return 0;
         prefix = put_control(dst, space, io->compat, 2, creds, sizeof creds);
@@ -1043,8 +1056,10 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
     queue_vectors(q, iov, iovlen, total, writing);
     if (writing) {
         outgoing.sender = process_id();
+        outgoing.sender_uid = process_uid();
         if (packet || outgoing.count || !dest->batches ||
-            dest->rights[dest->batches - 1].sender != outgoing.sender) {
+            dest->rights[dest->batches - 1].sender != outgoing.sender ||
+            dest->rights[dest->batches - 1].sender_uid != outgoing.sender_uid) {
             if (packet) outgoing.packet_length = total;
             else outgoing.skip = q->length;
             /* The queue owns its own references. The scheduler releases
@@ -1082,11 +1097,14 @@ static int message_vectors32(const struct message *m, int writing, size_t *bytes
 
 /* Validate all output ranges and snapshot the iovecs before stream_io
  * can consume bytes, install rights or write over overlapping user data. */
+#ifdef NATIVE_DESKTOP
+static long ip_vectors(struct file *, const struct vector *, size_t, size_t, int, unsigned, struct message *);
+#endif
 static long message_transfer(struct file *f, struct message_io *io, unsigned flags,
                              int writing)
 {
     struct message *m = &io->hdr;
-    if (writing && m->name && m->namelen) return -EISCONN;
+    if (writing && f->kind == SOCKET_NODE && m->name && m->namelen) return -EISCONN;
     if (!writing) {
         if (m->controllen && !user_writable(m->control, m->controllen)) return -EFAULT;
         if (m->namelen > sizeof(struct unix_address)) m->namelen = sizeof(struct unix_address);
@@ -1099,6 +1117,10 @@ static long message_transfer(struct file *f, struct message_io *io, unsigned fla
     else
 #endif
         TRY(vectors_copy(m->iov, m->iovlen, writing, &total));
+#ifdef NATIVE_DESKTOP
+    if (f->kind == INET_NODE)
+        return ip_vectors(f, ipc->vectors, m->iovlen, total, writing, flags, m);
+#endif
     long rc = stream_io(f, ipc->vectors, m->iovlen, total, writing, flags, io);
     if (rc >= 0 && !writing) {
         /* Unbound AF_UNIX packet pairs have no sender pathname. */
@@ -1124,7 +1146,7 @@ long vfs_compat_msg(int fd, unsigned long addr, unsigned flags, int writing)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
-    if (f->kind != SOCKET_NODE) return -ENOTSOCK;
+    if (f->kind != SOCKET_NODE && f->kind != INET_NODE) return -ENOTSOCK;
     struct message32 u;
     if (addr > UINT32_MAX - (sizeof u - 1) || !user_ok(addr, sizeof u) ||
         (!writing && !user_writable(addr, sizeof u))) return -EFAULT;
@@ -1230,7 +1252,7 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
     if (!e || !f) return -EBADF;
     if (e->kind != EPOLL_NODE || e == f || op < 1 || op > 3) return -EINVAL;
     if (f->kind == EPOLL_NODE) return -EOPNOTSUPP;
-    if (f->kind != SOCKET_NODE && f->kind != PIPE_NODE && f->kind != TTY_NODE &&
+    if (f->kind != SOCKET_NODE && f->kind != INET_NODE && f->kind != PIPE_NODE && f->kind != TTY_NODE &&
         f->kind != INPUT_NODE && f->kind != EVENT_NODE) return -EPERM;
     struct poll_event event = {0};
     if (op != 2) {

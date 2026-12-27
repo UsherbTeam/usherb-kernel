@@ -34,6 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "desktop_surface.h"
 
 namespace {
 using Events = QWindowSystemInterface;
@@ -175,6 +176,7 @@ public:
 
 class UsherbScreen final : public QFbScreen
 {
+    desktop_surface *surface = nullptr;
     unsigned char *fb = nullptr;
     size_t mapped = 0;
     int pitch = 0;
@@ -287,7 +289,7 @@ class UsherbScreen final : public QFbScreen
     {
         if (!moved) return;
         moved = false;
-        mCursor->setPos(pointer);
+        if (!surface) mCursor->setPos(pointer);
         Events::handleMouseEvent(nullptr, pointer, pointer, buttons, Qt::NoButton,
                                  QEvent::MouseMove, modifiers());
     }
@@ -309,7 +311,13 @@ class UsherbScreen final : public QFbScreen
 
     void mouse(const input_event &e)
     {
-        if (e.type == EV_REL && e.code == REL_X) {
+        if (surface && e.type == EV_ABS && e.code == ABS_X) {
+            pointer.setX(qBound(0, e.value, mGeometry.right()));
+            moved = true;
+        } else if (surface && e.type == EV_ABS && e.code == ABS_Y) {
+            pointer.setY(qBound(0, e.value, mGeometry.bottom()));
+            moved = true;
+        } else if (e.type == EV_REL && e.code == REL_X) {
             pointer.setX(qBound(0, pointer.x() + e.value, mGeometry.right()));
             moved = true;
         } else if (e.type == EV_REL && e.code == REL_Y) {
@@ -352,7 +360,13 @@ class UsherbScreen final : public QFbScreen
                 }
             } else if (dropped[device]) {
                 if (e.type == EV_SYN && e.code == SYN_REPORT) dropped[device] = false;
-            } else if (device == 1) mouse(e);
+            } else if (surface && e.type == EV_SYN && e.code == SYN_CONFIG) {
+                QWindow *w = popup();
+                if (!w) w = activationTarget(QGuiApplication::focusWindow());
+                if (!w) w = activationTarget(topWindow());
+                if (w) Events::handleCloseEvent(w);
+            } else if (device == 1 || (surface && (e.type != EV_KEY || e.code >= BTN_MISC)))
+                mouse(e);
             else if (e.type == EV_KEY) key(e.code, e.value);
         }
     }
@@ -360,6 +374,18 @@ class UsherbScreen final : public QFbScreen
 public:
     bool openDevices()
     {
+        int mode = desktop_attach(&surface, &devices[0]);
+        if (mode < 0) return false;
+        if (mode) {
+            fb = reinterpret_cast<unsigned char *>(surface->pixels);
+            pitch = DESKTOP_W * 4;
+            mGeometry = QRect(0, 0, DESKTOP_W, DESKTOP_H);
+            mDepth = 32;
+            mFormat = QImage::Format_RGB32;
+            mPhysicalSize = QSizeF(DESKTOP_W * 25.4 / 96, DESKTOP_H * 25.4 / 96);
+            qputenv("QT_QPA_FB_HIDECURSOR", "1");
+            return true;
+        }
         int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
         if (fd < 0) return false;
         bool ok = mapScreen(fd);
@@ -387,8 +413,9 @@ public:
                                      qBound(0, p.y(), mGeometry.bottom()));
                 });
         pointer = QPoint(mGeometry.width() / 2, mGeometry.height() / 2);
-        mCursor->setPos(pointer);
+        if (!surface) mCursor->setPos(pointer);
         for (int n = 0; n < 2; ++n) {
+            if (devices[n] < 0) continue;
             watch[n] = new QSocketNotifier(devices[n], QSocketNotifier::Read, this);
             connect(watch[n], &QSocketNotifier::activated, this, [this, n] { receive(n); });
         }
@@ -402,6 +429,7 @@ public:
             if (devices[n] >= 0) close(devices[n]);
         }
         delete mCursor;
+        if (surface) munmap(surface, sizeof *surface);
         if (mapped) munmap(fb, mapped);
     }
 
@@ -412,10 +440,12 @@ protected:
         // cross the screen edge. Copy only clipped spans to uncached VRAM.
         stage(Stage::Redraw);
         const QRegion damage = QFbScreen::doRedraw().intersected(mGeometry);
+        if (surface && !damage.isEmpty()) desktop_begin(surface);
         for (const QRect &rect : damage)
             for (int y = rect.top(); y <= rect.bottom(); ++y)
                 std::memcpy(fb + y * pitch + 4 * rect.x(),
                             mScreenImage.constScanLine(y) + 4 * rect.x(), 4 * rect.width());
+        if (surface && !damage.isEmpty()) desktop_end(surface);
         if (!presented) {
             for (auto *w : mWindowStack) {
                 if (!w->window()->isVisible() || !w->backingStore() ||

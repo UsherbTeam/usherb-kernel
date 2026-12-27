@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "desktop_surface.h"
 
 /* Look up bare names in PATH, but always use execv. In particular, do not
  * reinterpret an unrecognized executable as a shell script on ENOEXEC. */
@@ -203,6 +204,15 @@ int main(int argc, char **argv)
         return missing ? 127 : 126;
     }
 
+    int channel = gtk && (getenv(DESKTOP_SURFACE_FD) || getenv(DESKTOP_INPUT_FD));
+    int surface = channel ? desktop_fd(DESKTOP_SURFACE_FD) : -1;
+    int input = channel ? desktop_fd(DESKTOP_INPUT_FD) : -1;
+    if (channel && (surface == input || fcntl(surface, F_GETFD) < 0 ||
+                    fcntl(input, F_GETFD) < 0)) {
+        fputs("wlrun: invalid desktop channel\n", stderr);
+        return 1;
+    }
+
     /* Both ends must survive exec. Keep them out of even closed stdio slots. */
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
@@ -243,6 +253,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* The private desktop channel belongs exclusively to wlserver.
+     * Do not give the browser or its helpers access to these descriptors. */
+    if (channel) {
+        close(surface);
+        close(input);
+        desktop_forget();
+    }
     pid_t app = fork();
     if (!app) {
         if (gtk) {

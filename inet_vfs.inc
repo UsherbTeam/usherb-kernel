@@ -1,0 +1,246 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* IPv4 clients on the Linux syscall ABI. No fd is exported outside the
+ * guest. The address and port in sockaddr_in use network byte order. */
+struct ip_address {
+    uint16_t family;
+    unsigned char port[2], ip[4], pad[8];
+};
+_Static_assert(sizeof(struct ip_address) == 16, "Linux sockaddr_in");
+
+static char *ip_decimal(char *out, unsigned n)
+{
+    if (n >= 100) *out++ = '0' + n / 100;
+    if (n >= 10) *out++ = '0' + (n / 10) % 10;
+    *out++ = '0' + n % 10;
+    return out;
+}
+
+/* Return the DNS server leased to this VM, including nonstandard VMnet8
+ * subnets. No fallback to a fixed public resolver, including when offline. */
+static const unsigned char *resolver_text(size_t *size)
+{
+    static char buf[96];
+    unsigned char ip[4];
+    char *end = buf;
+    if (!inet_dns_server(ip)) {
+        strcpy(buf, "nameserver ");
+        end += 11;
+        for (int i = 0; i < 4; ++i) {
+            if (i) *end++ = '.';
+            end = ip_decimal(end, ip[i]);
+        }
+        strcpy(end, "\noptions timeout:2 attempts:2 single-request\n");
+    } else strcpy(buf, "# Interface offline\n");
+    *size = strlen(buf);
+    return (const unsigned char *)buf;
+}
+
+static int ip_open(unsigned type, int protocol)
+{
+    unsigned kind = type & ~(CLOEXEC | NONBLOCK);
+    if (kind != SOCK_STREAM && kind != SOCK_DGRAM) return -EOPNOTSUPP;
+    if (protocol && protocol != (kind == SOCK_STREAM ? 6 : 17)) return -EPROTONOSUPPORT;
+    int fd = free_fd(0);
+    struct file *f = free_file();
+    if (fd < 0 || !f) return -EMFILE;
+    int id = inet_open(kind);
+    if (id < 0) return id;
+    *f = (struct file){ .kind = INET_NODE, .refs = 1, .flags = 2 | (type & NONBLOCK),
+                        .inet = {id, kind} };
+    strcpy(f->path, "socket:[ip");
+    strcpy(ip_decimal(f->path + 10, id), "]");
+    current.fd[fd] = (struct descriptor){f, !!(type & CLOEXEC)};
+    return fd;
+}
+
+static short ip_poll(struct file *f, short events)
+{
+    int mask = inet_events(f->inet.id);
+    if (mask < 0) return ERR;
+    if (mask & IN) mask |= RDNORM;
+    if (mask & OUT) mask |= WRNORM;
+    return mask & (events | ERR | HUP);
+}
+
+static int ip_in(unsigned long addr, unsigned len, struct ip_address *a)
+{
+    if (len < sizeof *a) return -EINVAL;
+    if (!user_ok(addr, sizeof *a)) return -EFAULT;
+    memcpy(a, (const void *)addr, sizeof *a);
+    if (a->family != 2) return -EAFNOSUPPORT;
+    return 0;
+}
+
+static unsigned ip_port(const struct ip_address *a)
+{
+    return a->port[0] * 256u + a->port[1];
+}
+
+static int ip_output_size(unsigned long addr, unsigned long len, unsigned *n)
+{
+    if (!user_writable(len, sizeof *n)) return -EFAULT;
+    memcpy(n, (void *)len, sizeof *n);
+    if ((int)*n < 0) return -EINVAL;
+    if (*n > sizeof(struct ip_address)) *n = sizeof(struct ip_address);
+    return *n && !user_writable(addr, *n) ? -EFAULT : 0;
+}
+
+/* Vectors are already checked by the VFS; keep the contiguous path free of
+ * extra copies. UDP preserves record boundaries even with many iovecs. */
+static long ip_vectors(struct file *f, const struct vector *v, size_t count,
+                       size_t bytes, int writing, unsigned flags, struct message *m)
+{
+    const int udp = f->inet.type == SOCK_DGRAM;
+    const unsigned allowed = MSG_DONTWAIT | MSG_NOSIGNAL |
+        (writing ? MSG_MORE | 0x800u /* MSG_CONFIRM */ : MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC);
+    if (flags & ~allowed) return -EOPNOTSUPP;
+    if (!bytes && !udp) return 0;
+    struct ip_address address = { .family = 2 };
+    const unsigned char *ip = NULL;
+    if (writing && m) {
+        if (m->controllen) return -EOPNOTSUPP;
+        if (m->name && m->namelen) {
+            if (!udp) return -EISCONN;
+            TRY(ip_in(m->name, m->namelen, &address));
+            ip = address.ip;
+        }
+    }
+    if (bytes > sizeof ipc->ip_scratch) {
+        if (writing && udp) return -EMSGSIZE;
+        bytes = sizeof ipc->ip_scratch;
+    }
+    unsigned char *data = count == 1 && bytes ? (void *)v->base : ipc->ip_scratch;
+    if (writing && count > 1) {
+        size_t used = 0;
+        for (size_t i = 0; i < count && used < bytes; ++i) {
+            size_t n = v[i].len < bytes - used ? v[i].len : bytes - used;
+            if (n) memcpy(data + used, (const void *)v[i].base, n);
+            used += n;
+        }
+    }
+    unsigned port = 0;
+    inet_pump();
+    int rc = writing ? inet_send(f->inet.id, data, bytes, ip, ip_port(&address)) :
+                       inet_recv(f->inet.id, data, bytes, address.ip, &port,
+                                 (flags & MSG_PEEK) | (udp ? MSG_TRUNC : 0));
+    if (rc == -EAGAIN) return would_block(f, flags);
+    if (rc < 0 || writing) return rc;
+    size_t take = bytes < (unsigned)rc ? bytes : (unsigned)rc;
+    if (count > 1) {
+        size_t used = 0;
+        for (size_t i = 0; i < count && used < take; ++i) {
+            size_t n = v[i].len < take - used ? v[i].len : take - used;
+            if (n) memcpy((void *)v[i].base, data + used, n);
+            used += n;
+        }
+    }
+    if (m) {
+        m->controllen = 0;
+        if (take < (unsigned)rc) m->flags |= MSG_TRUNC;
+        unsigned n = m->namelen;
+        m->namelen = 0;
+        if (m->name && udp) {
+            address.port[0] = port >> 8;
+            address.port[1] = port;
+            if (n > sizeof address) n = sizeof address;
+            if (n) memcpy((void *)m->name, &address, n);
+            m->namelen = sizeof address;
+        }
+    }
+    return flags & MSG_TRUNC ? (long)rc : (long)take;
+}
+
+static int ip_option(struct file *f, int set, int level, int opt, unsigned long value,
+                     unsigned long len)
+{
+    /* Only scalar options are shared by the x86-64 and i386 ABIs. */
+    unsigned cap;
+    int result = 0;
+    if (set) {
+        if (len < sizeof result) return -EINVAL;
+        if (!user_ok(value, sizeof result)) return -EFAULT;
+        memcpy(&result, (const void *)value, sizeof result);
+        /* Segments are always sent immediately. The transport uses fixed
+           buffers, so accept only requests satisfiable by those buffers. */
+        if (level == 6 && opt == 1 && result && f->inet.type == SOCK_STREAM) return 0;
+        if (level == 1 && (opt == 7 || opt == 8) && result > 0 && result <= 65536) return 0;
+        return -ENOPROTOOPT;
+    }
+    if (!user_writable(len, sizeof cap)) return -EFAULT;
+    memcpy(&cap, (const void *)len, sizeof cap);
+    if ((int)cap < 0) return -EINVAL;
+    if (cap > sizeof result) cap = sizeof result;
+    if (cap && !user_writable(value, cap)) return -EFAULT;
+    if (level == 6 && opt == 1 && f->inet.type == SOCK_STREAM) result = 1;
+    else if (level == 1) {
+        switch (opt) {
+        case 3: result = f->inet.type; break;
+        case 4: result = inet_error(f->inet.id); break;
+        case 7: case 8: result = 65536; break;
+        case 9: case 30: break; /* SO_KEEPALIVE, SO_ACCEPTCONN */
+        case 38: result = f->inet.type == SOCK_STREAM ? 6 : 17; break;
+        case 39: result = 2; break;
+        default: return -ENOPROTOOPT;
+        }
+    } else return -ENOPROTOOPT;
+    if (cap) memcpy((void *)value, &result, cap);
+    memcpy((void *)len, &cap, sizeof cap);
+    return 0;
+}
+
+static long ip_call(long nr, struct file *f, unsigned long b, unsigned long c,
+                    unsigned long d, unsigned long e, unsigned long h)
+{
+    int id = f->inet.id;
+    inet_pump();
+    switch (nr) {
+    case 42: case 49: {
+        struct ip_address a;
+        TRY(ip_in(b, c, &a));
+        if (nr == 49) return inet_bind(id, a.ip, ip_port(&a));
+        int rc = inet_connect(id, a.ip, ip_port(&a));
+        return (rc == -115 || rc == -114) && !(f->flags & NONBLOCK) ? VFS_RETRY : rc;
+    }
+    case 44: case 45: {
+        int writing = nr == 44;
+        if (c && !(writing ? user_ok : user_writable)(b, c)) return -EFAULT;
+        struct message m = {.name = e};
+        struct vector v = {b, c};
+        if (writing) m.namelen = h;
+        else if (e) TRY(ip_output_size(e, h, &m.namelen));
+        long rc = ip_vectors(f, &v, 1, c, writing, d, &m);
+        if (!writing && e && rc >= 0) memcpy((void *)h, &m.namelen, sizeof m.namelen);
+        return rc;
+    }
+    case 46: case 47: return socket_message(f, b, c, nr == 46);
+    case 48: return inet_shutdown(id, b);
+    case 51: case 52: {
+        struct ip_address a = {.family = 2};
+        unsigned n, port;
+        TRY(ip_output_size(b, c, &n));
+        TRY(inet_name(id, nr == 52, a.ip, &port));
+        a.port[0] = port >> 8;
+        a.port[1] = port;
+        if (n) memcpy((void *)b, &a, n);
+        n = sizeof a;
+        memcpy((void *)c, &n, sizeof n);
+        return 0;
+    }
+    case 54: case 55: return ip_option(f, nr == 54, b, c, d, e);
+    case 307: { /* sendmmsg on amd64: preserve a successfully sent prefix. */
+        struct multi { struct message hdr; unsigned length, reserved; };
+        _Static_assert(sizeof(struct multi) == 64, "Linux mmsghdr");
+        if (c > 1024) c = 1024;
+        for (unsigned i = 0; i < c; ++i) {
+            unsigned long off = i * sizeof(struct multi);
+            if (b > ~0UL - off || !user_writable(b + off, sizeof(struct multi)))
+                return i ? (long)i : -EFAULT;
+            long rc = socket_message(f, b + off, d, 1);
+            if (rc < 0) return i ? (long)i : rc;
+            ((struct multi *)(b + off))->length = rc;
+        }
+        return c;
+    }
+    default: return -EOPNOTSUPP;
+    }
+}

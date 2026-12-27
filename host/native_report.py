@@ -9,7 +9,7 @@ from native_packages import BUILD, PROGRAMS
 def report():
     lines = ["Usherb Native " + Path("VERSION").read_text().strip(),
              "Revision " + os.getenv("GITHUB_SHA", "local"),
-             "QEMU with VMware SVGA, four IDE volumes, networking disabled", "",
+             "QEMU with VMware SVGA, four IDE volumes. E1000 NAT for network tests only", "",
              "Application   --version    First frame   Input test"]
     for name in PROGRAMS:
         results = ["PASS" if (BUILD / (name + "." + step + "-ok")).is_file()
@@ -23,7 +23,13 @@ def report():
               + ("PASS" if (BUILD / "socket32-ok").is_file() else "UNCONFIRMED"),
               "Descriptor transfer amd64 <-> i386     "
               + ("PASS" if (BUILD / "crossmsg-ok").is_file() else "UNCONFIRMED"),
-              "Steam is not bundled. The diagnostic VM checks ELF dependencies only.",
+              "E1000 parallel TCP transfers            "
+              + ("PASS" if (BUILD / "tcp-ok").is_file() else "UNCONFIRMED"),
+              "Resolver and certificate-verified HTTPS "
+              + ("PASS" if (BUILD / "https-ok").is_file() else "UNCONFIRMED"),
+              "Firefox public HTTPS                    "
+              + ("PASS" if (BUILD / "firefox.web-ok").is_file() else "UNCONFIRMED"),
+              "Steam is not bundled. The isolated loader probe does not test login or gameplay.",
               "", "PASS only covers the tested operation. It does not certify full application functionality.",
               "UNCONFIRMED means the operation failed or did not complete during the probe.",
               "Input tests use the guest keyboard and mouse. Kate saves a file, Dolphin creates a directory,",

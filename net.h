@@ -15,4 +15,23 @@ int net_http(const char *host, unsigned port, const char *path,
              unsigned char *out, unsigned capacity);
 const char *net_error(void);
 
+#ifdef NATIVE_DESKTOP
+/* Kernel buffers only. Addresses are four network-order bytes, ports in
+   host order. Call net_init() once before use. inet_pump() services all
+   sockets without waiting for replies. Serialize with the legacy API. */
+int inet_open(int type);
+void inet_close(int id);
+int inet_bind(int id, const unsigned char ip[4], unsigned port);
+int inet_connect(int id, const unsigned char ip[4], unsigned port);
+int inet_send(int id, const void *data, unsigned len, const unsigned char *ip, unsigned port);
+int inet_recv(int id, void *data, unsigned len, unsigned char *ip, unsigned *port, unsigned flags);
+int inet_name(int id, int peer, unsigned char ip[4], unsigned *port);
+int inet_error(int id); /* SO_ERROR: positive errno, read and clear */
+int inet_shutdown(int id, unsigned how);
+int inet_events(int id);
+int inet_available(int id);
+void inet_pump(void);
+int inet_dns_server(unsigned char ip[4]);
+#endif
+
 #endif

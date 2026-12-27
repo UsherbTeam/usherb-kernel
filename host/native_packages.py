@@ -103,7 +103,7 @@ def collect():
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
-                   "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
+                   "desktopuser", "webcheck", "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it
@@ -117,6 +117,15 @@ def collect():
         volume.add(source)
         if name == "ld-linux.so.2":
             volume.add(source, "/lib/" + name)
+    volume.dependencies(BUILD / "webcheck")
+    # Use only the Mozilla root certificates from the distribution package.
+    # Do not import the runner's locally installed trust anchors.
+    roots = sorted(Path("/usr/share/ca-certificates/mozilla").glob("*.crt"))
+    if not roots:
+        raise ValueError("No distribution trust store")
+    volume.files["/etc/ssl/certs/ca-certificates.crt"] = b"\n".join(p.read_bytes() for p in roots)
+    volume.source.update(str(p) for p in roots)
+    volume.files["/etc/resolv.conf"] = b"# DNS is supplied by the guest network driver.\n"
     volume.dependencies(BUILD / "kptytest")
     volume.dependencies(BUILD / "wlsession")
     # KPtyProcess registers Konsole sessions before exec'ing Bash.
@@ -188,8 +197,9 @@ def collect():
     volume.files["/usr/share/usherb/check.html"] = Path("examples/check.html").read_bytes()
     volume.tree("/usr/share/terminfo/x", "xterm*")
     volume.tree("/usr/lib/terminfo/x", "xterm*")
-    volume.files["/etc/passwd"] = b"root:x:0:0:root:/home/desktop:/bin/bash\n"
-    volume.files["/etc/group"] = b"root:x:0:\n"
+    volume.files["/etc/passwd"] = (b"root:x:0:0:root:/home/desktop:/bin/bash\n"
+                                   b"desktop:x:1000:1000:Desktop:/home/guest:/bin/bash\n")
+    volume.files["/etc/group"] = b"root:x:0:\ndesktop:x:1000:\n"
     volume.files["/etc/nsswitch.conf"] = b"passwd: files\ngroup: files\nhosts: files dns\n"
     volume.files["/etc/hosts"] = b"127.0.0.1 localhost usherb\n"
     volume.files["/etc/fonts/fonts.conf"] = (
@@ -200,9 +210,9 @@ def collect():
     if os.getenv("USHERB_ELF_AUDIT"):
         if os.getenv("NATIVE_DIAGNOSTICS") != "1":
             raise ValueError("The installer object is restricted to the disposable test VM")
-        # ld.so --list reads this object only in an unpublished diagnostic
-        # image. It is not in PATH and no login, update or launcher runs.
-        volume.files["/opt/audit/steam.elf"] = Path(os.environ["USHERB_ELF_AUDIT"]).read_bytes()
+        # Only the disposable diagnostic VM has the signed i386 bootstrap.
+        # It is outside PATH. desktopuser drops privileges before exec.
+        volume.files["/opt/audit/steam"] = Path(os.environ["USHERB_ELF_AUDIT"]).read_bytes()
     volume.versions()
     print("Native payload", len(volume.files), "files,",
           sum(map(len, volume.files.values())) >> 20, "MiB")
@@ -214,6 +224,5 @@ if __name__ == "__main__":
     files = collect()
     if len(sys.argv) > 1:
         from native_disk import write_image
-        noexec = ["/opt/audit/steam.elf"] if os.getenv("USHERB_ELF_AUDIT") else []
-        size = write_image(Path(sys.argv[1]), files, noexec=noexec)
+        size = write_image(Path(sys.argv[1]), files)
         print("Native disk", size >> 20, "MiB")

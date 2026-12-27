@@ -1,0 +1,166 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Native Linux applications. Keep the desktop's evdev and framebuffer
+ * descriptors private. Only the two channel descriptors survive exec. */
+#ifndef USHERB_NATIVE_WINDOWS_H
+#define USHERB_NATIVE_WINDOWS_H
+#include "desktop_surface.h"
+
+#define APP_WIDTH  (W == 800 ? 640 : DESKTOP_W)
+#define APP_HEIGHT (W == 800 ? 480 : DESKTOP_H)
+
+struct native_window {
+    pid_t pid;
+    int tx;
+    struct desktop_surface *surface;
+    uint32_t sequence;
+    const char *status;
+    struct input_event pending[96];
+    int count;
+};
+static struct native_window native[LINUX_APPS];
+
+static const char *linux_status(int i) { return native[i].status; }
+static const uint32_t *linux_pixels(int i)
+{
+    return native[i].surface ? native[i].surface->pixels : NULL;
+}
+
+static int inherit_channel(int fd, const char *name)
+{
+    char value[16];
+    if (fd < 3 || fcntl(fd, F_SETFD, 0) < 0) return -1;
+    snprintf(value, sizeof value, "%d", fd);
+    return setenv(name, value, 1);
+}
+
+static int linux_open(int i)
+{
+    struct native_window *w = &native[i];
+    int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    size_t bytes = sizeof(struct desktop_surface);
+    int input[2] = {-1, -1};
+    struct desktop_surface *surface = MAP_FAILED;
+    if (fd < 0 || ftruncate(fd, bytes) ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
+        pipe2(input, O_NONBLOCK | O_CLOEXEC)) goto fail;
+    surface = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (surface == MAP_FAILED) goto fail;
+    surface->magic = DESKTOP_MAGIC;
+    pid_t pid = fork();
+    if (pid < 0) goto fail;
+    if (!pid) {
+        close(input[1]);
+        if (inherit_channel(fd, DESKTOP_SURFACE_FD) ||
+            inherit_channel(input[0], DESKTOP_INPUT_FD)) _exit(126);
+        char path[64];
+        const char *name = linux_names[i];
+        snprintf(path, sizeof path, "/usr/bin/%.*s", LINUX_NAME, name);
+        char *argv[] = {path, NULL, NULL, NULL};
+        if (!strcmp(name, "kate")) {
+            argv[1] = "--block";
+            argv[2] = "--new";
+        } else if (!strcmp(name, "dolphin")) {
+            argv[1] = "--new-window";
+            argv[2] = getenv("HOME");
+        } else if (!strcmp(name, "konsole")) argv[1] = "--separate";
+        execv(path, argv);
+        perror(path);
+        _exit(127);
+    }
+    close(fd);
+    close(input[0]);
+    *w = (struct native_window){ .pid = pid, .tx = input[1], .surface = surface,
+                                 .status = "Starting application..." };
+    return 0;
+fail:
+    perror("yde: native window");
+    if (surface != MAP_FAILED) munmap(surface, bytes);
+    if (fd >= 0) close(fd);
+    if (input[0] >= 0) close(input[0]);
+    if (input[1] >= 0) close(input[1]);
+    w->status = "Cannot create a window or start the application.";
+    return -1;
+}
+
+static void linux_close(int i)
+{
+    struct native_window *w = &native[i];
+    if (!w->surface) return;
+    close(w->tx);
+    munmap(w->surface, sizeof *w->surface);
+    *w = (struct native_window){0};
+}
+
+/* With writes <= PIPE_BUF an entire batch is accepted or none of it.
+ * Retain unsent events across scheduler turns; do not stall other clients. */
+static void native_flush(struct native_window *w)
+{
+    if (!w->count) return;
+    size_t bytes = w->count * sizeof w->pending[0];
+    ssize_t n = write(w->tx, w->pending, bytes);
+    if (n == (ssize_t)bytes || (n < 0 && errno != EINTR && errno != EAGAIN))
+        w->count = 0;
+}
+
+static void linux_input(int i, int type, int code, int value, int x, int y)
+{
+    struct native_window *w = &native[i];
+    if (!w->surface) return;
+    int move = type == EV_REL && code == REL_X;
+    if (w->count > 92) native_flush(w);
+    if (w->count > 92) {
+        /* Recover the modifier and button state on sustained overload. */
+        w->count = 2;
+        w->pending[0] = (struct input_event){ .type = EV_SYN, .code = SYN_DROPPED };
+        w->pending[1] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
+    }
+    int start = w->count;
+    if (type == EV_REL || (type == EV_KEY && code >= BTN_MISC)) {
+        w->pending[w->count++] = (struct input_event){ .type = EV_ABS, .code = ABS_X,
+            .value = x * DESKTOP_W / APP_WIDTH };
+        w->pending[w->count++] = (struct input_event){ .type = EV_ABS, .code = ABS_Y,
+            .value = y * DESKTOP_H / APP_HEIGHT };
+        w->pending[w->count++] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
+    }
+    if (!move)
+        w->pending[w->count++] = (struct input_event){ .type = type, .code = code, .value = value };
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    for (int j = start; j < w->count; ++j) {
+        w->pending[j].input_event_sec = now.tv_sec;
+        w->pending[j].input_event_usec = now.tv_nsec / 1000;
+    }
+    native_flush(w);
+}
+
+static void native_request_close(int i)
+{
+    /* A client may still need its window to display a Save dialog. */
+    linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
+}
+
+/* Reap minimized clients too. No extra frame copies, and no wait on a
+ * producer that has been preempted halfway through a repaint. */
+static int linux_tick(int i)
+{
+    struct native_window *w = &native[i];
+    int status;
+    pid_t done = waitpid(w->pid, &status, WNOHANG);
+    if (done == w->pid) {
+        fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
+        if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
+        w->status = "Application exited unexpectedly.";
+        return -1;
+    }
+    if (done < 0 && errno != EINTR) {
+        w->status = "Cannot wait for the application.";
+        return -1;
+    }
+    native_flush(w);
+    uint32_t n = __atomic_load_n(&w->surface->sequence, __ATOMIC_ACQUIRE);
+    if ((n & 1) || n == w->sequence) return 0;
+    w->sequence = n;
+    w->status = NULL;
+    return 1;
+}
+#endif

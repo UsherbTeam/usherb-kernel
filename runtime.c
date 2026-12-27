@@ -237,7 +237,8 @@ static void update(word i, word dirty)
    Large allocations use sparse x86-64 tables above 4 GiB. Keep the low
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
-#define FRAME_FIRST SPACE_LIMIT
+_Static_assert(SPACE_LIMIT <= NATIVE_NET_MIB * (1UL << 20), "network and page tables overlap");
+#define FRAME_FIRST ((NATIVE_NET_MIB + NATIVE_NET_SIZE_MIB) * (1UL << 20))
 _Static_assert(SHM_USER == (3UL << 30) && (word)SHM_USER + SHM_SLOTS * WINDOW == HIGH &&
                sizeof(spaces[0].shared) == PAGE, "one private directory for shared mappings");
 #define FRAME_END   LOW_PTES_START
@@ -686,6 +687,10 @@ static void unmap_shm(unsigned i)
     install_space();
     vfs_shm_put(id);
 }
+
+#ifdef NATIVE_DESKTOP
+int runtime_private_vm(void) { return vm_refs[VM_SLOT] == 1; }
+#endif
 
 void runtime_unmap_shared(void)
 {
@@ -2335,7 +2340,19 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         record_peak(private_pages());
         return put_usage(b, &current.self);
     case 99: return sys_info(a);
-    case 102: case 104: case 107: case 108: return 0; /* root */
+    case 102: case 104: case 107: case 108: return process_uid();
+#ifdef NATIVE_DESKTOP
+    case 105: case 106: /* setuid, setgid */
+        return (int)a == process_uid() ? 0 : -EPERM;
+    case 113: case 114: case 117: case 119: { /* setre* and setres* */
+        int id = process_uid();
+        if (((int)a != -1 && (int)a != id) || ((int)b != -1 && (int)b != id) ||
+            (nr >= 117 && (int)c != -1 && (int)c != id)) return -EPERM;
+        return 0;
+    }
+    case 116: return process_uid() || a ? -EPERM : 0;
+    case 122: case 123: return process_uid(); /* immutable fsuid, fsgid */
+#endif
     case 109: return set_group((int)a, (int)b);
     case 110: return process_parent_id();
     case 111: return runtime_pgid();
@@ -2344,9 +2361,11 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         current.sid = current.pgid = pid;
         return pid;
     case 115: return (int)a < 0 ? -EINVAL : 0; /* no supplementary groups */
-    case 118: case 120: /* getresuid/getresgid */
-        if (put(a, &id_zero, 4) || put(b, &id_zero, 4)) return -EFAULT;
-        return put(c, &id_zero, 4);
+    case 118: case 120: { /* getresuid/getresgid */
+        unsigned id = process_uid();
+        if (put(a, &id, 4) || put(b, &id, 4)) return -EFAULT;
+        return put(c, &id, 4);
+    }
     case 121: case 124: { /* getpgid/getsid */
         const struct runtime *p = process_state((int)a);
         if (!p) return -ESRCH;

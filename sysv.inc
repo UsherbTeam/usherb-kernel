@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-user SysV IPC for Qt's QSharedMemory and QSystemSemaphore.
+/* Per-identity SysV IPC for Qt's QSharedMemory and QSystemSemaphore.
    Use the same physical extent allocator and map reference counts as memfd.
    A deleted ID cannot refer to a newly created segment in the same slot. */
 enum { IPC_NEW = 01000, IPC_ONLY = 02000, IPC_NOWAIT = 04000, SEM_UNDO = 010000,
        SEM_BATCH = 32 };
-struct segment { int id, key, pid, mode; };
+struct segment { int id, key, pid, mode, uid; };
 static struct segment segments[SHM_COUNT];
 static unsigned ipc_sequence;
 static int ipc_id(unsigned index)
@@ -19,7 +19,7 @@ static long segment_get(int key, unsigned long bytes, unsigned flags)
     int slot = -1;
     for (unsigned i = 0; i < SHM_COUNT; ++i) {
         struct shared_file *m = &ipc->shared[i];
-        if (key && segments[i].id && segments[i].key == key) {
+        if (key && segments[i].id && segments[i].key == key && segments[i].uid == process_uid()) {
             if ((flags & (IPC_NEW | IPC_ONLY)) == (IPC_NEW | IPC_ONLY)) return -EEXIST;
             return bytes > m->length ? -EINVAL : segments[i].id;
         }
@@ -33,7 +33,7 @@ static long segment_get(int key, unsigned long bytes, unsigned flags)
     struct file f = {.kind = SHM_NODE, .shm = slot, .flags = 2};
     int rc = shm_resize(&f, bytes);
     if (rc) { m->open = 0; return rc; }
-    segments[slot] = (struct segment){ipc_id(slot), key, process_id(), flags & 0777};
+    segments[slot] = (struct segment){ipc_id(slot), key, process_id(), flags & 0777, process_uid()};
     return segments[slot].id;
 }
 
@@ -42,6 +42,7 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
     int slot = id & 1023;
     if (!id || slot >= SHM_COUNT || segments[slot].id != id) return -EINVAL;
     struct segment *s = &segments[slot];
+    if (s->uid != process_uid()) return -EACCES;
     struct shared_file *m = &ipc->shared[slot];
     if (nr == 30) { /* shmat. Use a private transient descriptor for map_shared. */
         if (a || (b & ~010000UL)) return -EINVAL;
@@ -65,6 +66,7 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
         int creator, last;
         unsigned long attachments, reserved[2];
     } info = {.key = s->key, .mode = s->mode, .size = m->length,
+              .uid = s->uid, .gid = s->uid, .cuid = s->uid, .cgid = s->uid,
               .creator = s->pid, .attachments = m->maps};
     _Static_assert(sizeof(info) == 112, "x86-64 shmid_ds");
     if (!user_writable(b, sizeof info)) return -EFAULT;
@@ -78,7 +80,7 @@ static long sem_get(int key, int n, int flags)
     int empty = -1;
     for (int i = 0; i < SEM_SETS; ++i) {
         if (!ipc->sems[i].id) { if (empty < 0) empty = i; continue; }
-        if (!key || ipc->sems[i].key != key) continue;
+        if (!key || ipc->sems[i].key != key || ipc->sems[i].uid != process_uid()) continue;
         if ((flags & (IPC_NEW | IPC_ONLY)) == (IPC_NEW | IPC_ONLY)) return -EEXIST;
         return n > ipc->sems[i].count ? -EINVAL : ipc->sems[i].id;
     }
@@ -89,6 +91,7 @@ static long sem_get(int key, int n, int flags)
     memset(s, 0, sizeof *s);
     s->id = ipc_id(empty);
     s->key = key;
+    s->uid = process_uid();
     s->count = n;
     return s->id;
 }
@@ -98,6 +101,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value
     int index = id & 1023;
     if (!id || index >= SEM_SETS || ipc->sems[index].id != id) return -EINVAL;
     struct sem_set *s = &ipc->sems[index];
+    if (s->uid != process_uid()) return -EACCES;
     if (nr == 66) { /* semctl */
         n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }

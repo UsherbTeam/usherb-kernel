@@ -23,9 +23,10 @@ int main(int argc, char **argv)
     struct statfs64 info, byfd;
     _Static_assert(sizeof(info) == 84, "i386 statfs64");
     uint32_t old[17];
-    int fd = open("/home/desktop", O_RDONLY | O_DIRECTORY);
-    if (fd < 0 || statfs64("/home/desktop", &info) || fstatfs64(fd, &byfd)) return 4;
-    if (syscall(SYS_statfs, "/home/desktop", old) || old[1] != (uint32_t)info.f_bsize ||
+    const char *home = getuid() == 1000 ? "/home/guest" : "/home/desktop";
+    int fd = open(home, O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || statfs64(home, &info) || fstatfs64(fd, &byfd)) return 4;
+    if (syscall(SYS_statfs, home, old) || old[1] != (uint32_t)info.f_bsize ||
         old[2] != info.f_blocks || old[4] != info.f_bavail || old[10] != old[1]) return 5;
     if (byfd.f_bsize != info.f_bsize || byfd.f_bavail != info.f_bavail ||
         info.f_bavail > info.f_blocks || info.f_frsize != info.f_bsize) return 6;

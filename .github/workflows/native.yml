@@ -57,8 +57,8 @@ jobs:
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
           failed=0
-          printf '%s\n' firefox firefox-url multilib kate dolphin konsole | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          cat build/{kate,dolphin,konsole,firefox,firefox-url,multilib}.log
+          printf '%s\n' network firefox-web firefox firefox-url multilib kate dolphin konsole | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
+          cat build/{network,firefox-web,kate,dolphin,konsole,firefox,firefox-url,multilib}.log
           exit "$failed"
       - name: Save actual desktop frames
         if: always()
@@ -138,14 +138,14 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(firefox firefox-url multilib kpty)
+          tests=(network firefox-web multilib kpty firefox firefox-url)
           if [[ "${{ steps.valve.outcome }}" == success ]]; then
-            tests+=(valve)
+            tests=(valve "${tests[@]}")
           fi
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
-          # Actual lossless QMP frames from the empty offline profile.
-          for app in firefox-before firefox-address firefox-input firefox-url; do
+          # Lossless frames from fresh disposable profiles.
+          for app in firefox-web firefox-before firefox-address firefox-input firefox-url; do
             frame="build/native-$app.png"
             if [[ -s "$frame" && $(stat -c %s "$frame") -lt 190000 ]]; then
               base64 -w 2048 "$frame" | sed "s/^/QMP-$app /"

@@ -3,15 +3,17 @@
  * the guest and owns input focus, z-order, composition and the cursor. */
 #ifndef USHERB_LINUXAPPS_H
 #define USHERB_LINUXAPPS_H
+enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20 };
+#ifndef NATIVE_DESKTOP
 #include "../online.h"
 #include <zlib.h>
-
-enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20,
-       APP_WIDTH = 704, APP_HEIGHT = 456, APP_BYTES = APP_WIDTH*APP_HEIGHT*4 };
+enum { APP_WIDTH = 704, APP_HEIGHT = 456, APP_BYTES = APP_WIDTH*APP_HEIGHT*4 };
+#endif
 static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
     "dolphin", "kate", "konsole", "firefox", "qt6widgets",
     "mousepad", "galculator", "xterm", "geany"
 };
+#ifndef NATIVE_DESKTOP
 struct linux_surface {
     uint32_t *pixels;
     const char *status;
@@ -39,6 +41,7 @@ static int linux_marker_name(const char *file, char *name)
     name[n] = 0;
     return 1;
 }
+#endif
 
 static int linux_find(const char *name)
 {
@@ -68,6 +71,9 @@ static int linux_installed(int i)
 #endif
 }
 
+#ifdef NATIVE_DESKTOP
+#include "native_windows.h"
+#else
 static int lx_send(int i, const char *action, int count)
 {
     char path[96];
@@ -167,4 +173,5 @@ static int linux_tick(int i)
     w->running = 0;
     return -1;
 }
+#endif
 #endif

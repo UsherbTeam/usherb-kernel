@@ -143,17 +143,28 @@ static int input_ready(int fd, uint32_t mask, void *data)
     struct input_event events[32];
     ssize_t n = read(fd, events, sizeof events);
     int moved = 0;
+    if (desktop && (!n || (n < 0 && errno != EAGAIN && errno != EINTR)))
+        seat.server->disconnected = 1;
     if (n <= 0) return 0;
     for (unsigned i = 0; i < (unsigned)n / sizeof events[0]; ++i) {
         const struct input_event *e = &events[i];
         uint32_t ms = (uint32_t)(e->input_event_sec * 1000 + e->input_event_usec / 1000);
         if (e->type == EV_KEY && e->value == 2) continue;
-        if (fd == seat.fd[0]) {
+        if (desktop && e->type == EV_SYN && e->code == SYN_CONFIG) {
+            if (seat.focus && seat.focus->top) xdg_toplevel_send_close(seat.focus->top);
+            continue;
+        }
+        if (fd == seat.fd[0] && (!desktop || (e->type == EV_KEY && e->code < BTN_MISC))) {
             if (e->type == EV_KEY) key_event(e, ms);
             continue;
         }
         struct wl_resource *p;
-        if (e->type == EV_REL && (e->code == REL_X || e->code == REL_Y)) {
+        if (desktop && e->type == EV_ABS && (e->code == ABS_X || e->code == ABS_Y)) {
+            int edge = e->code == ABS_X ? W - 1 : H - 1;
+            int *coord = e->code == ABS_X ? &seat.x : &seat.y;
+            *coord = e->value < 0 ? 0 : e->value > edge ? edge : e->value;
+            moved = 1;
+        } else if (e->type == EV_REL && (e->code == REL_X || e->code == REL_Y)) {
             int *coord = e->code == REL_X ? &seat.x : &seat.y;
             int edge = e->code == REL_X ? W - 1 : H - 1;
             *coord += e->value;
@@ -162,6 +173,7 @@ static int input_ready(int fd, uint32_t mask, void *data)
             moved = 1;
         } else if (e->type == EV_SYN && moved) {
             pointer_focus();
+            if (desktop) moved = 0;
             if (seat.pointer) wl_resource_for_each(p, &seat.pointers) {
                 if (!owns(p, seat.pointer)) continue;
                 wl_pointer_send_motion(p, ms, wl_fixed_from_int(seat.x - seat.pointer->x),
@@ -186,7 +198,7 @@ static int input_ready(int fd, uint32_t mask, void *data)
             }
         }
     }
-    if (moved && seat.server->front != MAP_FAILED) repaint(seat.server);
+    if (!desktop && moved && seat.server->front != MAP_FAILED) repaint(seat.server);
     return 0;
 }
 
@@ -595,8 +607,9 @@ static int gtk_init_seat(struct compositor *server)
     wl_list_init(&seat.keyboards);
     wl_list_init(&seat.pointers);
     if (init_keyboard() < 0) { perror("wlserver: US keymap"); return -1; }
-    for (int i = 0; i < 2; ++i) {
-        seat.fd[i] = open(i ? "/dev/input/event1" : "/dev/input/event0",
+    for (int i = 0; i < (desktop ? 1 : 2); ++i) {
+        seat.fd[i] = desktop ? desktop_input :
+                     open(i ? "/dev/input/event1" : "/dev/input/event0",
                           O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (seat.fd[i] < 0) { perror("wlserver: input"); return -1; }
         seat.source[i] = wl_event_loop_add_fd(loop, seat.fd[i], WL_EVENT_READABLE,

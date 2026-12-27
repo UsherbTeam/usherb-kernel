@@ -19,10 +19,14 @@
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include "xdg-shell-server-protocol.h"
+#include "desktop_surface.h"
 
 enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE, MAX_SURFACES = 32,
        MAX_CLIENTS = 12 };
 static int gtk_mode;
+static struct desktop_surface *desktop;
+static int desktop_input = -1;
+_Static_assert(sizeof desktop->pixels == BYTES, "desktop format");
 
 struct surface {
     struct compositor *server;
@@ -69,6 +73,7 @@ static void input_focus(struct surface *s, int showing);
 
 static void *framebuffer(void)
 {
+    if (desktop) return desktop->pixels;
     int fd = open("/dev/fb0", O_RDWR);
     if (fd < 0) return MAP_FAILED;
     struct fb_fix_screeninfo f;
@@ -133,8 +138,10 @@ static void pointer_focus(void);
 
 static void repaint(struct compositor *server)
 {
-    static uint32_t image[W * H];
-    memset(image, 0, sizeof image);
+    static uint32_t scratch[W * H];
+    uint32_t *image = desktop ? desktop->pixels : scratch;
+    if (desktop) desktop_begin(desktop);
+    memset(image, 0, BYTES);
     struct surface *s;
     wl_list_for_each(s, &server->stack, link) {
         if (!visible(s)) continue;
@@ -148,8 +155,11 @@ static void repaint(struct compositor *server)
             else for (int x = 0; x < right-left; ++x) row[x] = over(src[x], row[x]);
         }
     }
-    if (gtk_mode) cursor(image);
-    memcpy(server->front, image, sizeof image);
+    if (desktop) desktop_end(desktop);
+    else {
+        if (gtk_mode) cursor(image);
+        memcpy(server->front, image, BYTES);
+    }
 }
 
 static void unmap(struct surface *s)
@@ -604,7 +614,11 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
  * Metadata, interactive actions and size hints do not change the layout. */
 static void metadata(struct wl_client *c, struct wl_resource *r, const char *text)
 {
-    (void)c; (void)r; (void)text;
+    (void)c; (void)r;
+    /* The isolated browser check needs one known title. Never log browsing
+       history, URLs or arbitrary strings from the display client. */
+    if (getenv("USHERB_WEB_TEST") && text && !strncmp(text, "Example Domain", 14))
+        fputs("Wayland saw the Example Domain title\n", stderr);
 }
 
 static void size_hint(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
@@ -861,6 +875,10 @@ static int serve(struct wl_display *display, int fd, int listener)
         fprintf(stderr, "wlserver: cannot advertise display globals\n");
         return 1;
     }
+    if (gtk_mode && desktop_attach(&desktop, &desktop_input) < 0) {
+        fputs("wlserver: invalid desktop channel\n", stderr);
+        return 1;
+    }
     if (gtk_mode && gtk_init_seat(&s) < 0) return 1;
     struct wl_event_loop *loop = wl_display_get_event_loop(display);
     struct wl_event_source *control = NULL, *incoming = NULL;
@@ -894,7 +912,8 @@ static int serve(struct wl_display *display, int fd, int listener)
     if (control) wl_event_source_remove(control);
     s.disconnected = 1;
     wl_display_destroy_clients(display);
-    if (s.front != MAP_FAILED && munmap(s.front, BYTES)) s.failed = 1;
+    if (desktop) munmap(desktop, sizeof *desktop);
+    else if (s.front != MAP_FAILED && munmap(s.front, BYTES)) s.failed = 1;
     return s.failed || !s.presented;
 }
 

@@ -11,6 +11,8 @@
    must agree on their extent even when IPC or task capacity changes. */
 #define NATIVE_SPACES_MIB 660
 #define NATIVE_SPACES_SIZE_MIB 84
+#define NATIVE_NET_MIB 744
+#define NATIVE_NET_SIZE_MIB 32
 #endif
 
 #ifndef __ASSEMBLER__

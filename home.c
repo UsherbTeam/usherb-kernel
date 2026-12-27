@@ -396,19 +396,24 @@ unsigned home_mode(unsigned id)
     return node(id)->type == DIR ? 0755 : 0644;
 }
 
+/* Internal session-directory marker in a previously unused bit. Neither
+   the inode layout nor the nine permissions and special mode bits change.
+   User-supplied modes cannot claim an existing or newly created path. */
+enum { SESSION_DIR = 0x4000 };
+
 int home_chmod(const char *p, unsigned mode)
 {
     int id = home_ino(p);
     if (id < 0) return id;
     if (!id) return -2;
-    uint16_t value = 0x8000 | (mode & 07777);
+    uint16_t value = 0x8000 | (*mode_word(id) & SESSION_DIR) | (mode & 07777);
     if (*mode_word(id) == value) return 0;
     *mode_word(id) = value;
     touch(id);
     return commit();
 }
 
-int home_create(const char *p, int directory, unsigned mode)
+static int create_node(const char *p, int directory, unsigned mode, unsigned marker)
 {
     unsigned parent = 0;
     const char *name = 0;
@@ -419,12 +424,25 @@ int home_create(const char *p, int directory, unsigned mode)
         struct inode *n = node(id);
         if (n->type) continue;
         n->type = directory ? DIR : REG;
-        *mode_word(id) = 0x8000 | (mode & 07777);
+        *mode_word(id) = 0x8000 | marker | (mode & 07777);
         set_size(id, 0);
         link_name(id, parent, name);
         return commit();
     }
     return -28;
+}
+
+int home_create(const char *p, int directory, unsigned mode)
+{
+    return create_node(p, directory, mode, 0);
+}
+
+int home_session_dir(const char *p, int create)
+{
+    int id = home_ino(p);
+    if (id == -2 && create) return create_node(p, 1, 0700, SESSION_DIR);
+    if (id < 0) return id;
+    return id && node(id)->type == DIR && (*mode_word(id) & 0xc000) == 0xc000 ? 0 : -17;
 }
 
 static void retire(unsigned b)
@@ -448,7 +466,7 @@ static void discard(unsigned id, unsigned first)
 
 static int remove_node(unsigned id, int directory)
 {
-    if (id <= 2) return -16;
+    if (id <= 2 || (*mode_word(id) & SESSION_DIR)) return -16;
     struct inode *n = node(id);
     if (n->type == DIR) {
         if (!directory) return -21;
@@ -477,7 +495,7 @@ int home_rename(const char *old, const char *to)
 {
     int id = home_ino(old);
     if (id < 0) return id;
-    if (id <= 2) return -16;
+    if (id <= 2 || (*mode_word(id) & SESSION_DIR)) return -16;
     unsigned parent = 0;
     const char *name = 0;
     int dst = resolve(to, &parent, &name);

@@ -80,7 +80,7 @@ build/xdg-shell-protocol.c: $(XDG_XML) | build
 build/xdg-shell-protocol.o: build/xdg-shell-protocol.c
 	$(CC) -Os -fPIC -c $< -o $@
 
-build/wlserver: examples/wlserver.c examples/wlgtk.inc build/xdg-shell-server-protocol.h build/xdg-shell-protocol.o Makefile
+build/wlserver: examples/wlserver.c examples/desktop_surface.h examples/wlgtk.inc build/xdg-shell-server-protocol.h build/xdg-shell-protocol.o Makefile
 	$(CC) -std=gnu11 $(WLFLAGS) -fno-pie $< build/xdg-shell-protocol.o -o $@ -lwayland-server
 
 build/xdgtest: examples/xdgtest.c examples/wmfont.h build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
@@ -96,10 +96,10 @@ build/qtcalc build/qtpaint: examples/yde_font.h
 $(QT_CLIENTS): build/%: examples/%.cpp examples/qtwindow.cpp examples/qtwindow.h build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
 	$(CXX) -std=c++17 $(WLFLAGS) -fPIC $< examples/qtwindow.cpp build/xdg-shell-protocol.o -o $@ -lwayland-client $(shell pkg-config --cflags --libs Qt5Gui)
 
-build/wlrun: examples/wlrun.c Makefile | build
+build/wlrun: examples/wlrun.c examples/desktop_surface.h Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/yde: examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
+build/yde: examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lpng16 -lz
 
 build/packages.tar: build/yde examples/ushell2.png
@@ -198,7 +198,7 @@ test-vmware: vmware
 
 -include build/setup-kernel.d build/setup-ide.d build/setup-installer.d
 
-build/qpa/libqusherb.so: examples/usherb.cpp examples/usherb.pro examples/usherb.json | build
+build/qpa/libqusherb.so: examples/usherb.cpp examples/desktop_surface.h examples/usherb.pro examples/usherb.json | build
 	mkdir -p build/qpa
 	cd build/qpa && /usr/lib/qt5/bin/qmake ../../examples/usherb.pro && $(MAKE)
 	test -s $@

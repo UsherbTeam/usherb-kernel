@@ -1,4 +1,4 @@
-# Usherb Native 0.6.9 для VMware Workstation
+# Usherb Native 0.6.10 для VMware Workstation
 
 Это экспериментальная сборка собственного ядра Usherb для x86-64.
 Четыре диска уже подготовлены. Все программы и библиотеки находятся внутри
@@ -8,7 +8,7 @@
 
 1. В [GitHub Actions](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/native.yml?query=branch%3Acodex%2Fusherb-console)
    откройте нужную сборку **Native desktop on Usherb**. В разделе **Artifacts**
-   скачайте **usherb-native-vmware-0.6.9**. Для доступа войдите в GitHub.
+   скачайте **usherb-native-vmware-0.6.10**. Для доступа войдите в GitHub.
 2. Полностью распакуйте ZIP в новую пустую папку на диске с правом записи.
    Для распаковки нужно около 9 ГиБ. Оставьте дополнительное место для памяти
    VMware и снимков. Храните предыдущую ВМ отдельно.

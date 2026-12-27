@@ -1,0 +1,155 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Native guest launcher. The kernel grants no choice of identity and the
+ * next exec supplies a fresh ELF auxiliary vector for either Linux ABI. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../desktop.h"
+#include "../online.h"
+
+static int failed(int line)
+{
+    fprintf(stderr, "desktopuser failed at line %d (errno %d)\n", line, errno);
+    return 1;
+}
+#define CHECK(test) do { if (!(test)) return failed(__LINE__); } while (0)
+#define DENIED(call) ((call) == -1 && errno == EPERM)
+
+static int identity(void)
+{
+    uid_t u, e, s;
+    gid_t g, h, t;
+    return getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
+           getgid() == DESKTOP_UID && getegid() == DESKTOP_UID &&
+           !getresuid(&u, &e, &s) && !getresgid(&g, &h, &t) &&
+           u == DESKTOP_UID && e == u && s == u && g == u && h == u && t == u &&
+           getgroups(0, NULL) == 0;
+}
+
+static void *worker(void *value)
+{
+    return identity() && DENIED(syscall(SYS_setuid, 0)) ? value : NULL;
+}
+
+static int credentials(void)
+{
+    int fd[2], one = 1;
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    CHECK(!getsockopt(fd[0], SOL_SOCKET, SO_PEERCRED, &peer, &len));
+    CHECK(len == sizeof peer && peer.pid == getpid() &&
+          peer.uid == DESKTOP_UID && peer.gid == DESKTOP_UID);
+    CHECK(!setsockopt(fd[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
+    char byte = 'd';
+    struct iovec vec = { &byte, 1 };
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof peer)]; } control = {0};
+    struct msghdr msg = { .msg_iov = &vec, .msg_iovlen = 1,
+                          .msg_control = control.data, .msg_controllen = sizeof control.data };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_CREDENTIALS;
+    c->cmsg_len = CMSG_LEN(sizeof peer);
+    struct ucred fake = { .pid = getpid() };
+    memcpy(CMSG_DATA(c), &fake, sizeof fake);
+    CHECK(DENIED(sendmsg(fd[0], &msg, 0)));
+    memcpy(CMSG_DATA(c), &peer, sizeof peer);
+    CHECK(sendmsg(fd[0], &msg, 0) == 1);
+    memset(&control, 0, sizeof control);
+    CHECK(recvmsg(fd[1], &msg, MSG_DONTWAIT) == 1);
+    c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS &&
+          c->cmsg_len == CMSG_LEN(sizeof peer) && !memcmp(CMSG_DATA(c), &peer, sizeof peer));
+    close(fd[0]);
+    close(fd[1]);
+    return 0;
+}
+
+static int verify(void)
+{
+    CHECK(identity() && DENIED(syscall(USHERB_ENTER_DESKTOP)));
+    CHECK(getauxval(AT_UID) == DESKTOP_UID && getauxval(AT_EUID) == DESKTOP_UID &&
+          getauxval(AT_GID) == DESKTOP_UID && getauxval(AT_EGID) == DESKTOP_UID);
+    CHECK(fcntl(63, F_GETFD) == -1 && errno == EBADF);
+    CHECK(DENIED(syscall(SYS_setresuid, 0, 0, 0)) && DENIED(syscall(SYS_setgid, 0)));
+    CHECK(DENIED(syscall(SYS_kill, 1, 0)) && DENIED(syscall(SYS_tgkill, 1, 1, 0)));
+    CHECK(DENIED(syscall(SYS_reboot, 0xfee1dead, 672274793, 0, 0)));
+    CHECK(DENIED(syscall(SYS_ONLINE, NET_STATUS, 0, 0)));
+    CHECK(identity());
+    struct stat st;
+    CHECK(!stat(".", &st) && st.st_uid == DESKTOP_UID && st.st_gid == DESKTOP_UID);
+    CHECK(!stat(DESKTOP_TMP, &st) && st.st_uid == DESKTOP_UID);
+    CHECK(stat("/proc/1/status", &st) < 0);
+    CHECK(open("/home/desktop", O_RDONLY | O_DIRECTORY) < 0);
+    CHECK(open("/dev/tty", O_RDWR) < 0 && errno == EACCES);
+    CHECK(open("/etc/passwd", O_WRONLY) < 0);
+    CHECK(open("/home/guest/../desktop", O_RDONLY) < 0);
+    char path[96], target[96], buf[512];
+    snprintf(path, sizeof path, DESKTOP_TMP "/check-%d", (int)getpid());
+    snprintf(target, sizeof target, "/tmp/other-%d", (int)getpid());
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "ok", 2) == 2);
+    CHECK(!fstat(fd, &st) && st.st_uid == DESKTOP_UID && st.st_gid == DESKTOP_UID);
+    CHECK(renameat2(AT_FDCWD, path, AT_FDCWD, target, RENAME_NOREPLACE) < 0 && errno == EACCES);
+    CHECK(!close(fd) && !unlink(path));
+    fd = open("/proc/self/status", O_RDONLY);
+    CHECK(fd >= 0);
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    CHECK(n > 0);
+    buf[n] = 0;
+    CHECK(strstr(buf, "\nUid:\t1000\t1000\t1000\t1000\n"));
+    CHECK(strstr(buf, "\nGid:\t1000\t1000\t1000\t1000\n"));
+    close(fd);
+    CHECK(!credentials());
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) _exit(identity() && DENIED(syscall(SYS_setgid, 0)) ? 0 : 1);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    pthread_t thread;
+    void *result;
+    CHECK(!pthread_create(&thread, NULL, worker, &st));
+    CHECK(!pthread_join(thread, &result) && result == &st);
+    puts("desktopuser OK");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--verify")) return verify();
+    int test = argc == 2 && !strcmp(argv[1], "--test");
+    int lib32 = argc > 1 && !strcmp(argv[1], "--lib32");
+    int first = 1 + lib32;
+    if (!test && (argc <= first || argv[first][0] != '/')) {
+        fputs("usage: desktopuser --test | [--lib32] /path/to/program [args ...]\n", stderr);
+        return 2;
+    }
+    if (test) CHECK(dup2(2, 63) == 63);
+    if (syscall(USHERB_ENTER_DESKTOP) != 0) {
+        if (errno == EEXIST)
+            fputs("desktopuser: existing unowned /home/guest or /tmp/guest; refusing to adopt it\n",
+                  stderr);
+        else perror("desktopuser: cannot enter desktop session");
+        return 1;
+    }
+    CHECK(identity());
+    /* Never forward root's environment, Wayland descriptors or X11 settings. */
+    char *env[] = { "HOME=" DESKTOP_HOME, "USER=desktop", "LOGNAME=desktop",
+                    "TMPDIR=" DESKTOP_TMP, "XDG_RUNTIME_DIR=" DESKTOP_TMP,
+                    "PATH=/usr/bin:/bin", "SHELL=/bin/bash", "LANG=C",
+                    lib32 ? "LD_LIBRARY_PATH=/lib32" : NULL, NULL };
+    char *self[] = {"/usr/bin/desktopuser", "--verify", NULL};
+    char **args = test ? self : argv + first;
+    execve(args[0], args, env);
+    perror("desktopuser: execve");
+    return 126;
+}

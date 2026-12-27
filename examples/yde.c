@@ -21,7 +21,7 @@
 #include "linuxapps.h"
 
 enum { TERM, FILES, EDIT, ABOUT, LOCAL_APPS, APPS = LOCAL_APPS + LINUX_APPS };
-enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT, ACT_NATIVE };
+enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT };
 enum { MENU_CLOSED, MENU_MAIN, MENU_QT, MENU_LINUX };
 
 struct win { int open, x, y, w, h; };
@@ -56,9 +56,6 @@ static void refresh_linux(void);
 static void linux_menu(void);
 static void switch_theme(void);
 static int open_linux(int i);
-#ifdef NATIVE_DESKTOP
-static char native_path[64];
-#endif
 
 /* ---------- UTF-8 ---------- */
 static int encode(wchar_t c, char *o)
@@ -842,33 +839,44 @@ static void connection_lost(int i)
 
 static int open_linux(int i)
 {
-#ifdef NATIVE_DESKTOP
-    if (!linux_installed(i)) {
-        launch_error("Нет приложения на диске Desktop.");
-        return ACT_NONE;
-    }
-    snprintf(native_path, sizeof native_path, "/usr/bin/%s", linux_names[i]);
-    return ACT_NATIVE;
-#else
     int id = LOCAL_APPS + i;
     if (guest[i].state != YDE_CONNECTED) {
         if (!linux_installed(i)) {
+#ifdef NATIVE_DESKTOP
+            launch_error("Нет приложения на диске Desktop.");
+#else
             char hint[128];
             snprintf(hint, sizeof hint, "Для установки введите: pacman -S %.*s", LINUX_NAME, linux_names[i]);
             launch_error(hint);
+#endif
             return ACT_NONE;
         }
+#ifdef NATIVE_DESKTOP
+        /* Center the first window. Leave title bars reachable when cascading. */
+        static const int offsets[][2] = {{0,0},{72,16},{-72,-16},{0,-24}};
+        int n = 0;
+        for (int j = 0; j < LINUX_APPS; ++j)
+            n += visible_window(LOCAL_APPS+j) && guest[j].state == YDE_CONNECTED;
+        const int *offset = offsets[n % COUNT(offsets)];
+        win[id].x = (W - win[id].w) / 2 + offset[0];
+        win[id].y = (H - APP_HEIGHT) / 2 - 1 + offset[1];
+#endif
         if (linux_open(i) < 0) connection_lost(i);
         else guest[i].state = YDE_CONNECTED;
     }
     raise_win(id);
     return ACT_NONE;
-#endif
 }
 
 static void hide_window(int id, int close_session)
 {
     release_input();
+#ifdef NATIVE_DESKTOP
+    if (id >= LOCAL_APPS && close_session && guest[id-LOCAL_APPS].state == YDE_CONNECTED) {
+        native_request_close(id-LOCAL_APPS);
+        return;
+    }
+#endif
     win[id].open = 0;
     if (id >= LOCAL_APPS && close_session) {
         int i = id - LOCAL_APPS;
@@ -877,6 +885,62 @@ static void hide_window(int id, int close_session)
     }
 }
 
+#ifdef NATIVE_DESKTOP
+/* Menu logout closes clients in front-to-back order. A modal dialog
+ * stays interactive, even on a different workspace. If the user responds
+ * or resumes working, further logouts require another explicit request. */
+static int logout_window = -1;
+static int close_next_window(void)
+{
+    for (int j = APPS - 1; j >= 0; --j) {
+        int id = order[j];
+        if (id < LOCAL_APPS || guest[id-LOCAL_APPS].state != YDE_CONNECTED) continue;
+        raise_win(id);
+        hide_window(id, 1);
+        logout_window = id;
+        return 1;
+    }
+    return 0;
+}
+
+/* Positive values identify the only damaged window. -1 requests full
+ * composition after an exit, a menu change or multiple updates. */
+static int update_linux(int *visible)
+{
+    int dirty_id = 0;
+    *visible = 0;
+    for (int i = 0; i < LINUX_APPS; ++i) {
+        if (guest[i].state != YDE_CONNECTED) continue;
+        int id = LOCAL_APPS + i;
+        int showing = visible_window(id);
+        int changed = linux_tick(i);
+        if (changed == 2 || changed < 0) {
+            if (top_win() == id) release_input();
+            if (changed < 0) connection_lost(i);
+            else {
+                linux_close(i);
+                guest[i].state = YDE_STOPPED;
+                win[id].open = 0;
+            }
+            dirty_id = -1;
+        } else if (showing) {
+            *visible = 1;
+            if (changed) dirty_id = dirty_id ? -1 : id;
+        }
+    }
+    return dirty_id;
+}
+
+static void native_row(uint32_t *dst, const uint32_t *src, int row)
+{
+    if (APP_WIDTH == DESKTOP_W)
+        memcpy(dst, src + row * DESKTOP_W, DESKTOP_W * sizeof *dst);
+    else {
+        src += row * 5 / 4 * DESKTOP_W;
+        for (int j = 0; j < APP_WIDTH; ++j) dst[j] = src[j * 5 / 4];
+    }
+}
+#else
 /* One visible connection per pass, round robin. Never read or poll hidden
  * clients here. Input handling gets a turn between updates. */
 static int update_linux(int *visible)
@@ -897,6 +961,7 @@ static int update_linux(int *visible)
     }
     return 0;
 }
+#endif
 
 static void draw_linux(int i, int focused)
 {
@@ -920,7 +985,11 @@ static void draw_linux(int i, int focused)
     for (int row = 0; row < APP_HEIGHT; ++row) {
         uint32_t *dst = pix + (y + row)*W + x;
         dst[-1] = dst[APP_WIDTH] = edge;
+#ifdef NATIVE_DESKTOP
+        if (pixels) native_row(dst, pixels, row);
+#else
         if (pixels) memcpy(dst, pixels + row*APP_WIDTH, APP_WIDTH * sizeof *dst);
+#endif
         else for (int j = 0; j < APP_WIDTH; ++j) dst[j] = PANEL;
     }
     if (!pixels) {
@@ -1370,6 +1439,9 @@ static void cycle_focus(void)
 static int ui_key(unsigned code, int value)
 {
     if (code >= KEY_CNT) return ACT_NONE;
+#ifdef NATIVE_DESKTOP
+    if (value == 1) logout_window = -1;
+#endif
     if (code == KEY_LEFTALT || code == KEY_RIGHTALT) {
         unsigned bit = code == KEY_LEFTALT ? 1 : 2;
         alts = value ? alts | bit : alts & ~bit;
@@ -1530,19 +1602,39 @@ static void show(void)
     presented = 1;
 }
 
+#ifdef NATIVE_DESKTOP
+/* A frame arriving on an unobscured top window typically changes just
+ * a few rows. Keep the saved desktop and the framebuffer in sync without
+ * recomposing wallpaper, decorations and every other application. */
+static void show_client(int id)
+{
+    const struct win *w = &win[id];
+    int i = id - LOCAL_APPS;
+    int base = (w->y + TITLE + 1) * W + w->x + 1;
+    const uint32_t *src = linux_pixels(i);
+    for (int row = 0; row < APP_HEIGHT; ++row)
+        native_row(pix + base + row * W, src, row);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&native[i].surface->sequence, __ATOMIC_RELAXED) != native[i].sequence)
+        return; /* next completed frame will cause another update */
+    draw_cursor();
+    size_t bytes = APP_WIDTH * sizeof *src;
+    for (int row = 0; row < APP_HEIGHT; ++row) {
+        int at = base + row * W;
+        if (memcmp(previous + at, pix + at, bytes)) {
+            memcpy(previous + at, pix + at, bytes);
+            memcpy(front + at, pix + at, bytes);
+        }
+    }
+}
+#endif
+
 /* Give the screen and input to another program, then take them back. */
 static int launch(char *const argv[])
 {
     release();
     pid_t pid = fork();
     if (!pid) {
-#ifdef NATIVE_DESKTOP
-        if (argv[0] == native_path) {
-            char mode[32];
-            snprintf(mode, sizeof mode, "%dx%d", W, H);
-            setenv("USHERB_SCREEN", mode, 1);
-        }
-#endif
         execv(argv[0], argv);
         perror(argv[0]);
         _exit(127);
@@ -1555,9 +1647,6 @@ static int launch(char *const argv[])
         int status;
         pid_t rc;
         do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
-#ifdef NATIVE_DESKTOP
-        if (argv[0] == native_path && rc > 0) fprintf(stderr, "native exit %s status=%d\n", app, status);
-#endif
         if (rc < 0)
             snprintf(problem, sizeof problem, "Ошибка ожидания %s: %s", app, strerror(errno));
         else if (!WIFEXITED(status) || WEXITSTATUS(status)) {
@@ -1686,8 +1775,24 @@ int main(int argc, char **argv)
     int running = 1, result = 0, repaint = 1;
     while (running) {
         int visible;
-        repaint |= update_linux(&visible);
-        if (tick() || repaint) show();
+        int changed = update_linux(&visible);
+#ifdef NATIVE_DESKTOP
+        if (logout_window >= 0) {
+            int state = guest[logout_window-LOCAL_APPS].state;
+            if (state != YDE_CONNECTED) {
+                logout_window = -1;
+                if (state == YDE_STOPPED && !close_next_window()) break;
+            }
+        }
+#endif
+        repaint |= tick();
+#ifdef NATIVE_DESKTOP
+        if (changed >= LOCAL_APPS && !repaint && presented && !menu &&
+            top_win() == changed && (!u2 || u2_action() < 0))
+            show_client(changed);
+        else
+#endif
+        if (repaint || changed) show();
         struct pollfd p[4] = {
             { keyboard, POLLIN, 0 }, { mouse, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 },
             { out_fd, POLLIN, 0 }
@@ -1708,32 +1813,38 @@ int main(int argc, char **argv)
             if (!p[i].revents) continue;
             int action = drain(p[i].fd);
             if (action == ACT_NONE) continue;
-            if (action == ACT_EXIT) running = 0;
-            else {
-                char *const *argv = action == ACT_WINDOWS ? windows : action == ACT_PLOT ? plot : qt;
+            if (action == ACT_EXIT) {
 #ifdef NATIVE_DESKTOP
-                /* Keep the application attached to this session until it
-                   releases the display, including Kate which normally forks. */
-                char *local[] = {native_path, NULL, NULL, NULL};
-                if (action == ACT_NATIVE) {
-                    if (!strcmp(native_path, "/usr/bin/kate")) {
-                        local[1] = "--block";
-                        local[2] = "--new";
-                    } else if (!strcmp(native_path, "/usr/bin/dolphin")) {
-                        local[1] = "--new-window";
-                        local[2] = getenv("HOME");
-                    } else if (!strcmp(native_path, "/usr/bin/konsole")) {
-                        local[1] = "--separate";
-                    }
-                    argv = local;
-                }
+                if (close_next_window()) break;
 #endif
+                running = 0;
+            } else {
+                char *const *argv = action == ACT_WINDOWS ? windows : action == ACT_PLOT ? plot : qt;
                 if (launch(argv)) running = 0, result = 1;
             }
             break;                      /* descriptors changed */
         }
     }
     release_input();
+#ifdef NATIVE_DESKTOP
+    /* Serial return or display failure: cap the wait for unresponsive
+     * clients, then let EOF wake remaining compositors. */
+    for (int i = 0; i < LINUX_APPS; ++i)
+        if (guest[i].state == YDE_CONNECTED) native_request_close(i);
+    for (int pass = 0; pass < 100; ++pass) {
+        int live = 0;
+        for (int i = 0; i < LINUX_APPS; ++i) {
+            if (guest[i].state != YDE_CONNECTED) continue;
+            int state = linux_tick(i);
+            if (state < 0 || state == 2) {
+                linux_close(i);
+                guest[i].state = YDE_STOPPED;
+            } else live++;
+        }
+        if (!live) break;
+        usleep(10000);
+    }
+#endif
     for (int i = 0; i < LINUX_APPS; ++i)
         if (guest[i].state == YDE_CONNECTED) linux_close(i);
     term_stop();

@@ -6,6 +6,7 @@
 #include "display.h"
 #include "packages.h"
 #include "online.h"
+#include "net.h"
 #include "kernel.h"
 #include "runtime.h"
 #include "rtl8139.h"
@@ -68,6 +69,14 @@ static unsigned active;
 #define executable (owner.path)
 #ifdef NATIVE_DESKTOP
 #include "tls32.inc"
+/* Only leaders own credentials. Keep the assembly-visible task stride fixed.
+ * A slot retains the ID through waitid and is overwritten on every reuse. */
+static unsigned char desktop_user[SLOTS];
+int process_uid_at(unsigned slot)
+{
+    return desktop_user[tasks[slot].leader] ? DESKTOP_UID : 0;
+}
+int process_uid(void) { return process_uid_at(active); }
 #endif
 static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
@@ -90,6 +99,25 @@ static int has_siblings(void)
         if (i != active && live(i) && tasks[i].leader == current.leader) return 1;
     return 0;
 }
+
+#ifdef NATIVE_DESKTOP
+static long enter_desktop(void)
+{
+    /* A vfork child still sees its parent's VM until the first exec. A
+     * session may not keep privileged children, shared pages or open files. */
+    if (!active || process_uid()) return -1;
+    if (active != current.leader || has_siblings() || !runtime_private_vm()) return -16;
+    for (unsigned i = 1; i < SLOTS; ++i)
+        if (tasks[i].state != FREE && tasks[i].leader == i && tasks[i].parent == active)
+            return -16;
+    int rc = vfs_enter_desktop();
+    if (rc < 0) return rc;
+    runtime_unmap_shared();
+    desktop_user[active] = 1;
+    runtime_call(95, 0077, 0, 0, 0, 0, 0);
+    return 0;
+}
+#endif
 
 static char task_state(const struct task *t)
 {
@@ -169,6 +197,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     t->frame.rax = 0;
 #ifdef NATIVE_DESKTOP
     compat[slot] = compat[active];
+    desktop_user[slot] = desktop_user[current.leader];
 #endif
     save_fx(t);
     return t;
@@ -253,9 +282,9 @@ static void activate(unsigned slot)
 #ifdef NATIVE_DESKTOP
 /* Both waitid and the handler see the same Linux siginfo child status.
    The kernel's wait4 record uses the conventional encoded wait status. */
-static struct child_info child_info(int pid, int status)
+static struct child_info child_info(unsigned slot, int status)
 {
-    struct child_info info = { .signo = 17, .pid = pid };
+    struct child_info info = { .signo = 17, .pid = tasks[slot].pid, .uid = process_uid_at(slot) };
     if (status == 0xffff) {
         info.code = 6; /* CLD_CONTINUED */
         info.status = 18;
@@ -274,7 +303,7 @@ static struct child_info child_info(int pid, int status)
 
 static void notify_parent(const struct task *t)
 {
-    struct child_info info = child_info(t->pid, t->status);
+    struct child_info info = child_info((unsigned)(t - tasks), t->status);
     runtime_queue_child(t->parent, &info);
 }
 #endif
@@ -355,7 +384,7 @@ enum {
 
 /* Only leaders are waitable. A repeated WNOWAIT query must neither clear
    a stop/continue report nor release the zombie's task slot. */
-static long wait_event(unsigned which, int id, unsigned options, int *status)
+static long wait_event(unsigned which, int id, unsigned options, int *status, unsigned *slot)
 {
     int found = 0;
     for (unsigned i = 1; i < SLOTS; ++i) {
@@ -377,6 +406,7 @@ static long wait_event(unsigned which, int id, unsigned options, int *status)
             *status = t->stopped ? (t->stopped << 8) | 127 : 0xffff;
             if (!(options & NOWAIT)) t->changed = 0;
         }
+        if (slot) *slot = i;
         return t->pid;
     }
     return !found ? -10 : (options & NOHANG) ? 0 : BLOCKED;
@@ -391,7 +421,7 @@ static long wait_child(int target, word status, unsigned options, word usage)
     unsigned which = target == -1 ? ANY_CHILD : target > 0 ? BY_PID : BY_GROUP;
     int id = !target ? runtime_pgid() : target > 0 ? target : -target;
     int code;
-    long pid = wait_event(which, id, options | EXITED, &code);
+    long pid = wait_event(which, id, options | EXITED, &code, NULL);
     if (pid > 0) {
         if (status) memcpy((void *)status, &code, sizeof code);
         if (usage) memset((void *)usage, 0, 144);
@@ -410,11 +440,12 @@ static long wait_id(unsigned which, int id, word dst, unsigned options, word usa
         (usage && !user_writable(usage, 144))) return -14;
     if (which == BY_GROUP && !id) id = runtime_pgid();
     int code;
-    long pid = wait_event(which, id, options, &code);
+    unsigned slot = 0;
+    long pid = wait_event(which, id, options, &code, &slot);
     if (pid < 0) return pid;
     struct child_info info = {0};
     if (pid) {
-        info = child_info((int)pid, code);
+        info = child_info(slot, code);
         if (usage) memset((void *)usage, 0, 144);
     }
     if (dst) memcpy((void *)dst, &info, sizeof info);
@@ -432,7 +463,7 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
     int seen = 0;
     for (unsigned i = 1; i < SLOTS; ++i) {
         struct task *t = &tasks[i];
-        if (!group_live(i) ||
+        if (!group_live(i) || (process_uid() && process_uid_at(i) != process_uid()) ||
             runtime_call(124, t->pid, 0, 0, 0, 0, 0) != sid ||
             runtime_call(121, t->pid, 0, 0, 0, 0, 0) != pgrp) continue;
         int action = runtime_disposition(i, sig);
@@ -446,7 +477,7 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
             if (!t->stopped) {
                 t->stopped = sig;
                 t->changed = 1;
-                struct child_info info = child_info(t->pid, (sig << 8) | 127);
+                struct child_info info = child_info(i, (sig << 8) | 127);
                 runtime_queue_child(t->parent, &info);
             }
         } else if (!t->fatal) t->fatal = sig;
@@ -457,8 +488,8 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
 
 static long send_signal(int target, unsigned sig)
 {
-    if (!sig || sig > 64) return runtime_call(62, target, sig, 0, 0, 0, 0);
-    if (sig != 9 && sig != 19 && sig != 18 && sig != 15) return -38;
+    if (sig > 64 || (!sig && !process_uid()))
+        return runtime_call(62, target, sig, 0, 0, 0, 0);
     if (target == 1) return -1; /* PID 1 owns system shutdown. */
     unsigned hits = 0;
     int failure = -3;
@@ -470,6 +501,12 @@ static long send_signal(int target, unsigned sig)
             long group = runtime_call(121, t->pid, 0, 0, 0, 0, 0);
             if (group != (target ? -(long)target : runtime_pgid())) continue;
         }
+        if (process_uid() && process_uid_at(i) != process_uid()) {
+            failure = -1;
+            continue;
+        }
+        if (!sig) return 0;
+        if (sig != 9 && sig != 19 && sig != 18 && sig != 15) return -38;
         if (sig == 15) {
             int disposition = runtime_disposition(i, sig);
             if (disposition < 0) { failure = disposition; continue; }
@@ -479,7 +516,7 @@ static long send_signal(int target, unsigned sig)
             t->stopped = sig == 19 ? 19 : 0;
             t->changed = 1;
 #ifdef NATIVE_DESKTOP
-            struct child_info info = child_info(t->pid, t->stopped ? (19 << 8) | 127 : 0xffff);
+            struct child_info info = child_info(i, t->stopped ? (19 << 8) | 127 : 0xffff);
             runtime_queue_child(t->parent, &info);
 #endif
         }
@@ -779,6 +816,7 @@ static long thread_signal(int pid, int tid, unsigned sig)
         if (!live(i) || tasks[i].pid != tid) continue;
         int tgid = tasks[tasks[i].leader].pid;
         if (pid && pid != tgid) return -3;
+        if (process_uid() && process_uid_at(i) != process_uid()) return -1;
         return sig ? send_signal(tgid, sig) : 0;
     }
     return -3;
@@ -798,7 +836,10 @@ static long invoke(struct regs *r)
     word d = r->r10, e = r->r8, f = r->r9;
     long rc;
     switch (nr) {
-    case SYS_ONLINE: return online_call(a, b, c);
+#ifdef NATIVE_DESKTOP
+    case USHERB_ENTER_DESKTOP: return enter_desktop();
+#endif
+    case SYS_ONLINE: return process_uid() ? -1 : online_call(a, b, c);
     case 7: return poll_read(a, b, (int)c < 0 ? FOREVER : (unsigned)c);
     case 23: return select_read(a, b, c, d, e, 0);
     case 24: return 0;
@@ -853,6 +894,7 @@ static long invoke(struct regs *r)
     case 234: return (int)a > 0 ? thread_signal((int)a, (int)b, (unsigned)c) : -22;
     case 162: return 0; /* sync: block writes already flushed */
     case 169: { /* Linux reboot, including runit's startup CAD_OFF */
+        if (process_uid()) return -1;
         if ((unsigned)a != 0xfee1dead || ((unsigned)b != 672274793 &&
             (unsigned)b != 85072278 && (unsigned)b != 369367448 &&
             (unsigned)b != 537993216)) return -22;
@@ -979,6 +1021,11 @@ static void schedule(struct regs *r)
     for (;;) {
         /* Publish mmap writes on timer ticks even while every client sleeps. */
         display_refresh();
+#ifdef NATIVE_DESKTOP
+        /* The guest NIC has no interrupt worker. Keep TCP progressing even
+           if every client is sleeping inside poll or a blocking read. */
+        inet_pump();
+#endif
         for (unsigned n = 1; n <= SLOTS; ++n) {
             unsigned next = (previous + n) % SLOTS;
             if (!ready(next)) continue;

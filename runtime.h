@@ -1,13 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef USHERB_RUNTIME_H
 #define USHERB_RUNTIME_H
+#include "desktop.h"
+
+#ifdef NATIVE_DESKTOP
+int process_uid(void);
+#else
+static inline int process_uid(void) { return 0; }
+static inline int process_uid_at(unsigned slot) { (void)slot; return 0; }
+#endif
 
 #ifdef NATIVE_DESKTOP
 #define RUNTIME_SLOTS 384
 unsigned runtime_umask(void);
 
 struct regs;
-/* Linux x86-64 siginfo_t, SIGCHLD variant. Only root processes exist here. */
+/* Real, effective, saved and filesystem IDs all share the same value.
+ * The desktop session has one primary group and no supplementary groups. */
+int process_uid_at(unsigned slot);
+int runtime_private_vm(void);
+int vfs_enter_desktop(void);
+/* Linux x86-64 siginfo_t, SIGCHLD variant. */
 struct child_info {
     int signo, error, code, padding;
     int pid, uid, status, reserved;

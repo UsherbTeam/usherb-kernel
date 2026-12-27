@@ -1,12 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* VFS name transitions are serialized with all file and task operations.
    Never redirect an existing handle to a different file on replacement. */
-static int beneath(const char *p, const char *prefix)
-{
-    size_t n = strlen(prefix);
-    return !strncmp(p, prefix, n) && (!p[n] || p[n] == '/');
-}
-
 static int home_busy(const char *path)
 {
     for (unsigned i = 0; i < NOPEN; ++i)
@@ -37,6 +31,9 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (nr == 316 && (e & ~1UL)) return -EOPNOTSUPP;
     TRY(user_path(nr == 82 ? CWD : (int)a, nr == 82 ? a : b, 0, old, 0));
     TRY(user_path(nr == 82 ? CWD : (int)c, nr == 82 ? b : d, 0, dest, 0));
+    if (!may_change(old) || !may_change(dest)) return -EACCES;
+    /* Open files follow a rename. Keep their ownership domain stable. */
+    if (desktop_tree(old) != desktop_tree(dest)) return -18;
     if (!home_path(old) || !home_path(dest)) return -18; /* EXDEV */
     size_t length;
     int type = home_stat(old, &length);

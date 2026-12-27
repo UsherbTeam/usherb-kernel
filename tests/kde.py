@@ -39,7 +39,7 @@ def changed(vm, before, stage):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         w, h, frame = vm.screenshot()
-        if (w, h) == (800, 600):
+        if (w, h) == (1280, 720):
             # One red channel sample per four pixels. A cursor alone is tiny.
             delta = sum(a != b for a, b in zip(before[::12], frame[::12]))
             if delta > 80:
@@ -69,9 +69,9 @@ def dialog(vm, state):
 
 
 def click_save(vm):
-    # At 800x600 this Qt5 toolbar has a text-only Save button at (131,38).
-    # QPA starts the pointer at (400,300). Keep each PS/2 delta below 127.
-    for dx, dy in ((-90, -90), (-90, -90), (-89, -82)):
+    # The window begins at (240,96). Its Save button is at (131,38)
+    # relative to the client. The desktop pointer starts at (1200,660).
+    for dx, dy in [(-92, -58)] * 8 + [(-93, -62)]:
         vm.qmp("input-send-event", events=[
             {"type": "rel", "data": {"axis": "x", "value": dx}},
             {"type": "rel", "data": {"axis": "y", "value": dy}}])

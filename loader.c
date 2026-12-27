@@ -128,10 +128,11 @@ static uintptr_t initial_stack(const char *path, const struct elf *program,
     random[0] = startup_word(ecx);
     random[1] = startup_word(ecx);
 
+    uintptr_t id = process_uid();
     const uintptr_t auxv[] = {
         3, program->phdr, 4, compat ? 32 : sizeof(struct program_header), 5, program->count,
         6, PAGE, 7, base, 8, 0, 9, program->entry,         /* PAGESZ, BASE, FLAGS, ENTRY */
-        11, 0, 12, 0, 13, 0, 14, 0,                       /* UID, EUID, GID, EGID */
+        11, id, 12, id, 13, id, 14, id,                       /* UID, EUID, GID, EGID */
         15, platform, 16, edx, 17, 100,                    /* PLATFORM, HWCAP, CLKTCK */
         23, 0, 25, sp, 26, 0, 31, execfn,                  /* SECURE, RANDOM, HWCAP2, EXECFN */
         0, 0

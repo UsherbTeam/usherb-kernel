@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Boot pristine flat extents without a CD, network, Docker or a host broker."""
+"""Boot pristine flat extents. Only explicit network tests enable NAT."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -16,8 +16,8 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session(home=None, video="vmware", expect_home=True):
-    args = ["-nic", "none", "-debugcon", "file:trace.bin"]
+def session(home=None, video="vmware", expect_home=True, nat=False):
+    args = ["-nic", "user,model=e1000" if nat else "none", "-debugcon", "file:trace.bin"]
     for i, name in enumerate(("Usherb", "Packages", "Home", "Desktop")):
         path = MACHINE / (name + "-flat.vmdk")
         if name == "Home" and not path.exists():
@@ -91,6 +91,7 @@ def resources():
         vm.run("sigstack", "sigstack OK", timeout=40)
         vm.run("threadscale", "threadscale OK", timeout=90)
         vm.run("sockscale", "sockscale OK", timeout=60)
+        vm.run("desktopuser --test", "desktopuser OK", timeout=60)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -132,18 +133,30 @@ def multilib():
 
 
 def check_valve_libraries():
-    """The dynamic linker only traces dependencies. Do not start Steam."""
+    """Trace dependencies first. Run the signed bootstrap as UID 1000 only
+    on a throwaway VM without network, user files, or account details."""
     with session() as vm:
-        vm.run("test -r /opt/audit/steam.elf && test ! -x /opt/audit/steam.elf && echo data-only",
-               "data-only")
+        vm.run("test -x /opt/audit/steam && echo isolated-object", "isolated-object")
         out = vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 /lib/ld-linux.so.2 "
-                     "--list /opt/audit/steam.elf; echo trace-rc=$?", "trace-rc=0", timeout=90)
+                     "--list /opt/audit/steam; echo trace-rc=$?", "trace-rc=0", timeout=90)
         for soname in ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1"):
             if not any(line.strip().startswith(soname + " => /") for line in out.splitlines()):
                 raise AssertionError("Unresolved Valve bootstrap dependency " + soname)
         if "not found" in out:
             raise AssertionError("Some libraries were not resolved")
-        print("Valve bootstrap dependencies resolved in Usherb. The client was not run.")
+        print("Valve bootstrap dependencies resolved in Usherb.")
+        vm.run("desktopuser --test", "desktopuser OK", timeout=60)
+        vm.run("desktopuser --lib32 /usr/bin/elf32pie && echo guest32-ok", "guest32-ok", timeout=40)
+        # Capture the exact next startup dependency. Never count lack of
+        # output, a running process, or an exit status as a functioning UI.
+        vm.process.stdin.write(b"desktopuser --lib32 /opt/audit/steam; echo bootstrap-rc=$?\n")
+        vm.process.stdin.flush()
+        try:
+            vm.expect(timeout=35)
+        except TimeoutError as exc:
+            print("Steam did not exit during the observation window", repr(exc))
+        save_frame(vm, "native-steam-probe")
+        print("Steam UI and login: UNCONFIRMED")
 
 
 def scheduler_snapshot(vm):
@@ -174,6 +187,43 @@ def scheduler_snapshot(vm):
     print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows[:100])
 
 
+def client_pixels(w, h, frame):
+    if (w, h) != (1280, 720):
+        raise AssertionError(f"Native window replaced the desktop: {w}x{h}")
+    return b"".join(frame[(y*w+240)*3:(y*w+1040)*3] for y in range(96, 696))
+
+
+def check_website(vm, log):
+    """Use a fresh profile and a public HTTPS origin. No proxy or custom CA."""
+    deadline = time.monotonic() + 175
+    success = False
+    try:
+        while time.monotonic() < deadline:
+            if b"Wayland saw the Example Domain title" in log:
+                # The title change can slightly precede the paint.
+                time.sleep(6)
+                w, h, rgb = vm.screenshot()
+                content = rgb[w*150*3:w*500*3:15]
+                if (w, h) == (800, 600) and sum(x < 100 for x in content) > 40:
+                    print("Firefox public HTTPS title and page content detected")
+                    (MACHINE.parent / "firefox.web-ok").touch()
+                    success = True
+                    return
+            if b"User fault" in log or b"native exit" in log:
+                break
+            if select.select([vm.process.stdout], [], [], .5)[0]:
+                data = os.read(vm.process.stdout.fileno(), 8192)
+                if not data:
+                    break
+                log.extend(data)
+                del log[:-96000]
+        raise AssertionError("Firefox did not display the public HTTPS page")
+    finally:
+        save_frame(vm, "native-firefox-web")
+        if not success:
+            print(log[-2000:].decode(errors="replace"))
+
+
 def check_firefox_page(vm, direct):
     """Distinguish a URL passed on launch from navigation by keyboard."""
     import threading
@@ -202,9 +252,8 @@ def check_firefox_page(vm, direct):
             ready = time.monotonic() + 100
             while time.monotonic() < ready:
                 w, h, frame = vm.screenshot()
-                strip = frame[:w * 80 * 3]
-                if (w, h) == (800, 600) and len(set(strip[i:i+3] for i in
-                                                      range(0, len(strip), 9))) >= 24:
+                strip = client_pixels(w, h, frame)[:800 * 80 * 3]
+                if len(set(strip[i:i+3] for i in range(0, len(strip), 9))) >= 24:
                     print("Firefox toolbar visible")
                     break
                 time.sleep(1)
@@ -232,7 +281,9 @@ def check_firefox_page(vm, direct):
             width, height, rgb = vm.screenshot()
             # The HTML document paints two large swatches. A blank window,
             # browser error page or the uShell wallpaper cannot pass.
-            if width == 800 and height == 600 and all(
+            if not direct:
+                rgb = client_pixels(width, height, rgb)
+            if len(rgb) == 800 * 600 * 3 and all(
                     rgb.count(bytes.fromhex(color) * 32) > 300
                     for color in ("1bba98", "aa3d6c")):
                 if not direct:
@@ -264,14 +315,17 @@ def check_firefox_page(vm, direct):
             scheduler_snapshot(vm)
 
 
-def application(name, direct=False):
-    with session() as vm:
+def application(name, direct=False, online=False):
+    with session(nat=online) as vm:
         print("Opening", name, "via URL" if direct else "from YDE", flush=True)
         if name != "firefox":
             from kde import prepare, exercise
             prepare(vm, name)
         else:
-            if direct:
+            if online:
+                vm.run("export USHERB_WEB_TEST=1")
+                vm.run("cat /etc/resolv.conf")
+            elif direct:
                 vm.run("cat /usr/share/usherb/check.html > /home/desktop/colour.html && echo seeded",
                        "seeded")
             # Mozilla testing/profiles/common/user.js and Firefox 162's
@@ -296,14 +350,16 @@ def application(name, direct=False):
                     vm.run("export WAYLAND_DEBUG=server")
         if direct:
             launched = time.monotonic()
+            target = b"https://example.com/" if online else b"file:///home/desktop/colour.html"
             vm.process.stdin.write(b"firefox --no-remote --profile /home/desktop/test-profile "
-                                   b"file:///home/desktop/colour.html\n")
+                                   + target + b"\n")
             vm.process.stdin.flush()
         else:
-            vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 800x600\n")
+            vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 1280x720\n")
             vm.process.stdin.flush()
             vm.expect(READY, timeout=40)
             time.sleep(.8)
+            desktop = vm.screenshot()[2]
             key(vm, "f3")
             for _ in range(("dolphin", "kate", "konsole", "firefox").index(name)):
                 key(vm, "down")
@@ -346,16 +402,26 @@ def application(name, direct=False):
             print(name, "cold launch to first frame, seconds", round(time.monotonic()-launched, 2))
         time.sleep(2)
         w, h, frame = vm.screenshot()
-        save_frame(vm, "native-" + ("firefox-cli" if direct else name))
-        colors = len(set(frame[i:i+3] for i in range(0, len(frame), 45)))
+        save_frame(vm, "native-" + ("firefox-web" if online else "firefox-cli" if direct else name))
+        client = frame if direct else client_pixels(w, h, frame)
+        if not direct:
+            # Both margins must still show the desktop, even for opaque clients.
+            for x in (100, 1160):
+                same = sum(frame[i:i+3] == desktop[i:i+3]
+                           for i in ((y*w+x)*3 for y in range(120, 600)))
+                if same < 450:
+                    raise AssertionError(f"{name} covered desktop margin {x} ({same})")
+        colors = len(set(client[i:i+3] for i in range(0, len(client), 45)))
         print(name, "frame size", w, h, "sample colors", colors)
         marker = b"Usherb Wayland: first frame" if name == "firefox" else b"Usherb QPA: first frame"
-        if marker not in log or (w, h) != (800, 600) or (colors < 8 and name != "firefox"):
+        if marker not in log or (direct and (w, h) != (800, 600)) or (colors < 8 and name != "firefox"):
             raise AssertionError(name + " failed to present its own window")
         if not direct and colors >= 8:
             (MACHINE.parent / (name + ".frame-ok")).touch()
         if name != "firefox":
             exercise(vm, name, frame)
+        elif online:
+            check_website(vm, log)
         else:
             check_firefox_page(vm, direct)
             key(vm, "f4", "alt")
@@ -396,6 +462,11 @@ if __name__ == "__main__":
             resources()
         elif sys.argv[1:] == ["multilib"]:
             multilib()
+        elif sys.argv[1:] == ["network"]:
+            from internet import test_network
+            test_network(session, MACHINE.parent)
+        elif sys.argv[1:] == ["firefox-web"]:
+            application("firefox", direct=True, online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
         elif sys.argv[1:] == ["valve"]:

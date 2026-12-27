@@ -64,6 +64,7 @@ static int proc_lookup(const char *p, struct proc_view *v)
         if (v->pid == pid) break;
     }
     if (v->slot == VFS_SLOTS) return 0;
+    if (process_uid() && process_uid_at(v->slot) != process_uid()) return 0;
     v->leader = v->slot;
     if (!tid) return 1;
     for (v->slot = 0; v->slot < VFS_SLOTS; ++v->slot) {
@@ -204,6 +205,7 @@ static void proc_list(int tgid, void (*emit)(const char *, int))
             id = process_query(slot, &owner, &state, &path);
             if (!id) continue;
         }
+        if (process_uid() && process_uid_at(slot) != process_uid()) continue;
         char name[11];
         proc_number(name, id);
         proc_cookie = (tgid ? 2 : 4) + slot;
@@ -426,7 +428,15 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         p = proc_number(p, v.tid);
         p = proc_text(p, "\nPPid:\t");
         p = proc_number(p, v.ppid);
-        p = proc_text(p, "\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t");
+        unsigned uid = process_uid_at(v.leader);
+        for (int group = 0; group < 2; ++group) {
+            p = proc_text(p, group ? "\nGid:" : "\nUid:");
+            for (int i = 0; i < 4; ++i) {
+                *p++ = '\t';
+                p = proc_number(p, uid);
+            }
+        }
+        p = proc_text(p, "\nThreads:\t");
         p = proc_number(p, threads);
         *p++ = '\n';
     }

@@ -23,16 +23,8 @@ static long socket32(unsigned nr, const uint32_t arg[6])
     word b = arg[1], c = arg[2], d = arg[3], e = arg[4], f = arg[5];
     if (nr == 46 || nr == 47) return vfs_compat_msg(fd, b, c, nr == 46);
 
-    /* Limit options to the VFS scalar/ucred ABI. In particular, a time32
-       timeval must not be interpreted as two 64-bit words. */
-    if (nr == 54 || nr == 55) {
-        if (b != 1) return -92; /* ENOPROTOOPT */
-        if (nr == 54) {
-            if (c != 7 && c != 8 && c != 16) return -92;
-            if ((int32_t)e < 0) return -22;
-        } else if (c != 3 && c != 4 && c != 7 && c != 8 && c != 16 &&
-                   c != 17 && c != 30 && c != 38 && c != 39) return -92;
-    }
+    /* Both VFS socket backends accept only fixed-width sockopts. */
+    if (nr == 54 && (int32_t)e < 0) return -22;
     word len = 0;
     if (nr == 51 || nr == 52 || ((nr == 43 || nr == 288) && b)) len = c;
     if (nr == 45 && e) len = f;
@@ -146,6 +138,22 @@ static long invoke32(struct regs *r)
     case 47: case 200: return runtime_call(104, 0, 0, 0, 0, 0, 0);
     case 49: case 201: return runtime_call(107, 0, 0, 0, 0, 0, 0);
     case 50: case 202: return runtime_call(108, 0, 0, 0, 0, 0, 0);
+    case 80: case 205: return runtime_call(115, a, b, 0, 0, 0, 0);
+    case 81: case 206: return runtime_call(116, a, b, 0, 0, 0, 0);
+    case 165: case 171: { /* old i386 getresuid/getresgid use 16-bit ids */
+        uint16_t id = process_uid();
+        if (!user_writable(a, 2) || !user_writable(b, 2) || !user_writable(c, 2)) return -14;
+        memcpy((void *)a, &id, 2);
+        memcpy((void *)b, &id, 2);
+        memcpy((void *)c, &id, 2);
+        return 0;
+    }
+    case 209: case 211: return runtime_call(nr == 209 ? 118 : 120, a, b, c, 0, 0, 0);
+    case 23: case 46: case 213: case 214: return runtime_call(105, a, 0, 0, 0, 0, 0);
+    case 70: case 71: case 203: case 204: return runtime_call(113, a, b, 0, 0, 0, 0);
+    case 164: case 170: case 208: case 210: return runtime_call(117, a, b, c, 0, 0, 0);
+    case 138: case 139: case 215: case 216: return process_uid();
+    case 88: return process_uid() ? -1 : -38; /* no i386 reboot implementation */
     case 60: return runtime_call(95, a, 0, 0, 0, 0, 0);
     case 122: return runtime_call(63, a, 0, 0, 0, 0, 0);
     case 158: return 0; /* int80_dispatch yields below */
