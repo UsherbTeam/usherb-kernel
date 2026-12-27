@@ -77,6 +77,8 @@ def build(target, archives):
     for stage in "123":
         files["etc/runit/" + stage] = (True, (ROOT / "init" / stage).read_bytes())
     include_calculator(files, runtime, binaries)
+    files["usr/bin/ushell"] = (True, (ROOT / "build/ushell").read_bytes())
+    files["usr/bin/ushow"] = files["usr/bin/ushell"]
     files["usr/bin/wmtest"] = (True, (ROOT / "build/wmtest").read_bytes())
     files["usr/bin/wlrun"] = (True, (ROOT / "build/wlrun").read_bytes())
     files["usr/bin/wltest"] = (True, (ROOT / "build/wltest").read_bytes())

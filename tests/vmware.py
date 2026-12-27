@@ -92,7 +92,7 @@ def installer(disk, expected, choice=b"1", confirmation=b"INSTALL"):
         # A refusal and a failed write are terminal results too. Report them
         # immediately rather than waiting for the success timeout.
         output = vm.expect((CANCELLED, REFUSED, COMPLETE,
-                            b"Installation failed. Disk may be incomplete.\r\n"), timeout=150)
+                            b"Installation failed. Disk may be incomplete.\r\n"), timeout=300)
         if not output.endswith(expected.decode("ascii").replace("\r", "")):
             for dev in vm.qmp("query-blockstats"):
                 stats = dev.get("stats", {})

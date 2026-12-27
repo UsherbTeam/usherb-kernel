@@ -2,6 +2,7 @@
 """Collect Qt's transitive runtime libraries from the Ubuntu build environment."""
 from pathlib import Path
 import re
+import sys
 import subprocess
 
 from packages import ROOT, command, library_path, require
@@ -18,13 +19,10 @@ def owner(path):
     raise ValueError(f"No dpkg owner for {path}")
 
 
-def include_qt(files, manifest):
+def linked_libraries(program):
     # Only use ldd on our own executable just built from examples/qtplot.cpp.
     # User-supplied packages are always read as data by packages.py.
-    program = ROOT / "build/qtplot"
-    files["usr/bin/qtplot"] = (True, program.read_bytes())
     dependencies = command("ldd", program).splitlines()
-    packages = set()
     for line in dependencies:
         require("not found" not in line, f"Qt runtime dependency missing: {line}")
         if "=>" not in line:
@@ -33,6 +31,14 @@ def include_qt(files, manifest):
         path = Path(raw)
         require(path.is_absolute() and path.resolve().is_relative_to("/usr/lib/x86_64-linux-gnu")
                 and re.fullmatch(r"[a-zA-Z0-9+_.-]+", name), f"Unexpected Qt library {line}")
+        yield name, path
+
+
+def include_qt(files, manifest):
+    program = ROOT / "build/qtplot"
+    files["usr/bin/qtplot"] = (True, program.read_bytes())
+    packages = set()
+    for name, path in linked_libraries(program):
         key = library_path(name)
         if key in files:
             continue
@@ -54,3 +60,8 @@ def include_qt(files, manifest):
         (docs / (name + ".copyright")).write_bytes(info.read_bytes())
     (ROOT / "build/qt-sources").write_text("".join(s + "\n" for s in sorted(sources)))
     print("Qt runtime:", ", ".join(sorted(packages)))
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--list-packages"]:
+    for package in sorted({owner(path.resolve()) for _, path in linked_libraries(ROOT / "build/qtplot")}):
+        print(package)

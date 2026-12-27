@@ -27,7 +27,8 @@ jobs:
           cd build/graphics
           for f in GRAPHICS.md examples/wmtest.c examples/wmfont.h framebuffer.c display.c input.c \
                    Makefile host/boot_image.py ipc.inc runtime.c vfs.c examples/wlserver.c \
-                   examples/xdgtest.c examples/qtplot.cpp; do test -s "$f"; done
+                   examples/xdgtest.c examples/qtplot.cpp examples/ushell.c examples/ushell_ui.h \
+                   examples/ushell_font.h examples/Inter-OFL.txt; do test -s "$f"; done
           make -n build/usherb.elf > /dev/null
       - name: Upload graphics examples, driver sources and image build files
         uses: actions/upload-artifact@v7
@@ -41,6 +42,12 @@ jobs:
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
           sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-dev libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
+          # Some preinstalled C++ runtime versions outlive their source indexes.
+          # Refresh the Qt runtime packages from the same Ubuntu indexes used below.
+          make build/qtplot
+          mapfile -t qtdeps < <(python3 host/qt_runtime.py --list-packages)
+          test "${#qtdeps[@]}" -gt 0
+          sudo apt-get -y --only-upgrade --no-install-recommends install "${qtdeps[@]}"
           /bin/bash-static --version
           file /bin/bash-static
       - name: Test the private package helper and disk safeguards
@@ -58,7 +65,7 @@ jobs:
         run: make -k test-version test-boot test-abi
       - name: Test xdg-shell windows and Qt 5 pixels in QEMU
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
-        run: make -k test-wayland test-qt
+        run: make -k test-wayland test-qt test-ushell
       - name: Test the VMware disk installer and two boots without CD in QEMU
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
         run: make test-vmware
@@ -107,7 +114,7 @@ jobs:
           dpkg-query -W -f='${source:Package}=${source:Version}\n' bash-static grub-pc-bin > notices/source-versions
           dpkg-query -W -f='${Built-Using}\n${Static-Built-Using}\n' bash-static |
             tr ',' '\n' | sed -nE 's/^ *([a-z0-9.+-]+) *\(= ([^)]*)\) *$/\1=\2/p' >> notices/source-versions
-          cp build/qt-notices/* notices/
+          cp build/qt-notices/* examples/Inter-OFL.txt notices/
           cat build/qt-sources >> notices/source-versions
           for deb in build/debs/*.deb; do
             pkg=$(dpkg-deb -f "$deb" Package)
@@ -157,6 +164,7 @@ jobs:
             build/wltest.p*
             build/xdgtest.p*
             build/qtplot.p*
+            build/ushell.p*
             run.sh
             host/packages.py
             host/dependencies.py
@@ -171,6 +179,10 @@ jobs:
             examples/wltest.c
             examples/xdgtest.c
             examples/qtplot.cpp
+            examples/ushell.c
+            examples/ushell_ui.h
+            examples/ushell_font.h
+            examples/Inter-OFL.txt
             examples/wlserver.c
             examples/wlrun.c
             examples/wmfont.h
