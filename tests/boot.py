@@ -101,7 +101,7 @@ class Console:
                     (400, 435, 0, 0, 128), (368, 520, 16, 16, 16),
                     (432, 520, 235, 235, 235)]
         first = None
-        for cmd in ("fbtest", "fbtest write"):
+        for cmd in ("fbtest", "fbtest write", "fbtest kernel"):
             self.process.stdin.write((cmd + "\n").encode())
             self.process.stdin.flush()
             self.expect(b"Framebuffer ready. Press Enter to return.\r\n", timeout=30)
@@ -113,7 +113,7 @@ class Console:
                 if list(frame[p:p+3]) != color:
                     raise AssertionError(f"{cmd} pixel {x},{y}: {frame[p:p+3]!r} expected {color}")
             if first is not None and frame != first:
-                raise AssertionError("mmap and write produced different images")
+                raise AssertionError(f"{cmd} differs from the reference mapping")
             if first is None:
                 # A reference capture for developers using the release ZIP.
                 try:
@@ -240,6 +240,13 @@ def test():
         vm.run("net status", "Network offline")
         vm.run("type -P hello", "/usr/bin/hello")
         vm.run("busybox echo static-ok", "static-ok")
+        vm.run("readlink /proc/1/exe", "/sbin/runit")
+        vm.run("echo alpha | tr a-z A-Z | sed 's/ALPHA/BETA/'", "BETA")
+        vm.run("hello | grep Hello", "Hello, world!")
+        vm.run('false | true; echo codes="${PIPESTATUS[*]}"', "codes=1 0")
+        vm.run("awk 'BEGIN{print 6*7}'", "42")
+        vm.run("nproc", "1")
+        vm.run("sleep 0.01 && echo slept", "slept")
         vm.run("hello", "Hello, world!")
         vm.run('hello --greeting="dynamic-ok"', "dynamic-ok")
         vm.run("write /usr/bin/hello BAD 2>/dev/null || echo read-only", "read-only")
@@ -317,6 +324,7 @@ def test():
     with boot(None, video="none") as vm:
         vm.expect(timeout=45)
         vm.run("fbtest info", "Framebuffer unavailable")
+        vm.run("fbtest kernel", "Framebuffer unavailable")
         vm.run("echo serial-ok", "serial-ok")
         vm.process.stdin.write(b"exit\n")
         vm.process.stdin.flush()

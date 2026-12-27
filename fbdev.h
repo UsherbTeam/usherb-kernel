@@ -9,7 +9,11 @@
 #define FBIOGET_VSCREENINFO 0x4600
 #define FBIOPUT_VSCREENINFO 0x4601
 #define FBIOGET_FSCREENINFO 0x4602
+#define FBIOGETCMAP         0x4604
+#define FBIOPUTCMAP         0x4605
 #define FBIOPAN_DISPLAY     0x4606
+#define FB_ACTIVATE_NOW     0
+#define FB_ACTIVATE_TEST    2
 #define FB_TYPE_PACKED_PIXELS 0
 #define FB_VISUAL_TRUECOLOR   2
 
@@ -22,6 +26,12 @@ struct fb_fix_screeninfo {
     unsigned long mmio_start;
     uint32_t mmio_len, accel;
     uint16_t capabilities, reserved[2];
+};
+
+/* FBIOGETCMAP returns a linear RGB ramp. No alpha or writable palette. */
+struct fb_cmap {
+    uint32_t start, len;
+    uint16_t *red, *green, *blue, *transp;
 };
 
 struct fb_bitfield {

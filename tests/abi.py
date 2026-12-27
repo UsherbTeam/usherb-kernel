@@ -39,11 +39,14 @@ def make_disk(path, extras=()):
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     disk = Path("packages.img")
-    make_disk(disk)
+    make_disk(disk, [("usr/bin/grep", b"#!/bin/bash\necho packaged-grep\n", 0o555)])
     subprocess.run(["sh", str(ROOT / "mkfs.sh"), "data.img"], check=True)
     with boot("data.img", disk) as vm:
         vm.expect(timeout=45)
         vm.run("pkg list", "test abi 1")
+        vm.run("grep", "packaged-grep")
+        if vm.run("ls /usr/bin").splitlines().count("grep") != 1:
+            raise AssertionError("Package should override BusyBox alias")
         vm.run("fbabi; echo status=$?", "status=132")
         vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("abi; echo status=$?", "status=132")

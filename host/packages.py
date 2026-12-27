@@ -192,9 +192,10 @@ def elf_path(member, package=None):
                 and member.mode & 0o111):
             return "usr/bin/git", True
         return None
-    if str(p.parent) in ("bin", "usr/bin"):
+    if str(p.parent) in ("bin", "usr/bin", "sbin", "usr/sbin"):
         if p.name not in RESERVED and member.mode & 0o111:
-            return str(p), True
+            # The guest uses a single command search path for user and admin tools.
+            return ("usr/bin/" + p.name if p.parent.name == "sbin" else str(p)), True
     if str(p.parent) in ("lib", "lib64", "usr/lib", "usr/lib64",
                         "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu"):
         if ".so" in p.name:

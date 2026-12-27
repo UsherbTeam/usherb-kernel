@@ -2,9 +2,11 @@
 /* Test-only x86-64 ELF using the build host's Linux fbdev UAPI, independent
  * of the kernel headers. Only the final UD2 should produce status 132. */
 #include <linux/fb.h>
+#include "../fb_draw.h"
 #include <asm/unistd.h>
 #include <linux/mman.h>
 #include <asm/fcntl.h>
+#include <asm/errno.h>
 
 #define CHECK(condition) do { if (!(condition)) sys(__NR_exit, __LINE__, 0, 0, 0, 0, 0); } while (0)
 
@@ -34,8 +36,56 @@ void _start(void)
     CHECK(f.visual == FB_VISUAL_TRUECOLOR && f.type == FB_TYPE_PACKED_PIXELS);
     CHECK(v.xres == 800 && v.yres == 600 && v.bits_per_pixel == 32);
     CHECK(v.red.offset == 16 && v.green.offset == 8 && v.blue.offset == 0);
-    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) < 0);
-    CHECK(call(ioctl, fd, FBIOGET_VSCREENINFO, 0) < 0);
+    CHECK(v.red.length == 8 && v.green.length == 8 && v.blue.length == 8);
+    CHECK(!v.red.msb_right && !v.green.msb_right && !v.blue.msb_right && !v.transp.length);
+    CHECK(!v.xoffset && !v.yoffset && v.xres_virtual == 800 && v.yres_virtual == 600);
+    CHECK(!call(ioctl, fd, FBIOPUT_VSCREENINFO, &v));
+    v.activate = FB_ACTIVATE_TEST;
+    v.xres_virtual = v.yres_virtual = 0;
+    CHECK(!call(ioctl, fd, FBIOPUT_VSCREENINFO, &v));
+    CHECK(v.xres_virtual == 800 && v.yres_virtual == 600 && v.activate == FB_ACTIVATE_TEST);
+    v.bits_per_pixel = 16;
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) == -EINVAL);
+    CHECK(!call(ioctl, fd, FBIOGET_VSCREENINFO, &v));
+    CHECK(v.bits_per_pixel == 32 && v.activate == FB_ACTIVATE_NOW);
+    v.red.offset = 0;
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) == -EINVAL);
+    v.red.offset = 16;
+    v.transp.length = 8;
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) == -EINVAL);
+    v.transp.length = 0;
+    v.activate = FB_ACTIVATE_VBL;
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) == -EINVAL);
+    v.activate = FB_ACTIVATE_NOW;
+    v.xres = 640;
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) == -EINVAL);
+    v.xres = 800;
+    v.yres_virtual = 1200;
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, &v) == -EINVAL);
+    v.yres_virtual = 600;
+    CHECK(!call(ioctl, fd, FBIOPAN_DISPLAY, &v));
+    v.yoffset = 1;
+    CHECK(call(ioctl, fd, FBIOPAN_DISPLAY, &v) == -EINVAL);
+    v.yoffset = 0;
+    v.vmode = FB_VMODE_YWRAP;
+    CHECK(call(ioctl, fd, FBIOPAN_DISPLAY, &v) == -EINVAL);
+    CHECK(call(ioctl, fd, FBIOGET_VSCREENINFO, 0) == -EFAULT);
+    CHECK(call(ioctl, fd, FBIOPUT_VSCREENINFO, 0) == -EFAULT);
+    CHECK(call(ioctl, fd, FBIOPAN_DISPLAY, -1) == -EFAULT);
+
+    __u16 red[3], green[3], blue[3], alpha[3] = {23, 24, 25};
+    struct fb_cmap map = {253, 3, red, green, blue, alpha};
+    CHECK(!call(ioctl, fd, FBIOGETCMAP, &map));
+    CHECK(red[0] == 0xfdfd && green[1] == 0xfefe && blue[2] == 0xffff && alpha[0] == 23);
+    CHECK(call(ioctl, fd, FBIOPUTCMAP, &map) == -EINVAL);
+    map.len = 4;
+    CHECK(call(ioctl, fd, FBIOGETCMAP, &map) == -EINVAL);
+    map.len = 1;
+    map.blue = 0;
+    red[0] = 7;
+    CHECK(call(ioctl, fd, FBIOGETCMAP, &map) == -EFAULT && red[0] == 7);
+    CHECK(call(ioctl, fd, FBIOGETCMAP, 0) == -EFAULT);
+    CHECK(call(ioctl, fd, FBIOPUTCMAP, 0) == -EFAULT);
     long other = call(dup, fd, 0, 0);
     CHECK(other >= 0 && !call(close, fd, 0, 0));
     fd = other;
@@ -56,6 +106,25 @@ void _start(void)
     CHECK(ptr > 0);
     volatile unsigned *pixels = (volatile unsigned *)ptr;
     CHECK(pixels[800] == pixel);
+    struct fb_draw_op draw = {USHERB_FB_RECT, 0x123456, -1, -1, 2, 2};
+    CHECK(call(ioctl, fd, USHERB_FB_DRAW, 0) == -14);
+    CHECK(!call(ioctl, fd, USHERB_FB_DRAW, &draw));
+    CHECK(pixels[0] == 0x123456 && !pixels[1] && pixels[800] == pixel);
+    draw = (struct fb_draw_op){USHERB_FB_RECT, 0x334477, 799, 599, 0x7fffffff, 0x7fffffff};
+    CHECK(!call(ioctl, fd, USHERB_FB_DRAW, &draw));
+    CHECK(pixels[800*600-1] == 0x334477 && !pixels[800*600-2]);
+    draw.op = USHERB_FB_PIXEL;
+    draw.x = 800;
+    draw.y = 0;
+    CHECK(!call(ioctl, fd, USHERB_FB_DRAW, &draw));
+    CHECK(pixels[800] == pixel);
+    draw.op = 0;
+    CHECK(call(ioctl, fd, USHERB_FB_DRAW, &draw) == -22);
+    draw.op = USHERB_FB_CLEAR;
+    CHECK(!call(ioctl, fd, FBIOGET_VSCREENINFO, &v));
+    CHECK(!call(ioctl, fd, FBIOPUT_VSCREENINFO, &v));
+    CHECK(!call(ioctl, fd, FBIOPAN_DISPLAY, &v));
+    CHECK(pixels[800] == pixel && call(lseek, fd, 0, 1) == bytes);
     pixels[0] = 0x346789;
     CHECK(sys(__NR_pread64, fd, (long)&sample, 4, 0, 0, 0) == 4 && sample == pixels[0]);
     CHECK(!call(close, fd, 0, 0));
@@ -63,6 +132,7 @@ void _start(void)
     CHECK(!call(munmap, ptr, bytes, 0));
     fd = call(open, "/dev/fb0", O_RDONLY, 0);
     CHECK(fd >= 0 && call(write, fd, &pixel, 4) < 0);
+    CHECK(call(ioctl, fd, USHERB_FB_DRAW, &draw) == -9);
     CHECK(sys(__NR_mmap, 0, bytes, rw, MAP_SHARED, fd, 0) < 0);
     ptr = sys(__NR_mmap, 0, bytes, PROT_READ, MAP_SHARED, fd, 0);
     CHECK(ptr > 0);

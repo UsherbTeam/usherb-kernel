@@ -4,6 +4,8 @@
 #include "arch.h"
 #include "display.h"
 #include "fbdev.h"
+#include "framebuffer.h"
+#include "fb_draw.h"
 #include "fs.h"
 #include "kernel.h"
 #include "packages.h"
@@ -63,6 +65,9 @@ struct context { struct descriptor fd[NFD]; char cwd[PATH]; };
 static struct context current, parents[VFS_MAX_PARENTS];
 static unsigned parent_count;
 static struct file files[NOPEN];
+/* Missing optional data disk: the boot archive remains a complete namespace.
+   An actual I/O failure after a successful mount must still propagate EIO. */
+static int archive_only;
 
 static struct file *get(int fd)
 {
@@ -337,7 +342,7 @@ static int is_directory(const char *p)
     size_t unused;
     if (tty_device(p) || framebuffer(p) || command(p) || package_file(p, &unused))
         return -ENOTDIR;
-    return status(fs_is_dir(p));
+    return archive_only ? -ENOENT : status(fs_is_dir(p));
 }
 
 const char *vfs_cwd(void) { return current.cwd; }
@@ -412,6 +417,7 @@ static int inspect(const char *path, size_t *size)
     if (package_file(path, size)) return PACKAGE_NODE;
     *size = 0;
     if (virtual_dir(path)) return DIR_NODE;
+    if (archive_only) return -ENOENT;
     char buf[FS_MAX_FILE + 1];
     int rc = status(fs_read(path, buf));
     if (rc == -EISDIR) return DIR_NODE;
@@ -469,7 +475,9 @@ int vfs_init(void)
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
     for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2));
-    return fs_mount();
+    int rc = fs_mount();
+    archive_only = rc < 0;
+    return rc;
 }
 
 /* Only immutable archive data may back file mappings. The mapping is
@@ -763,6 +771,76 @@ static long entries(int fd, unsigned long buf, size_t count)
     return listing.used;
 }
 
+/* The QEMU scanout is fixed BGRX. A probe or reapplication of this mode
+ * must not clear VRAM, reset the file offset or switch the console. */
+static int fb_mode(unsigned request, unsigned long arg,
+                   const struct fb_var_screeninfo *current_mode)
+{
+    struct fb_var_screeninfo want, reply = *current_mode;
+    if (!user_ok(arg, sizeof want) || !user_writable(arg, sizeof reply)) return -EFAULT;
+    memcpy(&want, (const void *)arg, sizeof want);
+    if (want.activate != FB_ACTIVATE_NOW && want.activate != FB_ACTIVATE_TEST)
+        return -EINVAL;
+    if (want.xoffset || want.yoffset || want.vmode) return -EINVAL;
+    reply.activate = want.activate;
+    if (request == FBIOPUT_VSCREENINFO) {
+        /* Normalize omitted geometry and channel layout. All actual timing,
+         * rotation, format and resolution changes remain unsupported. */
+        if (!want.xres_virtual) want.xres_virtual = reply.xres_virtual;
+        if (!want.yres_virtual) want.yres_virtual = reply.yres_virtual;
+        if (!want.width) want.width = reply.width;
+        if (!want.height) want.height = reply.height;
+        if (!want.red.length && !want.green.length && !want.blue.length) {
+            want.red = reply.red;
+            want.green = reply.green;
+            want.blue = reply.blue;
+        }
+        if (!want.transp.length) want.transp = reply.transp;
+        if (memcmp(&want, &reply, sizeof reply)) return -EINVAL;
+    }
+    /* PAN uses only offsets, activation and vmode. Report the actual mode. */
+    memcpy((void *)arg, &reply, sizeof reply);
+    return 0;
+}
+
+/* Each eight-bit truecolor component maps directly to its intensity.
+ * No writable palette or alpha channel exists on this display. */
+static int fb_get_cmap(unsigned long arg)
+{
+    struct fb_cmap map;
+    _Static_assert(sizeof map == 40, "x86-64 fb_cmap layout");
+    if (!user_ok(arg, sizeof map)) return -EFAULT;
+    memcpy(&map, (const void *)arg, sizeof map);
+    if (!map.len || map.start >= 256 || map.len > 256 - map.start) return -EINVAL;
+    uint16_t ramp[256];
+    size_t size = map.len * sizeof ramp[0];
+    if (!user_writable((unsigned long)map.red, size) ||
+        !user_writable((unsigned long)map.green, size) ||
+        !user_writable((unsigned long)map.blue, size)) return -EFAULT;
+    for (unsigned i = 0; i < map.len; ++i) ramp[i] = (map.start + i) * 257;
+    memcpy(map.red, ramp, size);
+    memcpy(map.green, ramp, size);
+    memcpy(map.blue, ramp, size);
+    return 0;
+}
+
+static int draw_request(struct file *f, unsigned long arg)
+{
+    if (!(f->flags & 3)) return -EBADF;
+    struct fb_draw_op d;
+    if (!user_ok(arg, sizeof d)) return -EFAULT;
+    memcpy(&d, (const void *)arg, sizeof d);
+    if (d.op < USHERB_FB_CLEAR || d.op > USHERB_FB_RECT) return -EINVAL;
+    if (framebuffer_begin() < 0) return -ENODEV;
+    switch (d.op) {
+    case USHERB_FB_CLEAR: framebuffer_clear(d.color); break;
+    case USHERB_FB_PIXEL: framebuffer_pixel(d.x, d.y, d.color); break;
+    case USHERB_FB_RECT: framebuffer_rect(d.x, d.y, d.width, d.height, d.color); break;
+    }
+    framebuffer_end();
+    return 0;
+}
+
 static int fb_ioctl(unsigned request, unsigned long arg)
 {
     /* Zero-initialized physical address fields deliberately stay private. */
@@ -790,7 +868,10 @@ static int fb_ioctl(unsigned request, unsigned long arg)
     switch (request) {
     case FBIOGET_FSCREENINFO: value = &fixed; size = sizeof fixed; break;
     case FBIOGET_VSCREENINFO: value = &mode; size = sizeof mode; break;
-    case FBIOPUT_VSCREENINFO: case FBIOPAN_DISPLAY: return -EINVAL;
+    case FBIOPUT_VSCREENINFO: case FBIOPAN_DISPLAY:
+        return fb_mode(request, arg, &mode);
+    case FBIOGETCMAP: return fb_get_cmap(arg);
+    case FBIOPUTCMAP: return user_ok(arg, sizeof(struct fb_cmap)) ? -EINVAL : -EFAULT;
     default: return -ENOTTY;
     }
     if (!user_writable(arg, size)) return -EFAULT;
@@ -802,7 +883,8 @@ static int terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
-    if (f->kind == FB_NODE) return fb_ioctl(request, arg);
+    if (f->kind == FB_NODE)
+        return request == USHERB_FB_DRAW ? draw_request(f, arg) : fb_ioctl(request, arg);
     if (f->kind == PIPE_NODE && request == 0x541b) { /* FIONREAD */
         int available = f->pipe->length;
         if (!user_writable(arg, sizeof available)) return -EFAULT;

@@ -50,6 +50,10 @@ def start(folder, expected=None, *flags):
                 terminal.run("apt install neofetch", "Installed: neofetch", timeout=150)
                 check_neofetch(terminal)
                 # libmagic is not in the built-in provider table.
+                terminal.run("apt install fbset", "Installed: fbset", timeout=175)
+                mode = terminal.run("fbset -s")
+                if not re.search(r"geometry\s+800\s+600\s+800\s+600\s+32", mode):
+                    raise AssertionError("Linux fbset could not read the graphics mode")
                 terminal.run("apt install file", "Installed: file", timeout=175)
                 if "file-" not in terminal.run("file --version"):
                     raise AssertionError("file failed to load libmagic")

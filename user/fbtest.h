@@ -3,6 +3,7 @@
 #define USHERB_USER_FBTEST_H
 
 #include "fbdev.h"
+#include "fb_draw.h"
 
 enum {
     FB_WIDTH = 800, FB_HEIGHT = 600, FB_STRIDE = FB_WIDTH * 4,
@@ -90,6 +91,28 @@ static int fb_draw(int fd, volatile uint32_t *mapping)
     return 0;
 }
 
+/* Use the same target as write and mmap. Submit solid rectangles and
+ * isolated pixels through framebuffer.c, leaving the cleared margin alone. */
+static int fb_kernel_pattern(int fd)
+{
+    struct fb_draw_op d = { .op = USHERB_FB_CLEAR, .color = 0x101824 };
+    if (call(16, fd, USHERB_FB_DRAW, (long)&d) < 0) return -1;
+    for (unsigned y = 0; y < FB_HEIGHT; ++y) {
+        for (unsigned x = 0; x < FB_WIDTH; ) {
+            uint32_t color = fb_pattern(x, y);
+            unsigned end = x + 1;
+            while (end < FB_WIDTH && fb_pattern(end, y) == color) ++end;
+            if (color != 0x101824) {
+                unsigned op = end == x + 1 ? USHERB_FB_PIXEL : USHERB_FB_RECT;
+                d = (struct fb_draw_op){ op, color, x, y, end - x, 1 };
+                if (call(16, fd, USHERB_FB_DRAW, (long)&d) < 0) return -1;
+            }
+            x = end;
+        }
+    }
+    return 0;
+}
+
 static int fb_wait(void)
 {
     if (send(1, "Framebuffer ready. Press Enter to return.\n")) return -1;
@@ -105,8 +128,9 @@ static int fbtest(int argc, char **argv)
 {
     int info = argc == 2 && equal(argv[1], "info");
     int write_rows = argc == 2 && equal(argv[1], "write");
-    if (argc != 1 && !info && !write_rows) {
-        send(2, "Usage: fbtest [info|write]\n");
+    int kernel = argc == 2 && equal(argv[1], "kernel");
+    if (argc != 1 && !info && !write_rows && !kernel) {
+        send(2, "Usage: fbtest [info|write|kernel]\n");
         return 2;
     }
     int fd = (int)call(2, (long)"/dev/fb0", 2, 0); /* O_RDWR */
@@ -119,7 +143,7 @@ static int fbtest(int argc, char **argv)
     }
 
     long addr = 0;
-    if (!write_rows) {
+    if (!write_rows && !kernel) {
         /* PROT_READ | PROT_WRITE, MAP_SHARED, offset zero. The mapping holds
            its own reference to the framebuffer after close. */
         addr = fb_syscall6(9, 0, FB_BYTES, 3, 1, fd, 0);
@@ -129,8 +153,8 @@ static int fbtest(int argc, char **argv)
             return 1;
         }
     }
-    int failed = fb_draw(fd, (volatile uint32_t *)addr) || fb_wait();
-    long release = write_rows ? call(3, fd, 0, 0) : call(11, addr, FB_BYTES, 0);
+    int failed = (kernel ? fb_kernel_pattern(fd) : fb_draw(fd, (volatile uint32_t *)addr)) || fb_wait();
+    long release = write_rows || kernel ? call(3, fd, 0, 0) : call(11, addr, FB_BYTES, 0);
     if (failed || release < 0) {
         send(2, "Framebuffer I/O failed\n");
         return 1;

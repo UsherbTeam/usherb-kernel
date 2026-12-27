@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "build/usherb_version.h"
 #include "runtime.h"
+#include "rtl8139.h"
 #include "string.h"
 #include "vfs.h"
 #include "display.h"
@@ -11,7 +12,7 @@ extern int process_parent_id(void);
 
 enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
-    EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38,
+    EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38, EOVERFLOW = 75,
     PAGE = 4096, FIRST = 4 << 20, LAST = 96 << 20,
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 80 << 20,
     PAGES = (LAST - FIRST) / PAGE, SNAPSHOT = 128 << 20,
@@ -23,7 +24,9 @@ enum {
 #define CANT_MASK ((1UL << (9 - 1)) | (1UL << (19 - 1))) /* KILL, STOP */
 
 struct action { word handler, flags, restorer, mask; };
+struct usage { word peak_pages, switches; };
 struct runtime {
+    struct usage self, children;
     word fs, heap, mask, umask;
     int pgid, sid;
     word fb_length, fb_prot;
@@ -47,7 +50,7 @@ static word used_pages;
 /* The CPU updates dirty bits even when Usherb itself writes guest memory. */
 static volatile word ptes[PAGES] __attribute__((aligned(PAGE)));
 static int zero_baseline, initialized;
-static word nx, boot_time, elapsed;
+static word nx, timer_start, wall_origin;
 
 static word msr(unsigned number)
 {
@@ -170,6 +173,39 @@ static long put(word addr, const void *value, word size)
     return 0;
 }
 
+/* RAM is mapped eagerly. Use the private pages actually materialized by
+   loading files or writing memory as an RSS estimate. Sample before losing
+   dirty bits (exec, munmap, fixed overlays), on fork, exit and on request. */
+static word private_pages(void)
+{
+    if (!zero_baseline) return PAGES;
+    word n = 0;
+    for (word i = 0; i < PAGES; ++i)
+        if (ptes[i] & PTE_DIRTY) ++n;
+    return n;
+}
+
+static void record_peak(word pages)
+{
+    if (pages > current.self.peak_pages) current.self.peak_pages = pages;
+}
+
+static void merge_usage(struct usage *total, const struct usage *child)
+{
+    if (child->peak_pages > total->peak_pages) total->peak_pages = child->peak_pages;
+    total->switches += child->switches;
+}
+
+static long put_usage(word addr, const struct usage *usage)
+{
+    /* x86-64 struct rusage. No CPU accounting: do not bill console waits
+       or time asleep as user CPU time. Unmeasured counters remain zero. */
+    word record[18] = {0};
+    record[4] = usage->peak_pages * (PAGE / 1024); /* ru_maxrss in KiB */
+    record[16] = usage->switches;                 /* ru_nvcsw */
+    return put(addr, record, sizeof record);
+}
+
 /* Copy full machine words for page-sized transfers, then the short EOF tail. */
 static void copy_bytes(word dst, word src, word count)
 {
@@ -239,6 +275,7 @@ static long map_private(word hint, word length, word prot, word flags,
     if (result < 0) return result;
 
     word addr = (word)result, bytes = 0;
+    if (flags & MAP_FIXED) record_peak(private_pages());
     if (!(flags & MAP_ANONYMOUS)) {
         word size;
         const unsigned char *file = vfs_mapping(fd, &size);
@@ -267,6 +304,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
     if (addr < FIRST || addr >= LAST || length > LAST - addr) return -ENOMEM;
     word start = (addr - FIRST) / PAGE;
     word end = start + (length + PAGE - 1) / PAGE;
+    if (unmap) record_peak(private_pages());
     if (!unmap)
         for (word i = start; i < end; ++i)
             if (!current.pages[i]) return -ENOMEM;
@@ -386,28 +424,80 @@ static word rtc(void)
     return 0;
 }
 
-static long clock_value(int id, word addr, int resolution)
+/* QEMU's PIT-calibrated counter runs even with the NIC absent and IRQs
+   masked. The RTC supplies the UTC epoch once, never a monotonic delta. */
+static word uptime_ms(void)
 {
-    int wall = id == 0 || id == 5;
-    if (!wall && id != 1 && id != 6 && id != 7) return -EINVAL;
-    word pair[2] = {1, 0};
-    if (resolution && !addr) return 0;
-    if (!resolution) {
-        word now = rtc();
-        if (!now) return -EIO;
-        if (!boot_time) boot_time = now;
-        if (now > boot_time + elapsed) elapsed = now - boot_time;
-        pair[0] = wall ? now : elapsed;
+    return net_millis() - timer_start;
+}
+
+static int read_clock(int id, word *ms)
+{
+    word now = uptime_ms();
+    if (id == 0 || id == 5) {           /* REALTIME and REALTIME_COARSE */
+        if (!wall_origin) {
+            word seconds = rtc();
+            if (!seconds) return -EIO;
+            wall_origin = seconds * 1000 - now;
+        }
+        now += wall_origin;
     }
+    *ms = now;
+    return 0;
+}
+
+static long clock_value(int id, word addr, int resolution, int timeval)
+{
+    /* REALTIME, MONOTONIC, MONOTONIC_RAW, both COARSE clocks, BOOTTIME. */
+    if (id != 0 && id != 1 && id != 4 && id != 5 && id != 6 && id != 7)
+        return -EINVAL;
+    if (resolution && !addr) return 0;
+    word ms = 1;
+    if (!resolution && read_clock(id, &ms)) return -EIO;
+    word pair[2] = {ms / 1000, (ms % 1000) * (timeval ? 1000 : 1000000)};
     return put(addr, pair, sizeof pair);
+}
+
+static long sleep_until(int id, unsigned flags, word request)
+{
+    if (id != 0 && id != 1 && id != 7) return -EINVAL;
+    if (flags & ~1u) return -EINVAL; /* TIMER_ABSTIME */
+    long ts[2];
+    if (!user_ok(request, sizeof ts)) return -EFAULT;
+    memcpy(ts, (const void *)request, sizeof ts);
+    if (ts[0] < 0 || (word)ts[1] >= 1000000000) return -EINVAL;
+    if ((word)ts[0] > (~0UL - 1000) / 1000) return -EOVERFLOW;
+    word delay = (word)ts[0] * 1000 + (ts[1] + 999999) / 1000000;
+    if (!delay) return 0;
+
+    /* For relative waits, allow one extra tick for the unknown fraction
+       of the first millisecond. Absolute deadlines are rounded up once. */
+    if (flags) {
+        word now;
+        if (read_clock(id, &now)) return -EIO;
+        if (delay <= now) return 0;
+        delay -= now;
+    } else {
+        ++delay;
+    }
+    word begin = uptime_ms();
+    for (;;) {
+        word passed = uptime_ms() - begin;
+        if (passed >= delay) return 0;
+        /* Same wakeups as console_getc: IRQ0 at ~18 Hz, keyboard, UART.
+           No asynchronous signals, so remaining-time pointers are unused. */
+        if (delay - passed > 55)
+            __asm__ volatile ("sti; hlt; cli" ::: "memory");
+        else
+            __asm__ volatile ("pause");
+    }
 }
 
 static long sys_info(word addr)
 {
     /* Offsets in x86-64 struct sysinfo, including the two alignment gaps. */
     word info[14] = {0};
-    word now = rtc();
-    if (now > boot_time && boot_time) info[0] = now - boot_time;
+    info[0] = uptime_ms() / 1000;
     info[4] = LAST - FIRST;
     info[5] = MAP_START - current.heap;
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
@@ -451,7 +541,11 @@ void runtime_init(void)
        handler addresses, keeping only ignored dispositions (SIG_IGN). */
     if (!initialized) {
         current.umask = 0022;
+        timer_start = net_millis();
+        wall_origin = rtc() * 1000;
         initialized = 1;
+    } else {
+        record_peak(private_pages());
     }
     for (unsigned i = 0; i < 64; ++i) {
         word ignored = current.actions[i].handler == 1;
@@ -461,7 +555,6 @@ void runtime_init(void)
     current.heap = HEAP;
     current.fs = 0;
     set_fs(0);
-    if (!boot_time) boot_time = rtc();
     nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
     for (word i = 0; i < PAGES; ++i) {
         word addr = FIRST + i * PAGE;
@@ -508,9 +601,7 @@ void runtime_clear_user(void)
 int runtime_save(void)
 {
     if (depth == RUNTIME_MAX_PARENTS) return -EAGAIN;
-    word needed = 0;
-    for (word i = 0; i < PAGES; ++i)
-        if (!zero_baseline || (ptes[i] & PTE_DIRTY)) ++needed;
+    word needed = private_pages();
     if (needed > POOL_PAGES - used_pages) return -ENOMEM;
 
     /* The child and suspended parent each own a mapping reference. */
@@ -519,7 +610,11 @@ int runtime_save(void)
     saved->pid = process_id();
     saved->first = used_pages;
     saved->baseline = zero_baseline;
+    record_peak(needed);
+    ++current.self.switches; /* Parent yields to the synchronous child. */
     saved->state = current;
+    current.self = (struct usage){ .peak_pages = needed };
+    current.children = (struct usage){0};
     saved->state.fs = msr(FS_BASE);
     for (word i = 0; i < PAGES; ++i) {
         if (zero_baseline && !(ptes[i] & PTE_DIRTY)) continue;
@@ -536,7 +631,12 @@ void runtime_restore(void)
     if (!depth) return;
     runtime_unmap_fb();
     const struct snapshot *saved = &parents[depth - 1];
+    record_peak(private_pages());
+    /* Account completed children here, including pending wait statuses. */
+    struct usage child = current.self;
+    merge_usage(&child, &current.children);
     current = saved->state;
+    merge_usage(&current.children, &child);
     if (current.fb_length) install_fb_pages();
     set_fs(current.fs);
 
@@ -566,7 +666,7 @@ void runtime_restore(void)
 long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 {
     int pid = process_id();
-    unsigned root = 0;
+    unsigned id_zero = 0;
     word zero = 0;
     switch (nr) {
     case 9:
@@ -591,6 +691,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return current.heap;
     case 13: return signal_action(a, b, c, d);
     case 14: return signal_mask(a, b, c, d);
+    case 24: return 0; /* sched_yield: no other runnable thread */
+    case 35: return sleep_until(1, 0, a); /* nanosleep */
     case 39: case 186: return pid; /* getpid, gettid */
     case 62: /* kill */
         if (b > 64) return -EINVAL;
@@ -610,8 +712,13 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     }
     case 96: /* gettimeofday */
         if (b && put(b, &zero, 8)) return -EFAULT;
-        return a ? clock_value(0, a, 0) : 0;
+        return a ? clock_value(0, a, 0, 1) : 0;
     case 97: return limits(0, a, 0, b);
+    case 98: /* getrusage: process and thread coincide on a single thread */
+        if ((int)a == -1) return put_usage(b, &current.children);
+        if ((int)a != 0 && (int)a != 1) return -EINVAL;
+        record_peak(private_pages());
+        return put_usage(b, &current.self);
     case 99: return sys_info(a);
     case 102: case 104: case 107: case 108: return 0; /* root */
     case 109: { /* setpgid: the only runnable process has no live children */
@@ -631,8 +738,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return pid;
     case 115: return (int)a < 0 ? -EINVAL : 0; /* no supplementary groups */
     case 118: case 120: /* getresuid/getresgid */
-        if (put(a, &root, 4) || put(b, &root, 4)) return -EFAULT;
-        return put(c, &root, 4);
+        if (put(a, &id_zero, 4) || put(b, &id_zero, 4)) return -EFAULT;
+        return put(c, &id_zero, 4);
     case 121: case 124: { /* getpgid/getsid */
         const struct runtime *p = process_state((int)a);
         if (!p) return -ESRCH;
@@ -652,8 +759,9 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return -EINVAL;
     case 160: return limits(0, a, b, 0);
     case 201: { /* time */
-        word now = rtc();
-        if (!now) return -EIO;
+        word now;
+        if (read_clock(0, &now)) return -EIO;
+        now /= 1000;
         if (a && put(a, &now, 8)) return -EFAULT;
         return now;
     }
@@ -672,11 +780,22 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         }
         return -ENOSYS; /* no scheduler for blocking waits yet */
     }
+    case 204: { /* sched_getaffinity: raw syscall returns mask byte count */
+        if (b < sizeof(word) || b % sizeof(word)) return -EINVAL;
+        if (!process_state((int)a)) return -ESRCH;
+        word mask = 1;
+        if (put(c, &mask, sizeof mask)) return -EFAULT;
+        return sizeof mask;
+    }
     case 218: /* set_tid_address: no siblings can observe the exit store */
         if (a && !user_writable(a, 4)) return -EFAULT;
         return pid;
-    case 228: case 229: return clock_value((int)a, b, nr == 229);
+    case 228: case 229: return clock_value((int)a, b, nr == 229, 0);
+    case 230: return sleep_until((int)a, (unsigned)b, c); /* clock_nanosleep */
     case 302: return limits((int)a, b, c, d);
+    case 309: /* getcpu: CPU 0, NUMA node 0, obsolete cache ignored */
+        if (a && put(a, &id_zero, sizeof id_zero)) return -EFAULT;
+        return b ? put(b, &id_zero, sizeof id_zero) : 0;
     case 318: return random_bytes(a, b, c);
     default: return -ENOSYS;
     }

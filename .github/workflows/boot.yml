@@ -124,6 +124,10 @@ jobs:
             hrghuiet.py
             user/fbtest.h
             fbdev.h
+            fb_draw.h
+            display.h
+            framebuffer.h
+            framebuffer.c
             GRAPHICS.md
             PACKAGES.md
             README.md

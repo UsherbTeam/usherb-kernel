@@ -236,16 +236,42 @@ static int index_cache(const unsigned char *p, unsigned length, const char *expe
     return 0;
 }
 
+/* BusyBox dispatches by argv[0]. Keep these virtual names out of items[]:
+ * a later package can provide an applet's real executable without a catalog
+ * conflict. /bin is searched before /usr/bin, so leave /bin to packages. */
+static const struct entry *busybox;
+static const char *const applets[] = {
+    "/usr/bin/awk",      "/usr/bin/base64",   "/usr/bin/basename", "/usr/bin/cmp",
+    "/usr/bin/cut",      "/usr/bin/date",     "/usr/bin/diff",     "/usr/bin/dirname",
+    "/usr/bin/env",      "/usr/bin/expr",     "/usr/bin/fold",     "/usr/bin/grep",
+    "/usr/bin/head",     "/usr/bin/hexdump",  "/usr/bin/id",       "/usr/bin/nproc",
+    "/usr/bin/od",       "/usr/bin/paste",    "/usr/bin/printf",   "/usr/bin/readlink",
+    "/usr/bin/realpath", "/usr/bin/sed",      "/usr/bin/seq",      "/usr/bin/sha256sum",
+    "/usr/bin/sleep",    "/usr/bin/sort",     "/usr/bin/stat",     "/usr/bin/tail",
+    "/usr/bin/tee",      "/usr/bin/tr",       "/usr/bin/uniq",     "/usr/bin/wc"
+};
+enum { APPLET_COUNT = sizeof applets / sizeof applets[0] };
+
+static const struct entry *lookup(const char *path)
+{
+    const struct entry *e = find(path);
+    if (e || !busybox || strncmp(path, "/usr/bin/", 9)) return e;
+    for (unsigned i = 0; i < APPLET_COUNT; ++i)
+        if (!strcmp(path, applets[i]))
+            return fs_ino(path) > 0 ? NULL : busybox;
+    return NULL;
+}
+
 const unsigned char *pkg_lookup(const char *path, unsigned long *size)
 {
-    struct entry *e = find(path);
+    const struct entry *e = lookup(path);
     if (size) *size = !e ? 0 : e->data == manifest ? manifest_size : e->size;
     return e ? e->data : NULL;
 }
 
 int pkg_exec(const char *path)
 {
-    struct entry *e = find(path);
+    const struct entry *e = lookup(path);
     return e && e->executable;
 }
 
@@ -290,13 +316,25 @@ void pkg_list(const char *dir, void (*emit)(const char *, int))
         name[len] = 0;
         emit(name, slash != NULL);
     }
+    if (!busybox || strcmp(dir, "/usr/bin")) return;
+    for (unsigned i = 0; i < APPLET_COUNT; ++i)
+        if (lookup(applets[i]) == busybox)
+            emit(applets[i] + 9, 0);
 }
 
 int pkg_init(void)
 {
     if (!package_bytes) return 0;
     if (package_bytes > (24UL << 20)) return -1;
-    return index_tar((const unsigned char *)(104UL << 20), package_bytes, 1);
+    int rc = index_tar((const unsigned char *)(104UL << 20), package_bytes, 1);
+    if (rc < 0) return rc;
+
+    /* Only the immutable boot module can supply the fallback binary. */
+    const struct entry *e = find("/usr/bin/busybox");
+    if (!e) e = find("/bin/busybox");
+    if (e && e->executable && e->size >= 4 && !memcmp(e->data, "\177ELF", 4))
+        busybox = e;
+    return 0;
 }
 
 /* Append-only primary slave. Commit the catalog last, so an interrupted

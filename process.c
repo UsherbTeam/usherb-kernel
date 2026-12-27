@@ -23,7 +23,15 @@ static struct suspended {
     int pid;
 } parents[RUNTIME_MAX_PARENTS];
 static unsigned depth;
-static int pid = 1, next_pid = 2, pending, wait_status;
+static int pid = 1, next_pid = 2;
+/* A shell may fork every member of a pipeline before waiting for any.
+ * Keep completed children separate from live address-space snapshots. */
+enum { MAX_EXITED = 32 };
+struct result { int pid, group, status; };
+static struct exits {
+    unsigned count;
+    struct result item[MAX_EXITED];
+} exited[RUNTIME_MAX_PARENTS + 1];
 static int restarting;
 static char executable[512] = INIT_PATH;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
@@ -42,13 +50,18 @@ static int new_pid(void)
         if (candidate == pid) continue;
         unsigned i = 0;
         while (i < depth && parents[i].pid != candidate) ++i;
-        if (i == depth) return candidate;
+        if (i < depth) continue;
+        int taken = 0;
+        for (i = 0; i <= depth; ++i)
+            for (unsigned j = 0; j < exited[i].count; ++j)
+                if (exited[i].item[j].pid == candidate) taken = 1;
+        if (!taken) return candidate;
     }
 }
 
 static long fork_child(struct regs *r)
 {
-    if (depth == RUNTIME_MAX_PARENTS || pending) return -11;
+    if (depth == RUNTIME_MAX_PARENTS || exited[depth].count == MAX_EXITED) return -11;
     int rc = runtime_save();
     if (rc < 0) return rc;
     vfs_save();
@@ -58,11 +71,11 @@ static long fork_child(struct regs *r)
     strcpy(p->path, executable);
     p->pid = pid;
     pid = new_pid();
-    ++depth;
+    exited[++depth].count = 0;
     return 0;
 }
 
-static void finish(struct regs *r, unsigned code)
+static void finish(struct regs *r, int status)
 {
     if (!depth) {
         runtime_unmap_fb();
@@ -71,16 +84,17 @@ static void finish(struct regs *r, unsigned code)
         shell_run();
         machine_halt();
     }
+    int group = runtime_pgid();
     runtime_restore();
     vfs_restore();
     struct suspended *p = &parents[--depth];
     strcpy(executable, p->path);
     __asm__ volatile ("fxrstor64 %0" :: "m"(p->fx) : "memory");
     *r = p->frame;
-    pending = pid;
-    r->rax = pending;
+    struct exits *q = &exited[depth];
+    q->item[q->count++] = (struct result){ pid, group, status };
+    r->rax = pid;
     pid = p->pid;
-    wait_status = (code & 255) << 8;
 }
 
 /* Only a failed user child can be discarded. The saved parent syscall
@@ -100,21 +114,27 @@ void process_fault(unsigned vector)
     console_write("\nUser program stopped: ");
     console_write(executable);
     console_write("\n");
-    finish(&saved, 0);
-    wait_status = signal;
+    finish(&saved, signal);
     resume_parent(&saved);
 }
 
 static long wait_child(long pid, unsigned long status, unsigned long usage)
 {
-    if (!pending || (pid > 0 && pid != pending)) return -10;
-    if ((status && !user_writable(status, sizeof(int))) ||
-        (usage && !user_writable(usage, 144))) return -14;
-    if (status) *(int *)status = wait_status;
-    if (usage) memset((void *)usage, 0, 144);
-    int reaped = pending;
-    pending = 0;
-    return reaped;
+    struct exits *q = &exited[depth];
+    for (unsigned i = 0; i < q->count; ++i) {
+        struct result child = q->item[i];
+        if ((pid > 0 && child.pid != pid) ||
+            (!pid && child.group != runtime_pgid()) ||
+            (pid < -1 && child.group != -pid)) continue;
+        if ((status && !user_writable(status, sizeof(int))) ||
+            (usage && !user_writable(usage, 144))) return -14;
+        if (status) *(int *)status = child.status;
+        if (usage) memset((void *)usage, 0, 144);
+        for (++i; i < q->count; ++i) q->item[i - 1] = q->item[i];
+        --q->count;
+        return child.pid;
+    }
+    return -10; /* ECHILD */
 }
 
 /* runit polls a nonblocking self-pipe before waitpid(WNOHANG). A child
@@ -136,7 +156,7 @@ static long poll_read(unsigned long addr, unsigned long n, int timeout)
         if (p->revents) ++ready;
     }
     if (ready || !timeout) return ready;
-    return pending ? -4 : -38;
+    return exited[depth].count ? -4 : -38;
 }
 
 /* Linux-style argv insertion for the two interpreters in this image.
@@ -269,7 +289,7 @@ void syscall_dispatch(struct regs *r)
         break;
     case 57: case 58: rc = fork_child(r); break;
     case 59: rc = exec_tool(r); break;
-    case 60: case 231: finish(r, a); return;
+    case 60: case 231: finish(r, (a & 255) << 8); return;
     case 61: rc = wait_child((int)a, b, d); break;
     case 162: rc = 0; break; /* sync: block writes already flushed */
     case 169: { /* Linux reboot, including runit's startup CAD_OFF */
