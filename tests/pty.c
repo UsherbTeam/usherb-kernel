@@ -29,10 +29,31 @@ static int child(int master, int slave)
     CHECK(dup2(slave, STDIN_FILENO) == STDIN_FILENO);
     CHECK(dup2(slave, STDOUT_FILENO) == STDOUT_FILENO);
     CHECK(close(slave) == 0 && isatty(STDIN_FILENO));
+    CHECK(chdir("/tmp") == 0);
+    CHECK(write(STDOUT_FILENO, "!", 1) == 1); /* parent can now inspect /proc */
     char buf[16];
     CHECK(read(STDIN_FILENO, buf, sizeof buf) == 5 && !memcmp(buf, "ping\n", 5));
     CHECK(write(tty, "po", 2) == 2);
     CHECK(write(STDOUT_FILENO, "ng\n", 3) == 3);
+    return 0;
+}
+
+static int inspect_child(int pid, dev_t slave)
+{
+    char path[64], buf[256];
+    snprintf(path, sizeof path, "/proc/%d/cwd", pid);
+    CHECK(readlink(path, buf, sizeof buf) == 4 && !memcmp(buf, "/tmp", 4));
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    CHECK(n > 0 && close(fd) == 0);
+    buf[n] = 0;
+    char *end = strrchr(buf, ')');
+    int session, group;
+    unsigned device;
+    CHECK(end && sscanf(end + 1, " %*c %*d %*d %d %u %d", &session, &device, &group) == 3);
+    CHECK(session == pid && device == slave && group == pid);
     return 0;
 }
 
@@ -49,6 +70,10 @@ int main(void)
     CHECK(s >= 0 && isatty(s) && isatty(m));
     struct stat st;
     CHECK(stat(path, &st) == 0 && S_ISCHR(st.st_mode));
+    CHECK((st.st_mode & 0777) == 0620);
+    CHECK(chmod(path, st.st_mode & ~(S_IWGRP | S_IWOTH)) == 0);
+    CHECK(fstat(s, &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(fchmod(s, 0640) == 0 && stat(path, &st) == 0 && (st.st_mode & 0777) == 0640);
     int other = ioctl(m, TIOCGPTPEER, flags);
     CHECK(other >= 0 && (fcntl(other, F_GETFD) & FD_CLOEXEC));
     CHECK(close(other) == 0);
@@ -81,13 +106,16 @@ int main(void)
 
     saved.c_lflag &= ~ECHO;
     CHECK(tcsetattr(m, TCSAFLUSH, &saved) == 0);
-    CHECK(write(m, "ping\n", 5) == 5);
+    CHECK(fcntl(s, F_SETFL, 0) == 0);
     int pid = fork(), status;
     CHECK(pid >= 0);
     if (!pid) _exit(child(m, s));
     CHECK(close(s) == 0);
-    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     poller.fd = m;
+    CHECK(poll(&poller, 1, 5000) == 1 && read(m, buf, 1) == 1 && buf[0] == '!');
+    CHECK(inspect_child(pid, st.st_rdev) == 0 && tcgetpgrp(m) == pid);
+    CHECK(write(m, "ping\n", 5) == 5);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(poll(&poller, 1, 1000) == 1 && (poller.revents & POLLIN));
     CHECK(read(m, buf, sizeof buf) == 6 && !memcmp(buf, "pong\r\n", 6));
     CHECK(poll(&poller, 1, 0) == 1 && (poller.revents & POLLHUP));
@@ -99,7 +127,8 @@ int main(void)
         m = posix_openpt(flags);
         CHECK(m >= 0 && unlockpt(m) == 0);
         s = ioctl(m, TIOCGPTPEER, flags | O_NONBLOCK);
-        CHECK(s >= 0 && close(m) == 0);
+        CHECK(s >= 0 && fstat(s, &st) == 0 && (st.st_mode & 0777) == 0620);
+        CHECK(close(m) == 0);
         CHECK(read(s, buf, sizeof buf) == 0 && close(s) == 0);
     }
     puts("PTY guest ABI passed");

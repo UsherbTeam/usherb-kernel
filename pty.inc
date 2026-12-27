@@ -29,6 +29,7 @@ struct pt_queue {
 };
 struct pt_pair {
     int master, locked, slaves, ever_opened, sid, group, stopped, quoted;
+    unsigned mode; /* permissions of the live devpts slave */
     struct pt_termios term;
     uint16_t winsize[4];
     struct pt_queue input, output;
@@ -76,11 +77,11 @@ static struct pt_pair *pt_get(const struct file *f)
     return &pts->pairs[(f->device > 0 ? f->device : -f->device) - 1];
 }
 
-static int pt_session(void)
+static int pt_session(int sid)
 {
     for (int i = 0; i < PT_COUNT; ++i) {
         struct pt_pair *p = &pts->pairs[i];
-        if (p->master && p->sid && p->sid == runtime_sid()) return i;
+        if (p->master && p->sid && p->sid == sid) return i;
     }
     return -1;
 }
@@ -90,7 +91,7 @@ static int pt_attach(struct pt_pair *p)
     int sid = runtime_sid();
     if (!sid || sid != process_id() || !p->master) return -EPERM;
     if (p->sid == sid) return 0;
-    if (p->sid || pt_session() >= 0) return -EPERM;
+    if (p->sid || pt_session(sid) >= 0) return -EPERM;
     p->sid = sid;
     p->group = runtime_pgid();
     return 0;
@@ -114,6 +115,7 @@ static int pt_open(int master, int n, unsigned flags)
     if (master) {
         memset(p, 0, sizeof *p);
         p->master = p->locked = 1;
+        p->mode = 0620;
         p->term = (struct pt_termios){
             0x500, 5, 0xbf, 0x8a3b, 0,
             {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22},

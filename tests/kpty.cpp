@@ -44,7 +44,7 @@ protected:
 private:
     template<size_t N> void mark(const char (&s)[N])
     {
-        const auto written = write(diagnostic, s, N - 1);
+        const auto written = ::write(diagnostic, s, N - 1);
         (void)written;
     }
 };

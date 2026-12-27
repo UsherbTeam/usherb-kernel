@@ -126,10 +126,10 @@ unsigned long vfs_fd_token(int fd)
 }
 
 #include "ipc.inc"
-#include "proc.inc"
 #ifdef NATIVE_DESKTOP
 #include "pty.inc"
 #endif
+#include "proc.inc"
 
 static int file_readable(struct file *f)
 {
@@ -453,9 +453,10 @@ static struct file *fd_target(const char *p)
 static const char *link_target(const char *p)
 {
     struct proc_view v;
-    if (proc_lookup(p, &v) && EQ(v.leaf, "/exe")) return v.path;
-    if (EQ(p, "/proc/self/cwd"))
-        return current.cwd_tag == proc_tag(current.cwd) ? current.cwd : NULL;
+    if (proc_lookup(p, &v)) {
+        if (EQ(v.leaf, "/exe")) return v.path;
+        if (EQ(v.leaf, "/cwd")) return proc_cwd(&v);
+    }
     struct file *f = fd_target(p);
     return f ? f->path : NULL;
 }
@@ -668,7 +669,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
         if (device == 0x502) return pt_open(1, 0, flags);
         if (device) return pt_open(0, device - 0x8800u, flags);
         if (EQ(p, "/dev/tty")) {
-            int pair = pt_session();
+            int pair = pt_session(runtime_sid());
             if (pair >= 0) return pt_open(0, pair, flags);
         }
     }
@@ -1005,7 +1006,14 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         s.mode = 0020444;
         s.rdev = (13u << 8) | (64u + input_device(p)); /* Linux evdev */
         break;
-    case TTY_NODE: s.mode = 0020666; s.rdev = tty_device(p); break;
+    case TTY_NODE:
+        s.mode = 0020666;
+        s.rdev = tty_device(p);
+#ifdef NATIVE_DESKTOP
+        if (s.rdev >= 0x8800u && s.rdev < 0x8800u + PT_COUNT)
+            s.mode = 0020000 | pts->pairs[s.rdev - 0x8800u].mode;
+#endif
+        break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case URANDOM_NODE: s.mode = 0020444; s.rdev = 0x109; s.blksize = 4096; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
@@ -1470,12 +1478,21 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         char path[PATH];
         if (nr == 91) {
             if (!file) return -EBADF;
+            if (pt_fd(file) && file->device < 0) {
+                pt_get(file)->mode = b & 07777;
+                return 0;
+            }
             if (file->kind != FILE_NODE && file->kind != DIR_NODE) return -EOPNOTSUPP;
             return home_path(file->path) ? home_chmod(file->path, b) : -EROFS;
         }
         if (nr == 452 && (d & ~0x1100UL)) return -EINVAL;
         TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
                       nr == 452 ? d : 0, path, 0));
+        unsigned device = pt_device(path);
+        if (device >= 0x8800u && device < 0x8800u + PT_COUNT) {
+            pts->pairs[device - 0x8800u].mode = (nr == 90 ? b : c) & 07777;
+            return 0;
+        }
         if (home_path(path)) return home_chmod(path, nr == 90 ? b : c);
         size_t bytes;
         int kind = inspect(path, &bytes);

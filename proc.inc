@@ -12,7 +12,7 @@ struct task_name { int set; char text[16]; };
 static struct task_name thread_names[VFS_SLOTS];
 
 struct proc_view {
-    unsigned slot;
+    unsigned slot, leader;
     int pid, tid, ppid, task;
     char state;
     const char *path, *leaf;
@@ -64,6 +64,7 @@ static int proc_lookup(const char *p, struct proc_view *v)
         if (v->pid == pid) break;
     }
     if (v->slot == VFS_SLOTS) return 0;
+    v->leader = v->slot;
     if (!tid) return 1;
     for (v->slot = 0; v->slot < VFS_SLOTS; ++v->slot) {
         int owner;
@@ -112,6 +113,16 @@ static uint64_t proc_tag(const char *p)
     struct proc_view v;
     if (strncmp(p, "/proc/", 6) || p[6] == 's') return 0;
     return proc_lookup(p, &v) ? generation[v.slot] : 0;
+}
+
+/* A thread group has one working directory. Never use a thread's own
+ * (possibly recycled) slot, and don't expose a previous occupant's cwd. */
+static const char *proc_cwd(const struct proc_view *v)
+{
+    const struct context *ctx = &contexts[v->leader];
+    if (v->state == 'Z' || !ctx->cwd[0] || ctx->cwd_tag != proc_tag(ctx->cwd))
+        return NULL;
+    return ctx->cwd;
 }
 
 static int proc_stale(const struct file *f)
@@ -198,7 +209,8 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
     if (!proc_lookup(p, &v) || !proc_is_dir(&v)) return 0;
     if (*v.leaf) proc_list(v.pid, emit);
     else {
-        if (EQ(p, "/proc/self")) { emit("cwd", 0); emit("fd", 1); }
+        if (proc_cwd(&v)) emit("cwd", 0);
+        if (EQ(p, "/proc/self")) emit("fd", 1);
         if (!v.task) emit("task", 1);
         emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
     }
@@ -309,8 +321,20 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         p = proc_number(p, v.ppid); *p++ = ' ';
         p = proc_number(p, group > 0 ? group : 0); *p++ = ' ';
         p = proc_number(p, session > 0 ? session : 0);
-        /* Fields 7..24 end at RSS. Counters are not yet measured. */
-        for (unsigned field = 7; field <= 24; ++field) {
+        /* tty_nr and tpgid describe the controlling terminal of the
+         * queried session, even when a different process reads stat. */
+        unsigned device = 0, foreground = 0;
+#ifdef NATIVE_DESKTOP
+        int pair = pt_session(session);
+        if (pair >= 0) {
+            device = 0x8800u + pair;
+            foreground = pts->pairs[pair].group;
+        }
+#endif
+        *p++ = ' '; p = proc_number(p, device);
+        *p++ = ' '; p = foreground ? proc_number(p, foreground) : proc_text(p, "-1");
+        /* Fields 9..24 end at RSS. Counters are not yet measured. */
+        for (unsigned field = 9; field <= 24; ++field) {
             *p++ = ' ';
             p = proc_number(p, field == 20 ? threads : 0);
         }
