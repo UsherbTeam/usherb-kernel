@@ -42,7 +42,7 @@ def session(home=None):
                 events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
                 from collections import Counter
                 print("Syscall counts", Counter(events).most_common(10))
-                print("Syscall tail (pid, nr, status, option)", events[-30:])
+                print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
                 print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
                       e[2] != -2})[:50], flush=True)
 
@@ -54,6 +54,9 @@ def resources():
         with session(disk) as vm:
             vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
     with session() as vm:
+        vm.run("pairtest", "pairtest OK", timeout=40)
+        vm.run("waketest", "waketest OK", timeout=40)
+        vm.run("memfdtest", "memfdtest OK", timeout=40)
         vm.run("locktest", "locktest OK", timeout=40)
         vm.run("resourcestest", "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
@@ -79,7 +82,10 @@ def application(name):
                 log.extend(data)
                 if len(log) > 160000:
                     raise RuntimeError("Too many application diagnostics")
-                if b"first frame" in log or b"User fault" in log or b"native exit" in log:
+                # The guest writes one byte at a time. Drain the diagnostic
+                # line before taking a screenshot or interrupting the VM.
+                if any(marker in log and b"\n" in log[log.index(marker):]
+                       for marker in (b"first frame", b"User fault", b"native exit")):
                     break
         print(log[-3400:].decode(errors="replace"), flush=True)
         if b"first frame" not in log:

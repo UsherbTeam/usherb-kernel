@@ -193,7 +193,7 @@ static void release_file(struct file *f)
 #endif
     if (f->kind == EPOLL_NODE) f->set->used = 0;
     if (f->kind == SOCKET_NODE) close_endpoint(f->socket);
-    if (f->kind == SHM_NODE) ipc->shared[f->shm].open = 0;
+    if (f->kind == SHM_NODE) --ipc->shared[f->shm].open;
     if (f->kind == FB_NODE) display_release();
     if (f->kind == INPUT_NODE) input_close(f->device);
     if (f->kind == PIPE_NODE) {
@@ -428,12 +428,8 @@ static int command(const char *p)
     return 0;
 }
 
-static const char *link_target(const char *p)
+static struct file *fd_target(const char *p)
 {
-    struct proc_view v;
-    if (proc_lookup(p, &v) && EQ(v.leaf, "/exe")) return v.path;
-    if (EQ(p, "/proc/self/cwd"))
-        return current.cwd_tag == proc_tag(current.cwd) ? current.cwd : NULL;
     unsigned fd = 0;
     if (EQ(p, "/dev/stdin")) fd = 0;
     else if (EQ(p, "/dev/stdout")) fd = 1;
@@ -449,7 +445,18 @@ static const char *link_target(const char *p)
             if (fd >= NFD) return NULL;
         }
     }
-    return get(fd) && !proc_stale(get(fd)) ? get(fd)->path : NULL;
+    struct file *f = get(fd);
+    return f && !proc_stale(f) ? f : NULL;
+}
+
+static const char *link_target(const char *p)
+{
+    struct proc_view v;
+    if (proc_lookup(p, &v) && EQ(v.leaf, "/exe")) return v.path;
+    if (EQ(p, "/proc/self/cwd"))
+        return current.cwd_tag == proc_tag(current.cwd) ? current.cwd : NULL;
+    struct file *f = fd_target(p);
+    return f ? f->path : NULL;
 }
 
 /* These paths are part of the kernel's namespace even without a data disk.
@@ -611,8 +618,11 @@ static int inspect(const char *path, size_t *size)
     return FILE_NODE;
 }
 
-static int open_file(const char *p, unsigned flags)
+static int open_file(const char *p, unsigned flags, unsigned mode)
 {
+#ifndef NATIVE_DESKTOP
+    (void)mode;
+#endif
     int fd = free_fd(0);
     if (fd < 0) return fd;
     struct file *f = free_file();
@@ -620,6 +630,13 @@ static int open_file(const char *p, unsigned flags)
     const char *target = link_target(p);
     if ((flags & NOFOLLOW) && (target || EQ(p, "/proc/self") || EQ(p, "/proc/thread-self")))
         return -ELOOP;
+    /* A proc descriptor link grants access to that particular open object.
+       Never reconstruct a memfd from the printable "memfd:[NN]" name. */
+    if (target && *target != '/') {
+        struct file *source = fd_target(p);
+        if (source && source->kind == SHM_NODE)
+            return reopen_memfd(source, fd, f, flags);
+    }
     if (target) p = target;
     size_t size;
     int type = inspect(p, &size);
@@ -629,7 +646,7 @@ static int open_file(const char *p, unsigned flags)
         if (pt_child(p)) return -EROFS;
 #endif
 #ifdef NATIVE_DESKTOP
-        if (home_path(p)) TRY(home_create(p, 0));
+        if (home_path(p)) TRY(home_create(p, 0, mode & ~runtime_umask()));
         else
 #endif
         TRY(status(fs_touch(p)));
@@ -699,7 +716,7 @@ int vfs_init(void)
     memset(contexts, 0, sizeof contexts);
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
-    for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2));
+    for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2, 0));
     int rc = fs_mount();
     archive_only = rc < 0;
     return rc;
@@ -780,7 +797,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
 {
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
-    if (!count) return 0;
+    if (!count && !(writing && f->kind == SOCKET_NODE)) return 0;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
 #ifdef NATIVE_DESKTOP
     if (pt_fd(f)) return pt_io(f, buf, count, writing);
@@ -985,8 +1002,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     if (s.dev == 8) {
         s.blksize = 32768;
         s.blocks = (s.size + 511) / 512;
-        if (type == DIR_NODE && strncmp(p, "/tmp/", 5) == 0) s.mode = 0040700;
-        if (type == DIR_NODE && EQ(p, "/tmp")) s.mode = 0041777;
+        s.mode = (s.mode & ~07777u) | home_mode(s.ino);
     }
 #endif
     *out = s;
@@ -1325,7 +1341,7 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     if (f->kind == FB_NODE)
         return request == USHERB_FB_DRAW ? draw_request(f, arg) : fb_ioctl(f, request, arg);
     if ((f->kind == PIPE_NODE || f->kind == SOCKET_NODE) && request == 0x541b) { /* FIONREAD */
-        int available = f->kind == PIPE_NODE ? f->pipe->length : f->socket->rx.length;
+        int available = f->kind == PIPE_NODE ? f->pipe->length : socket_bytes(f->socket);
         if (!user_writable(arg, sizeof available)) return -EFAULT;
         memcpy((void *)arg, &available, sizeof available);
         return 0;
@@ -1419,6 +1435,21 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 65: case 66: return sem_op(nr, a, b, c, d);
     case 220: /* glibc routes semop through semtimedop with NULL timeout. */
         return d ? -EOPNOTSUPP : sem_op(65, a, b, c, 0);
+    case 90: case 91: case 268: case 452: { /* chmod family */
+        char path[PATH];
+        if (nr == 91) {
+            if (!file) return -EBADF;
+            if (file->kind != FILE_NODE && file->kind != DIR_NODE) return -EOPNOTSUPP;
+            return home_path(file->path) ? home_chmod(file->path, b) : -EROFS;
+        }
+        if (nr == 452 && (d & ~0x1100UL)) return -EINVAL;
+        TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
+                      nr == 452 ? d : 0, path, 0));
+        if (home_path(path)) return home_chmod(path, nr == 90 ? b : c);
+        size_t bytes;
+        int kind = inspect(path, &bytes);
+        return kind < 0 ? kind : -EROFS;
+    }
     case 73: return file_lock(file, b);
     case 82: case 264: case 316: /* rename, renameat, renameat2 */
         return home_move(nr, a, b, c, d, e);
@@ -1507,8 +1538,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (nr == 332) return stat_extended(path, b, c, e);
     const char *target = link_target(path);
     switch (nr) {
-    case 2: case 257: return open_file(path, b); /* open / openat */
-    case 85: return open_file(path, CREATE | TRUNC | 1); /* creat */
+    case 2: case 257: return open_file(path, b, c); /* open / openat */
+    case 85: return open_file(path, CREATE | TRUNC | 1, b); /* creat */
     case 4: case 6: case 262: /* stat / lstat / newfstatat */
         return attributes(path, b, nr == 6 || (nr == 262 && (c & 0x100)));
     case 21: case 269: case 439: { /* access / faccessat / faccessat2 */
@@ -1540,7 +1571,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
             package_file(path, &unused)) return -EEXIST;
 #ifdef NATIVE_DESKTOP
-        if (home_path(path)) return home_create(path, 1);
+        if (home_path(path)) return home_create(path, 1, b & ~runtime_umask());
 #endif
         return status(fs_mkdir(path));
     }

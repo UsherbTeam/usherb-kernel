@@ -51,7 +51,7 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
         if (a || (b & ~010000UL)) return -EINVAL;
         int fd = free_fd(0);
         if (fd < 0) return fd;
-        struct file f = {.kind = SHM_NODE, .shm = slot, .flags = 2};
+        struct file f = {.kind = SHM_NODE, .shm = slot, .flags = (b & 010000) ? 0u : 2u};
         current.fd[fd].file = &f;
         long rc = runtime_call(9, 0, m->length, (b & 010000) ? 1 : 3, 1, fd, 0);
         current.fd[fd].file = NULL;

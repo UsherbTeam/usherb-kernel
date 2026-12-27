@@ -14,8 +14,10 @@ enum {
     EAFNOSUPPORT = 97, EADDRINUSE = 98, EISCONN = 106, ENOTCONN = 107,
     ECONNREFUSED = 111
 };
+enum { SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_SEQPACKET = 5 };
 enum {
-    MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 64, MSG_WAITALL = 256,
+    MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_TRUNC = 32, MSG_DONTWAIT = 64,
+    MSG_EOR = 128, MSG_WAITALL = 256,
     MSG_NOSIGNAL = 0x4000, MSG_MORE = 0x8000, MSG_CMSG_CLOEXEC = 0x40000000
 };
 
@@ -31,10 +33,11 @@ struct unix_address { uint16_t family; char path[UNIX_PATH]; };
 _Static_assert(sizeof(struct message) == 56 && sizeof(struct control_header) == 16 &&
                sizeof(struct unix_address) == 110, "x86-64 socket ABI");
 
-/* Each batch owns its references from the first byte sent until that byte
- * is received or discarded. Distances are relative to the queue head. */
+/* Streams keep an ancillary batch at its byte offset from the queue head.
+ * Packet sockets keep one batch per record, including empty records and
+ * records without descriptors. A batch owns all its queued references. */
 struct rights {
-    size_t skip;
+    union { size_t skip, packet_length; };
     unsigned count;
     struct file *files[MAX_RIGHTS];
 };
@@ -44,6 +47,7 @@ struct pending_send { int saved; struct rights batch; };
 
 struct endpoint {
     enum { UNUSED, FRESH, LISTENER, CONNECTED } state;
+    unsigned type;
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
     int no_read, no_write, peer_pid, listener_pid;
@@ -52,6 +56,8 @@ struct endpoint {
     struct channel rx;
 };
 struct binding { char path[UNIX_PATH]; struct endpoint *owner; };
+/* open counts distinct open descriptions. dup, SCM_RIGHTS and fork
+   retain the description via file.refs. Mappings pin the object separately. */
 struct shared_file { unsigned open, maps, seals, first; size_t length; };
 
 enum { NSETS = 8, NWATCH = 64 };
@@ -170,6 +176,12 @@ int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
     return f->shm;
 }
 
+int vfs_shm_readonly(int fd)
+{
+    struct file *f = get(fd);
+    return f && f->kind == SHM_NODE && !(f->flags & 3);
+}
+
 int vfs_shm_writable(int id)
 {
     if ((unsigned)id >= SHM_COUNT) return 0;
@@ -208,6 +220,23 @@ static int memfd_create(unsigned long name, unsigned flags)
     return -ENOSPC;
 }
 
+/* Firefox opens /proc/self/fd/N read-only to give another process a
+   restricted handle. Unlike dup this starts at offset zero, with its own
+   status flags. Reopening must never turn a reader back into a writer. */
+static int reopen_memfd(const struct file *source, int fd, struct file *f, unsigned flags)
+{
+    if ((flags & (CREATE | EXCL)) == (CREATE | EXCL)) return -EEXIST;
+    if (flags & DIRECTORY) return -ENOTDIR;
+    if (flags & (3 | TRUNC | 010000000u) || (source->flags & 3) == 1)
+        return -EACCES; /* O_PATH and write opens are not supported here. */
+    *f = (struct file){ .kind = SHM_NODE, .refs = 1, .shm = source->shm,
+                        .flags = flags & ~(CREATE | EXCL | CLOEXEC) };
+    strcpy(f->path, source->path);
+    ++ipc->shared[f->shm].open;
+    current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+    return fd;
+}
+
 /* One contiguous extent per memfd. Allocate only the pages needed for
  * this buffer, leaving the rest for other windows and small keymaps. */
 static unsigned shm_pages(size_t n)
@@ -230,7 +259,7 @@ static int shm_available(const struct shared_file *m, unsigned first, unsigned p
 static int shm_resize(struct file *f, size_t length)
 {
     if (!f) return -EBADF;
-    if (f->kind != SHM_NODE || (long)length < 0) return -EINVAL;
+    if (f->kind != SHM_NODE || !(f->flags & 3) || (long)length < 0) return -EINVAL;
     if (length > SHM_MAX) return -EFBIG;
     struct shared_file *m = &ipc->shared[f->shm];
     if (m->length == length) return 0;
@@ -264,6 +293,7 @@ static int shm_allocate(struct file *f, unsigned mode, long offset, long length)
 {
     if (!f) return -EBADF;
     if (f->kind != SHM_NODE || mode) return -EOPNOTSUPP;
+    if (!(f->flags & 3)) return -EBADF;
     if (offset < 0 || length <= 0) return -EINVAL;
     if (offset > SHM_MAX || length > SHM_MAX - offset) return -EFBIG;
     size_t end = offset + length;
@@ -296,7 +326,7 @@ static int shm_control(struct file *f, int cmd, unsigned bits)
     if (f->kind != SHM_NODE) return -EINVAL;
     struct shared_file *m = &ipc->shared[f->shm];
     if (cmd == 1034) return m->seals; /* F_GET_SEALS */
-    if (m->seals & 1) return -EPERM;
+    if (!(f->flags & 3) || (m->seals & 1)) return -EPERM;
     /* F_SEAL_SEAL, SHRINK, GROW and WRITE. Existing shared mappings may
      * permit writes. Refuse sealing until they have all been unmapped. */
     if (bits & ~15u) return -EINVAL;
@@ -390,6 +420,7 @@ static struct endpoint *new_endpoint(void)
         if (s->state == UNUSED) {
             memset(s, 0, sizeof *s);
             s->state = FRESH;
+            s->type = SOCK_STREAM;
             return s;
         }
     }
@@ -406,7 +437,7 @@ static void clear_rx(struct endpoint *s)
 static void close_endpoint(struct endpoint *s)
 {
     /* A pending server endpoint can only be CONNECTED, never a listener.
-     * Socket descriptors cannot be queued as rights, so teardown is acyclic. */
+     * Queued socket rights are checked for cycles before insertion. */
     while (s->waiting) close_endpoint(s->pending[--s->waiting]);
     for (unsigned i = 0; i < NSOCK; ++i)
         if (ipc->bindings[i].owner == s) ipc->bindings[i].owner = NULL;
@@ -444,8 +475,10 @@ static void link_endpoints(struct endpoint *a, struct endpoint *b, int peer_pid)
 static int create_socket(int pair, int family, unsigned type, int protocol, unsigned long dst)
 {
     if (family != 1) return -EAFNOSUPPORT; /* AF_UNIX */
-    if ((type & ~(NONBLOCK | CLOEXEC)) != 1) return -EOPNOTSUPP; /* SOCK_STREAM */
-    if (protocol) return -EPROTONOSUPPORT;
+    unsigned kind = type & ~(NONBLOCK | CLOEXEC);
+    if (kind != SOCK_STREAM &&
+        (!pair || (kind != SOCK_DGRAM && kind != SOCK_SEQPACKET))) return -EOPNOTSUPP;
+    if (protocol && protocol != 1) return -EPROTONOSUPPORT;
     int fd[2];
     if (pair && !user_writable(dst, sizeof fd)) return -EFAULT;
     struct endpoint *s = new_endpoint();
@@ -460,6 +493,7 @@ static int create_socket(int pair, int family, unsigned type, int protocol, unsi
         drop(fd[0]);
         return fd[1];
     }
+    s->type = t->type = kind;
     link_endpoints(s, t, process_id());
     memcpy((void *)dst, fd, sizeof fd);
     return 0;
@@ -567,13 +601,25 @@ static int socket_accept(struct file *f, unsigned long addr, unsigned long len, 
 
 static int socket_eof(const struct endpoint *s)
 {
-    return s->no_read || !s->peer || s->peer->no_write;
+    return s->no_read || (s->type != SOCK_DGRAM && (!s->peer || s->peer->no_write));
+}
+
+/* FIONREAD sees only the next record. A zero-byte record is still readable. */
+static size_t socket_bytes(const struct endpoint *s)
+{
+    if (s->type == SOCK_STREAM) return s->rx.length;
+    return s->batches ? s->rights[0].packet_length : 0;
+}
+
+static int socket_has_data(const struct endpoint *s)
+{
+    return s->type == SOCK_STREAM ? s->rx.length != 0 : s->batches != 0;
 }
 
 static int socket_readable(const struct endpoint *s)
 {
     if (s->state == LISTENER) return s->waiting != 0;
-    return s->state == CONNECTED && (s->rx.length || socket_eof(s));
+    return s->state == CONNECTED && (socket_has_data(s) || socket_eof(s));
 }
 
 static short socket_poll(const struct endpoint *s, short events)
@@ -582,7 +628,7 @@ static short socket_poll(const struct endpoint *s, short events)
     if (s->state == LISTENER) return result;
     if (s->state == FRESH) return HUP | (events & (OUT | WRNORM));
     if (socket_eof(s)) result |= events & RDHUP;
-    if (!s->peer || (s->no_read && s->no_write)) result |= HUP;
+    if ((!s->peer && s->type != SOCK_DGRAM) || (s->no_read && s->no_write)) result |= HUP;
     if (s->no_write || !s->peer || s->peer->no_read ||
         (s->peer->rx.length < PIPE_SIZE && s->peer->batches < MAX_BATCH))
         result |= events & (OUT | WRNORM);
@@ -613,7 +659,7 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     int out[3] = {0};
     unsigned bytes = sizeof(int), cap;
     switch (opt) {
-    case 3: out[0] = 1; break; /* SO_TYPE */
+    case 3: out[0] = s->type; break; /* SO_TYPE */
     case 4: case 38: break; /* SO_ERROR, SO_PROTOCOL */
     case 7: case 8: out[0] = PIPE_SIZE; break;
     case 17: /* SO_PEERCRED */
@@ -655,13 +701,35 @@ static int collect_rights(const struct message *m, struct rights *r)
             memcpy(&fd, p + sizeof h + i, sizeof fd);
             struct file *f = get(fd);
             if (!f) return -EBADF;
-            if (f->kind == SOCKET_NODE || f->kind == EPOLL_NODE) return -EOPNOTSUPP;
+            if (f->kind == EPOLL_NODE ||
+                (f->kind == SOCKET_NODE && f->socket->state != CONNECTED))
+                return -EOPNOTSUPP;
             r->files[r->count++] = f;
         }
         size_t space = (h.length + 7) & ~7UL;
         if (space >= left) break;
         left -= space;
         p += space;
+    }
+    return 0;
+}
+
+/* Endpoints do not own their peers. Only queued rights retain connected
+ * sockets. Reject a new edge if any transitively held socket is the target.
+ * The visited set also bounds recursion by the number of endpoints. */
+static int reaches_socket(const struct rights *r, const struct endpoint *target,
+                          unsigned char seen[NSOCK])
+{
+    for (unsigned i = 0; i < r->count; ++i) {
+        const struct file *f = r->files[i];
+        if (f->kind != SOCKET_NODE) continue;
+        const struct endpoint *s = f->socket;
+        if (s == target) return 1;
+        unsigned index = s - ipc->endpoints;
+        if (seen[index]) continue;
+        seen[index] = 1;
+        for (unsigned j = 0; j < s->batches; ++j)
+            if (reaches_socket(&s->rights[j], target, seen)) return 1;
     }
     return 0;
 }
@@ -695,7 +763,7 @@ static size_t deliver_rights(struct rights *r, struct message *m, unsigned flags
     return used;
 }
 
-static void consume_stream(struct endpoint *s, size_t n, int delivered)
+static void consume_socket(struct endpoint *s, size_t n, int delivered)
 {
     if (delivered) {
         struct rights *r = s->rights;
@@ -703,12 +771,14 @@ static void consume_stream(struct endpoint *s, size_t n, int delivered)
         --s->batches;
         memmove(r, r + 1, s->batches * sizeof *r);
     }
-    for (unsigned i = 0; i < s->batches; ++i) s->rights[i].skip -= n;
+    if (s->type == SOCK_STREAM)
+        for (unsigned i = 0; i < s->batches; ++i) s->rights[i].skip -= n;
     queue_consume(&s->rx, n);
 }
 
-/* Operations on a byte stream may be partial. Stop immediately before
- * the next ancillary record so no read or retry can lose its first byte. */
+/* Shared path for read[v], write[v], recv[from|msg] and send[to|msg].
+ * A stream may be partial but cannot cross an ancillary boundary. A record
+ * must fit in full on send and is consumed as a unit even on a short read. */
 static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, size_t total,
                       int writing, unsigned flags, struct message *m)
 {
@@ -716,21 +786,26 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
     if (s->state != CONNECTED) return -ENOTCONN;
     unsigned allowed = MSG_DONTWAIT | MSG_NOSIGNAL |
                        (writing ? MSG_MORE : MSG_PEEK | MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    int packet = s->type != SOCK_STREAM;
+    if (packet) allowed |= writing ? MSG_EOR : MSG_TRUNC;
     if (flags & ~allowed) return -EOPNOTSUPP;
-    if (!total) {
+    if (!packet && !total) {
         if (m && !writing) m->controllen = 0;
         return 0;
     }
     struct rights outgoing = {0};
     struct endpoint *dest = writing ? s->peer : s;
     int deliver = 0;
+    size_t consumed = 0;
     if (writing) {
+        if (!dest && s->type == SOCK_DGRAM) return -ECONNREFUSED;
         if (!dest || s->no_write || dest->no_read) return -EPIPE;
+        if (packet && total > PIPE_SIZE) return -EMSGSIZE;
         struct pending_send *pending = m ? &ipc->pending[process_slot()] : NULL;
         if (pending && pending->saved) outgoing = pending->batch;
         else if (m) TRY(collect_rights(m, &outgoing));
         size_t room = PIPE_SIZE - dest->rx.length;
-        if (!room || dest->batches == MAX_BATCH) {
+        if ((packet ? total > room : !room) || dest->batches == MAX_BATCH) {
             int rc = would_block(f, flags);
             /* Only retain references on the first blocking return. Never
              * pin on EAGAIN or look up fd numbers again after a retry. */
@@ -741,24 +816,37 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
             }
             return rc;
         }
+        if (outgoing.count) {
+            unsigned char seen[NSOCK] = {0};
+            if (reaches_socket(&outgoing, dest, seen)) return -ELOOP;
+        }
         if (total > room) total = room;
     } else {
-        if (!s->rx.length) {
+        if (!socket_has_data(s)) {
             if (!socket_eof(s)) return would_block(f, flags);
             if (m) m->controllen = 0;
             return 0;
         }
-        if (total > s->rx.length) total = s->rx.length;
-        deliver = s->batches && !s->rights[0].skip;
-        if (s->batches > (unsigned)deliver && total > s->rights[deliver].skip)
-            total = s->rights[deliver].skip;
+        if (packet) {
+            consumed = socket_bytes(s);
+            if (total < consumed && m) m->flags |= MSG_TRUNC;
+            if (total > consumed) total = consumed;
+            deliver = 1;
+        } else {
+            if (total > s->rx.length) total = s->rx.length;
+            deliver = s->batches && !s->rights[0].skip;
+            if (s->batches > (unsigned)deliver && total > s->rights[deliver].skip)
+                total = s->rights[deliver].skip;
+            consumed = total;
+        }
     }
 
     struct channel *q = &dest->rx;
     queue_vectors(q, iov, iovlen, total, writing);
     if (writing) {
-        if (outgoing.count) {
-            outgoing.skip = q->length;
+        if (packet || outgoing.count) {
+            if (packet) outgoing.packet_length = total;
+            else outgoing.skip = q->length;
             /* The queue owns its own references. The scheduler releases
              * any temporary pins once this syscall completes. */
             retain_rights(&outgoing);
@@ -767,7 +855,8 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         q->length += total;
     } else {
         if (m) m->controllen = deliver ? deliver_rights(s->rights, m, flags) : 0;
-        if (!(flags & MSG_PEEK)) consume_stream(s, total, deliver);
+        if (!(flags & MSG_PEEK)) consume_socket(s, consumed, deliver);
+        if (flags & MSG_TRUNC) return consumed;
     }
     return total;
 }
@@ -788,7 +877,9 @@ static long socket_message(struct file *f, unsigned long addr, unsigned flags, i
     TRY(vectors_copy(m.iov, m.iovlen, writing, &total));
     long rc = stream_io(f, ipc->vectors, m.iovlen, total, writing, flags, &m);
     if (rc >= 0 && !writing) {
-        m.namelen = m.name ? address_out(f->socket->peer_name, m.name, m.namelen) : 0;
+        /* Unbound AF_UNIX packet pairs have no sender pathname. */
+        m.namelen = m.name && f->socket->type == SOCK_STREAM ?
+            address_out(f->socket->peer_name, m.name, m.namelen) : 0;
         memcpy((void *)addr, &m, sizeof m);
     }
     return rc;
@@ -818,7 +909,7 @@ static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsig
         if (len && !user_writable(e, len)) return -EFAULT;
         long rc = stream_io(f, &v, 1, c, 0, d, NULL);
         if (rc >= 0) {
-            len = address_out(s->peer_name, e, len);
+            len = s->type == SOCK_STREAM ? address_out(s->peer_name, e, len) : 0;
             memcpy((void *)h, &len, sizeof len);
         }
         return rc;

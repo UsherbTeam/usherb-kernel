@@ -9,7 +9,9 @@ int home_path(const char *p);
    stat returns 1 for directories, 0 for regular files. */
 int home_stat(const char *p, unsigned long *size);
 int home_ino(const char *p);
-int home_create(const char *p, int directory);
+unsigned home_mode(unsigned id);
+int home_chmod(const char *p, unsigned mode);
+int home_create(const char *p, int directory, unsigned mode);
 int home_unlink(const char *p, int directory);
 int home_rename(const char *old, const char *to);
 int home_truncate(const char *p, unsigned long size);

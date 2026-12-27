@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("ptytest", "hometest", "resourcestest", "locktest"):
+    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # KService can regenerate its local catalogue. KIO also ships helpers
     # outside the standard plugin directory on Ubuntu.

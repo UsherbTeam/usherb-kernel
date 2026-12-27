@@ -16,8 +16,11 @@ if [[ -f /usr/share/usherb/native-versions ]]; then
     export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
     export KATE_SKIP_DBUS=1
     export SHELL=/bin/bash USER=root LOGNAME=root LANG=C.UTF-8
+    saved_umask=$(umask)
+    umask 077
     for d in "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; do
         [[ -d "$d" ]] || mkdir "$d"
     done
+    umask "$saved_umask"
 fi
 exec /bin/bash --noprofile --norc --noediting -i

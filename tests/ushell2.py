@@ -6,7 +6,7 @@ import time
 
 from boot import boot
 from qt import check_pixels, save_frame, until
-from yde import ACCENT, FOCUSED, READY, exit_yde, key, text_samples
+from yde import ACCENT, FOCUSED, READY, exit_yde, key, serial_exit, text_samples
 
 
 MODE = (1280, 720)
@@ -94,6 +94,12 @@ def run_ushell2(vm):
             [(23, 17, ACCENT), (722, 78, FOCUSED)] + text_samples("42", 50, 124, 0x10111a))
     key(vm, "f8")
     samples(vm, "uShell 2 restored", shell + result)
+    for code in (*"ushell", "ret"):
+        key(vm, code)
+    samples(vm, "ushell command", [(23, 17, ACCENT), (722, 78, FOCUSED)])
+    for code in (*"ushell2", "ret"):
+        key(vm, code)
+    samples(vm, "ushell2 command in the same session", shell + result)
     key(vm, "f3")
     samples(vm, "Linux applications menu", [(519, 201, ACCENT)])
     key(vm, "f3")
@@ -109,6 +115,17 @@ def run_ushell2(vm):
     launch(vm, "yde --ushell2 800x600")
     check_pixels(vm, "uShell 2 option", [(155, 113, RIM), (175, 137, SAND)])
     exit_yde(vm, old_mode)
+
+    launch(vm, "ushell2 2560x1440")
+    def qhd(frame):
+        def at(x, y):
+            i = 3 * (y*2560 + x)
+            return int.from_bytes(frame[i:i+3], "big")
+        return at(38, 10) == ACTIVE and all(
+            at(x+640, y+360) == ink for x, y, ink in shell[3:] + logo)
+    until(vm, "QHD uShell 2", qhd, (2560, 1440))
+    save_frame(vm, "ushell2-1440p")
+    serial_exit(vm, old_mode)
 
 
 if __name__ == "__main__":

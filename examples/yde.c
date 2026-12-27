@@ -54,6 +54,7 @@ static void raise_win(int id);
 static void release_input(void);
 static void refresh_linux(void);
 static void linux_menu(void);
+static void switch_theme(void);
 static int open_linux(int i);
 #ifdef NATIVE_DESKTOP
 static char native_path[64];
@@ -347,7 +348,21 @@ static int term_submit(void)
     char *command = line + strspn(line, " \t");
     size_t verb = strcspn(command, " \t");
     int remote = verb == 5 && !strncmp(command, "linux", 5);
-    if (!busy && (remote || (verb == 2 && !strncmp(command, "qt", 2)))) {
+    /* Bare theme commands change this session. Keep Bash syntax,
+       arguments and the input to an active program intact. */
+    int single = !command[verb + strspn(command+verb, " \t")];
+#ifdef NATIVE_DESKTOP
+    int desktop_app = single && *command ? linux_find(command) : -1;
+#endif
+    if (!busy && single && ((verb == 6 && !strncmp(command, "ushell", 6)) ||
+                            (verb == 7 && !strncmp(command, "ushell2", 7)))) {
+        if (u2 != (verb == 7)) switch_theme();
+        if (u2) u2_desk = u2_home[TERM];
+#ifdef NATIVE_DESKTOP
+    } else if (!busy && desktop_app >= 0 && desktop_app < 4) {
+        action = open_linux(desktop_app);
+#endif
+    } else if (!busy && (remote || (verb == 2 && !strncmp(command, "qt", 2)))) {
         char *name = command + verb;
         name += strspn(name, " \t");
         size_t len = strlen(name);

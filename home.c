@@ -29,7 +29,12 @@ struct inode {
 struct block { uint16_t owner, logical; uint32_t crc; };
 struct page {
     union {
-        struct inode files[3];
+        /* Mode words use padding in existing inode pages. Zero indicates
+           a volume created before modes were recorded. */
+        struct {
+            struct inode files[3];
+            uint16_t modes[3];
+        };
         struct block blocks[126];
     } u;
     uint32_t index, reserved[2], crc;
@@ -330,7 +335,33 @@ static void unlink_name(unsigned id)
     touch(id);
 }
 
-int home_create(const char *p, int directory)
+static uint16_t *mode_word(unsigned id)
+{
+    return &vol->page[(id-1)/3].u.modes[(id-1)%3];
+}
+
+unsigned home_mode(unsigned id)
+{
+    if (!id || id > FILES) return 0;
+    unsigned bits = *mode_word(id);
+    if (bits & 0x8000) return bits & 07777;
+    if (id == 2) return 01777;
+    return node(id)->type == DIR ? 0755 : 0644;
+}
+
+int home_chmod(const char *p, unsigned mode)
+{
+    int id = home_ino(p);
+    if (id < 0) return id;
+    if (!id) return -2;
+    uint16_t value = 0x8000 | (mode & 07777);
+    if (*mode_word(id) == value) return 0;
+    *mode_word(id) = value;
+    touch(id);
+    return commit();
+}
+
+int home_create(const char *p, int directory, unsigned mode)
 {
     unsigned parent = 0;
     const char *name = 0;
@@ -341,6 +372,7 @@ int home_create(const char *p, int directory)
         struct inode *n = node(id);
         if (n->type) continue;
         n->type = directory ? DIR : REG;
+        *mode_word(id) = 0x8000 | (mode & 07777);
         n->size = 0;
         link_name(id, parent, name);
         return commit();
@@ -379,6 +411,7 @@ static int remove_node(unsigned id, int directory)
         discard(id, 0);
     }
     unlink_name(id);
+    *mode_word(id) = 0;
     memset(n, 0, sizeof *n);
     return 0;
 }

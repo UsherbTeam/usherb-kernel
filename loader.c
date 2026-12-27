@@ -330,7 +330,11 @@ static void hex(uintptr_t value) {
 _Noreturn void arch_fault(const uintptr_t *frame, uintptr_t cr2) {
     if ((frame[3] & 3) == 3) {
 #ifdef NATIVE_DESKTOP
+        extern int process_id(void);
+        extern const char *process_path(void);
         console_write("\nUser fault vector="); hex(frame[0]);
+        console_write(" pid="); hex(process_id());
+        console_write(" program="); console_write(process_path());
         console_write(" error="); hex(frame[1]);
         console_write(" rip="); hex(frame[2]);
         if (frame[0] == 14) {

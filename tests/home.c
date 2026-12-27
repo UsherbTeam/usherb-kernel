@@ -70,9 +70,15 @@ static void prepare(void)
     unsigned long before = available();
     CHECK(before >= 3);
     missing(SAVED);
-    CHECK(mkdir(STAGE, 0700) == 0);
+    struct stat attr;
+    mode_t old_mask = umask(0077);
+    CHECK(mkdir(STAGE, 0777) == 0);
+    umask(old_mask);
+    CHECK(stat(STAGE, &attr) == 0 && (attr.st_mode & 0777) == 0700);
+    CHECK(chmod(STAGE, 0710) == 0);
     int fd = open(STAGE "/new", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0);
+    CHECK(fchmod(fd, 0640) == 0);
     CHECK(pwrite(fd, pattern, sizeof pattern, START) == (ssize_t)sizeof pattern);
     CHECK(available() == before - 2);
 
@@ -117,6 +123,9 @@ int main(int argc, char **argv)
     CHECK(available() <= 64512 - 2);
     missing(STAGE);
     missing(SAVED "/discard");
+    struct stat attr;
+    CHECK(stat(SAVED, &attr) == 0 && (attr.st_mode & 0777) == 0710);
+    CHECK(stat(SAVED NAME, &attr) == 0 && (attr.st_mode & 0777) == 0640);
     int fd = open(SAVED NAME, O_RDONLY);
     CHECK(fd >= 0);
     verify(fd);

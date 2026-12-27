@@ -17,7 +17,7 @@ def report():
         lines.append(f"{name:13} {results[0]:12} {results[1]}")
     lines += ["", "PASS only covers the tested operation. It does not certify full application functionality.",
               "UNCONFIRMED means the operation failed or did not complete during the probe."]
-    for item in BUILD.glob("ushell2.p*"):
+    for item in BUILD.glob("ushell2*.p*"):
         shutil.copyfile(item, BUILD / "native" / item.name)
     text = "\n".join(lines) + "\n"
     (BUILD / "native/native-checks.txt").write_text(text)

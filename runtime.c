@@ -38,7 +38,7 @@ enum {
 
 struct action { word handler, flags, restorer, mask; };
 struct usage { word peak_pages, switches; };
-struct mapping { word physical, length, prot; int id; };
+struct mapping { word physical, length, prot; int id, readonly; };
 struct runtime {
     struct mapping shared[SHM_SLOTS];
     struct usage self, children;
@@ -98,6 +98,8 @@ static unsigned running, active;
 #define local (threads[running])
 #define current (spaces[active].state)
 #ifdef NATIVE_DESKTOP
+unsigned runtime_umask(void) { return current.umask; }
+
 /* The fixed low ELF/stack PTE array is the largest part of an address
    space. Reserve whole pages at the end of the supervisor-only low pool.
    Thread slots always use their leader's tables. */
@@ -508,13 +510,17 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (flags != 1 || !length || offset % PAGE || length > WINDOW ||
         offset > bytes || length > bytes - offset) return -EINVAL;
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
+    /* Preserve the original fd's access limit across close, reuse and fork.
+       A writable descriptor for the same object cannot grant this map access. */
+    int readonly = vfs_shm_readonly(fd);
+    if ((prot & WRITE) && readonly) return -13; /* EACCES */
     if ((prot & WRITE) && !vfs_shm_writable(id)) return -EPERM;
     if (physical < SHM_BASE || physical >= SHM_END || physical % PAGE ||
         bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         if (current.shared[i].length) continue;
         vfs_shm_ref(id);
-        current.shared[i] = (struct mapping){physical + offset, length, prot, id};
+        current.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
         install_shm_pages(i);
         return SHM_USER + i * WINDOW;
     }
@@ -531,6 +537,7 @@ static long change_shm(word addr, word length, word prot, int unmap)
     if (unmap) unmap_shm(i);
     else {
         if (prot & ~(word)(READ | WRITE)) return -13;
+        if ((prot & WRITE) && m->readonly) return -13; /* EACCES */
         if ((prot & WRITE) && !vfs_shm_writable(m->id)) return -EPERM;
         m->prot = prot;
         install_shm_pages(i);
@@ -1247,23 +1254,70 @@ static word futex_key(word addr, int private)
     return (1UL << 63) | ((word)active << 48) | addr;
 }
 
-static long futex(word addr, unsigned op, unsigned val, word timeout, unsigned mask)
+/* The legacy futex ABI tests the limit after waking its first match,
+   including when a caller passes zero for either count. */
+static long wake_key(word key, unsigned mask, int count)
 {
-    enum { WAIT = 0, WAKE = 1, WAIT_BITSET = 9, WAKE_BITSET = 10,
+    return task_futex_wake(key, mask, count > 0 ? (unsigned)count : 1);
+}
+
+static int signed12(unsigned bits)
+{
+    return (int)((bits & 0xfffu) ^ 0x800u) - 0x800;
+}
+
+/* Linux FUTEX_WAKE_OP: update the second word and compare its OLD signed
+   value. Neither wake can schedule a task in the middle of this syscall. */
+static long wake_op(word key, int first_count, int second_count,
+                    word addr2, unsigned code, int private)
+{
+    if (addr2 & 3) return -EINVAL;
+    if (!user_writable(addr2, sizeof(unsigned))) return -EFAULT;
+    unsigned *p = (unsigned *)addr2;
+    unsigned arg = (unsigned)signed12(code >> 12);
+    if (code & (1u << 31)) arg = 1u << (arg & 31);
+    int before;
+    switch ((code >> 28) & 7) {
+    case 0: before = __atomic_exchange_n(p, arg, __ATOMIC_SEQ_CST); break;
+    case 1: before = __atomic_fetch_add(p, arg, __ATOMIC_SEQ_CST); break;
+    case 2: before = __atomic_fetch_or(p, arg, __ATOMIC_SEQ_CST); break;
+    case 3: before = __atomic_fetch_and(p, ~arg, __ATOMIC_SEQ_CST); break;
+    case 4: before = __atomic_fetch_xor(p, arg, __ATOMIC_SEQ_CST); break;
+    default: return -ENOSYS;
+    }
+    int compare = signed12(code), match;
+    switch ((code >> 24) & 15) {
+    case 0: match = before == compare; break;
+    case 1: match = before != compare; break;
+    case 2: match = before < compare; break;
+    case 3: match = before <= compare; break;
+    case 4: match = before > compare; break;
+    case 5: match = before >= compare; break;
+    default: return -ENOSYS;
+    }
+    long n = wake_key(key, ~0u, first_count);
+    if (match) n += wake_key(futex_key(addr2, private), ~0u, second_count);
+    return n;
+}
+
+static long futex(word addr, unsigned op, unsigned val, word timeout, word addr2,
+                  unsigned mask)
+{
+    enum { WAIT = 0, WAKE = 1, WAKE_OP = 5, WAIT_BITSET = 9, WAKE_BITSET = 10,
            PRIVATE = 128, REALTIME = 256 };
     unsigned cmd = op & ~(PRIVATE | REALTIME);
-    if (cmd != WAIT && cmd != WAKE && cmd != WAIT_BITSET && cmd != WAKE_BITSET)
+    if (cmd != WAIT && cmd != WAKE && cmd != WAKE_OP &&
+        cmd != WAIT_BITSET && cmd != WAKE_BITSET)
         return -ENOSYS;
     if ((op & REALTIME) && cmd != WAIT_BITSET) return -ENOSYS;
     if (cmd == WAIT || cmd == WAKE) mask = ~0u;
-    if (!mask || (addr & 3)) return -EINVAL;
+    if ((cmd != WAKE_OP && !mask) || (addr & 3)) return -EINVAL;
     if (!user_ok(addr, 4)) return -EFAULT;
 
     word key = futex_key(addr, op & PRIVATE);
-    if (cmd == WAKE || cmd == WAKE_BITSET) {
-        if ((int)val < 0) return -EINVAL;
-        return val ? task_futex_wake(key, mask, val) : 0;
-    }
+    if (cmd == WAKE_OP)
+        return wake_op(key, (int)val, (int)timeout, addr2, mask, op & PRIVATE);
+    if (cmd == WAKE || cmd == WAKE_BITSET) return wake_key(key, mask, (int)val);
     if (*(const volatile unsigned *)addr != val) return -EAGAIN;
     word delay = ~0UL;
     if (timeout) {
@@ -1650,7 +1704,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a && put(a, &now, 8)) return -EFAULT;
         return now;
     }
-    case 202: return futex(a, (unsigned)b, (unsigned)c, d, (unsigned)f);
+    case 202: return futex(a, (unsigned)b, (unsigned)c, d, e, (unsigned)f);
     case 204: { /* sched_getaffinity: raw syscall returns mask byte count */
         if (b < sizeof(word) || b % sizeof(word)) return -EINVAL;
         if (!process_state((int)a)) return -ESRCH;

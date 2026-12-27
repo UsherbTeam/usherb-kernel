@@ -156,7 +156,7 @@ jobs:
       - name: Include notices and captured SVGA frames in the VMware bundle
         run: |
           cp -r notices build/vmware/
-          cp build/qt6pad.p* build/yde-1440p.p* build/ushell2.p* build/vmware/
+          cp build/qt6pad.p* build/yde-1440p.p* build/ushell2*.p* build/vmware/
           cp build/vmware-yde.p* build/vmware-qtplot.p* build/vmware-apps.p* build/vmware-qtpaint.p* build/vmware/
       - name: Upload the VMware Workstation BIOS installer and blank virtual disk
         uses: actions/upload-artifact@v7
@@ -173,7 +173,7 @@ jobs:
             VERSION
             build/qt6pad.p*
             build/yde-1440p.p*
-            build/ushell2.p*
+            build/ushell2*.p*
             build/usherb.iso
             build/empty.img
             build/fbtest.p*

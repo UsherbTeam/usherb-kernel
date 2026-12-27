@@ -31,7 +31,7 @@ jobs:
         run: |
           echo "version=$(python3 host/version.py)" >> "$GITHUB_OUTPUT"
           readelf -Wl build/usherb.elf
-          for test in pty home resources lock; do
+          for test in pty home resources lock memfd pair wake; do
             gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
           done
           python3 host/native_packages.py build/desktop.img

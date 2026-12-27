@@ -40,6 +40,9 @@ int vfs_framebuffer(int fd);
 /* A borrowed ID is valid while fd is open. Pin each mapping separately
  * (including inherited mappings) until munmap, exec or exit. */
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
+/* Store this access restriction with the mapping. It survives close(fd)
+ * and is independent of the object-wide seals checked below. */
+int vfs_shm_readonly(int fd);
 int vfs_shm_writable(int id);
 void vfs_shm_ref(int id);
 void vfs_shm_put(int id);
