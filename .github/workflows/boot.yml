@@ -23,12 +23,14 @@ jobs:
           /bin/bash-static --version
           file /bin/bash-static
       - name: Test the private package helper and disk safeguards
-        run: python3 tests/broker.py
+        run: |
+          python3 tests/dependencies.py
+          python3 tests/broker.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
       - name: Test Git, static and dynamic ELF, GNU Bash, VGA and ext2 persistence
         run: make test
-      - name: Test RTL8139, DNS, live APT and Pacman imports and offline restart
+      - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
         run: |
           cp data.img build/empty.img
           sh -n run.sh
@@ -99,6 +101,8 @@ jobs:
             build/empty.img
             run.sh
             host/packages.py
+            host/dependencies.py
+            host/python_runtime.py
             host/serve.py
             PACKAGES.md
             README.md

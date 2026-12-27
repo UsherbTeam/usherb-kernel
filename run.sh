@@ -12,6 +12,7 @@ network=yes
 qemu=${QEMU:-qemu-system-x86_64}
 disk=${DISK:-data.img}
 accel=tcg
+cpu=qemu64,+rdrand
 iso=build/usherb.iso
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -22,7 +23,8 @@ while [ "$#" -gt 0 ]; do
                 echo "KVM is unavailable. Omit --kvm for software emulation." >&2
                 exit 1
             fi
-            accel=kvm ;;
+            accel=kvm
+            cpu=host ;;
         --sync|--apt|--pacman)
             manager=${1#--}
             shift
@@ -82,7 +84,7 @@ else
     set -- -nic none "$@"
 fi
 echo "Usherb Kernel / GNU Bash. Use halt before closing QEMU. Ctrl+C exits the terminal VM."
-exec "$qemu" -machine pc -accel "$accel" -m 256M -boot order=d \
+exec "$qemu" -machine pc -accel "$accel" -cpu "$cpu" -m 320M -boot order=d \
     -cdrom "$iso" -drive "file=$disk,format=raw,if=ide,index=0" \
     -drive file=packages.img,format=raw,if=ide,index=1 \
     -monitor none "$@"

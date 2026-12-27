@@ -39,6 +39,8 @@ static int install(unsigned long op, const char *name)
     vfs_output(2, op == ADD_APT ? "Downloading via host APT...\n" :
                                   "Downloading via host Pacman...\n");
     int n = net_http("10.0.2.100", 8080, path, data, limit);
+    if (n < 0 && !strcmp(net_error(), "HTTP body exceeds buffer"))
+        return error("Not enough space on the package disk");
     if (n < 0) return error(net_error());
     if (n >= 6 && n < 256 && !memcmp(data, "ERROR ", 6)) {
         data[n] = 0;
@@ -46,7 +48,8 @@ static int install(unsigned long op, const char *name)
     }
     int result = pkg_store(n, name);
     if (result == -2) return error("Package disk write failed. Restart to check the disk");
-    if (result) return error("Invalid package, index full or file conflict");
+    if (result == -3) return error("File conflict with an installed package");
+    if (result) return error("Invalid package or file index full");
     vfs_output(1, "Installed: ");
     vfs_output(1, name);
     vfs_output(1, "\n");

@@ -4,6 +4,8 @@
 import hashlib
 import io
 from pathlib import Path
+import runpy
+import struct
 import subprocess
 import sys
 import tarfile
@@ -11,11 +13,14 @@ import tempfile
 import unittest
 
 BROKER = Path(__file__).resolve().parents[1] / "host" / "serve.py"
-MAGIC = b"USHERB-PKG-1".ljust(16, b"\0")
-SIZE = (24 << 20) + 512
+MAGIC = b"USHERB-PKG-2".ljust(16, b"\0")
+SIZE = (64 << 20) + 512
 GET = b"GET /v1/apt/probe HTTP/1.0\r\n"
+PACMAN = b"GET /v1/pacman/probe HTTP/1.0\r\n\r\n"
 # Synthetic ELF identification and binary payload. No guest program is run.
-PAYLOAD = (b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x02\x00\x3e\x00"
+PAYLOAD = (struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1,
+                       0x400000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+           + struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0, 376, 376, 4096)
            + bytes(range(256)))
 
 # The isolated PATH contains only these stand-ins. Even an unexpected command
@@ -27,7 +32,7 @@ import sys
 tool = Path(sys.argv[0])
 with (tool.parent / "calls").open("a") as log:
     print(tool.name, file=log)
-print("diagnostic on stderr", file=sys.stderr)
+print("diagnostic on stderr: private-token", file=sys.stderr)
 if tool.name == "apt-get":
     print("download progress on stdout")
     Path("probe.deb").touch()
@@ -35,6 +40,17 @@ elif tool.name == "dpkg-deb" and sys.argv[1] == "-f":
     print({"Package": "probe", "Architecture": "amd64", "Version": "1.0"}[sys.argv[-1]])
 elif tool.name == "dpkg-deb" and sys.argv[1] == "--fsys-tarfile":
     sys.stdout.buffer.write((tool.parent / "fixture.tar").read_bytes())
+elif tool.name == "pacman":
+    mode = (tool.parent / "mode").read_text()
+    if mode == "exit":
+        raise SystemExit(1)
+    scheme = "http" if mode == "http" else "https"
+    url = f"{scheme}://mirror.invalid/private-token/probe.pkg.tar.zst"
+    print(f"probe|1.0|core|{url}|x86_64|" + "0" * 64)
+elif tool.name == "curl":
+    if (tool.parent / "mode").read_text() == "stale":
+        raise SystemExit(22)
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"bad checksum")
 else:
     raise SystemExit(1)
 """
@@ -69,7 +85,15 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(b"Content-Type: application/octet-stream", lines)
         lengths = [x for x in lines if x.lower().startswith(b"content-length:")]
         self.assertEqual(lengths, [b"Content-Length: %d" % len(body)])
+        if body.startswith(b"ERROR "):
+            self.check_error(body)
         return body
+
+    def check_error(self, body):
+        self.assertRegex(body, rb"\AERROR [ -~]+\Z")
+        self.assertLess(len(body), 256)
+        for private in (b"private-token", b"mirror.invalid", b"://", str(self.root).encode()):
+            self.assertNotIn(private, body)
 
     def test_bad_requests_never_run_a_tool(self):
         for request in (
@@ -79,6 +103,9 @@ class BrokerTest(unittest.TestCase):
             b"GET /v1/pacman/-option HTTP/1.0\r\n\r\n",
             b"GET /v1/apt/" + b"x" * 64 + b" HTTP/1.0\r\n\r\n",
             GET, GET + b"Host: unfinished\n\r\n",
+            GET + b"missing-colon\r\n\r\n",
+            GET + b"Bad Header: x\r\n\r\n",
+            GET + b"Host: test\x00host\r\n\r\n",
             GET + b"Host: " + b"x" * 512 + b"\r\n\r\n",
             GET + b"X: value\r\n" * 25 + b"\r\n",
         ):
@@ -91,6 +118,56 @@ class BrokerTest(unittest.TestCase):
         body = self.response(GET + b"\r\n")
         self.assertIn(b"ERROR Missing dpkg-deb", body)
         self.assertFalse(self.calls.exists())
+
+    def test_invalid_name_and_missing_pacman_tool(self):
+        bad = PACMAN.replace(b"/probe ", b"/bad:name ")
+        self.assertIn(b"Invalid package name", self.response(bad))
+        (self.root / "zstd").unlink()
+        self.assertIn(b"Missing zstd", self.response(PACMAN))
+        self.assertFalse(self.calls.exists())
+
+    def test_pacman_failures_are_distinct_and_private(self):
+        for mode, expected in (("checksum", b"checksum mismatch"), ("http", b"HTTPS"),
+                               ("stale", b"mirror"), ("exit", b"Pacman")):
+            with self.subTest(mode=mode):
+                (self.root / "mode").write_text(mode)
+                self.calls.write_text("")
+                body = self.response(PACMAN)
+                self.assertTrue(body.startswith(b"ERROR "))
+                self.assertIn(expected, body)
+                ran = self.calls.read_text().splitlines()
+                self.assertIn("pacman", ran)
+                self.assertNotIn("zstd", ran)
+                self.assertEqual("curl" in ran, mode in ("checksum", "stale"))
+
+    def test_error_mapping_keeps_host_details_private(self):
+        classify = runpy.run_path(str(BROKER))["download_error"]
+        private = f" https://mirror.invalid/private-token {self.root}\n"
+        for reason, expected in (
+            ("Unsupported Arch Python layout", b"Python layout"),
+            ("Missing Python standard library", b"standard library"),
+            ("Python runtime too large", b"too large"),
+            ("Python requires a newer glibc", b"newer glibc"),
+            ("Pacman database unavailable", b"database unavailable"),
+            ("Invalid package metadata", b"metadata"),
+            ("Downloaded package does not match request", b"name mismatch"),
+            ("Package delta exceeds 12 MiB", b"size limit"),
+            ("unclassified host exception", b"import failed"),
+        ):
+            with self.subTest(reason=reason):
+                body = classify(ValueError(reason + private))
+                self.check_error(body)
+                self.assertIn(expected, body)
+        for exc, expected in (
+            (ValueError(private + ": no supported ELF files"), b"ELF"),
+            (FileNotFoundError(2, private, "private-token.db"), b"database"),
+            (subprocess.CalledProcessError(100, ["apt-get", private], stderr=private), b"APT"),
+            (RuntimeError(private), b"import failed"),
+        ):
+            with self.subTest(error=type(exc).__name__):
+                body = classify(exc)
+                self.check_error(body)
+                self.assertIn(expected, body)
 
     def test_only_the_framed_archive_reaches_stdout(self):
         with tarfile.open(self.root / "fixture.tar", "w") as archive:
@@ -120,6 +197,14 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(disk.read(len(MAGIC)), MAGIC)
             disk.seek(512)
             disk.write(b"installed packages")
+        before = self.snapshot(self.disk)
+        self.assertEqual(self.invoke("--init").returncode, 0)
+        self.assertEqual(self.snapshot(self.disk), before)
+
+    def test_init_preserves_legacy_disk(self):
+        with self.disk.open("wb") as disk:
+            disk.write(b"USHERB-PKG-1".ljust(16, b"\0"))
+            disk.truncate((24 << 20) + 512)
         before = self.snapshot(self.disk)
         self.assertEqual(self.invoke("--init").returncode, 0)
         self.assertEqual(self.snapshot(self.disk), before)

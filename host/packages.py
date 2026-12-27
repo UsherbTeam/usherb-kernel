@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Load trusted amd64 packages as data. Never run maintainer scripts."""
+from dependencies import resolve
+from python_runtime import PythonRuntime
+
 import hashlib
 import io
 import os
@@ -16,9 +19,8 @@ from urllib.parse import unquote, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 LIMIT = 24 * 1024 * 1024
-DELTA_LIMIT = 12 * 1024 * 1024
+DELTA_LIMIT = 32 * 1024 * 1024
 DOWNLOAD_LIMIT = 128 * 1024 * 1024
-GIT_LIBS = {"apt": ("libpcre2-8-0", "zlib1g"), "pacman": ("pcre2", "zlib")}
 MANIFEST = "etc/usherb.packages"
 RESERVED = set("bash sh pkg net apt pacman uname cat ls mkdir touch rm write clear halt reboot".split())
 NAME = re.compile(r"[a-z0-9][a-z0-9+._-]{0,62}")
@@ -88,10 +90,25 @@ def fetch(manager, name, work):
     config = os.environ.get("USHERB_PACMAN_CONFIG")
     opts = ["--config", config] if config else []
     info = command("pacman", *opts, "-Spdd", "--print-format", "%n|%v|%r|%l|%a|%h", "--", name)
-    pkg, version, repo, url, arch, digest = info.split("|")
+    fields = info.split("|")
+    require(len(fields) == 6 and "\n" not in info, "Invalid Pacman metadata")
+    pkg, version, repo, url, arch, digest = fields
+    require(pkg == name, "Downloaded package does not match request")
     mirror = urlparse(url)
-    require(pkg == name and mirror.scheme == "https" and mirror.hostname,
+    require(mirror.hostname and mirror.scheme in ("https", "http"),
             "Select an HTTPS Pacman mirror for the requested package")
+    # Prefer a configured HTTPS server even when the first mirror uses HTTP.
+    # Preserve the exact filename, then still check the local database digest.
+    if mirror.scheme == "http":
+        require(SAFE.fullmatch(repo) and repo not in (".", ".."), "Invalid Pacman repo")
+        try:
+            servers = command("pacman-conf", *opts, "--repo", repo, "Server").splitlines()
+        except (FileNotFoundError, sp.CalledProcessError):
+            servers = []
+        server = next((s for s in servers if s.startswith("https://") and
+                       urlparse(s).hostname and "$" not in s), None)
+        require(server, "Select an HTTPS Pacman mirror for the requested package")
+        url = server.rstrip("/") + "/" + mirror.path.rsplit("/", 1)[-1]
     if not re.fullmatch("[a-f0-9]{64}", digest) or arch == "%a":
         arch, digest = pacman_record(opts, repo, name, version, url)
     require(arch == "x86_64" and re.fullmatch("[a-f0-9]{64}", digest),
@@ -187,8 +204,10 @@ def runtime_files(package, found, links):
         for _ in range(32):
             if target in found:
                 executable, data = found[target]
-                if not executable:
+                if not executable and alias.startswith("lib"):
                     libraries[data].add(alias)
+                elif executable and alias.startswith(("bin/", "usr/bin/")):
+                    result[alias] = (True, data)
                 break
             if target not in links:
                 break
@@ -205,7 +224,7 @@ def runtime_files(package, found, links):
     return result
 
 
-def read_package(path):
+def read_package(path, runtime=None):
     deb = path.name.endswith(".deb")
     require(deb or path.name.endswith(".pkg.tar.zst"), "Expected .deb or .pkg.tar.zst")
     if deb:
@@ -215,6 +234,7 @@ def read_package(path):
     else:
         name = version = arch = None
         unpack = ["zstd", "-dc", "--", path]
+    arch_python = False
     found, links = {}, {}
     total = 0
     with sp.Popen(unpack, stdout=sp.PIPE) as proc:
@@ -225,6 +245,11 @@ def read_package(path):
                     metadata = dict(line.split(" = ", 1) for line in
                                     archive.extractfile(member).read().decode().splitlines() if " = " in line)
                     name, version, arch = (metadata.get(k) for k in ("pkgname", "pkgver", "arch"))
+                    if name == "python":
+                        runtime = PythonRuntime()
+                        arch_python = True
+                    continue
+                if runtime and runtime.capture(archive, member):
                     continue
                 dest = elf_path(member, name)
                 if not dest:
@@ -233,6 +258,13 @@ def read_package(path):
                 require(name, "Missing package metadata before ELF payload")
                 if member.issym() or member.islnk():
                     target = PurePosixPath(member.linkname).name
+                    # Only materialize aliases to filtered, same-directory ELF files.
+                    if executable and SAFE.fullmatch(target) and target not in RESERVED:
+                        destpath = PurePosixPath(key)
+                        link = PurePosixPath(member.linkname)
+                        if (link.parent == PurePosixPath(".") or
+                                str(link.parent) in (str(destpath.parent), "/" + str(destpath.parent))):
+                            links[key] = str(destpath.with_name(target))
                     if not executable and SAFE.fullmatch(target) and ".so" in target:
                         links[key] = library_path(target)
                     continue
@@ -248,7 +280,7 @@ def read_package(path):
                     require(found[key] == (executable, data), f"Conflicting ELF file {key}")
                     continue
                 total += len(data)
-                require(total <= LIMIT, "ELF payload exceeds 24 MiB")
+                require(total <= DELTA_LIMIT, "ELF payload exceeds 32 MiB")
                 found[key] = (executable, data)
         # dpkg-deb may still be streaming the final archive padding.
         while proc.stdout.read(65536):
@@ -258,31 +290,41 @@ def read_package(path):
     require(name and NAME.fullmatch(name) and version and re.fullmatch(r"[a-zA-Z0-9_.:+~-]+", version),
             "Invalid package metadata")
     found = runtime_files(name, found, links)
-    require(found, f"{name}: no supported ELF files")
+    if arch_python:
+        runtime.finish(found)
+    require(found or runtime, f"{name}: no supported ELF files")
     return ("apt" if deb else "pacman"), name, version, found
 
 
 def load_base(tar):
     with tarfile.open(tar, "r:") as archive:
         files = {f.name: (bool(f.mode & 0o111), archive.extractfile(f).read())
-                 for f in archive if f.isfile()}
+                 for f in archive if f.isfile() or f.islnk()}
     return files, files.pop(MANIFEST)[1].decode().splitlines()
 
 
-def save(tar, files, manifest):
+def save(tar, files, manifest, limit=LIMIT):
     entries = dict(files)
     entries[MANIFEST] = (False, ("\n".join(sorted(manifest)) + "\n").encode())
     require(len(entries) <= 192, "Too many package files (maximum 192)")
     with tarfile.open(tar, "w", format=tarfile.USTAR_FORMAT) as out:
+        programs = {}
         for path, (executable, data) in sorted(entries.items()):
             require(len(path) <= 99 and not path.startswith("/") and
                     all(SAFE.fullmatch(x) and x not in (".", "..") for x in path.split("/")),
                     "Invalid image path")
             header = tarfile.TarInfo(path)
             header.mode = 0o555 if executable else 0o444
-            header.size = len(data)
-            out.addfile(header, io.BytesIO(data))
-    require(tar.stat().st_size <= LIMIT, "Image too large (maximum 24 MiB)")
+            if executable and data in programs:
+                header.type = tarfile.LNKTYPE
+                header.linkname = programs[data]
+                out.addfile(header)
+            else:
+                if executable:
+                    programs[data] = path
+                header.size = len(data)
+                out.addfile(header, io.BytesIO(data))
+    require(tar.stat().st_size <= limit, "Image too large")
 
 
 def append(files, manifest, archive, expected=None):
@@ -300,13 +342,77 @@ def append(files, manifest, archive, expected=None):
     print(label, "=>", ", ".join(sorted(entries)), file=sys.stderr)
 
 
+def apt_python(files, manifest, work):
+    # The Debian python3 package selects a minor release. The interpreter,
+    # startup codecs, stdlib and shared extensions live in separate packages.
+    meta = fetch("apt", "python3", work)
+    require(command("dpkg-deb", "-f", meta, "Package") == "python3",
+            "Downloaded package does not match request")
+    version = command("dpkg-deb", "-f", meta, "Version")
+    minor = re.fullmatch(r"(3\.\d{1,2})\.[a-zA-Z0-9_.:+~-]+", version)
+    require(minor, "Invalid package metadata")
+    base = "python" + minor[1]
+    runtime = PythonRuntime()
+    manifest.append(f"apt python3 {version}")
+    for package in (base + "-minimal", "lib" + base + "-minimal", "lib" + base + "-stdlib"):
+        manager, actual, release, items = read_package(fetch("apt", package, work), runtime)
+        require((manager, actual) == ("apt", package), "Downloaded package does not match request")
+        for path, entry in items.items():
+            require(path not in files or files[path] == entry, "Conflicting package file")
+            files[path] = entry
+        manifest.append(f"apt {actual} {release}")
+    runtime.finish(files)
+
+
+def arch_libc(files, manifest, work, programs):
+    # Keep Arch's loader and glibc together, separate from the Ubuntu base.
+    # Mark only the programs requesting this runtime. No ELF is patched.
+    manager, name, version, items = read_package(fetch("pacman", "glibc", work))
+    require((manager, name) == ("pacman", "glibc"), "Downloaded package does not match request")
+    prefix = "usr/lib/usherb-arch/"
+    for path, entry in items.items():
+        dest = prefix + PurePosixPath(path).name
+        require(dest not in files or files[dest] == entry, "Conflicting package file")
+        files[dest] = entry
+    for lib in ("ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6"):
+        require(prefix + lib in files, "Python requires a newer glibc")
+    for path in programs:
+        files[prefix + "app-" + PurePosixPath(path).name] = (False, b"arch\n")
+    label = "pacman glibc " + version
+    if label not in manifest:
+        manifest.append(label)
+
+
 def add_request(files, manifest, manager, name, work):
     validate(manager, name)
-    dependencies = GIT_LIBS[manager] if name == "git" else ()
-    for package in (name, *dependencies):
+    if any(row.startswith(f"{manager} {name} ") for row in manifest):
+        return
+    initial = set(files)
+    if (manager, name) == ("apt", "python3"):
+        apt_python(files, manifest, work)
+    else:
+        append(files, manifest, fetch(manager, name, work), expected=(manager, name))
+
+    def provider(package):
         if any(row.startswith(f"{manager} {package} ") for row in manifest):
-            continue
-        append(files, manifest, fetch(manager, package, work), expected=(manager, package))
+            return
+        delta, labels = {}, []
+        append(delta, labels, fetch(manager, package, work), expected=(manager, package))
+        for path, entry in delta.items():
+            if entry[0]:
+                continue  # don't add unrelated commands from library providers
+            require(path not in files or files[path] == entry, "Conflicting package file")
+            files[path] = entry
+        manifest.extend(labels)
+
+    missing = resolve(manager, files, provider)
+    require(not missing, "Unresolved shared library")
+    if manager == "pacman":
+        programs = [p for p, (exe, _) in files.items() if exe and p not in initial]
+        newer = any(re.search(rb"GLIBC_2\.(?:4[0-9]|[5-9][0-9])\x00", data)
+                    for path, (_, data) in files.items() if path not in initial)
+        if programs and (name == "python" or newer):
+            arch_libc(files, manifest, work, programs)
 
 
 def download_delta(manager, name, work):
@@ -317,8 +423,7 @@ def download_delta(manager, name, work):
         folder = Path(tmp)
         add_request(files, manifest, manager, name, folder)
         image = folder / "delta.tar"
-        save(image, files, manifest)
-        require(image.stat().st_size <= DELTA_LIMIT, "Package delta exceeds 12 MiB")
+        save(image, files, manifest, DELTA_LIMIT)
         return image.read_bytes()
 
 

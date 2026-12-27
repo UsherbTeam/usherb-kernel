@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Index an uncompressed POSIX ustar module once. The image is kept in
- * supervisor memory. The host writes only regular files, never links. */
+ * supervisor memory. The host writes regular files and same-archive executable aliases. */
 #include "arch.h"
 #include "ide.h"
 #include "packages.h"
@@ -8,7 +8,7 @@
 #include "string.h"
 #include <stdint.h>
 
-enum { SECTOR = 512, MAX_FILES = 384 };
+enum { SECTOR = 512, MAX_FILES = 768 };
 extern uint32_t package_bytes;
 static struct entry {
     char path[101];
@@ -17,7 +17,7 @@ static struct entry {
     int executable;
 } items[MAX_FILES];
 static unsigned count;
-static unsigned char manifest[8192];
+static unsigned char manifest[16384];
 static unsigned manifest_size;
 #define MANIFEST "/etc/usherb.packages"
 
@@ -68,7 +68,7 @@ static int index_tar(const unsigned char *p, unsigned long left)
             return 0;
         }
         if (n == MAX_FILES || memcmp(p + 257, "ustar", 5) ||
-            p[345] || (p[156] != '0' && p[156]) || !safe_name(p)) return -1;
+            p[345] || (p[156] != '0' && p[156] != '1' && p[156]) || !safe_name(p)) return -1;
         unsigned checksum = 0;
         for (unsigned i = 0; i < SECTOR; ++i)
             checksum += i >= 148 && i < 156 ? 32 : p[i];
@@ -83,6 +83,17 @@ static int index_tar(const unsigned char *p, unsigned long left)
         e->data = p + SECTOR;
         e->size = (unsigned long)len;
         e->executable = (mode & 0111) != 0;
+        /* A USTAR hard link is only an alias for an already checked
+           program in this same archive. No filesystem links are created. */
+        if (p[156] == '1') {
+            if (len || !e->executable || !safe_name(p + 157)) return -1;
+            unsigned target = count;
+            while (target < n && strcmp(items[target].path + 1, (const char *)p + 157))
+                ++target;
+            if (target == n || !items[target].executable) return -1;
+            e->data = items[target].data;
+            e->size = items[target].size;
+        }
         int meta = !strcmp(e->path, MANIFEST);
         if (meta) {
             if (info || e->executable || e->size >= sizeof manifest - manifest_size) return -1;
@@ -96,15 +107,28 @@ static int index_tar(const unsigned char *p, unsigned long left)
             else if (!e->executable && !strncmp(e->path, "/lib64/", 7)) file = e->path + 7;
             else if (!e->executable && !strncmp(e->path, "/lib/x86_64-linux-gnu/", 22))
                 file = e->path + 22;
-            else return -1;
+            else if (!e->executable && !strncmp(e->path, "/usr/lib/usherb-arch/", 21))
+                file = e->path + 21;
+            else if (!e->executable && !strncmp(e->path, "/usr/lib/python3", 16)) {
+                /* Stored stdlib ZIP and a flat directory of extension modules. */
+                file = e->path + 16;
+                if (*file == '.') ++file;
+                const char *minor = file;
+                while (*file >= '0' && *file <= '9') ++file;
+                if (minor == file) return -1;
+                if (!strcmp(file, ".zip")) file = e->path + 9;
+                else if (!strncmp(file, "/lib-dynload/", 13)) file += 13;
+                else return -1;
+            } else return -1;
             if (!*file || strchr(file, '/')) return -1;
         }
         unsigned j;
         for (j = 0; j < n; ++j) {
             if (strcmp(e->path, items[j].path)) continue;
-            if (j >= count || (!meta && (e->size != items[j].size ||
+            if (j >= count) return -1;
+            if (!meta && (e->size != items[j].size ||
                 e->executable != items[j].executable ||
-                memcmp(e->data, items[j].data, e->size)))) return -1;
+                memcmp(e->data, items[j].data, e->size))) return -3;
             break;
         }
         if (j == n) ++n;
@@ -187,7 +211,8 @@ int pkg_init(void)
 /* Append-only primary slave. Commit the catalog last, so an interrupted
  * payload write cannot become a package at next boot. Never reformat here. */
 #define STORE ((unsigned char *)(224UL << 20))
-enum { CAPACITY = 24 << 20, DELTA = 12 << 20, SLOTS = 62 };
+enum { DELTA = 32 << 20, SLOTS = 62 };
+static unsigned capacity;
 static struct catalog {
     char magic[16];
     struct record { uint32_t length, checksum; } record[SLOTS];
@@ -205,14 +230,16 @@ static uint32_t checksum(const unsigned char *data, unsigned length)
 
 int pkg_mount(void)
 {
-    static const char magic[16] = "USHERB-PKG-1";
+    static const char old[16] = "USHERB-PKG-1", magic[16] = "USHERB-PKG-2";
     if (ide_transfer(1, 0, 1, &disk, 0) < 0) return 0; /* optional */
-    if (memcmp(magic, disk.magic, sizeof magic)) return -1;
+    if (!memcmp(magic, disk.magic, sizeof magic)) capacity = 64 << 20;
+    else if (!memcmp(old, disk.magic, sizeof old)) capacity = 24 << 20;
+    else return -1;
     for (; slots < SLOTS; ++slots) {
         struct record r = disk.record[slots];
         unsigned len = r.length;
         if (!len) break;
-        if (len > DELTA || len > CAPACITY - used || len % SECTOR ||
+        if (len > DELTA || len > capacity - used || len % SECTOR ||
             ide_transfer(1, 1 + used / SECTOR, len / SECTOR, STORE + used, 0) < 0 ||
             checksum(STORE + used, len) != r.checksum || index_tar(STORE + used, len) < 0)
             return -1;
@@ -226,7 +253,7 @@ int pkg_mount(void)
 
 unsigned char *pkg_buffer(unsigned *limit)
 {
-    *limit = CAPACITY - used;
+    *limit = capacity - used;
     if (*limit > DELTA) *limit = DELTA;
     if (slots == SLOTS) *limit = 0;
     return writable ? STORE + used : NULL;
@@ -255,7 +282,9 @@ int pkg_store(unsigned length, const char *name)
 {
     unsigned limit, old_count = count, old_size = manifest_size;
     unsigned char *data = pkg_buffer(&limit);
-    if (!data || !length || length > limit || index_tar(data, length) < 0) return -1;
+    if (!data || !length || length > limit) return -1;
+    int indexed = index_tar(data, length);
+    if (indexed < 0) return indexed;
     if (contains((const char *)manifest + old_size, name)) {
         disk.record[slots] = (struct record){length, checksum(data, length)};
         if (ide_transfer(1, 1 + used / SECTOR, length / SECTOR, data, 1) == 0 &&

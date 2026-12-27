@@ -42,7 +42,7 @@ static void select_drive(int slave)
 
 int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 {
-    unsigned limit = slave ? 49153 : 8192; /* 24 MiB plus header, or 4 MiB */
+    unsigned limit = slave ? 131073 : 8192; /* 64 MiB plus header, or 4 MiB */
     if (!count || lba >= limit || count > limit - lba) return -1;
     select_drive(slave);
     if (wait_ata(0) < 0) return -1;
@@ -52,7 +52,7 @@ int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
         out8(0x1f2, batch);
         out8(0x1f3, lba);
         out8(0x1f4, lba >> 8);
-        out8(0x1f5, 0);
+        out8(0x1f5, lba >> 16);
         out8(0x1f7, write ? 0x30 : 0x20);
         for (unsigned i = 0; i < batch; ++i) {
             if (wait_ata(1) < 0) return -1;

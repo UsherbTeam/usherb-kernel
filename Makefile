@@ -42,7 +42,7 @@ build/usherb.elf: build/kernel.elf
 	grub-file --is-x86-multiboot $@
 
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: host/packages.py Makefile | build
+build/packages.tar: host/packages.py host/python_runtime.py host/dependencies.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.

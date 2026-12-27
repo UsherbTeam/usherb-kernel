@@ -20,6 +20,10 @@ def start(folder, expected=None, *flags):
                 raise RuntimeError(banner)
             terminal.run('[[ -n "$BASH_VERSION" ]] && echo bash-ok', "bash-ok")
             terminal.run("apt install git", "Already installed: git")
+            if expected == "debian":
+                terminal.run("apt install python3", "Installed: python3", timeout=250)
+                terminal.run("python3 -c 'import math; print(math.factorial(6))'", "720", timeout=45)
+                return
             if expected:
                 terminal.run("cat /tmp/launch", expected)
                 terminal.run("net status", "Network offline")
@@ -36,16 +40,30 @@ def start(folder, expected=None, *flags):
                 print("External HTTP body received:", "Example Domain" in output)
                 terminal.run("apt install tree", "Installed: tree", timeout=160)
                 terminal.run("pacman -S which", "Installed: which", timeout=160)
+                terminal.run("apt install jq", "Installed: jq", timeout=170)
+                terminal.run("pacman -S python", "Installed: python", timeout=250)
+                terminal.run("echo 'import math; print(math.isqrt(1764))' > /tmp/calc.py")
                 terminal.run("echo persisted > /tmp/launch")
             terminal.run("apt install tree", "Already installed: tree")
             terminal.run("hello", "Hello, world!")
+            if "git version " not in terminal.run("git --version"):
+                raise AssertionError("Git unavailable after package imports")
+            terminal.run("jq -n '6 * 7'", "42")
+            terminal.run("type -P python", "/usr/bin/python")
+            if not re.search(r"\nPython 3\.[0-9]+\.", terminal.run("python --version", timeout=40)):
+                raise AssertionError("Python did not start")
+            terminal.run("python -c 'print(6 * 7)'", "42", timeout=45)
+            terminal.run("python3 /tmp/calc.py", "42", timeout=45)
+            terminal.run("python -c 'import json; print(json.dumps([2, 3]))'", "[2, 3]", timeout=45)
+            terminal.run("pacman -S python", "Already installed: python")
             terminal.run("which hello", "/usr/bin/hello")
             output = terminal.run("tree --version")
             if "tree v" not in output.lower():
                 raise RuntimeError(output)
             for cmd in ("pkg list", "apt list --installed", "pacman -Q"):
                 result = terminal.run(cmd)
-                for entry in ("apt git", "apt tree", "pacman which"):
+                for entry in ("apt git", "apt tree", "pacman which", "apt jq", "apt libjq1",
+                              "apt libonig5", "pacman python", "pacman glibc"):
                     if result.count("\n" + entry + " ") != 1:
                         raise AssertionError(f"Incorrect package list: {entry}")
         finally:
@@ -61,7 +79,8 @@ with tempfile.TemporaryDirectory() as work:
     folder = Path(work) / "Usherb Kernel"
     (folder / "build").mkdir(parents=True)
     (folder / "host").mkdir()
-    for name in ("run.sh", "host/packages.py", "host/serve.py", "build/usherb.iso", "build/empty.img"):
+    for name in ("run.sh", "host/packages.py", "host/serve.py",
+                 "host/dependencies.py", "host/python_runtime.py", "build/usherb.iso", "build/empty.img"):
         shutil.copyfile(ROOT / name, folder / name)
     disk = folder / "data.img"
     start(folder)
@@ -70,6 +89,8 @@ with tempfile.TemporaryDirectory() as work:
     start(folder, "persisted", "--offline")
     if before != cache.read_bytes():
         raise AssertionError("Offline restart modified the package disk")
+    cache.rename(folder / "arch.img")
+    start(folder, "debian")
     subprocess.run(["e2fsck", "-fn", disk], check=True)
     disk.write_bytes(b"unexpected data")
     result = subprocess.run(["sh", folder / "run.sh"], timeout=8)

@@ -78,7 +78,7 @@ class Console:
 @contextmanager
 def boot(disk):
     args = [
-        "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-m", "256M",
+        "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", "320M",
         "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
         "-monitor", "none", "-serial", "stdio",
         "-qmp", "unix:monitor.sock,server=on,wait=off",

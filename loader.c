@@ -13,7 +13,7 @@
 
 #define MIB (1024UL * 1024UL)
 #define USER_LOW (4 * MIB)
-#define INTERP_LOW (12 * MIB)
+#define INTERP_LOW (14 * MIB)
 #define IMAGE_END (16 * MIB)
 #define USER_END (96 * MIB)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -86,7 +86,8 @@ int start_bash(void) {
     static const char *const env[] = {
         "HOME=/root", "PATH=/bin:/usr/bin", "TERM=dumb",
         "HISTFILE=/dev/null", "LC_ALL=C", "PS1=root@usherb:\\w# ",
-        "PS2=> ", "USER=root", "SHELL=/bin/bash", NULL
+        "PS2=> ", "USER=root", "SHELL=/bin/bash",
+        "PYTHONDONTWRITEBYTECODE=1", "PYTHON_BASIC_REPL=1", NULL
     };
     return launch_bash(COUNT(args) - 1, args, env);
 }
@@ -223,9 +224,28 @@ static int launch(const char *path, const uint8_t *image, size_t size,
                   unsigned argc, const char *const argv[], const char *const env[]) {
     struct elf program, linker = {0};
     if (!inspect_elf(&program, image, size, false)) return -ENOEXEC;
+    const char *adjusted[MAX_POINTERS + 1];
     if (program.interp) {
         unsigned long bytes;
-        const uint8_t *ld = pkg_lookup(program.interp, &bytes);
+        const char *interpreter = program.interp;
+        const char *app = !strncmp(path, "/usr/bin/", 9) ? path + 9 : path + 5;
+        char marker[128] = "/usr/lib/usherb-arch/app-";
+        if (strlen(app) < sizeof marker - strlen(marker)) {
+            strcpy(marker + strlen(marker), app);
+            if (pkg_lookup(marker, NULL)) {
+                interpreter = "/usr/lib/usherb-arch/ld-linux-x86-64.so.2";
+                unsigned n = 0;
+                adjusted[n++] = "LD_LIBRARY_PATH=/usr/lib/usherb-arch:/lib/x86_64-linux-gnu";
+                for (unsigned i = 0; env[i]; ++i) {
+                    if (!strncmp(env[i], "LD_LIBRARY_PATH=", 16)) continue;
+                    if (n >= MAX_POINTERS) return -E2BIG;
+                    adjusted[n++] = env[i];
+                }
+                adjusted[n] = NULL;
+                env = adjusted;
+            }
+        }
+        const uint8_t *ld = pkg_lookup(interpreter, &bytes);
         if (!ld) return -ENOENT;
         if (!inspect_elf(&linker, ld, bytes, true)) return -ENOEXEC;
     }
@@ -254,7 +274,7 @@ static int launch(const char *path, const uint8_t *image, size_t size,
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
     if (!bash_bytes) {
         console_write("Bash ELF: expected a Bash module <= 8 MiB, optional archive "
-                      "<= 24 MiB and a 256 MiB VM\n");
+                      "<= 24 MiB and a 320 MiB VM\n");
         return -1;
     }
     launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, argc, argv, env);

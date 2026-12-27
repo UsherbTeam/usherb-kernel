@@ -6,7 +6,7 @@
 .set PACKAGE_COPY, 104*1024*1024
 .set MAX_PACKAGE, 24*1024*1024
 .set SCRATCH, 128*1024*1024       /* before any parent snapshot exists */
-.set MEM_MIB, 248                 /* fork snapshot plus 24 MiB live package store */
+.set MEM_MIB, 288                 /* fork snapshot plus 64 MiB live package store */
 
 .section .multiboot,"a",@progbits
 .balign 4
@@ -45,7 +45,7 @@ _start:
     cmpl $((MEM_MIB - 1) * 1024), %eax
     jb .Lbad
     addl $1024, %eax
-    shll $10, %eax                /* end of contiguous RAM on our 256 MiB PC */
+    shll $10, %eax                /* end of contiguous RAM on our 320 MiB PC */
     cmpl $1, 20(%ebx)
     jb .Lbad
     cmpl $2, 20(%ebx)
@@ -123,7 +123,7 @@ _start:
     movl %ebp, bash_bytes
     movl %ebx, package_bytes
 
-    /* Identity map [0,248 MiB) with 2 MiB leaves. Only 4..96 MiB are
+    /* Identity map [0,288 MiB) with 2 MiB leaves. Only 4..96 MiB are
        accessible from ring 3. Upper levels must allow user traversal. */
     movl $(pdpt+7), pml4
     movl $(pd+7), pdpt
