@@ -15,7 +15,9 @@ def report():
         results = ["PASS" if (BUILD / (name + "." + step + "-ok")).is_file()
                    else "UNCONFIRMED" for step in ("version", "frame", "input")]
         lines.append(f"{name:13} {results[0]:12} {results[1]:12} {results[2]}")
-    lines += ["", "i386 dynamic PIE and ET_EXEC with glibc  "
+    lines += ["", "Firefox local HTML on direct launch     "
+              + ("PASS" if (BUILD / "firefox.url-ok").is_file() else "UNCONFIRMED"),
+              "i386 dynamic PIE and ET_EXEC with glibc  "
               + ("PASS" if (BUILD / "glibc32-ok").is_file() else "UNCONFIRMED"),
               "i386 local sockets and socketcall       "
               + ("PASS" if (BUILD / "socket32-ok").is_file() else "UNCONFIRMED"),

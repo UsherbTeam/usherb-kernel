@@ -210,12 +210,18 @@ def check_firefox_page(vm, direct):
                 time.sleep(1)
             else:
                 raise AssertionError("Firefox did not draw the tab bar")
-            time.sleep(8)
+            # The toolbar is painted before the content processes finish
+            # starting on TCG. Allow startup notifications to take focus.
+            time.sleep(30)
             save_frame(vm, "native-firefox-before")
             key(vm, "l", "ctrl")
             time.sleep(2)
-            type_text(vm, "/home/desktop/colour.html")
-            time.sleep(5)
+            # Type an explicit file URI, exactly as in the user guide.
+            # A bare absolute path can be handed to the search provider.
+            type_text(vm, "file")
+            key(vm, "semicolon", "shift")
+            type_text(vm, "///usr/share/usherb/check.html")
+            time.sleep(7)
             save_frame(vm, "native-firefox-address")
             key(vm, "ret")
         deadline = time.monotonic() + 135
@@ -241,6 +247,8 @@ def check_firefox_page(vm, direct):
         save_frame(vm, "native-" + name)
         lines = tail.decode(errors="replace").splitlines()
         if os.environ.get("WAYLAND_TEST_TRACE"):
+            keys = [msg for msg in lines if "wl_keyboard@" in msg and ".key(" in msg]
+            print("Keyboard events delivered", len(keys), "last four", keys[-4:])
             events = [msg for msg in lines if any(x in msg for x in
                       ("wl_surface@", "wl_callback@", "wl_buffer@"))]
             print("Post-frame attaches:", sum(".attach(" in msg for msg in events))
@@ -263,8 +271,9 @@ def application(name, direct=False):
             from kde import prepare, exercise
             prepare(vm, name)
         else:
-            vm.run("cat /usr/share/usherb/check.html > /home/desktop/colour.html && echo seeded",
-                   "seeded")
+            if direct:
+                vm.run("cat /usr/share/usherb/check.html > /home/desktop/colour.html && echo seeded",
+                       "seeded")
             # Mozilla testing/profiles/common/user.js and Firefox 162's
             # remote/shared/RecommendedPreferences.sys.mjs (422-430).
             # Only on temporary offline snapshots. No consent state is set.

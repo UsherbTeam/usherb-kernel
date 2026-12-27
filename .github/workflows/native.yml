@@ -57,8 +57,8 @@ jobs:
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
           failed=0
-          printf '%s\n' firefox multilib kate dolphin konsole | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          cat build/{kate,dolphin,konsole,firefox,multilib}.log
+          printf '%s\n' firefox firefox-url multilib kate dolphin konsole | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
+          cat build/{kate,dolphin,konsole,firefox,firefox-url,multilib}.log
           exit "$failed"
       - name: Save actual desktop frames
         if: always()
