@@ -61,7 +61,7 @@ jobs:
           python3 tests/zstd_stream.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test E1000 DHCP, external DNS, paired VMnet8 packages and rejection of changed responses
+      - name: Test native Qt 6 Widgets, QHD, E1000 and paired VMnet8 packages
         id: core
         run: |
           mkdir -p "$RUNNER_TEMP/qt-db"
@@ -155,7 +155,7 @@ jobs:
       - name: Include notices and captured SVGA frames in the VMware bundle
         run: |
           cp -r notices build/vmware/
-          cp build/qt6pad.p* build/vmware/
+          cp build/qt6pad.p* build/yde-1440p.p* build/vmware/
           cp build/vmware-yde.p* build/vmware-qtplot.p* build/vmware-apps.p* build/vmware-qtpaint.p* build/vmware/
       - name: Upload the VMware Workstation BIOS installer and blank virtual disk
         uses: actions/upload-artifact@v7
@@ -171,6 +171,7 @@ jobs:
           path: |
             VERSION
             build/qt6pad.p*
+            build/yde-1440p.p*
             build/usherb.iso
             build/empty.img
             build/fbtest.p*

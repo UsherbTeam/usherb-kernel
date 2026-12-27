@@ -6,8 +6,9 @@
 #include "../online.h"
 #include <zlib.h>
 
-enum { LINUX_APPS = 9, APP_WIDTH = 704, APP_HEIGHT = 456, APP_BYTES = APP_WIDTH*APP_HEIGHT*4 };
-static const char *const linux_names[LINUX_APPS] = {
+enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20,
+       APP_WIDTH = 704, APP_HEIGHT = 456, APP_BYTES = APP_WIDTH*APP_HEIGHT*4 };
+static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
     "dolphin", "kate", "konsole", "firefox", "qt6widgets",
     "mousepad", "galculator", "xterm", "geany"
 };
@@ -21,10 +22,38 @@ struct linux_surface {
 static struct linux_surface lx[LINUX_APPS];
 static unsigned char *lx_reply;
 
+/* Markers only identify packages. No commands or options come from a file. */
+#define LX_SUFFIX ".lxapp"
+static int linux_marker_name(const char *file, char *name)
+{
+    size_t n = strlen(file);
+    if (n <= sizeof LX_SUFFIX - 1) return 0;
+    n -= sizeof LX_SUFFIX - 1;
+    if (n > LINUX_NAME || strcmp(file+n, LX_SUFFIX)) return 0;
+    for (size_t j = 0; j < n; ++j) {
+        char c = file[j];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
+        if (!j || !strchr("+._-", c)) return 0;
+    }
+    memcpy(name, file, n);
+    name[n] = 0;
+    return 1;
+}
+
+static int linux_find(const char *name)
+{
+    for (int i = 0; i < LINUX_APPS; ++i)
+        if (linux_names[i][0] && !strcmp(linux_names[i], name)) return i;
+    return -1;
+}
+
 static int linux_installed(int i)
 {
+    if (!linux_names[i][0]) return 0;
     char path[80], data[9];
-    snprintf(path, sizeof path, "/usr/bin/%s.lxapp", linux_names[i]);
+    snprintf(path, sizeof path, "/usr/bin/%.*s" LX_SUFFIX, LINUX_NAME, linux_names[i]);
+    struct stat st;
+    if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size != 8) return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     int good = read(fd, data, sizeof data) == 8 && !memcmp(data, "linux-1\n", 8);
@@ -35,7 +64,8 @@ static int linux_installed(int i)
 static int lx_send(int i, const char *action, int count)
 {
     char path[96];
-    int off = snprintf(path, sizeof path, "/gui/%s/%s/", linux_names[i], action);
+    int off = snprintf(path, sizeof path, "/gui/%.*s/%s/", LINUX_NAME, linux_names[i], action);
+    if (off < 0 || count < 0 || count > 5 || off + count * 12 >= (int)sizeof path) return -1;
     for (int j = 0; j < count; ++j) {
         const unsigned short *ev = lx[i].events[j];
         off += snprintf(path + off, sizeof path - off, "%04x%04x%04x", ev[0], ev[1], ev[2]);

@@ -46,7 +46,8 @@ def test(work):
     folder = root / "build/vmware"
     template = (folder / "Usherb.vmx.in").read_bytes()
     assert template.count(b'ide1:0.fileName = "@INSTALL_ISO@"') == 1
-    assert b'svga.maxWidth = "1280"' in template and b'svga.maxHeight = "768"' in template
+    assert b'svga.maxWidth = "2560"' in template and b'svga.maxHeight = "1440"' in template
+    assert b'svga.vramSize = "33554432"' in template
     assert not list(folder.glob("*.vmx"))
     original = disks(folder)
     assert len(original) == 4

@@ -10,7 +10,7 @@
 
 /* Keep the expected SIGILL status distinct from a failed assertion. */
 #define CHECK(condition) do { if (!(condition)) \
-    sys(__NR_exit, __LINE__ == 132 ? 255 : __LINE__, 0, 0, 0, 0, 0); } while (0)
+    sys(__NR_exit, (__LINE__ & 255) == 132 ? 255 : __LINE__, 0, 0, 0, 0, 0); } while (0)
 
 static long sys(long nr, long a, long b, long c, long d, long e, long f)
 {
@@ -49,7 +49,7 @@ static long request_mode(long fd, unsigned w, unsigned h, unsigned activate)
     return result;
 }
 
-/* Both larger modes cross the first 2 MiB page-directory boundary. */
+/* Larger modes span multiple page-directory entries. QHD uses eight. */
 static long map_large(long fd, unsigned w, unsigned h)
 {
     long bytes = w * h * 4, rw = PROT_READ | PROT_WRITE;
@@ -63,9 +63,15 @@ static long map_large(long fd, unsigned w, unsigned h)
     volatile unsigned *pixels = (volatile unsigned *)ptr;
     unsigned last = w * h - 1, sample = 0;
     CHECK(!pixels[0] && !pixels[last]);
+    const unsigned step = (2u << 20) / sizeof *pixels;
+    for (unsigned i = step; i < last; i += step) pixels[i] = i;
+    for (unsigned i = step; i < last; i += step) CHECK(pixels[i] == i);
     pixels[last] = 0xabcdef;
     CHECK(sys(__NR_pread64, fd, (long)&sample, 4, bytes - 4, 0, 0) == 4);
     CHECK(sample == 0xabcdef);
+    CHECK(sys(__NR_pwrite64, fd, ptr + bytes - 4, 4, 0, 0, 0) == 4);
+    CHECK(pixels[0] == 0xabcdef);
+    CHECK(sys(__NR_pread64, fd, ptr + bytes - 4, 5, 0, 0, 0) == -EFAULT);
     struct fb_draw_op corner = {USHERB_FB_PIXEL, 0x13579b, w - 1, h - 1, 0, 0};
     CHECK(!call(ioctl, fd, USHERB_FB_DRAW, &corner));
     CHECK(request_mode(fd, 800, 600, FB_ACTIVATE_NOW) == -EBUSY);
@@ -76,6 +82,13 @@ static long map_large(long fd, unsigned w, unsigned h)
 
 void _start(void)
 {
+    long package = call(open, "/usr/bin/hello", O_RDONLY, 0);
+    CHECK(package >= 0);
+    long shared_ro = sys(__NR_mmap, 0, 4096, PROT_READ, MAP_SHARED, package, 0);
+    CHECK(shared_ro > 0 && *(volatile unsigned *)shared_ro == 0x464c457f);
+    CHECK(call(mprotect, shared_ro, 4096, PROT_WRITE) == -EACCES);
+    CHECK(sys(__NR_mmap, 0, 4096, PROT_WRITE, MAP_SHARED, package, 0) == -EACCES);
+    CHECK(!call(munmap, shared_ro, 4096, 0) && !call(close, package, 0, 0));
     const long bytes = 800*600*4;
     long fd = call(open, "/dev/fb0", O_RDWR, 0);
     CHECK(fd >= 0);
@@ -214,9 +227,30 @@ void _start(void)
     fd = call(open, "/dev/fb0", O_RDWR, 0);
     CHECK(fd >= 0);
     check_mode(fd, 800, 600);
-    /* Leave a large mapping and descriptor live. tests/abi.py checks the
-       default mode after SIGILL recovery on both standard VGA and SVGA. */
-    map_large(fd, 1280, 720);
+    long shm = call(memfd_create, "fbabi", 0, 0);
+    CHECK(shm >= 0 && !call(ftruncate, shm, 4096, 0));
+    long shared = sys(__NR_mmap, 0, 4096, rw, MAP_SHARED, shm, 0);
+    CHECK(shared > 0);
+    *(volatile unsigned *)shared = 0x87654321;
+    long qhd = request_mode(fd, 2560, 1440, FB_ACTIVATE_TEST);
+    check_mode(fd, 800, 600);
+    if (!qhd) {
+        map_large(fd, 2560, 1440);
+    } else {
+        /* QEMU's emulated SVGA II caps width at 2368. Standard VGA must
+           exercise the full QHD path, as must any SVGA that accepts it. */
+        static const char vmware[] = "Usherb SVGA II";
+        for (unsigned i = 0; i < sizeof vmware; ++i) CHECK(f.id[i] == vmware[i]);
+        CHECK(qhd == -EINVAL);
+        CHECK(request_mode(fd, 2560, 1440, FB_ACTIVATE_NOW) == -EINVAL);
+        check_mode(fd, 800, 600);
+        map_large(fd, 1280, 720);
+    }
+    CHECK(*(volatile unsigned *)shared == 0x87654321);
+    CHECK(!call(munmap, shared, 4096, 0));
+    CHECK(!call(close, shm, 0, 0));
+    /* Leave a large framebuffer mapping and descriptor live. tests/abi.py
+       checks the default mode after SIGILL recovery on both display types. */
     __asm__ volatile ("ud2");
     __builtin_unreachable();
 }

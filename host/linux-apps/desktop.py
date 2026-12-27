@@ -79,6 +79,20 @@ def desktop(name):
         "mousepad": ["mousepad"], "galculator": ["galculator"],
         "xterm": ["xterm", "-fa", "DejaVu Sans Mono"], "geany": ["geany", "-i"],
     }
+    if name == "firefox":
+        # A fresh profile per launch. Do not copy host cookies or passwords.
+        profile = Path("/tmp/usherb-firefox")
+        profile.mkdir(mode=0o700, exist_ok=True)
+        (profile / "user.js").write_text(
+            'user_pref("browser.aboutwelcome.enabled", false);\n'
+            'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+            'user_pref("browser.startup.homepage_override.mstone", "ignore");\n')
+        apps[name][1:1] = ["-profile", str(profile)]
+    if name != "firefox" and not os.access("/home/desktop/Documents", os.W_OK):
+        print("Cannot write the documents volume", file=sys.stderr)
+        raise SystemExit(1)
+    if name not in apps:
+        apps[name] = ["/usr/bin/" + sys.argv[2]]
     # The server only speaks a Unix socket in this one container.
     xvfb = sp.Popen(["Xvfb", ":47", "-screen", "0", "704x456x24", "-noreset",
                      "-nolisten", "tcp"], stdin=sp.DEVNULL, stdout=sys.stderr)

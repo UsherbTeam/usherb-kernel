@@ -9,7 +9,7 @@ struct svga_info {
     unsigned fifo_bytes, vram_bytes;
 };
 
-/* Physical addresses. Map up to 4 MiB of VRAM and fifo_bytes of FIFO memory
+/* Physical addresses. Map up to 16 MiB of VRAM and fifo_bytes of FIFO memory
    uncached. Only the pixel pages may be exposed to a user process. */
 int svga_probe(struct svga_info *out);
 

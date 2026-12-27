@@ -20,7 +20,7 @@ enum {
     PAGE = 4096, FIRST = 4 << 20, LAST = 196 << 20,
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
-    FB_USER = 320 << 20, SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
+    SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8, SHARED_RO = 16
 };
@@ -47,14 +47,16 @@ struct runtime {
 struct space {
     struct runtime state;
     _Alignas(PAGE) volatile word user[PAGES];
-    word pixels[WINDOW / PAGE];
+    word pixels[FB_WINDOW / PAGE];
     word shared[SHM_SLOTS][WINDOW / PAGE];
 };
 #define spaces ((struct space *)(304UL << 20))
 _Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (12UL << 20), "page table reserve");
-_Static_assert(FB_MAX_BYTES <= WINDOW && FB_USER + WINDOW == SHM_USER, "framebuffer window");
+_Static_assert(FB_MAX_BYTES <= FB_WINDOW && FB_USER % (2UL << 20) == 0 &&
+               FB_WINDOW % (2UL << 20) == 0 &&
+               (FB_USER >> 30) == ((FB_USER + FB_WINDOW - 1) >> 30), "framebuffer window");
 _Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
-_Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= (2016UL << 20),
+_Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= FB_USER,
                "supervisor identity map");
 /* Scheduler slots carry their own TLS and signal mask. Only leaders own
    page tables. The leader's address space outlives its initiating thread. */
@@ -124,11 +126,12 @@ static void install_space(void)
     word *l4 = (word *)(cr3() & mask);
     word *l3 = (word *)(l4[0] & mask);
     word *l2 = (word *)(l3[0] & mask);
+    word *video = (word *)(l3[FB_USER >> 30] & mask);
     struct space *s = &spaces[active];
     for (word i = 0; i < PAGES; i += 512)
         l2[(FIRST >> 21) + i / 512] = (word)&s->user[i] | 7;
-    for (word i = 0; i < WINDOW / PAGE; i += 512)
-        l2[(FB_USER >> 21) + i / 512] = i * PAGE < current.fb_length ?
+    for (word i = 0; i < FB_WINDOW / PAGE; i += 512)
+        video[((FB_USER >> 21) & 511) + i / 512] = i * PAGE < current.fb_length ?
             ((word)&s->pixels[i] | 7) : 0;
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         word index = (SHM_USER + i * WINDOW) >> 21;
@@ -145,7 +148,7 @@ static void install_fb_pages(void)
     word flags = 0x1d | nx; /* present, user, uncached, never executable */
     if (current.fb_prot & WRITE) flags |= 2;
     word base = display_physical();
-    for (unsigned i = 0; i < WINDOW / PAGE; ++i)
+    for (unsigned i = 0; i < FB_WINDOW / PAGE; ++i)
         spaces[active].pixels[i] = i < pages ? ((base + i * PAGE) | flags) : 0;
     install_space();
 }
@@ -253,14 +256,14 @@ static const struct mapping *shared_range(word addr, word size)
 
 static int user_access(word addr, word size, unsigned mask)
 {
-    if (addr >= SHM_USER) {
-        const struct mapping *m = shared_range(addr, size);
-        return m && (m->prot & mask);
-    }
     if (addr >= FB_USER) {
         word offset = addr - FB_USER;
         return offset < current.fb_length && size <= current.fb_length - offset &&
                (current.fb_prot & mask);
+    }
+    if (addr >= SHM_USER) {
+        const struct mapping *m = shared_range(addr, size);
+        return m && (m->prot & mask);
     }
     if (addr < FIRST || addr >= LAST || size > LAST - addr) return 0;
     if (!size) return 1;
@@ -277,7 +280,7 @@ int user_ok(word addr, word size)
 int user_str(word addr, word max)
 {
     for (word n = 0; n < max; ++n, ++addr) {
-        if ((!n || addr >= FB_USER || !(addr % PAGE)) && !user_ok(addr, 1)) return 0;
+        if ((!n || addr >= SHM_USER || !(addr % PAGE)) && !user_ok(addr, 1)) return 0;
         if (!*(const char *)addr) return 1;
     }
     return 0;
@@ -916,13 +919,13 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a >= SHM_USER) return change_shm(a, b, c, 0);
         return change_pages(a, b, c, 0);
     case 11:
-        if (a >= SHM_USER) return change_shm(a, b, 0, 1);
         if (a == FB_USER && current.fb_length) {
             if (b != current.fb_length &&
                 b != ((current.fb_length + PAGE - 1) & ~(word)(PAGE - 1))) return -EINVAL;
             runtime_unmap_fb();
             return 0;
         }
+        if (a >= SHM_USER) return change_shm(a, b, 0, 1);
         return change_pages(a, b, 0, 1);
     case 12: /* brk returns the unchanged break on failure */
         if (a >= HEAP && a <= MAP_START) {

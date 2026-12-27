@@ -94,7 +94,7 @@ build/yde: examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examp
 build/packages.tar: build/yde
 
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: build/qt6pad $(QT_CLIENTS) host/linux_apps.py host/qt_repo.py build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
+build/packages.tar: build/qt6pad $(QT_CLIENTS) host/linux_apps.py host/linux-apps/catalog.txt host/qt_repo.py build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
@@ -169,7 +169,7 @@ vmware: build/install.iso
 	cp build/qt-repo/* build/vmware/qt-repo/
 	cp host/linux_apps.py build/vmware/host/
 	mkdir -p build/vmware/host/linux-apps
-	cp host/linux-apps/Dockerfile host/linux-apps/desktop.py build/vmware/host/linux-apps/
+	cp host/linux-apps/Dockerfile host/linux-apps/catalog.txt host/linux-apps/desktop.py build/vmware/host/linux-apps/
 
 test-vmnet: vmware
 	python3 tests/vmnet.py

@@ -15,15 +15,14 @@ enum {
     ID = 0, XRES = 1, YRES = 2, BPP = 3, ENABLE = 4,
     PITCH = 6, VHEIGHT = 7, XOFF = 8, YOFF = 9, MEM_64K = 10,
     ON = 1, GET_CAPS = 2, LFB = 0x40, NO_CLEAR = 0x80,
-    /* Supervisor alias above boot.S's identity map. The original 320..324
-       MiB range is now the per-process framebuffer window. */
-    WINDOW = 2016 << 20, FIFO_WINDOW = 348 << 20, LARGE_PAGE = 2 << 20
+    FIFO_WINDOW = 348 << 20, LARGE_PAGE = 2 << 20
 };
 
-_Static_assert(FB_BYTES <= LARGE_PAGE && FB_MAX_BYTES <= 2 * LARGE_PAGE,
+_Static_assert(FB_BYTES <= LARGE_PAGE && FB_MAX_BYTES <= FB_WINDOW &&
+               FB_KERNEL % LARGE_PAGE == 0 && FB_KERNEL + FB_WINDOW <= (2UL << 30),
                "framebuffer layout exceeds the reserved VRAM window");
 
-static volatile uint32_t *const vram = (volatile uint32_t *)WINDOW;
+static volatile uint32_t *const vram = (volatile uint32_t *)FB_KERNEL;
 static volatile uint32_t *const fifo = (volatile uint32_t *)FIFO_WINDOW;
 static _Alignas(4096) uint64_t fifo_pt[512];
 static int vmware;
@@ -145,12 +144,13 @@ int display_init(void) {
     uint64_t *pml4 = table(cr3);
     if (!pml4 || !(pml4[0] & 1)) return -1;
     uint64_t *pdpt = table(pml4[0]);
-    if (!pdpt || (pdpt[0] & 0x81) != 1 || (pdpt[WINDOW >> 30] & 0x81) != 1)
+    if (!pdpt || (pdpt[0] & 0x81) != 1 || (pdpt[FB_KERNEL >> 30] & 0x87) != 7)
         return -1;
-    uint64_t *dir = table(pdpt[0]), *video = table(pdpt[WINDOW >> 30]);
-    unsigned slot = (WINDOW / LARGE_PAGE) & 511;
-    unsigned pages = info.vram_bytes >= 2 * LARGE_PAGE ? 2 : 1;
-    if (!dir || !video || dir[FIFO_WINDOW / LARGE_PAGE] || slot + pages > 512)
+    uint64_t *dir = table(pdpt[0]), *video = table(pdpt[FB_KERNEL >> 30]);
+    unsigned slot = (FB_KERNEL / LARGE_PAGE) & 511;
+    unsigned pages = info.vram_bytes / LARGE_PAGE;
+    if (pages > FB_WINDOW / LARGE_PAGE) pages = FB_WINDOW / LARGE_PAGE;
+    if (!pages || !dir || !video || dir[FIFO_WINDOW / LARGE_PAGE] || slot + pages > 512)
         return -1;
     for (unsigned i = 0; i < pages; ++i)
         if (video[slot + i]) return -1;
@@ -172,7 +172,7 @@ int display_init(void) {
     for (unsigned i = 0; i < pages; ++i) {
         uintptr_t offset = i * LARGE_PAGE;
         video[slot + i] = (base + offset) | nx | 0x9b;
-        __asm__ volatile ("invlpg (%0)" :: "r"(WINDOW + offset) : "memory");
+        __asm__ volatile ("invlpg (%0)" :: "r"(FB_KERNEL + offset) : "memory");
     }
     mapped_bytes = pages * LARGE_PAGE;
     physical = base;
@@ -281,7 +281,8 @@ int display_mode(unsigned width, unsigned height, int test) {
     if (!display_active()) return -5; /* EIO */
     if (!((width == FB_WIDTH && height == FB_HEIGHT) ||
           (width == 1024 && height == 768) ||
-          (width == 1280 && height == 720))) return -22; /* EINVAL */
+          (width == 1280 && height == 720) ||
+          (width == 2560 && height == 1440))) return -22; /* EINVAL */
     if (width * height * 4 > mapped_bytes ||
         (vmware && !svga_supports(width, height))) return -22;
     if (test || (width == (unsigned)mode_width && height == (unsigned)mode_height))

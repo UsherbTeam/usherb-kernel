@@ -1,0 +1,6 @@
+# Additional approved Arch GUI applications for this host. Up to 23 rows.
+# One package and one plain executable name per line. No flags or shell commands.
+# Uncomment, refresh with --prepare-linux-apps, restart --linux-apps and
+# request the package via pacman -S in the VM. Save files in /home/desktop/Documents.
+# xorg-xclock xclock
+# qterminal qterminal

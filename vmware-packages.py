@@ -187,7 +187,7 @@ def local_service(folder):
     with Listener(("127.0.0.1", 18080), Handler) as server:
         server.network = ipaddress.ip_network("127.0.0.0/8")
         server.key = pair(folder)
-        server.desktop = linux_apps.Desktop()
+        server.desktop = linux_apps.Desktop(server.key)
         loop = threading.Thread(target=server.serve_forever, daemon=True)
         loop.start()
         try:
@@ -202,6 +202,13 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--worker":
         worker(sys.argv[2].encode("ascii"))
         return
+    if len(sys.argv) == 3 and sys.argv[1] == "--update-app":
+        name = sys.argv[2]
+        if name not in linux_apps.NAMES:
+            raise SystemExit("Expected an application in the local catalog")
+        linux_apps.prepare()
+        linux_apps.install(name)
+        return
     if sys.argv[1:] == ["--prepare-linux-apps"]:
         linux_apps.prepare()
         return
@@ -211,7 +218,7 @@ def main():
             raise SystemExit(subprocess.call([*sys.argv[2:], "-drive",
                              f"file={disk},format=raw,if=ide,index=1"]))
     if sys.argv[1:] not in ([], ["--linux-apps"]):
-        raise SystemExit("Usage: python3 vmware-packages.py [--linux-apps | --prepare-linux-apps]")
+        raise SystemExit("Usage: python3 vmware-packages.py [--linux-apps | --prepare-linux-apps | --update-app NAME]")
     addr = vmnet()
     enabled = len(sys.argv) == 2
     if enabled:
@@ -219,7 +226,7 @@ def main():
     with Listener((str(addr.ip), 18080), Handler) as server:
         server.network = addr.network
         server.key = pair(HERE)
-        server.desktop = linux_apps.Desktop() if enabled else None
+        server.desktop = linux_apps.Desktop(server.key) if enabled else None
         print(f"Usherb VMnet8 package bridge on {addr.ip}:18080. Start the VM now. Ctrl+C to stop.",
               flush=True)
         if enabled:

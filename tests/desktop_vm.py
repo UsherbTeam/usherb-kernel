@@ -78,6 +78,24 @@ def open_app(vm, name):
     wait(vm, name + " content", matching, timeout=65)
 
 
+def browser_page(vm):
+    # The page must be painted by Firefox after keyboard input through YDE.
+    time.sleep(3)
+    key(vm, "esc")
+    key(vm, "l", "ctrl")
+    time.sleep(.5)
+    symbols = {":": ("semicolon", "shift"), "/": ("slash",), ",": ("comma",),
+               "<": ("comma", "shift"), ">": ("dot", "shift"),
+               "%": ("5", "shift"), "=": ("equal",)}
+    for char in "data:text/html,<body%20bgcolor=teal>":
+        key(vm, *symbols.get(char, (char,)))
+        time.sleep(.07)
+    key(vm, "ret")
+    wait(vm, "Firefox HTML page via keyboard",
+         lambda f: all(rgb(f,1280,x,y)==0x008080 for x,y in ((620,308),(900,367),(1100,450))))
+    save_frame(vm, "linux-page")
+
+
 def move(vm,dx,dy):
     vm.qmp("input-send-event", events=[
         {"type":"rel","data":{"axis":"x","value":dx}},
@@ -126,6 +144,7 @@ def test():
         for app in ("dolphin", "konsole", "firefox"):
             open_app(vm, app)
             save_frame(vm, "linux-" + app)
+        browser_page(vm)
         leave(vm)
         print("Five Arch applications launched from YDE with mouse and keyboard focus.")
 

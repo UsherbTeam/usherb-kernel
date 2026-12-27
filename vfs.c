@@ -1083,6 +1083,7 @@ static int fb_ioctl(struct file *f, unsigned request, unsigned long arg)
     static struct fb_fix_screeninfo fixed = {
         .id = "Usherb", .type = FB_TYPE_PACKED_PIXELS, .visual = FB_VISUAL_TRUECOLOR
     };
+    if (display_vmware()) strcpy(fixed.id, "Usherb SVGA II");
     fixed.smem_len = display_bytes();
     fixed.line_length = display_stride();
     unsigned width = display_width(), height = display_height();

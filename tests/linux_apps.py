@@ -2,6 +2,7 @@
 """Launch real Arch binaries in isolated X servers; check a Qt Widgets click."""
 from pathlib import Path
 import struct
+import tempfile
 import sys
 import time
 import zlib
@@ -31,6 +32,17 @@ def frame(desktop, name, events=b"", color=None):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as work:
+        file = Path(work) / "catalog.txt"
+        file.write_text("xorg-xclock xclock\n")
+        assert apps.load_catalog(file) == {"xorg-xclock": "xclock"}
+        for row in ("kate kate", "x tool --flag", "name ../app", "a;cmd kitty", "-a foo"):
+            file.write_text(row)
+            try:
+                apps.load_catalog(file)
+            except ValueError:
+                continue
+            raise AssertionError("Invalid catalog row accepted")
     desk = apps.Desktop()
     try:
         assert desk.dispatch(b"/gui/invalid/open/") == b"E"

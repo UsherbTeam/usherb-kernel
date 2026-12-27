@@ -7,7 +7,13 @@
 #define FB_HEIGHT 600
 #define FB_STRIDE (FB_WIDTH * 4)
 #define FB_BYTES  (FB_HEIGHT * FB_STRIDE)
-#define FB_MAX_BYTES (1280u * 720u * 4u)
+#define FB_MAX_BYTES (2560u * 1440u * 4u)
+
+/* Virtual aliases above boot.S's identity map. FB_USER has a separate set
+   of pixel PTEs per process. FB_KERNEL is uncached and supervisor-only. */
+#define FB_USER   (2016UL << 20)
+#define FB_WINDOW (16UL << 20)
+#define FB_KERNEL (FB_USER + FB_WINDOW)
 
 /* The first open selects 800x600. A mode change requires a single open
    file description with no live mappings. A probe never switches modes. */

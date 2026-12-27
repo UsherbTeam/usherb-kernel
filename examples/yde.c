@@ -45,6 +45,7 @@ static struct {
 static int top_win(void);
 static void raise_win(int id);
 static void release_input(void);
+static void refresh_linux(void);
 static void linux_menu(void);
 static void open_linux(int i);
 
@@ -341,9 +342,9 @@ static int term_submit(void)
         size_t len = strlen(name);
         while (len && (name[len-1] == ' ' || name[len-1] == '\t')) name[--len] = 0;
         if (remote && len) {
-            int i = 0;
-            while (i < LINUX_APPS && strcmp(name, linux_names[i])) ++i;
-            if (i < LINUX_APPS) open_linux(i);
+            refresh_linux();
+            int i = linux_find(name);
+            if (i >= 0 && (i < LINUX_BUILTINS || guest[i].installed)) open_linux(i);
             else launch_error("Неизвестное приложение. Нажмите F3 для выбора.");
         } else if (remote) linux_menu();
         else if (!len) qt_menu();
@@ -805,7 +806,7 @@ static void open_linux(int i)
     if (guest[i].state != YDE_CONNECTED) {
         if (!linux_installed(i)) {
             char hint[128];
-            snprintf(hint, sizeof hint, "Для установки введите: pacman -S %s", linux_names[i]);
+            snprintf(hint, sizeof hint, "Для установки введите: pacman -S %.*s", LINUX_NAME, linux_names[i]);
             launch_error(hint);
             return;
         }
@@ -945,13 +946,47 @@ static void draw_qt_menu(void)
     text(x, menu_y + 320, L"Esc — назад", MUTED, 0);
 }
 
+/* Only menu positions are compacted. Window, input and transport state use
+ * stable slots, including while a running application is minimized. */
+static int linux_ids[LINUX_APPS], linux_count;
+
+static void refresh_linux(void)
+{
+    for (int i = 0; i < LINUX_APPS; ++i) {
+        guest[i].installed = guest[i].state == YDE_CONNECTED || linux_installed(i);
+        if (i >= LINUX_BUILTINS && !guest[i].installed && !win[LOCAL_APPS+i].open) {
+            linux_names[i][0] = 0;
+            guest[i].state = YDE_STOPPED;
+        }
+    }
+
+    DIR *dir = opendir("/usr/bin");
+    if (dir) {
+        int slot = LINUX_BUILTINS;
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            while (slot < LINUX_APPS && linux_names[slot][0]) ++slot;
+            if (slot == LINUX_APPS) break;
+            char name[LINUX_NAME + 1];
+            if (!linux_marker_name(entry->d_name, name) || linux_find(name) >= 0) continue;
+            strcpy(linux_names[slot], name);
+            if (linux_installed(slot)) guest[slot].installed = 1;
+            else linux_names[slot][0] = 0;
+        }
+        closedir(dir);
+    }
+
+    linux_count = 0;
+    for (int i = 0; i < LINUX_APPS; ++i)
+        if (i < LINUX_BUILTINS || guest[i].installed) linux_ids[linux_count++] = i;
+}
+
 static void linux_menu(void)
 {
     release_input();
     menu = MENU_LINUX;
     sel = 0;
-    for (int i = 0; i < LINUX_APPS; ++i)
-        guest[i].installed = guest[i].state == YDE_CONNECTED || linux_installed(i);
+    refresh_linux();
 }
 
 static int linux_first(void) { return sel / LINUX_ROWS * LINUX_ROWS; }
@@ -962,25 +997,27 @@ static void draw_linux_menu(void)
     letter(x, menu_y + 18, items[LINUX_ITEM].icon, ACCENT, 0);
     text(x + 30, menu_y + 18, items[LINUX_ITEM].label, TEXT, 1);
     int first = linux_first();
-    for (int j = 0; j < LINUX_ROWS && first+j < LINUX_APPS; ++j) {
-        int i = first+j, y = menu_y + 8 + (j + 1) * ROW;
-        if (i == sel) box(menu_x + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
-        letter(x, y+10, 0xf2d2, i == sel ? ACCENT : MUTED, 0);
-        utf(x+30, y+10, linux_names[i], 14, TEXT, 0);
+    int selected = linux_ids[sel];
+    for (int j = 0; j < LINUX_ROWS && first+j < linux_count; ++j) {
+        int i = linux_ids[first+j], y = menu_y + 8 + (j + 1) * ROW;
+        if (i == selected) box(menu_x + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
+        letter(x, y+10, 0xf2d2, i == selected ? ACCENT : MUTED, 0);
+        utf(x+30, y+10, linux_names[i], LINUX_NAME, TEXT, 0);
+        int wide = strlen(linux_names[i]) > 16;
         const wchar_t *label = !guest[i].installed ? L"Нет" :
             guest[i].state != YDE_CONNECTED ? L"Запуск" :
-            win[LOCAL_APPS+i].open ? L"Открыто" : L"Скрыто";
-        text(x+184, y+10, label, guest[i].installed ? ACCENT : MUTED, 0);
+            win[LOCAL_APPS+i].open ? (wide ? L"Окно" : L"Открыто") : L"Скрыто";
+        text(x + (wide ? 218 : 184), y+10, label, guest[i].installed ? ACCENT : MUTED, 0);
     }
     char hint[64];
-    snprintf(hint, sizeof hint, "%s %s",
-             guest[sel].installed ? "linux" : "pacman -S", linux_names[sel]);
+    snprintf(hint, sizeof hint, "%s %.*s",
+             guest[selected].installed ? "linux" : "pacman -S", LINUX_NAME, linux_names[selected]);
     utf(x, menu_y+322, hint, 28, ACCENT, 0);
     text(x, menu_y+364, L"Esc — назад", MUTED, 0);
-    if ((int)LINUX_APPS > LINUX_ROWS) {
+    if (linux_count > LINUX_ROWS) {
         char page[32];
         snprintf(page, sizeof page, "Ещё  %d/%d", sel/LINUX_ROWS + 1,
-                 (LINUX_APPS + LINUX_ROWS - 1)/LINUX_ROWS);
+                 (linux_count + LINUX_ROWS - 1)/LINUX_ROWS);
         box(menu_x + 166, menu_y + 360, 116, 28, 8, 0xffffff, 20);
         utf(menu_x + 176, menu_y + 364, page, 11, TEXT, 0);
     }
@@ -1036,7 +1073,7 @@ static int choose(int i)
 {
     int qt = menu == MENU_QT, remote = menu == MENU_LINUX;
     menu = MENU_CLOSED;
-    if (remote) open_linux(i);
+    if (remote) open_linux(linux_ids[i]);
     else if (qt && !qt_count) app_open(TERM);
     else if (!qt && i < LOCAL_APPS) app_open(i);
     else if (!qt && i == LINUX_ITEM) linux_menu();
@@ -1084,7 +1121,7 @@ static void files_click(const struct win *w)
 /* Hit testing and hover share the same visible rows, even on later pages. */
 static int menu_count(void)
 {
-    return menu == MENU_LINUX ? LINUX_APPS : menu == MENU_QT ? qt_count : ITEMS;
+    return menu == MENU_LINUX ? linux_count : menu == MENU_QT ? qt_count : ITEMS;
 }
 
 static int menu_row(void)
@@ -1421,8 +1458,9 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "1024x768")) W = 1024, H = 768;
     else if (argc == 2 && !strcmp(argv[1], "1280x720")) W = 1280, H = 720;
+    else if (argc == 2 && !strcmp(argv[1], "2560x1440")) W = 2560, H = 1440;
     else if (argc != 1 && (argc != 2 || strcmp(argv[1], "800x600"))) {
-        fputs("Usage: yde [800x600|1024x768|1280x720]\n", stderr);
+        fputs("Usage: yde [800x600|1024x768|1280x720|2560x1440]\n", stderr);
         return 2;
     }
     size_t bytes = (size_t)W * H * sizeof *pix;

@@ -128,10 +128,13 @@ _start:
     movl $(16*1024*1024/4), %ecx
     rep stosl
 
-    /* Identity map RAM except VRAM, user fb, shared mappings and SVGA FIFO and NIC MMIO (320..352 MiB). */
+    /* Leave 320..352 MiB for shared mappings, SVGA FIFO and NIC MMIO.
+       The second directory also holds the user framebuffer (2016..2032
+       MiB). Its RAM pages and kernel VRAM alias remain supervisor-only
+       in their individual directory entries. */
     movl $(pdpt+7), pml4
     movl $(pd+7), pdpt
-    movl $(pd+4096+3), pdpt+8
+    movl $(pd+4096+7), pdpt+8
     xorl %ecx, %ecx
 .Lpage:
     cmpl $160, %ecx
