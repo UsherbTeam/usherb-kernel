@@ -1,0 +1,5 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# runit starts stage 2 with a write-only console. Take it over for input.
+exec 0<>/dev/console 1>&0 2>&0
+exec /bin/bash --noprofile --norc --noediting -i

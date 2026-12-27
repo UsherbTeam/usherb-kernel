@@ -7,6 +7,7 @@
 
 typedef unsigned long word;
 extern int process_id(void);
+extern int process_parent_id(void);
 
 enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
@@ -14,7 +15,7 @@ enum {
     PAGE = 4096, FIRST = 4 << 20, LAST = 96 << 20,
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 80 << 20,
     PAGES = (LAST - FIRST) / PAGE, SNAPSHOT = 128 << 20,
-    PTE_DIRTY = 1 << 6,
+    POOL_PAGES = ((220 << 20) - SNAPSHOT) / PAGE, PTE_DIRTY = 1 << 6,
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
 };
 
@@ -23,17 +24,29 @@ enum {
 
 struct action { word handler, flags, restorer, mask; };
 struct runtime {
-    word fs, heap, mask, umask, pgid;
+    word fs, heap, mask, umask;
+    int pgid, sid;
     word fb_length, fb_prot;
     struct action actions[64];
     unsigned char pages[PAGES];
 };
 
-static struct runtime current, parent;
+/* Packed data pages live in the supervisor-only 128..220 MiB pool. Reuse
+   a spare bit in each suspended page's mode byte for its dirty flag. */
+_Static_assert(POOL_PAGES == PAGES, "one full address space must fit");
+_Static_assert(!(PTE_DIRTY & (READ | WRITE | EXEC | ALLOCATED)), "page flags overlap");
+struct snapshot {
+    struct runtime state;
+    word first;
+    int pid, baseline;
+};
+static struct runtime current;
+static struct snapshot parents[RUNTIME_MAX_PARENTS];
+static unsigned depth;
+static word used_pages;
 /* The CPU updates dirty bits even when Usherb itself writes guest memory. */
 static volatile word ptes[PAGES] __attribute__((aligned(PAGE)));
-static unsigned char saved_dirty[PAGES];
-static int zero_baseline;
+static int zero_baseline, initialized;
 static word nx, boot_time, elapsed;
 
 static word msr(unsigned number)
@@ -297,14 +310,36 @@ static long signal_mask(word how, word set, word old, word size)
     return 0;
 }
 
-/* Return limits for this one foreground process and one synchronous child. */
+int runtime_pgid(void) { return current.pgid; }
+int runtime_sid(void) { return current.sid; }
+
+/* All live processes other than the caller are suspended ancestors. */
+static const struct runtime *process_state(int pid)
+{
+    if (!pid || pid == process_id()) return &current;
+    for (unsigned i = 0; i < depth; ++i)
+        if (parents[i].pid == pid) return &parents[i].state;
+    return NULL;
+}
+
+static int group_exists(long group, int same_session)
+{
+    if (current.pgid == group) return 1;
+    for (unsigned i = 0; i < depth; ++i) {
+        const struct runtime *p = &parents[i].state;
+        if (p->pgid == group && (!same_session || p->sid == current.sid))
+            return 1;
+    }
+    return 0;
+}
+
 static long limits(int pid, word resource, word next, word old)
 {
     static const word maximum[16] = {
         ~0UL, ~0UL, MAP_START - HEAP, LAST - MAP_END, 0, LAST - FIRST,
-        2, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
+        RUNTIME_MAX_PARENTS + 1, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
     };
-    if (pid && pid != process_id() && pid != 1) return -ESRCH;
+    if (!process_state(pid)) return -ESRCH;
     if (resource >= 16) return -EINVAL;
     word pair[2] = {maximum[resource], maximum[resource]};
     if (next) {
@@ -377,7 +412,7 @@ static long sys_info(word addr)
     info[5] = MAP_START - current.heap;
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
         if (!current.pages[i]) info[5] += PAGE;
-    info[10] = process_id();
+    info[10] = depth + 1;
     info[13] = 1;
     return put(addr, info, sizeof info);
 }
@@ -411,10 +446,20 @@ static long random_bytes(word addr, word count, word flags)
 void runtime_init(void)
 {
     runtime_unmap_fb();
-    memset(&current, 0, sizeof current);
+    /* PID 1 starts in the bootstrap group (0) and calls setsid(). exec
+       preserves group, session, umask and signal mask. Discard old user
+       handler addresses, keeping only ignored dispositions (SIG_IGN). */
+    if (!initialized) {
+        current.umask = 0022;
+        initialized = 1;
+    }
+    for (unsigned i = 0; i < 64; ++i) {
+        word ignored = current.actions[i].handler == 1;
+        current.actions[i] = (struct action){ .handler = ignored };
+    }
+    memset(current.pages, 0, sizeof current.pages);
     current.heap = HEAP;
-    current.umask = 0022;
-    current.pgid = 1;
+    current.fs = 0;
     set_fs(0);
     if (!boot_time) boot_time = rtc();
     nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
@@ -457,35 +502,63 @@ void runtime_clear_user(void)
     runtime_user_zeroed();
 }
 
-/* One synchronous child. The saved dirty map is independent of the child's
-   page table, since exec may erase all of its previous memory. */
-void runtime_save(void)
+/* The guest is stopped on the only CPU. No user pages can become dirty
+   between the capacity check and the copy. Neither pass clears child PTEs:
+   a subsequent exec still has to zero every byte inherited from the parent. */
+int runtime_save(void)
 {
-    current.fs = msr(FS_BASE);
-    parent = current;
-    /* An existing mapping already owns the device. Retain the suspended
-       parent's reference while the child can close or replace its own. */
-    if (parent.fb_length) (void)display_acquire();
+    if (depth == RUNTIME_MAX_PARENTS) return -EAGAIN;
+    word needed = 0;
+    for (word i = 0; i < PAGES; ++i)
+        if (!zero_baseline || (ptes[i] & PTE_DIRTY)) ++needed;
+    if (needed > POOL_PAGES - used_pages) return -ENOMEM;
+
+    /* The child and suspended parent each own a mapping reference. */
+    if (current.fb_length && display_acquire() < 0) return -EIO;
+    struct snapshot *saved = &parents[depth];
+    saved->pid = process_id();
+    saved->first = used_pages;
+    saved->baseline = zero_baseline;
+    saved->state = current;
+    saved->state.fs = msr(FS_BASE);
     for (word i = 0; i < PAGES; ++i) {
-        saved_dirty[i] = zero_baseline ? ptes[i] & PTE_DIRTY : PTE_DIRTY;
-        if (saved_dirty[i])
-            copy_bytes(SNAPSHOT + i * PAGE, FIRST + i * PAGE, PAGE);
+        if (zero_baseline && !(ptes[i] & PTE_DIRTY)) continue;
+        saved->state.pages[i] |= PTE_DIRTY;
+        copy_bytes(SNAPSHOT + used_pages * PAGE, FIRST + i * PAGE, PAGE);
+        ++used_pages;
     }
+    ++depth;
+    return 0;
 }
 
 void runtime_restore(void)
 {
+    if (!depth) return;
     runtime_unmap_fb();
-    current = parent;
+    const struct snapshot *saved = &parents[depth - 1];
+    current = saved->state;
     if (current.fb_length) install_fb_pages();
     set_fs(current.fs);
+
+    /* Replay packed pages in virtual address order. Pages that were
+       clean in the parent but dirtied by its child must become zero again. */
+    word next = saved->first;
     for (word i = 0; i < PAGES; ++i) {
         word addr = FIRST + i * PAGE;
-        if (saved_dirty[i]) copy_bytes(addr, SNAPSHOT + i * PAGE, PAGE);
-        else if (ptes[i] & PTE_DIRTY) clear_bytes(addr, PAGE);
-        update(i, saved_dirty[i]);
+        unsigned dirty = current.pages[i] & PTE_DIRTY;
+        current.pages[i] &= ~PTE_DIRTY;
+        if (dirty) {
+            copy_bytes(addr, SNAPSHOT + next * PAGE, PAGE);
+            ++next;
+        } else if (ptes[i] & PTE_DIRTY) {
+            clear_bytes(addr, PAGE);
+        }
+        update(i, dirty);
     }
     flush();
+    zero_baseline = saved->baseline;
+    used_pages = saved->first;
+    --depth;
 }
 
 /* Signal dispositions/masks support libc queries and inheritance. There is
@@ -521,8 +594,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 39: case 186: return pid; /* getpid, gettid */
     case 62: /* kill */
         if (b > 64) return -EINVAL;
-        if ((int)a && (int)a != pid && (int)a != 1 &&
-            (int)a != -1 && (int)a != -(int)current.pgid) return -ESRCH;
+        if ((int)a > 0 && !process_state((int)a)) return -ESRCH;
+        if ((int)a < -1 && !group_exists(-(long)(int)a, 0)) return -ESRCH;
         return b ? -ENOSYS : 0;
     case 63: {
         static const char name[6][65] = {
@@ -541,21 +614,30 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 97: return limits(0, a, 0, b);
     case 99: return sys_info(a);
     case 102: case 104: case 107: case 108: return 0; /* root */
-    case 109: /* setpgid */
+    case 109: { /* setpgid: the only runnable process has no live children */
+        int group = (int)b ? (int)b : pid;
+        if (group < 0) return -EINVAL;
         if ((int)a && (int)a != pid) return -ESRCH;
-        if ((int)b < 0) return -EINVAL;
-        if ((int)b && (int)b != 1 && (int)b != pid) return -EPERM;
-        current.pgid = (int)b ? (int)b : pid;
+        if (current.sid == pid || (group != pid && !group_exists(group, 1)))
+            return -EPERM;
+        current.pgid = group;
         return 0;
-    case 110: return pid == 1 ? 0 : 1;
-    case 111: return current.pgid;
+    }
+    case 110: return process_parent_id();
+    case 111: return runtime_pgid();
+    case 112: /* setsid */
+        if (group_exists(pid, 0)) return -EPERM;
+        current.sid = current.pgid = pid;
+        return pid;
     case 115: return (int)a < 0 ? -EINVAL : 0; /* no supplementary groups */
     case 118: case 120: /* getresuid/getresgid */
         if (put(a, &root, 4) || put(b, &root, 4)) return -EFAULT;
         return put(c, &root, 4);
-    case 121: case 124: /* getpgid/getsid */
-        if ((int)a && (int)a != pid && (int)a != 1) return -ESRCH;
-        return (nr == 124 || (int)a == 1) ? 1 : (long)current.pgid;
+    case 121: case 124: { /* getpgid/getsid */
+        const struct runtime *p = process_state((int)a);
+        if (!p) return -ESRCH;
+        return nr == 124 ? p->sid : p->pgid;
+    }
     case 127: return b == 8 ? put(a, &zero, 8) : -EINVAL; /* rt_sigpending */
     case 158: /* arch_prctl */
         if (a == 0x1002) {

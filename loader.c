@@ -79,17 +79,16 @@ static uint64_t startup_word(uint32_t cpu_ecx) {
     return ((uint64_t)high << 32) | low;
 }
 
-int start_bash(void) {
-    static const char *const args[] = {
-        "bash", "--noprofile", "--norc", "--noediting", "-i", NULL
-    };
+int start_init(void) {
+    static const char *const args[] = { INIT_PATH, NULL };
     static const char *const env[] = {
         "HOME=/root", "PATH=/bin:/usr/bin", "TERM=dumb", "NO_COLOR=1",
         "HISTFILE=/dev/null", "LC_ALL=C", "PS1=root@usherb:\\w# ",
         "PS2=> ", "USER=root", "SHELL=/bin/bash",
         "PYTHONDONTWRITEBYTECODE=1", "PYTHON_BASIC_REPL=1", NULL
     };
-    return launch_bash(COUNT(args) - 1, args, env);
+    if (!pkg_exec(INIT_PATH)) return -ENOENT;
+    return launch_program(INIT_PATH, COUNT(args) - 1, args, env);
 }
 
 static uintptr_t initial_stack(const char *path, const struct elf *program,
@@ -228,9 +227,10 @@ static int launch(const char *path, const uint8_t *image, size_t size,
     if (program.interp) {
         unsigned long bytes;
         const char *interpreter = program.interp;
-        const char *app = !strncmp(path, "/usr/bin/", 9) ? path + 9 : path + 5;
+        const char *app = !strncmp(path, "/usr/bin/", 9) ? path + 9 :
+                          !strncmp(path, "/bin/", 5) ? path + 5 : NULL;
         char marker[128] = "/usr/lib/usherb-arch/app-";
-        if (strlen(app) < sizeof marker - strlen(marker)) {
+        if (app && strlen(app) < sizeof marker - strlen(marker)) {
             strcpy(marker + strlen(marker), app);
             if (pkg_lookup(marker, NULL)) {
                 interpreter = "/usr/lib/usherb-arch/ld-linux-x86-64.so.2";

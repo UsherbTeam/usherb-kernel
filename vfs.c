@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Linux x86-64 file ABI for ext2 text files and read-only package images. */
 #include "vfs.h"
+#include "arch.h"
 #include "display.h"
 #include "fbdev.h"
 #include "fs.h"
@@ -13,6 +14,7 @@
 #include "runtime.h"
 extern int tty_read(char *dst, unsigned long count);
 extern const char *process_path(void);
+extern const char *process_init_path(void);
 
 enum {
     ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
@@ -58,12 +60,25 @@ struct file {
 };
 struct descriptor { struct file *file; int cloexec; };
 struct context { struct descriptor fd[NFD]; char cwd[PATH]; };
-static struct context current, parent;
+static struct context current, parents[VFS_MAX_PARENTS];
+static unsigned parent_count;
 static struct file files[NOPEN];
 
 static struct file *get(int fd)
 {
     return (unsigned)fd < NFD ? current.fd[fd].file : NULL;
+}
+
+int vfs_readable(int fd)
+{
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if ((f->flags & 3) == 1) return 0;
+    if (f->kind == PIPE_NODE)
+        return f->pipe->length != 0 || !f->pipe->writers; /* data or EOF */
+    /* Only the blocking reader can sample the console. Other reads,
+     * including EOF on regular files, complete without waiting. */
+    return f->kind != TTY_NODE;
 }
 
 int vfs_framebuffer(int fd)
@@ -87,7 +102,10 @@ static void drop(int fd)
 
 void vfs_save(void)
 {
-    parent = current;
+    /* process.c checks the same limit before forking. The child starts
+     * with the same open descriptions but its own descriptor flags and cwd. */
+    if (parent_count == VFS_MAX_PARENTS) return;
+    parents[parent_count++] = current;
     for (int i = 0; i < NFD; ++i)
         if (get(i)) ++get(i)->refs;
 }
@@ -105,8 +123,9 @@ void vfs_close_all(void)
 
 void vfs_restore(void)
 {
+    if (!parent_count) return;
     vfs_close_all();
-    current = parent;
+    current = parents[--parent_count];
 }
 
 static int free_fd(int start)
@@ -238,8 +257,20 @@ static const char *const commands[] = {
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
 static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
-static int proc_dir(const char *p) { return EQ(p, "/proc/self"); }
+static int proc_dir(const char *p) { return EQ(p, "/proc/self") || EQ(p, "/proc/1"); }
 static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
+
+/* One physical console, with the usual Linux device aliases. */
+static const struct { const char *path; unsigned rdev; } terminals[] = {
+    {"/dev/tty", 0x500}, {"/dev/console", 0x501}, {"/dev/tty0", 0x400}
+};
+
+static unsigned tty_device(const char *path)
+{
+    for (unsigned i = 0; i < COUNT(terminals); ++i)
+        if (EQ(path, terminals[i].path)) return terminals[i].rdev;
+    return 0;
+}
 
 static int command(const char *p)
 {
@@ -253,6 +284,7 @@ static int command(const char *p)
 static const char *link_target(const char *p)
 {
     if (EQ(p, "/proc/self/exe")) return process_path();
+    if (EQ(p, "/proc/1/exe")) return process_init_path();
     if (EQ(p, "/proc/self/cwd")) return current.cwd;
     unsigned fd = 0;
     if (EQ(p, "/dev/stdin")) fd = 0;
@@ -277,7 +309,7 @@ static const char *link_target(const char *p)
 static int base_dir(const char *p)
 {
     return proc_dir(p) || fd_dir(p) || EQ(p, "/dev") || EQ(p, "/proc") ||
-           EQ(p, "/usr") || bin(p) || EQ(p, "/");
+           EQ(p, "/usr") || EQ(p, "/run") || bin(p) || EQ(p, "/");
 }
 
 static int special(const char *p)
@@ -303,7 +335,8 @@ static int is_directory(const char *p)
     if (target) p = target;
     if (virtual_dir(p)) return 0;
     size_t unused;
-    if (framebuffer(p) || command(p) || package_file(p, &unused)) return -ENOTDIR;
+    if (tty_device(p) || framebuffer(p) || command(p) || package_file(p, &unused))
+        return -ENOTDIR;
     return status(fs_is_dir(p));
 }
 
@@ -365,8 +398,12 @@ static int user_path(int at, unsigned long addr, int flags, char *path, int crea
 static int inspect(const char *path, size_t *size)
 {
     *size = 0;
+    /* Debian's runit looks for an executable transient marker. Keep it
+       out of ext2 so a previous boot cannot force another reboot. */
+    if (EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
+        return process_wants_reboot() ? COMMAND : -ENOENT;
     if (pipe_target(path)) return PIPE_NODE;
-    if (EQ(path, "/dev/tty")) return TTY_NODE;
+    if (tty_device(path)) return TTY_NODE;
     if (EQ(path, "/dev/null")) return NULL_NODE;
     /* Reserve the device name even without a display: O_CREAT must never
      * fall through to the data disk. Merely looking up fb0 does not switch modes. */
@@ -425,6 +462,7 @@ static int open_file(const char *p, unsigned flags)
 
 int vfs_init(void)
 {
+    parent_count = 0;
     memset(files, 0, sizeof files);
     memset(channels, 0, sizeof channels);
     memset(&current, 0, sizeof current);
@@ -616,7 +654,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     }
     switch (type) {
     case DIR_NODE: s.mode = 0040755; s.links = 2; s.size = 1024; break;
-    case TTY_NODE: s.mode = 0020666; s.rdev = 0x500; break;
+    case TTY_NODE: s.mode = 0020666; s.rdev = tty_device(p); break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
     case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
@@ -637,7 +675,8 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
 int vfs_list(const char *p, void (*emit)(const char *, int))
 {
     if (proc_dir(p)) {
-        emit("cwd", 0); emit("exe", 0); emit("fd", 1);
+        if (EQ(p, "/proc/1")) emit("exe", 0);
+        else { emit("cwd", 0); emit("exe", 0); emit("fd", 1); }
         return 0;
     }
     if (fd_dir(p)) {
@@ -661,11 +700,13 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (bin(p))
         for (unsigned i = 0; i < COUNT(commands); ++i) emit(commands[i], 0);
     if (EQ(p, "/dev")) {
-        emit("tty", 0); emit("null", 0); emit("fd", 1);
+        for (unsigned i = 0; i < COUNT(terminals); ++i)
+            emit(terminals[i].path + sizeof("/dev/") - 1, 0);
+        emit("null", 0); emit("fd", 1);
         if (display_ready()) emit("fb0", 0);
         emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
     }
-    if (EQ(p, "/proc")) emit("self", 1);
+    if (EQ(p, "/proc")) { emit("self", 1); emit("1", 1); }
     return 0;
 }
 
@@ -673,7 +714,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 static struct {
     char *buf;
     size_t limit, used, index, skip;
-    int full, in_dev;
+    int full, in_dev, in_proc;
 } listing;
 
 static void emit_entry(const char *name, int is_dir)
@@ -683,13 +724,21 @@ static void emit_entry(const char *name, int is_dir)
     uint16_t span = (19 + n + 7) & ~7u;
     if (span > listing.limit - listing.used) { listing.full = 1; return; }
     char *p = listing.buf + listing.used;
-    int fb = listing.in_dev && EQ(name, "fb0");
-    uint64_t ino = file_id(fb ? "/dev/fb0" : name);
+    const char *device = NULL;
+    if (listing.in_dev) {
+        if (EQ(name, "fb0")) device = "/dev/fb0";
+        if (EQ(name, "null")) device = "/dev/null";
+        for (unsigned i = 0; i < COUNT(terminals); ++i)
+            if (EQ(name, terminals[i].path + sizeof("/dev/") - 1))
+                device = terminals[i].path;
+    }
+    uint64_t ino = file_id(device ? device : name);
     memset(p, 0, span);
     memcpy(p, &ino, 8);
     memcpy(p + 8, &listing.index, 8);
     memcpy(p + 16, &span, 2);
-    p[18] = fb ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
+    p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
+    if (listing.in_proc && EQ(name, "exe")) p[18] = 10; /* DT_LNK */
     memcpy(p + 19, name, n);
     listing.used += span;
 }
@@ -702,6 +751,7 @@ static long entries(int fd, unsigned long buf, size_t count)
     if (!user_writable(buf, count)) return -EFAULT;
     listing.buf = (char *)buf;
     listing.in_dev = EQ(f->path, "/dev");
+    listing.in_proc = proc_dir(f->path);
     listing.limit = count;
     listing.skip = f->pos;
     listing.used = listing.index = listing.full = 0;
@@ -769,7 +819,7 @@ static int terminal(int fd, unsigned request, unsigned long arg)
     _Static_assert(sizeof termios == 44, "x86-64 termios2 layout");
     enum { LEGACY_TERMIOS = 36 };
     static const uint16_t winsize[] = {25, 80, 0, 0};
-    static const int group = 1;
+    int group;
     const void *value;
     size_t n;
     switch (request) {
@@ -777,7 +827,11 @@ static int terminal(int fd, unsigned request, unsigned long arg)
        TCGETS copy size for older callers, including the static shell. */
     case 0x5401: value = &termios; n = LEGACY_TERMIOS; break;
     case 0x802c542a: value = &termios; n = sizeof termios; break;
-    case 0x540f: value = &group; n = sizeof group; break;     /* TIOCGPGRP */
+    case 0x540e: return 0; /* TIOCSCTTY: a single foreground console */
+    case 0x540f: /* TIOCGPGRP */
+    case 0x5429: /* TIOCGSID */
+        group = request == 0x540f ? runtime_pgid() : runtime_sid();
+        value = &group; n = sizeof group; break;
     case 0x5413: value = winsize; n = sizeof winsize; break; /* TIOCGWINSZ */
     case 0x5410: return user_ok(arg, sizeof group) ? 0 : -EFAULT;
     case 0x5402: case 0x5403: case 0x5404:
@@ -880,13 +934,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
         size_t unused;
-        if (target || framebuffer(path) || command(path) || virtual_dir(path) ||
+        if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
             package_file(path, &unused)) return -EEXIST;
         return status(fs_mkdir(path));
     }
     case 87: case 263: { /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
-        if (target || framebuffer(path) || command(path)) return -EACCES;
+        if (target || tty_device(path) || framebuffer(path) || command(path)) return -EACCES;
         size_t unused;
         if (package_file(path, &unused)) return -EROFS;
         if (virtual_dir(path)) return -EISDIR;

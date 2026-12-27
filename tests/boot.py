@@ -184,7 +184,15 @@ def test():
         banner = vm.expect()
         if BANNER not in banner or "Filesystem unavailable" in banner:
             raise AssertionError(banner)
+        for marker in ("Usherb: console ready", "/etc/runit/1", "/etc/runit/2"):
+            if marker not in banner:
+                raise AssertionError(f"Missing runit marker {marker}: {banner!r}")
         vm.check_keyboard_and_vga()
+        vm.run("busybox readlink /proc/1/exe", "/sbin/runit")
+        vm.run('echo "parent=$PPID"', "parent=1")
+        vm.run("bash -c 'bash -c \"hello; exit 7\"; echo nested=$?'", "nested=7")
+        vm.run("bash -c 'cd /tmp; pwd'", "/tmp")
+        vm.run("pwd", "/")
         vm.check_graphics()
         # Recovery shell cannot pass these. Check Bash's own version and parser.
         version = vm.run('printf "BASH_VERSION=%s\\n" "$BASH_VERSION"')
@@ -206,7 +214,7 @@ def test():
             raise AssertionError("Ctrl+D should discard an overlong command")
         # Run the distribution ELF files, not a shell function or kernel applet.
         packages = vm.run("pkg list")
-        for pkg in ("hello", "libc6", "busybox-static", "git", "libpcre2-8-0", "zlib1g"):
+        for pkg in ("runit", "hello", "libc6", "busybox-static", "git", "libpcre2-8-0", "zlib1g"):
             if f"\napt {pkg} " not in packages:
                 raise AssertionError(f"Package missing: {pkg}")
         vm.run("type -P git", "/usr/bin/git")
@@ -235,6 +243,7 @@ def test():
         vm.run("pkg add apt bad/name 2>/dev/null || echo rejected", "rejected")
         vm.run("uname -m", "x86_64")
         vm.run("uname -r", RELEASE)
+        vm.run("uname -srm", f"Usherb {RELEASE} x86_64")
         vm.run("uname -a", f"Usherb usherb {RELEASE} x86_64")
         vm.run("busybox uname -r", RELEASE)  # exercise the actual Linux uname syscall
         vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
@@ -274,7 +283,8 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        if BANNER not in vm.run("reboot"):
+        restarted = vm.run("reboot", timeout=45)
+        if "Usherb: console stopped" not in restarted or BANNER not in restarted:
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")
@@ -284,6 +294,11 @@ def test():
     with boot(None) as vm:
         assert "Filesystem unavailable" in vm.expect()
         vm.run("echo console works", "console works")
+        vm.process.stdin.write(b"halt\n")
+        vm.process.stdin.flush()
+        stopped = vm.expect(b"Usherb halted.\r\n", timeout=30)
+        if "Usherb: console stopped" not in stopped:
+            raise AssertionError("Skipped stage 3 on halt")
     print("\nBoot without data disk passed.")
     with boot(None, video="none") as vm:
         vm.expect(timeout=45)

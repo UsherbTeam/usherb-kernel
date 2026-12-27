@@ -138,10 +138,12 @@ static int utility(int argc, char **argv)
         return package(argc, argv);
     if (equal(cmd, "uname")) {
         if (argc == 1 || (argc == 2 && equal(argv[1], "-s"))) return send(1, "Usherb\n");
+        if (argc == 2 && equal(argv[1], "-srm")) return send(1, "Usherb " USHERB_VERSION " x86_64\n");
+        if (argc == 2 && equal(argv[1], "-n")) return send(1, "usherb\n");
         if (argc == 2 && equal(argv[1], "-m")) return send(1, "x86_64\n");
         if (argc == 2 && equal(argv[1], "-r")) return send(1, USHERB_VERSION "\n");
         if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb " USHERB_VERSION " x86_64\n");
-        send(2, "Usage: uname [-s|-m|-r|-a]\n");
+        send(2, "Usage: uname [-s|-m|-r|-n|-a|-srm]\n");
         return 2;
     }
     if (equal(cmd, "cat") && argc == 1) return cat("-");

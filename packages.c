@@ -49,7 +49,7 @@ static int safe_name(const unsigned char *p)
 }
 
 /* Keep staged entries past 'count' until the entire archive is valid. */
-static int index_tar(const unsigned char *p, unsigned long left)
+static int index_tar(const unsigned char *p, unsigned long left, int boot)
 {
     unsigned n = count, info_len = 0;
     const unsigned char *info = NULL;
@@ -117,7 +117,14 @@ static int index_tar(const unsigned char *p, unsigned long left)
             e->data = manifest;
         } else {
             const char *file;
-            if (e->executable && !strncmp(e->path, "/usr/bin/", 9)) file = e->path + 9;
+            /* Only the GRUB module can supply PID 1 and its three stages.
+               Neither the persistent disk nor a live import can replace them. */
+            if (boot && e->executable && !strcmp(e->path, INIT_PATH))
+                file = e->path + 6;
+            else if (boot && e->executable && (!strcmp(e->path, "/etc/runit/1") ||
+                     !strcmp(e->path, "/etc/runit/2") || !strcmp(e->path, "/etc/runit/3")))
+                file = e->path + 11;
+            else if (e->executable && !strncmp(e->path, "/usr/bin/", 9)) file = e->path + 9;
             else if (e->executable && !strncmp(e->path, "/bin/", 5)) file = e->path + 5;
             else if (!e->executable && !strncmp(e->path, "/lib64/", 7)) file = e->path + 7;
             else if (!e->executable && !strncmp(e->path, "/lib/x86_64-linux-gnu/", 22))
@@ -220,7 +227,7 @@ int pkg_init(void)
 {
     if (!package_bytes) return 0;
     if (package_bytes > (24UL << 20)) return -1;
-    return index_tar((const unsigned char *)(104UL << 20), package_bytes);
+    return index_tar((const unsigned char *)(104UL << 20), package_bytes, 1);
 }
 
 /* Append-only primary slave. Commit the catalog last, so an interrupted
@@ -256,7 +263,7 @@ int pkg_mount(void)
         if (!len) break;
         if (len > DELTA || len > capacity - used || len % SECTOR ||
             ide_transfer(1, 1 + used / SECTOR, len / SECTOR, STORE + used, 0) < 0 ||
-            checksum(STORE + used, len) != r.checksum || index_tar(STORE + used, len) < 0)
+            checksum(STORE + used, len) != r.checksum || index_tar(STORE + used, len, 0) < 0)
             return -1;
         used += len;
     }
@@ -298,7 +305,7 @@ int pkg_store(unsigned length, const char *name)
     unsigned limit, old_count = count, old_size = manifest_size;
     unsigned char *data = pkg_buffer(&limit);
     if (!data || !length || length > limit) return -1;
-    int indexed = index_tar(data, length);
+    int indexed = index_tar(data, length, 0);
     if (indexed < 0) return indexed;
     if (contains((const char *)manifest + old_size, name)) {
         disk.record[slots] = (struct record){length, checksum(data, length)};

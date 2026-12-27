@@ -13,7 +13,9 @@ struct regs {
 void process_fault(unsigned vector);
 _Noreturn void resume_parent(const struct regs *frame);
 void syscall_dispatch(struct regs *r);
-int start_bash(void);
+#define INIT_PATH "/sbin/runit"
+int start_init(void);
+int process_wants_reboot(void);
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]);
 
 /* All argument strings must already be copied out of userspace. */

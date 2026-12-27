@@ -1,0 +1,4 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Disk writes are synchronous. PID 1 issues the final sync and reboot calls.
+echo 'Usherb: console stopped'

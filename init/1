@@ -1,0 +1,8 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# PID 1 has opened the console. Check the stage-2 prerequisites once.
+if [[ ! -x /bin/bash || ! -c /dev/console ]]; then
+    echo 'Usherb: missing Bash or console' >&2
+    exit 100
+fi
+echo 'Usherb: console ready'
