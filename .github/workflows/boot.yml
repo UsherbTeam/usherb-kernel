@@ -9,9 +9,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Fetch the exact source archive for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install build and emulation tools
         run: |
           sudo apt-get update -qq
@@ -21,7 +24,7 @@ jobs:
       - name: Test VGA, keyboard, console and ext2 persistence
         run: make test
       - name: Upload the ISO and a clean, unused data disk
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: usherb-x86_64
           path: |
