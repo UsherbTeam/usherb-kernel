@@ -24,11 +24,38 @@ static unsigned manifest_size;
 static long octal(const unsigned char *p, unsigned n)
 {
     long value = 0;
-    for (unsigned i = 0; i < n && p[i] && p[i] != ' '; ++i) {
+    unsigned i = 0;
+    for (; i < n && p[i] && p[i] != ' '; ++i) {
         if (p[i] < '0' || p[i] > '7') return -1;
         value = value * 8 + (p[i] - '0');
     }
+    for (; i < n; ++i) if (p[i] && p[i] != ' ') return -1;
     return value;
+}
+
+static int all_zero(const unsigned char *p, unsigned long n)
+{
+    while (n--) if (*p++) return 0;
+    return 1;
+}
+
+static int header_checksum_ok(const unsigned char *p)
+{
+    unsigned sum = 0;
+    for (unsigned i = 0; i < SECTOR; ++i)
+        sum += i >= 148 && i < 156 ? 32 : p[i];
+    return octal(p + 148, 8) == sum;
+}
+
+int pkg_valid_name(const char *name, unsigned length)
+{
+    if (!length || length > 63) return 0;
+    for (unsigned i = 0; i < length; ++i) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              (i && c && strchr("+._-", c)))) return 0;
+    }
+    return 1;
 }
 
 static int safe_name(const unsigned char *p)
@@ -56,8 +83,7 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
     if (left % SECTOR) return -1;
     while (left >= SECTOR) {
         if (!p[0]) {
-            if (left < 2 * SECTOR) return -1;
-            for (unsigned i = 0; i < 2 * SECTOR; ++i) if (p[i]) return -1;
+            if (left < 2 * SECTOR || !all_zero(p, left)) return -1;
             if (!info || !info_len || info[info_len - 1] != '\n') return -1;
             for (unsigned i = 0; i < info_len; ++i)
                 if (info[i] != '\n' && (info[i] < 32 || info[i] > 126)) return -1;
@@ -84,10 +110,7 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
         }
         if (n == MAX_FILES || memcmp(p + 257, "ustar", 5) ||
             p[345] || (p[156] != '0' && p[156] != '1' && p[156]) || !safe_name(p)) return -1;
-        unsigned checksum = 0;
-        for (unsigned i = 0; i < SECTOR; ++i)
-            checksum += i >= 148 && i < 156 ? 32 : p[i];
-        if (octal(p + 148, 8) != checksum) return -1;
+        if (!header_checksum_ok(p)) return -1;
         long len = octal(p + 124, 12), mode = octal(p + 100, 8);
         if (len < 0 || mode < 0 || (unsigned long)len > left - SECTOR) return -1;
         unsigned long step = SECTOR + ((len + 511UL) & ~511UL);
@@ -119,7 +142,11 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
             const char *file;
             /* Only the GRUB module can supply PID 1 and its three stages.
                Neither the persistent disk nor a live import can replace them. */
-            if (boot && e->executable && !strcmp(e->path, INIT_PATH))
+            if (boot && ((e->executable && !strcmp(e->path, "/usr/lib/usherb-calc/python")) ||
+                         (!e->executable && (!strcmp(e->path, "/usr/lib/usherb-calc/lib/python312.zip") ||
+                                             !strcmp(e->path, "/usr/share/usherb/hrghuiet.py")))))
+                file = "calculator"; /* exact immutable paths allowed only at boot */
+            else if (boot && e->executable && !strcmp(e->path, INIT_PATH))
                 file = e->path + 6;
             else if (boot && e->executable && (!strcmp(e->path, "/etc/runit/1") ||
                      !strcmp(e->path, "/etc/runit/2") || !strcmp(e->path, "/etc/runit/3")))
@@ -165,6 +192,48 @@ static struct entry *find(const char *path)
     for (unsigned i = 0; i < count; ++i)
         if (!strcmp(items[i].path, path)) return &items[i];
     return NULL;
+}
+
+static int cache_filename(const char *path)
+{
+    if (strncmp(path, PKG_CACHE_DIR, sizeof PKG_CACHE_DIR - 1)) return 0;
+    const char *file = path + (sizeof PKG_CACHE_DIR - 1);
+    unsigned n = strlen(file);
+    const char *suffix[] = {PKG_DEB_SUFFIX, PKG_ARCH_SUFFIX};
+    for (unsigned i = 0; i < sizeof suffix / sizeof suffix[0]; ++i) {
+        unsigned len = strlen(suffix[i]);
+        if (n > len && !strcmp(file + n - len, suffix[i]))
+            return pkg_valid_name(file, n - len);
+    }
+    return 0;
+}
+
+/* A cache record is exactly one opaque, read-only file. Live downloads
+ * must also match the path requested by the caller. Never touch manifest. */
+static int index_cache(const unsigned char *p, unsigned length, const char *expected)
+{
+    if (count == MAX_FILES || length < 3 * SECTOR || length % SECTOR ||
+        p[156] != '0' || octal(p + 100, 8) != 0444 || !header_checksum_ok(p) ||
+        memcmp(p + 257, "ustar\0" "00", 8) || !all_zero(p + 157, 100) ||
+        !all_zero(p + 345, SECTOR - 345) || !safe_name(p)) return -1;
+
+    char path[101] = "/";
+    strcpy(path + 1, (const char *)p);
+    unsigned n = strlen(path + 1);
+    if (!all_zero(p + n, 100 - n) || !cache_filename(path) ||
+        (expected && strcmp(path, expected))) return -1;
+    long len = octal(p + 124, 12);
+    /* Require zero padding, two end blocks and no other entries. */
+    if (len <= 0 || (unsigned long)len > length - 3 * SECTOR ||
+        !all_zero(p + SECTOR + len, length - SECTOR - len)) return -1;
+    if (find(path)) return -3;
+    struct entry *e = &items[count];
+    strcpy(e->path, path);
+    e->data = p + SECTOR;
+    e->size = (unsigned long)len;
+    e->executable = 0;
+    ++count;
+    return 0;
 }
 
 const unsigned char *pkg_lookup(const char *path, unsigned long *size)
@@ -250,6 +319,15 @@ static uint32_t checksum(const unsigned char *data, unsigned length)
     return h;
 }
 
+/* Both catalog versions store USTAR records. Only a cache record may
+ * start with this prefix. Ordinary installs still require a manifest. */
+static int index_record(const unsigned char *data, unsigned length)
+{
+    if (!memcmp(data, &PKG_CACHE_DIR[1], sizeof PKG_CACHE_DIR - 2))
+        return index_cache(data, length, NULL);
+    return index_tar(data, length, 0);
+}
+
 int pkg_mount(void)
 {
     static const char old[16] = "USHERB-PKG-1", magic[16] = "USHERB-PKG-2";
@@ -263,7 +341,7 @@ int pkg_mount(void)
         if (!len) break;
         if (len > DELTA || len > capacity - used || len % SECTOR ||
             ide_transfer(1, 1 + used / SECTOR, len / SECTOR, STORE + used, 0) < 0 ||
-            checksum(STORE + used, len) != r.checksum || index_tar(STORE + used, len, 0) < 0)
+            checksum(STORE + used, len) != r.checksum || index_record(STORE + used, len) < 0)
             return -1;
         used += len;
     }
@@ -300,14 +378,14 @@ int pkg_installed(const char *name)
     return contains((const char *)manifest, name);
 }
 
-int pkg_store(unsigned length, const char *name)
+static int store(unsigned length, const char *expected, int cache)
 {
     unsigned limit, old_count = count, old_size = manifest_size;
     unsigned char *data = pkg_buffer(&limit);
-    if (!data || !length || length > limit) return -1;
-    int indexed = index_tar(data, length, 0);
+    if (!expected || !data || !length || length > limit) return -1;
+    int indexed = cache ? index_cache(data, length, expected) : index_tar(data, length, 0);
     if (indexed < 0) return indexed;
-    if (contains((const char *)manifest + old_size, name)) {
+    if (cache || contains((const char *)manifest + old_size, expected)) {
         disk.record[slots] = (struct record){length, checksum(data, length)};
         if (ide_transfer(1, 1 + used / SECTOR, length / SECTOR, data, 1) == 0 &&
             ide_flush(1) == 0 && ide_transfer(1, 0, 1, &disk, 1) == 0 &&
@@ -322,4 +400,14 @@ int pkg_store(unsigned length, const char *name)
     manifest_size = old_size;
     manifest[old_size] = 0;
     return writable ? -1 : -2;
+}
+
+int pkg_store(unsigned length, const char *name)
+{
+    return store(length, name, 0);
+}
+
+int pkg_store_cache(unsigned length, const char *path)
+{
+    return store(length, path, 1);
 }

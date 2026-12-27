@@ -31,6 +31,10 @@ jobs:
         run: |
           python3 tests/dependencies.py
           python3 tests/broker.py
+          python3 tests/scripts.py
+          python3 tests/providers.py
+          python3 tests/archmirror.py
+          python3 tests/zstd_stream.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
       - name: Test the framebuffer, VGA restoration, Git, ELF, Bash and ext2
@@ -110,9 +114,14 @@ jobs:
             run.sh
             host/packages.py
             host/dependencies.py
+            host/providers.py
+            host/archmirror.py
+            host/zstd_stream.py
+            host/ports.py
             host/python_runtime.py
             host/serve.py
             examples/pixels.py
+            hrghuiet.py
             user/fbtest.h
             fbdev.h
             GRAPHICS.md

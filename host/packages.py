@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Load trusted amd64 packages as data. Never run maintainer scripts."""
-from dependencies import resolve
+"""Import packaged executables as data. Never run them or maintainer scripts."""
+from dependencies import MissingLibraries, resolve, shell_script
 from python_runtime import PythonRuntime
+from ports import neofetch
+from providers import Providers
+from contextlib import contextmanager
+import shutil
 
+from dataclasses import dataclass
 import hashlib
 import io
 import os
@@ -68,17 +73,54 @@ def validate(manager, name):
             "Invalid package request")
 
 
+@dataclass(frozen=True)
+class PacmanArchive(os.PathLike):
+    """Carry the verified index record to the one streaming archive reader."""
+    path: Path
+    package: str
+    version: str
+    arch: str
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+
 def fetch(manager, name, work):
+    validate(manager, name)
+    if manager == "apt" or os.environ.get("USHERB_PACMAN_CONFIG"):
+        # Respect an explicitly configured private or pinned repository.
+        return fetch_configured(manager, name, work)
+    if shutil.which("pacman") and shutil.which("curl"):
+        try:
+            return fetch_configured(manager, name, work)
+        except sp.CalledProcessError as exc:
+            if exc.cmd[0] != "pacman" and not (exc.cmd[0] == "curl" and exc.returncode == 22):
+                raise
+        except FileNotFoundError as exc:
+            if exc.filename != "pacman-conf" and not str(exc.filename).endswith(".db"):
+                raise
+        except ValueError as exc:
+            # Never retry failed integrity checks with different metadata.
+            if not str(exc).startswith(("No matching ", "Select an HTTPS Pacman mirror")):
+                raise
+    from archmirror import fetch as mirror_fetch
+    path, version, arch = mirror_fetch(name, work)
+    return PacmanArchive(path, name, version, arch)
+
+
+def fetch_configured(manager, name, work):
     validate(manager, name)
     folder = Path(tempfile.mkdtemp(dir=work))
     print("Downloading", manager, name, file=sys.stderr, flush=True)
     if manager == "apt":
         # APT checks package hashes against the host's authenticated indexes.
         # Keep stdout free for the binary transport when called by serve.py.
-        sp.run(["apt-get", "-o", "APT::Get::AllowUnauthenticated=false",
+        # Resolve the package for amd64, including Architecture: all.
+        sp.run(["apt-get", "-o", "APT::Architecture=amd64",
+                "-o", "APT::Get::AllowUnauthenticated=false",
                 "-o", "Acquire::AllowInsecureRepositories=false",
                 "-o", "Acquire::Retries=1", "-o", "Acquire::http::Timeout=30",
-                "-o", "Acquire::https::Timeout=30", "download", "--", name + ":amd64"],
+                "-o", "Acquire::https::Timeout=30", "download", "--", name],
                cwd=folder, stdout=sys.stderr, check=True)
         files = list(folder.glob("*.deb"))
         require(len(files) == 1 and files[0].is_file() and not files[0].is_symlink(),
@@ -112,10 +154,14 @@ def fetch(manager, name, work):
                        urlparse(s).hostname and "$" not in s), None)
         require(server, "Select an HTTPS Pacman mirror for the requested package")
         url = server.rstrip("/") + "/" + mirror.path.rsplit("/", 1)[-1]
-    if not re.fullmatch("[a-f0-9]{64}", digest) or arch == "%a":
-        arch, digest = pacman_record(opts, repo, name, version, url)
-    require(arch == "x86_64" and re.fullmatch("[a-f0-9]{64}", digest),
-            "Need an x86_64 package with a SHA-256 entry in the Pacman database")
+    if digest in ("", "%h") or arch in ("", "%a"):
+        db_arch, db_digest = pacman_record(opts, repo, name, version, url)
+        require(arch in ("", "%a", db_arch) and digest in ("", "%h", db_digest),
+                "Invalid Pacman metadata")
+        arch, digest = db_arch, db_digest
+    require(arch in ("x86_64", "any"), "Unsupported package architecture")
+    require(re.fullmatch("[a-f0-9]{64}", digest),
+            "Pacman archive missing SHA-256 metadata")
     target = folder / "package.pkg.tar.zst"
     sp.run(["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
             "--max-time", "120", "--max-filesize", str(DOWNLOAD_LIMIT),
@@ -126,7 +172,7 @@ def fetch(manager, name, work):
         for block in iter(lambda: src.read(65536), b""):
             sha.update(block)
     require(sha.hexdigest() == digest, "Pacman archive checksum mismatch")
-    return target
+    return PacmanArchive(target, pkg, version, arch)
 
 
 def library_path(name):
@@ -227,12 +273,33 @@ def runtime_files(package, found, links):
     return result
 
 
+@contextmanager
+def archive_stream(unpack):
+    if unpack[0] == "zstd" and not shutil.which("zstd"):
+        from zstd_stream import open_zstd
+        with open_zstd(unpack[-1]) as stream:
+            yield stream
+            while stream.read(65536):
+                pass
+        return
+    with sp.Popen(unpack, stdout=sp.PIPE) as proc:
+        yield proc.stdout
+        # Drain the final archive padding before checking exit status.
+        while proc.stdout.read(65536):
+            pass
+        require(proc.wait() == 0, "Could not read package")
+
+
 def read_package(path, runtime=None):
+    record = path if isinstance(path, PacmanArchive) else None
+    if record:
+        path = record.path
     deb = path.name.endswith(".deb")
     require(deb or path.name.endswith(".pkg.tar.zst"), "Expected .deb or .pkg.tar.zst")
     if deb:
         name, version, arch = [command("dpkg-deb", "-f", path, field)
                                for field in ("Package", "Version", "Architecture")]
+        require(arch in ("amd64", "all"), "Unsupported package architecture")
         unpack = ["dpkg-deb", "--fsys-tarfile", path]
     else:
         name = version = arch = None
@@ -240,28 +307,36 @@ def read_package(path, runtime=None):
     arch_python = False
     found, links = {}, {}
     total = 0
-    with sp.Popen(unpack, stdout=sp.PIPE) as proc:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+    with archive_stream(unpack) as stream:
+        with tarfile.open(fileobj=stream, mode="r|") as archive:
             for member in archive:
                 if not deb and str(PurePosixPath(member.name)) == ".PKGINFO" and member.isfile():
                     require(name is None and member.size < 65536, "Invalid Pacman metadata")
-                    metadata = dict(line.split(" = ", 1) for line in
-                                    archive.extractfile(member).read().decode().splitlines() if " = " in line)
+                    metadata = {}
+                    for line in archive.extractfile(member).read().decode().splitlines():
+                        field, sep, value = line.partition(" = ")
+                        if sep and field in ("pkgname", "pkgver", "arch"):
+                            require(field not in metadata, "Invalid Pacman metadata")
+                            metadata[field] = value
                     name, version, arch = (metadata.get(k) for k in ("pkgname", "pkgver", "arch"))
-                    if name == "python":
+                    if record:
+                        require((name, version, arch) == (record.package, record.version, record.arch),
+                                "Pacman archive does not match index")
+                    require(arch in ("x86_64", "any"), "Unsupported package architecture")
+                    if name == "python" and arch == "x86_64":
                         runtime = PythonRuntime()
                         arch_python = True
                     continue
-                if runtime and runtime.capture(archive, member):
+                if runtime and arch in ("amd64", "x86_64") and runtime.capture(archive, member):
                     continue
                 dest = elf_path(member, name)
                 if not dest:
                     continue
                 key, executable = dest
-                require(name, "Missing package metadata before ELF payload")
+                require(name, "Missing package metadata before executable payload")
                 if member.issym() or member.islnk():
                     target = PurePosixPath(member.linkname).name
-                    # Only materialize aliases to filtered, same-directory ELF files.
+                    # Only materialize aliases to filtered, same-directory programs.
                     if executable and SAFE.fullmatch(target) and target not in RESERVED:
                         destpath = PurePosixPath(key)
                         link = PurePosixPath(member.linkname)
@@ -271,31 +346,36 @@ def read_package(path, runtime=None):
                     if not executable and SAFE.fullmatch(target) and ".so" in target:
                         links[key] = library_path(target)
                     continue
-                if not member.isfile() or not (64 <= member.size <= DELTA_LIMIT):
+                if not member.isfile() or not (0 < member.size <= DELTA_LIMIT):
                     continue
                 if name in ("libc6", "glibc") and executable:
                     continue
                 data = archive.extractfile(member).read()
-                if not (data.startswith(b"\x7fELF\x02\x01\x01") and data[18:20] == b"\x3e\x00"
-                        and data[16:18] in (b"\x02\x00", b"\x03\x00")):
-                    continue
+                script = executable and shell_script(data)
+                if script and name == "neofetch" and key in ("bin/neofetch", "usr/bin/neofetch"):
+                    data = neofetch(data)
+                    require(shell_script(data), "Unsupported Neofetch layout")
+                if not script:
+                    if not data.startswith(b"\x7fELF"):
+                        continue
+                    require(arch in ("amd64", "x86_64"), "ELF in architecture-independent package")
+                    if not (len(data) >= 64 and data.startswith(b"\x7fELF\x02\x01\x01")
+                            and data[18:20] == b"\x3e\x00"
+                            and data[16:18] in (b"\x02\x00", b"\x03\x00")):
+                        continue
                 if key in found:
-                    require(found[key] == (executable, data), f"Conflicting ELF file {key}")
+                    require(found[key] == (executable, data), f"Conflicting package file {key}")
                     continue
                 total += len(data)
-                require(total <= DELTA_LIMIT, "ELF payload exceeds 32 MiB")
+                require(total <= DELTA_LIMIT, "Program payload exceeds 32 MiB")
                 found[key] = (executable, data)
-        # dpkg-deb may still be streaming the final archive padding.
-        while proc.stdout.read(65536):
-            pass
-        require(proc.wait() == 0, "Could not read package")
-    require(arch == ("amd64" if deb else "x86_64"), "Only x86-64 packages are supported")
     require(name and NAME.fullmatch(name) and version and re.fullmatch(r"[a-zA-Z0-9_.:+~-]+", version),
             "Invalid package metadata")
     found = runtime_files(name, found, links)
     if arch_python:
         runtime.finish(found)
-    require(found or runtime, f"{name}: no supported ELF files")
+    require(found or (runtime and arch in ("amd64", "x86_64")),
+            f"{name}: no supported executables")
     return ("apt" if deb else "pacman"), name, version, found
 
 
@@ -391,16 +471,31 @@ def add_request(files, manifest, manager, name, work):
     if any(row.startswith(f"{manager} {name} ") for row in manifest):
         return
     initial = set(files)
+    hints = Providers(manager)
+    archives = []
     if (manager, name) == ("apt", "python3"):
         apt_python(files, manifest, work)
     else:
-        append(files, manifest, fetch(manager, name, work), expected=(manager, name))
+        root = fetch(manager, name, work)
+        append(files, manifest, root, expected=(manager, name))
+        archives.append(root)
 
-    def provider(package):
+    def discover(soname):
+        # No additional archive or index reads on the common path.
+        while archives:
+            hints.record(archives.pop())
+        return hints.candidates(soname)
+
+    def provider(package, required=None):
         if any(row.startswith(f"{manager} {package} ") for row in manifest):
             return
         delta, labels = {}, []
-        append(delta, labels, fetch(manager, package, work), expected=(manager, package))
+        source = fetch(manager, package, work)
+        append(delta, labels, source, expected=(manager, package))
+        if required and not any(not exe and soname(data) == library_path(required)
+                                for exe, data in delta.values()):
+            return  # A dependency hint alone cannot satisfy an ELF import.
+        archives.append(source)
         for path, entry in delta.items():
             if entry[0]:
                 continue  # don't add unrelated commands from library providers
@@ -408,14 +503,37 @@ def add_request(files, manifest, manager, name, work):
             files[path] = entry
         manifest.extend(labels)
 
-    missing = resolve(manager, files, provider)
-    require(not missing, "Unresolved shared library")
+    missing = resolve(manager, files, provider, discover)
+    if missing:
+        raise MissingLibraries(missing)
     if manager == "pacman":
-        programs = [p for p, (exe, _) in files.items() if exe and p not in initial]
+        programs = [p for p, (exe, data) in files.items()
+                    if exe and p not in initial and not shell_script(data)]
         newer = any(re.search(rb"GLIBC_2\.(?:4[0-9]|[5-9][0-9])\x00", data)
                     for path, (_, data) in files.items() if path not in initial)
         if programs and (name == "python" or newer):
             arch_libc(files, manifest, work, programs)
+
+
+def download_archive(manager, name, work):
+    """Transport a verified opaque package. No executable files or install manifest."""
+    archive = Path(fetch(manager, name, work))
+    if manager == "apt":
+        require(command("dpkg-deb", "-f", archive, "Package") == name,
+                "Downloaded package does not match request")
+        require(command("dpkg-deb", "-f", archive, "Architecture") in ("amd64", "all"),
+                "Unsupported package architecture")
+    suffix = ".deb" if manager == "apt" else ".pkg.tar.zst"
+    entry = tarfile.TarInfo("var/cache/usherb/" + name + suffix)
+    entry.size = archive.stat().st_size
+    entry.mode = 0o444
+    require(0 < entry.size <= DELTA_LIMIT, "Package delta exceeds size limit")
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        with archive.open("rb") as stream:
+            tar.addfile(entry, stream)
+    require(output.tell() <= DELTA_LIMIT, "Package delta exceeds size limit")
+    return output.getvalue()
 
 
 def download_delta(manager, name, work):

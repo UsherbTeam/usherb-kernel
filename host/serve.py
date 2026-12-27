@@ -15,7 +15,7 @@ OLD_MAGIC = b"USHERB-PKG-1".ljust(16, b"\0")
 MAGIC = b"USHERB-PKG-2".ljust(16, b"\0")
 SIZE = (64 << 20) + 512
 SIZES = {MAGIC: SIZE, OLD_MAGIC: (24 << 20) + 512}
-REQUEST = re.compile(rb"GET /v1/(apt|pacman)/([a-z0-9][a-z0-9+._-]{0,62}) HTTP/1\.0\r\n")
+REQUEST = re.compile(rb"GET /v1/(cache/)?(apt|pacman)/([a-z0-9][a-z0-9+._-]{0,62}) HTTP/1\.0\r\n")
 
 
 def init_disk(path):
@@ -51,19 +51,36 @@ def request(src):
             return b"ERROR Invalid header."
     else:
         return b"ERROR Too many headers."
-    manager, name = (arg.decode("ascii") for arg in match.groups())
-    tools = ("apt-get", "dpkg-deb") if manager == "apt" else ("pacman", "curl", "zstd")
+    cache = match.group(1)
+    manager, name = (arg.decode("ascii") for arg in match.groups()[1:])
+    tools = ("apt-get", "dpkg-deb") if manager == "apt" else ()
     for tool in tools:
         if not shutil.which(tool):
             return f"ERROR Missing {tool} on the host. Install the required host tool.".encode("ascii")
     signal.alarm(105)
-    from packages import download_delta
+    from dependencies import MissingLibraries
+    from packages import download_archive, download_delta
     with tempfile.TemporaryDirectory() as work:
-        return download_delta(manager, name, Path(work))
+        try:
+            if cache:
+                return download_archive(manager, name, Path(work))
+            return download_delta(manager, name, Path(work))
+        except MissingLibraries as exc:
+            return missing_provider(exc.names)
 
 
-# Only fixed guest-facing text can cross the host boundary. Package metadata,
-# command arguments, URLs, exception details and stderr stay on the host.
+def missing_provider(names):
+    # Only ordinary library basenames from parsed ELF tags. Keep arbitrary
+    # exception text, URLs, paths, command arguments and stderr on the host.
+    safe = [name for name in names if isinstance(name, str) and len(name) <= 48
+            and ".." not in name and re.fullmatch(r"lib[A-Za-z0-9_+.-]+\.so(?:\.[0-9]+)*", name)]
+    if not safe:
+        return b"ERROR A required library has no supported provider. Package not installed."
+    detail = ", ".join(safe[:3]) + (", ..." if len(names) > 3 else "")
+    return f"ERROR No supported provider for {detail}. Package not installed.".encode("ascii")
+
+
+# All other messages are fixed text without variable host data.
 DATABASE = b"ERROR Pacman database unavailable. Check host database access and sync status."
 STALE = b"ERROR Package rejected by mirror. Check for outdated host indexes or change HTTPS mirror."
 TOO_LARGE = b"ERROR Package exceeds the size limit. Choose a smaller package."
@@ -74,6 +91,10 @@ FALLBACK = b"ERROR Package import failed. Check host package manager, network an
 # Match only known failure categories from packages.py, including exceptions
 # with details appended. Never forward the original message or its suffix.
 PACKAGE_ERRORS = (
+    ("No matching Arch mirror package", b"ERROR Package not found in official Arch core or extra."),
+    ("Pacman mirror request failed", b"ERROR Arch HTTPS mirror unavailable. Check your network and retry."),
+    ("Pacman mirror TLS failure", b"ERROR Arch mirror HTTPS verification failed. Check host certificates and time."),
+    ("Unsupported Neofetch layout", b"ERROR Unsupported Neofetch script version."),
     ("Dependency limit exceeded", b"ERROR Too many dependencies for one installation."),
     ("Unresolved shared library", b"ERROR A required library has no supported provider. Package not installed."),
     (("Invalid ELF dependency metadata", "Unterminated ELF dynamic table"),
@@ -91,10 +112,12 @@ PACKAGE_ERRORS = (
      b"ERROR Pacman needs HTTPS. Select an HTTPS mirror on the host."),
     ("Pacman archive checksum mismatch",
      b"ERROR Pacman checksum mismatch. Check host indexes and retry with another HTTPS mirror."),
-    ("Need an x86_64 package with a SHA-256",
-     b"ERROR Pacman requires an x86_64 package with SHA-256 metadata. Check the host sync database."),
-    ("Only x86-64 packages",
-     b"ERROR Wrong package architecture. Select an x86-64 package."),
+    ("Pacman archive missing SHA-256",
+     b"ERROR Pacman requires SHA-256 metadata. Check the host sync database."),
+    ("Pacman archive does not match index",
+     b"ERROR Pacman archive metadata mismatch. Check the host sync database."),
+    (("Unsupported package architecture", "ELF in architecture-independent package"),
+     b"ERROR Wrong package architecture. Use x86-64 for ELF or an architecture-independent shell script."),
     (("Invalid Pacman metadata", "Invalid package metadata", "Missing package metadata", "Invalid image path"),
      b"ERROR Invalid package metadata. Check the host package source and indexes."),
     (("Invalid package request", "Invalid package name"),
@@ -104,7 +127,7 @@ PACKAGE_ERRORS = (
     ("APT did not return one .deb",
      b"ERROR APT did not return one package. Check the exact amd64 package name."),
     (("APT archive too large", "Pacman archive too large", "Package delta exceeds",
-      "ELF payload exceeds", "Image too large"), TOO_LARGE),
+      "Program payload exceeds", "Image too large"), TOO_LARGE),
     ("Too many package files",
      b"ERROR Too many files for the guest image. Choose a smaller package."),
     (("Could not read package", "Expected .deb or .pkg.tar.zst"), BAD_ARCHIVE),
@@ -132,6 +155,8 @@ def download_error(exc):
     if isinstance(exc, (tarfile.TarError, EOFError)):
         return BAD_ARCHIVE
     if isinstance(exc, OSError):
+        if "libzstd.so" in str(exc):
+            return b"ERROR Install zstd or libzstd1 on the host to extract Arch packages."
         if exc.filename == "pacman-conf":
             return b"ERROR Missing pacman-conf on the host. Check the Pacman installation."
         if exc.filename and str(exc.filename).endswith(".db"):
@@ -141,8 +166,8 @@ def download_error(exc):
         reason = exc.args[0]
         if reason.endswith("in the local Pacman sync database"):
             return b"ERROR No matching package in the Pacman database. Refresh the host indexes."
-        if reason.endswith(": no supported ELF files"):
-            return b"ERROR No compatible x86-64 ELF files. Choose a supported binary package."
+        if reason.endswith((": no supported ELF files", ": no supported executables")):
+            return b"ERROR No compatible x86-64 ELF or Bash/sh executable found in this package."
         for prefixes, message in PACKAGE_ERRORS:
             if reason.startswith(prefixes):
                 return message

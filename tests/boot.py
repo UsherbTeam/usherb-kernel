@@ -63,6 +63,17 @@ class Console:
             raise AssertionError(f"{cmd!r}: missing line {result!r} in {output!r}")
         return output
 
+    def calculator(self, left, right, op, expected):
+        self.process.stdin.write(b"calc\n")
+        self.process.stdin.flush()
+        for prompt, answer in ((b"1 chifra: ", left), (b"2 chifra: ", right), (b"znak: ", op)):
+            self.expect(prompt, timeout=35)
+            self.process.stdin.write(f"{answer}\n".encode())
+            self.process.stdin.flush()
+        result = self.expect(timeout=35)
+        if str(expected) not in result.splitlines()[1:-1]:
+            raise AssertionError(f"Incorrect calculator output: {result!r}")
+
     def screenshot(self):
         target = Path("screen.ppm")
         self.qmp("screendump", filename=str(target))
@@ -189,6 +200,8 @@ def test():
                 raise AssertionError(f"Missing runit marker {marker}: {banner!r}")
         vm.check_keyboard_and_vga()
         vm.run("busybox readlink /proc/1/exe", "/sbin/runit")
+        vm.calculator(17, 25, "+", 42)
+        vm.calculator(9, 14, "-", -5)
         vm.run('echo "parent=$PPID"', "parent=1")
         vm.run("bash -c 'bash -c \"hello; exit 7\"; echo nested=$?'", "nested=7")
         vm.run("bash -c 'cd /tmp; pwd'", "/tmp")
@@ -294,6 +307,7 @@ def test():
     with boot(None) as vm:
         assert "Filesystem unavailable" in vm.expect()
         vm.run("echo console works", "console works")
+        vm.calculator(51, 9, "-", 42)
         vm.process.stdin.write(b"halt\n")
         vm.process.stdin.flush()
         stopped = vm.expect(b"Usherb halted.\r\n", timeout=30)
@@ -304,6 +318,10 @@ def test():
         vm.expect(timeout=45)
         vm.run("fbtest info", "Framebuffer unavailable")
         vm.run("echo serial-ok", "serial-ok")
+        vm.process.stdin.write(b"exit\n")
+        vm.process.stdin.flush()
+        if "Usherb: console stopped" not in vm.expect(b"Usherb halted.\r\n", timeout=30):
+            raise AssertionError("exiting Bash did not reach runit stage 3")
     print("Serial fallback without VGA passed.")
     # An unrecognized data disk must never be formatted or changed by the guest.
     other = Path("other.img")

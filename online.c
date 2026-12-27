@@ -13,17 +13,21 @@ static int error(const char *s)
     return -1;
 }
 
-static int install(unsigned long op, const char *name)
+static int fetch_package(unsigned long op, const char *name)
 {
-    if (!user_str((unsigned long)name, 64) || !*name) return error("Invalid package name");
-    for (unsigned i = 0; name[i]; ++i) {
-        char c = name[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              (i && strchr("+._-", c)))) return error("Invalid package name");
+    if (!user_str((unsigned long)name, 64) || !pkg_valid_name(name, strlen(name)))
+        return error("Invalid package name");
+    int cache = op == CACHE_APT || op == CACHE_PACMAN;
+    int deb = op == ADD_APT || op == CACHE_APT;
+    char archive[101];
+    if (cache) {
+        strcpy(archive, PKG_CACHE_DIR);
+        strcpy(archive + strlen(archive), name);
+        strcpy(archive + strlen(archive), deb ? PKG_DEB_SUFFIX : PKG_ARCH_SUFFIX);
     }
-    if (pkg_installed(name)) {
-        vfs_output(1, "Already installed: ");
-        vfs_output(1, name);
+    if (cache ? pkg_lookup(archive, NULL) != NULL : pkg_installed(name)) {
+        vfs_output(1, cache ? "Already downloaded: " : "Already installed: ");
+        vfs_output(1, cache ? archive : name);
         vfs_output(1, "\n");
         return 0;
     }
@@ -33,11 +37,12 @@ static int install(unsigned long op, const char *name)
     if (!data) return error("Package disk unavailable or read-only");
     if (!limit) return error("Package disk is full");
 
-    char path[80];
-    strcpy(path, op == ADD_APT ? "/v1/apt/" : "/v1/pacman/");
+    char path[96];
+    strcpy(path, cache ? "/v1/cache/" : "/v1/");
+    strcpy(path + strlen(path), deb ? "apt/" : "pacman/");
     strcpy(path + strlen(path), name);
-    vfs_output(2, op == ADD_APT ? "Downloading via host APT...\n" :
-                                  "Downloading via host Pacman...\n");
+    vfs_output(2, deb ? "Downloading via host APT...\n" :
+                        "Downloading Arch package (SHA-256)...\n");
     int n = net_http("10.0.2.100", 8080, path, data, limit);
     if (n < 0 && !strcmp(net_error(), "HTTP body exceeds buffer"))
         return error("Not enough space on the package disk");
@@ -46,12 +51,13 @@ static int install(unsigned long op, const char *name)
         data[n] = 0;
         return error((char *)data + 6);
     }
-    int result = pkg_store(n, name);
+    int result = cache ? pkg_store_cache(n, archive) : pkg_store(n, name);
     if (result == -2) return error("Package disk write failed. Restart to check the disk");
     if (result == -3) return error("File conflict with an installed package");
-    if (result) return error("Invalid package or file index full");
-    vfs_output(1, "Installed: ");
-    vfs_output(1, name);
+    if (result) return error(cache ? "Invalid cache archive or file index full" :
+                                     "Invalid package or file index full");
+    vfs_output(1, cache ? "Downloaded: " : "Installed: ");
+    vfs_output(1, cache ? archive : name);
     vfs_output(1, "\n");
     return 0;
 }
@@ -76,7 +82,8 @@ static int lookup(const char *host)
 
 long online_call(unsigned long op, unsigned long arg, unsigned long path)
 {
-    if (op == ADD_APT || op == ADD_PACMAN) return install(op, (const char *)arg);
+    if (op == ADD_APT || op == ADD_PACMAN || op == CACHE_APT || op == CACHE_PACMAN)
+        return fetch_package(op, (const char *)arg);
     if (op == NET_STATUS) {
         if (net_init()) return error("Network offline");
         vfs_output(1, "rtl8139 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3\n");

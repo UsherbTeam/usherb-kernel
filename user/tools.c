@@ -97,20 +97,25 @@ static int package(int argc, char **argv)
                        (equal(cmd, "pacman") && equal(argv[1], "-Q")))) ||
         (argc == 3 && equal(cmd, "apt") && equal(argv[1], "list") &&
          equal(argv[2], "--installed"))) return cat("/etc/usherb.packages");
-    int deb = equal(cmd, "apt");
-    if (argc >= 3 && ((deb && equal(argv[1], "install")) ||
-        (equal(cmd, "pacman") && equal(argv[1], "-S")))) {
-        for (int i = 2; i < argc; ++i) {
-            if (call(SYS_ONLINE, deb ? ADD_APT : ADD_PACMAN, (long)argv[i], 0) < 0)
-                return 1;
-        }
+    long op = 0;
+    if (argc >= 3 && equal(cmd, "apt")) {
+        if (equal(argv[1], "install")) op = ADD_APT;
+        if (equal(argv[1], "download")) op = CACHE_APT;
+    } else if (argc >= 3 && equal(cmd, "pacman")) {
+        if (equal(argv[1], "-S")) op = ADD_PACMAN;
+        if (equal(argv[1], "-Sw")) op = CACHE_PACMAN;
+    }
+    if (op) {
+        for (int i = 2; i < argc; ++i)
+            if (call(SYS_ONLINE, op, (long)argv[i], 0) < 0) return 1;
         return 0;
     }
     if (argc == 4 && equal(cmd, "pkg") && equal(argv[1], "add") &&
         (equal(argv[2], "apt") || equal(argv[2], "pacman")))
         return call(SYS_ONLINE, equal(argv[2], "apt") ? ADD_APT : ADD_PACMAN,
                     (long)argv[3], 0) < 0;
-    send(2, "Usherb: apt install NAME... | pacman -S NAME... | pkg list\n");
+    send(2, "Usherb: apt install NAME... | pacman -S NAME... | pkg list\n"
+            "        apt download NAME... | pacman -Sw NAME...\n");
     return 2;
 }
 

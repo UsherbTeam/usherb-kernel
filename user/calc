@@ -1,0 +1,6 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Keep the built-in calculator independent of any installed Python version.
+unset PYTHONPATH PYTHONSTARTUP
+export PYTHONHOME=/usr/lib/usherb-calc
+exec /usr/lib/usherb-calc/python -B -S /usr/share/usherb/hrghuiet.py

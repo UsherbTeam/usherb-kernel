@@ -11,7 +11,7 @@ import tempfile
 from boot import boot, ROOT
 
 
-def make_disk(path):
+def make_disk(path, extras=()):
     subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none",
                     str(ROOT / "tests/abi.S"), "-o", "abi"], check=True)
     subprocess.run(["gcc", "-Os", "-nostdlib", "-static", "-fno-stack-protector",
@@ -21,7 +21,7 @@ def make_disk(path):
     with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, body, mode in (("etc/usherb.packages", b"test abi 1\n", 0o444),
                                  ("usr/bin/abi", Path("abi").read_bytes(), 0o555),
-                                 ("usr/bin/fbabi", Path("fbabi").read_bytes(), 0o555)):
+                                 ("usr/bin/fbabi", Path("fbabi").read_bytes(), 0o555), *extras):
             item = tarfile.TarInfo(name)
             item.size, item.mode = len(body), mode
             tar.addfile(item, io.BytesIO(body))
@@ -59,4 +59,13 @@ with tempfile.TemporaryDirectory() as work:
         vm.run("type -P abi || echo rejected", "rejected")
         vm.run("hello", "Hello, world!")
     assert disk.read_bytes() == before
+    # A perfectly checksummed USTAR cannot mix cache entries or PID 1
+    # scripts with installed package contents, even on an old package disk.
+    for path in ("etc/runit/2", "var/cache/usherb/mixed.deb"):
+        make_disk(disk, [(path, b"#!/bin/bash\nexit 1\n", 0o555)])
+        with boot("data.img", disk) as vm:
+            if "Package disk invalid" not in vm.expect(timeout=45):
+                raise AssertionError(f"Accepted restricted payload {path}")
+            vm.run("busybox readlink /proc/1/exe", "/sbin/runit")
+            vm.run("type -P abi || echo rejected", "rejected")
     print("Legacy disk, child fault recovery and damaged package checks passed.")

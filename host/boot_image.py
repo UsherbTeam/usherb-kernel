@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Put the distribution's PID 1 and Usherb's stage scripts in the GRUB module."""
 from pathlib import Path, PurePosixPath
+import io
 import subprocess
+import zipfile
 import sys
 import tarfile
 
-from packages import ROOT, append, command, require, save
+from packages import ROOT, append, command, read_package, require, save
+from python_runtime import PythonRuntime
 
 
 def import_init(path, files, manifest):
@@ -35,16 +38,44 @@ def import_init(path, files, manifest):
     manifest.append("apt runit " + version)
 
 
+def include_calculator(files, runtime, binaries):
+    """Ship the contributor's original script plus a private minimal CPython."""
+    python = binaries.get("usr/bin/python3.12")
+    require(python and python[0] and runtime.version == "python3.12",
+            "Missing calculator interpreter")
+    require({"encodings/__init__.py", "encodings/utf_8.py", "os.py"} <= runtime.sources.keys(),
+            "Missing calculator codecs")
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as target:
+        for path, data in sorted(runtime.sources.items()):
+            # No site, pip, third-party extensions or scripts from the package.
+            if path.startswith("encodings/") or path in (
+                    "os.py", "io.py", "abc.py", "codecs.py", "stat.py", "posixpath.py",
+                    "genericpath.py", "_collections_abc.py", "_sitebuiltins.py"):
+                target.writestr(zipfile.ZipInfo(path), data)
+    files["usr/lib/usherb-calc/python"] = python
+    files["usr/lib/usherb-calc/lib/python312.zip"] = (False, output.getvalue())
+    files["usr/share/usherb/hrghuiet.py"] = (False, (ROOT / "hrghuiet.py").read_bytes())
+    files["usr/bin/calc"] = (True, (ROOT / "user/calc").read_bytes())
+
+
 def build(target, archives):
     files, manifest = {}, []
+    runtime, binaries = PythonRuntime(), {}
     for archive in archives:
-        if command("dpkg-deb", "-f", archive, "Package") == "runit":
+        package = command("dpkg-deb", "-f", archive, "Package")
+        if package in ("python3.12-minimal", "libpython3.12-minimal"):
+            _, _, version, entries = read_package(archive, runtime)
+            binaries.update(entries)
+            manifest.append(f"apt {package} {version}")
+        elif package == "runit":
             import_init(archive, files, manifest)
         else:
             append(files, manifest, archive)
     require("sbin/runit" in files, "Missing runit package")
     for stage in "123":
         files["etc/runit/" + stage] = (True, (ROOT / "init" / stage).read_bytes())
+    include_calculator(files, runtime, binaries)
     save(target, files, manifest)
 
 

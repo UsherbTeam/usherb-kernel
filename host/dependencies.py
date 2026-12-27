@@ -57,6 +57,23 @@ DYN = struct.Struct("<QQ")
 SONAME = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_+.-]{0,126}")
 
 
+# Accept only scripts that the guest can dispatch directly to its own shell.
+# Include LF in the prefix to exclude arguments, CRLF and longer interpreter names.
+SHELL_LINES = (b"#!/bin/bash\n", b"#!/usr/bin/bash\n", b"#!/usr/bin/env bash\n",
+               b"#!/bin/sh\n", b"#!/usr/bin/sh\n", b"#!/usr/bin/env sh\n")
+
+
+def shell_script(data):
+    return len(data) <= (1 << 20) and data.startswith(SHELL_LINES) and b"\0" not in data
+
+
+class MissingLibraries(ValueError):
+    """Only parsed DT_NEEDED names are eligible for guest-facing diagnostics."""
+    def __init__(self, names):
+        self.names = tuple(names)
+        super().__init__("Unresolved shared library: " + ", ".join(self.names))
+
+
 def check(valid):
     if not valid:
         raise ValueError("Invalid ELF dependency metadata")
@@ -121,9 +138,11 @@ def needed(data):
     return tuple(names)
 
 
-def resolve(manager, files, add_package):
+def resolve(manager, files, add_package, discover=None):
     """Follow executable roots in this delta. add_package(name) extends files
-    in place. Return sorted missing SONAMEs, including absent provider files.
+    in place. discover(library) optionally suggests more names for the
+    two-argument add_package(package, required_soname) fallback. Both
+    paths consume the same quota. Return the sorted unresolved names.
     """
     if manager not in ("apt", "pacman"):
         raise ValueError("Invalid package manager")
@@ -141,7 +160,7 @@ def resolve(manager, files, add_package):
             raise ValueError("Dependency limit exceeded")
 
     for executable, data in files.values():
-        if executable:
+        if executable and not shell_script(data):
             scan(data)
 
     while True:
@@ -167,4 +186,13 @@ def resolve(manager, files, add_package):
                 add_package(package)
                 break  # Refresh providers, including siblings added together.
         else:
-            return missing
+            if not discover:
+                return missing
+            hint = next(((pkg, lib) for lib in missing for pkg in discover(lib)
+                         if pkg not in fetched), None)
+            if hint is None:
+                return missing
+            if len(fetched) >= MAX_PACKAGES:
+                raise ValueError("Dependency limit exceeded")
+            fetched.add(hint[0])
+            add_package(*hint)

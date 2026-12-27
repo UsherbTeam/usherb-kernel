@@ -35,7 +35,7 @@ with (tool.parent / "calls").open("a") as log:
 print("diagnostic on stderr: private-token", file=sys.stderr)
 if tool.name == "apt-get":
     print("download progress on stdout")
-    Path("probe.deb").touch()
+    Path("probe.deb").write_bytes(b"opaque-archive\x00")
 elif tool.name == "dpkg-deb" and sys.argv[1] == "-f":
     print({"Package": "probe", "Architecture": "amd64", "Version": "1.0"}[sys.argv[-1]])
 elif tool.name == "dpkg-deb" and sys.argv[1] == "--fsys-tarfile":
@@ -71,7 +71,8 @@ class BrokerTest(unittest.TestCase):
     def invoke(self, *args, data=b""):
         return subprocess.run(
             [sys.executable, "-B", str(BROKER), *args], input=data, capture_output=True,
-            cwd=self.root, env={"PATH": str(self.root), "TMPDIR": str(self.root)},
+            cwd=self.root, env={"PATH": str(self.root), "TMPDIR": str(self.root),
+                                 "USHERB_PACMAN_CONFIG": str(self.root / "pacman.conf")},
             timeout=10,
         )
 
@@ -119,12 +120,12 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(b"ERROR Missing dpkg-deb", body)
         self.assertFalse(self.calls.exists())
 
-    def test_invalid_name_and_missing_pacman_tool(self):
+    def test_invalid_name_and_no_zstd_binary(self):
         bad = PACMAN.replace(b"/probe ", b"/bad:name ")
         self.assertIn(b"Invalid package name", self.response(bad))
         (self.root / "zstd").unlink()
-        self.assertIn(b"Missing zstd", self.response(PACMAN))
-        self.assertFalse(self.calls.exists())
+        (self.root / "mode").write_text("checksum")
+        self.assertIn(b"checksum mismatch", self.response(PACMAN))
 
     def test_pacman_failures_are_distinct_and_private(self):
         for mode, expected in (("checksum", b"checksum mismatch"), ("http", b"HTTPS"),
@@ -168,6 +169,15 @@ class BrokerTest(unittest.TestCase):
                 body = classify(exc)
                 self.check_error(body)
                 self.assertIn(expected, body)
+
+    def test_opaque_download_never_installs_or_unpacks(self):
+        body = self.response(b"GET /v1/cache/apt/probe HTTP/1.0\r\n\r\n")
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:") as archive:
+            self.assertEqual(archive.getnames(), ["var/cache/usherb/probe.deb"])
+            item = archive.getmembers()[0]
+            self.assertEqual(item.mode, 0o444)
+            self.assertEqual(archive.extractfile(item).read(), b"opaque-archive\x00")
+        self.check_error(self.response(b"GET /v1/cache/apt/../probe HTTP/1.0\r\n\r\n"))
 
     def test_only_the_framed_archive_reaches_stdout(self):
         with tarfile.open(self.root / "fixture.tar", "w") as archive:

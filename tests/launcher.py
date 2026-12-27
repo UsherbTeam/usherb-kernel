@@ -1,17 +1,36 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Start a release using only sh run.sh from outside its directory."""
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 
-from boot import BANNER, Console, ROOT
+from boot import BANNER, Console, ROOT, RELEASE
+
+
+def check_neofetch(terminal):
+    terminal.run("type -P neofetch", "/usr/bin/neofetch")
+    # Upstream 7.x exits with 1 on --version, so verify its output.
+    if not re.search(r"\nNeofetch \d+\.", terminal.run("neofetch --version", timeout=40)):
+        raise AssertionError("Missing packaged Neofetch")
+    output = terminal.run("neofetch", timeout=60)
+    if not all(token in output for token in ("OS:", "Usherb", "Kernel:", RELEASE, "Shell:", "bash")):
+        raise AssertionError(output)
 
 
 def start(folder, expected=None, *flags):
     cmd = ["sh", str(folder / "run.sh"), *flags]
-    with subprocess.Popen(cmd, cwd=folder.parent, stdin=subprocess.PIPE,
+    env = os.environ.copy()
+    if expected == "no-pacman":
+        env.pop("USHERB_PACMAN_CONFIG", None)
+        tools = folder / "minimal-bin"
+        tools.mkdir()
+        for tool in ("sh", "wc", "python3", "qemu-system-x86_64", "mktemp", "cp", "ln", "rm"):
+            (tools / tool).symlink_to(shutil.which(tool))
+        env["PATH"] = str(tools)
+    with subprocess.Popen(cmd, env=env, cwd=folder.parent, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as vm:
         try:
             terminal = Console(vm, None)
@@ -20,12 +39,26 @@ def start(folder, expected=None, *flags):
                 raise RuntimeError(banner)
             terminal.run('[[ -n "$BASH_VERSION" ]] && echo bash-ok', "bash-ok")
             terminal.run("apt install git", "Already installed: git")
+            if expected == "no-pacman":
+                terminal.run("pacman -S which", "Installed: which", timeout=175)
+                terminal.run("which hello", "/usr/bin/hello")
+                terminal.run("pacman -S neofetch", "Installed: neofetch", timeout=175)
+                check_neofetch(terminal)
+                print("Verified Arch x86_64 and any without host pacman, curl or zstd CLI.")
+                return
             if expected == "debian":
+                terminal.run("apt install neofetch", "Installed: neofetch", timeout=150)
+                check_neofetch(terminal)
+                # libmagic is not in the built-in provider table.
+                terminal.run("apt install file", "Installed: file", timeout=175)
+                if "file-" not in terminal.run("file --version"):
+                    raise AssertionError("file failed to load libmagic")
                 terminal.run("apt install python3 sqlite3", "Installed: sqlite3", timeout=360)
                 terminal.run("pacman -S jq", "Installed: jq", timeout=180)
                 terminal.run("jq -n '6 * 7'", "42")
                 terminal.run("sqlite3 :memory: 'select 21*2;'", "42")
                 terminal.run("python3 -c 'import math; print(math.factorial(6))'", "720", timeout=45)
+                terminal.calculator(40, 2, "+", 42)
                 return
             if expected:
                 terminal.run("cat /tmp/launch", expected)
@@ -41,12 +74,24 @@ def start(folder, expected=None, *flags):
                 # Test mandatory TCP HTTP transfers against guestfwd below.
                 output = terminal.run("net get example.com /", timeout=150)
                 print("External HTTP body received:", "Example Domain" in output)
+                terminal.run("apt download tree", "Downloaded: /var/cache/usherb/tree.deb", timeout=160)
+                terminal.run("pacman -Sw which", "Downloaded: /var/cache/usherb/which.pkg.tar.zst", timeout=160)
+                terminal.run("type -P tree || echo cache-only", "cache-only")
+                terminal.run("type -P which || echo cache-only", "cache-only")
+                if any(name in terminal.run("pkg list") for name in ("apt tree ", "pacman which ")):
+                    raise AssertionError("Download must not count as installed")
                 terminal.run("apt install tree", "Installed: tree", timeout=160)
+                terminal.run("pacman -S neofetch", "Installed: neofetch", timeout=160)
                 terminal.run("pacman -S which", "Installed: which", timeout=160)
                 terminal.run("apt install jq", "Installed: jq", timeout=170)
                 terminal.run("pacman -S python", "Installed: python", timeout=250)
                 terminal.run("echo 'import math; print(math.isqrt(1764))' > /tmp/calc.py")
                 terminal.run("echo persisted > /tmp/launch")
+            terminal.run("apt download tree", "Already downloaded: /var/cache/usherb/tree.deb")
+            terminal.run("pacman -Sw which", "Already downloaded: /var/cache/usherb/which.pkg.tar.zst")
+            terminal.run("ls /var/cache/usherb", "tree.deb")
+            terminal.run("ls /var/cache/usherb", "which.pkg.tar.zst")
+            check_neofetch(terminal)
             terminal.run("apt install tree", "Already installed: tree")
             terminal.run("hello", "Hello, world!")
             if "git version " not in terminal.run("git --version"):
@@ -56,6 +101,7 @@ def start(folder, expected=None, *flags):
                 raise AssertionError("Python did not start")
             terminal.run("python -c 'print(6 * 7)'", "42", timeout=45)
             terminal.run("python3 /tmp/calc.py", "42", timeout=45)
+            terminal.calculator(43, 1, "-", 42)
             terminal.run("python /root/pixels.py < /tmp/launch && echo pixels-ok",
                          "pixels-ok", timeout=45)
             terminal.run("python -c 'import sys; print(sys.stdin.isatty())'", "True", timeout=45)
@@ -102,7 +148,8 @@ with tempfile.TemporaryDirectory() as work:
     (folder / "build").mkdir(parents=True)
     (folder / "host").mkdir()
     for name in ("run.sh", "host/packages.py", "host/serve.py",
-                 "host/dependencies.py", "host/python_runtime.py", "build/usherb.iso", "build/empty.img"):
+                 "host/dependencies.py", "host/ports.py", "host/providers.py",
+                 "host/archmirror.py", "host/zstd_stream.py", "host/python_runtime.py", "build/usherb.iso", "build/empty.img"):
         shutil.copyfile(ROOT / name, folder / name)
     disk = folder / "data.img"
     start(folder)
@@ -113,6 +160,8 @@ with tempfile.TemporaryDirectory() as work:
         raise AssertionError("Offline restart modified the package disk")
     cache.rename(folder / "arch.img")
     start(folder, "debian")
+    cache.rename(folder / "ubuntu.img")
+    start(folder, "no-pacman")
     subprocess.run(["e2fsck", "-fn", disk], check=True)
     disk.write_bytes(b"unexpected data")
     result = subprocess.run(["sh", folder / "run.sh"], timeout=8)

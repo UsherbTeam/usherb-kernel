@@ -119,6 +119,28 @@ class Resolution(unittest.TestCase):
                      {"libjq1": {"libjq.so.2": []}}, ["libjq1"],
                      ["libabc.so", "libjq.so.1", "libunknown.so"])
 
+    def test_fallback_candidates_and_shared_quota(self):
+        files = {"bin/sample": (True, elf("libalpha.so.1"))}
+        calls = []
+
+        def provider(package, required=None):
+            calls.append((package, required))
+            if package == "libalpha1":
+                files[LIB + required] = (False, elf("libonig.so.5"))
+            elif package == "libonig5":
+                files[LIB + "libonig.so.5"] = (False, elf())
+
+        def discover(name):
+            return ("other", "libalpha1") if name == "libalpha.so.1" else ()
+
+        self.assertEqual(deps.resolve("apt", files, provider, discover), [])
+        self.assertEqual(calls, [("other", "libalpha.so.1"), ("libalpha1", "libalpha.so.1"),
+                                 ("libonig5", None)])
+        files = {"bin/sample": (True, elf("libalpha.so.1"))}
+        with patch.object(deps, "MAX_PACKAGES", 2):
+            with self.assertRaisesRegex(ValueError, "Dependency limit"):
+                deps.resolve("apt", files, provider, discover)
+
     def test_quota_and_invalid_requests(self):
         with patch.object(deps, "MAX_PACKAGES", 1):
             with self.assertRaisesRegex(ValueError, "^Dependency limit exceeded$"):

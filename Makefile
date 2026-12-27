@@ -50,13 +50,14 @@ build/usherb.elf: build/kernel.elf
 	grub-file --is-x86-multiboot $@
 
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py Makefile | build
+build/packages.tar: hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
 	cd build/debs && git_version=$$(LC_ALL=C apt-cache madison git:amd64 | \
 	    awk '$$NF == "Packages" && $$(NF-1) == "amd64" { print $$3; exit }') && \
-	    test -n "$$git_version" && apt-get download runit:amd64 hello:amd64 busybox-static:amd64 libc6:amd64 \
+	    test -n "$$git_version" && apt-get download runit:amd64 python3.12-minimal:amd64 \
+	    libpython3.12-minimal:amd64 hello:amd64 busybox-static:amd64 libc6:amd64 \
 	    git:amd64="$$git_version" libpcre2-8-0:amd64 zlib1g:amd64
 	python3 host/boot_image.py $@ build/debs/*.deb
 
