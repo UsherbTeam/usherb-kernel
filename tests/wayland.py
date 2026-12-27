@@ -47,15 +47,24 @@ with tempfile.TemporaryDirectory() as work:
         vm.expect(timeout=45)
         vm.run("type -P wltest", "/usr/bin/wltest")
         vm.run("type -P wlserver", "/usr/bin/wlserver")
+        vm.run("type -P wlrun", "/usr/bin/wlrun")
         packages = vm.run("pkg list")
         for library in ("libwayland-client0", "libwayland-server0", "libffi8"):
             if f"apt {library} " not in packages:
                 raise AssertionError(f"Missing library package {library}")
 
-        # Run twice to exercise socket, event loop and mapping teardown.
+        # The launcher must reap wlserver even when exec fails (a directory)
+        # or the application exits before connecting (an invalid option).
+        vm.run("wlrun /usr/bin/no-such-client; echo missing=$?", "missing=127")
+        vm.run("wlrun /usr/bin; echo exec-failed=$?", "exec-failed=126")
+        vm.run("wlrun wltest --invalid; echo client-status=$?", "client-status=2")
+        vm.run("wltest --client", "wltest: --client requires WAYLAND_SOCKET")
+        vm.run("WAYLAND_SOCKET=invalid wltest", "wltest: invalid WAYLAND_SOCKET")
+
+        # Compare standalone startup with the inherited Wayland socket path.
         old_mode = vm.screenshot()[:2]
-        for keyboard in (False, True):
-            vm.process.stdin.write(b"wltest\n")
+        for keyboard, command in ((False, b"wltest"), (True, b"wlrun /usr/bin/wltest --client")):
+            vm.process.stdin.write(command + b"\n")
             vm.process.stdin.flush()
             vm.expect(b"wltest ready. Press Enter to return.\r\n", timeout=45)
             check_frame(vm)
@@ -74,4 +83,6 @@ with tempfile.TemporaryDirectory() as work:
         vm.expect(timeout=45)
         vm.run("wltest", "wltest: Framebuffer unavailable")
         vm.run("echo wl-status=$?", "wl-status=1")
+        vm.run("wlrun /usr/bin/wltest --client", "wlrun: Framebuffer unavailable")
+        vm.run("echo launcher-status=$?", "launcher-status=1")
     print("Wayland client and server, shared memory, frame callback and no-VGA checks passed.")

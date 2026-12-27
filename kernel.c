@@ -27,8 +27,8 @@ static inline void out8(uint16_t port, uint8_t value) {
     __asm__ volatile ("outb %0, %1" :: "a"(value), "Nd"(port));
 }
 
-/* IRQ handlers only acknowledge wakeups. The polling loops consume data.
-   Keep the BIOS timer as a fallback in case an input edge is missed. */
+/* IRQ0 preempts user mode. Interrupts received while the kernel is idle
+   only wake the polling loop, which drains the device queues. */
 struct gate {
     uint16_t low, selector;
     uint8_t ist, flags;
@@ -198,10 +198,15 @@ _Noreturn void machine_halt(void) {
 }
 
 _Noreturn void machine_reboot(void) {
-    for (unsigned i = 0; i < 100000 && (in8(0x64) & 2); i++)
+    console_write("Usherb: resetting PC.\n");
+    /* QEMU i440FX: request a system reset by raising bit 2 after bit 1.
+       Let the chipset reset take effect before trying the 8042 fallback. */
+    out8(0xcf9, 0x02);
+    out8(0xcf9, 0x06);
+    for (unsigned i = 0; i < 1000000; ++i) __asm__ volatile ("pause");
+    for (unsigned i = 0; i < 100000 && (in8(0x64) & 2); ++i)
         __asm__ volatile ("pause");
     out8(0x64, 0xfe);
-    out8(0xcf9, 0x06);
     machine_halt();
 }
 

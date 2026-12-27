@@ -81,6 +81,8 @@ static void stream(void)
         done += n;
     }
     CHECK(done == length);
+    /* EOF here means the child exited and is waiting to be reaped. */
+    CHECK(call(poll, 0, 0, 2) == 0);
     closefd(pipe[0]);
     wait_ok(child);
 }
@@ -197,6 +199,20 @@ static void signals(void)
     CHECK(call(wait4, child, &status, WCONTINUED) == child && WIFCONTINUED(status));
     CHECK(!call(kill, child, SIGKILL, 0));
     CHECK(call(wait4, child, &status, 0) == child && WTERMSIG(status) == SIGKILL);
+    child = call(fork, 0, 0, 0);
+    CHECK(child >= 0);
+    if (!child) for (;;) __asm__ volatile ("pause");
+    CHECK(!call(kill, child, SIGTERM, 0));
+    CHECK(call(wait4, child, &status, 0) == child && WTERMSIG(status) == SIGTERM);
+
+    unsigned long ignore[4] = {1, 0, 0, 0};
+    CHECK(!sys(__NR_rt_sigaction, SIGCHLD, (long)ignore, 0, 8, 0, 0));
+    for (int i = 0; i < 9; ++i) {
+        child = call(fork, 0, 0, 0);
+        CHECK(child >= 0);
+        if (!child) call(exit, 0, 0, 0);
+        CHECK(call(wait4, child, &status, 0) == -ECHILD);
+    }
 }
 
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void)

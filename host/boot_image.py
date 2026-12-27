@@ -77,6 +77,7 @@ def build(target, archives):
         files["etc/runit/" + stage] = (True, (ROOT / "init" / stage).read_bytes())
     include_calculator(files, runtime, binaries)
     files["usr/bin/wmtest"] = (True, (ROOT / "build/wmtest").read_bytes())
+    files["usr/bin/wlrun"] = (True, (ROOT / "build/wlrun").read_bytes())
     files["usr/bin/wltest"] = (True, (ROOT / "build/wltest").read_bytes())
     files["usr/bin/wlserver"] = (True, (ROOT / "build/wlserver").read_bytes())
     for name in ("libwayland-client.so.0", "libwayland-server.so.0", "libffi.so.8"):

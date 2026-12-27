@@ -20,6 +20,8 @@ void runtime_user_zeroed(void);
 int runtime_fork(unsigned slot, int child_pid);
 void runtime_switch(unsigned slot);
 void runtime_drop(unsigned parent_slot);
+int runtime_no_zombie(unsigned parent);
+int runtime_disposition(unsigned slot, unsigned sig);
 int runtime_pgid(void);
 int runtime_sid(void);
 int user_ok(unsigned long addr, unsigned long size);

@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-client Wayland demonstration for Usherb. Launch a private
- * wlserver process and use the distribution's libwayland-client here.
- * Only the compositor has access to the framebuffer mapping. */
+/* Usherb Wayland client. wlrun supplies a connected WAYLAND_SOCKET.
+ * A standalone invocation launches the same client through wlrun. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include "wmfont.h"
@@ -205,34 +204,30 @@ static int client(struct wl_display *d)
     return ok ? 0 : fail("display disconnected during cleanup");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    struct stat st;
-    if (stat("/dev/fb0", &st) || !S_ISCHR(st.st_mode))
-        return fail("Framebuffer unavailable");
-
-    /* The server endpoint must survive exec. Each process closes the other
-     * endpoint so a disconnect wakes its peer, including on failure. */
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return fail("socketpair failed");
-    char fd[16];
-    snprintf(fd, sizeof fd, "%d", pair[1]);
-    pid_t pid = fork();
-    if (pid < 0) return fail("fork failed");
-    if (!pid) {
-        close(pair[0]);
-        execl("/usr/bin/wlserver", "wlserver", fd, (char *)NULL);
-        _exit(fail("cannot execute /usr/bin/wlserver"));
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--client"))) {
+        fprintf(stderr, "Usage: wltest [--client]\n");
+        return 2;
     }
-    close(pair[1]);
-    struct wl_display *d = wl_display_connect_to_fd(pair[0]);
-    int result = d ? client(d) : fail("cannot connect to the display");
-    if (d) wl_display_disconnect(d);
 
-    int status;
-    pid_t waited;
-    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
-    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status))
-        return fail("compositor did not exit cleanly");
+    struct stat st;
+    const char *socket = getenv("WAYLAND_SOCKET");
+    if (!socket) {
+        if (argc == 2) return fail("--client requires WAYLAND_SOCKET");
+        if (stat("/dev/fb0", &st) || !S_ISCHR(st.st_mode))
+            return fail("Framebuffer unavailable");
+        execl("/usr/bin/wlrun", "wlrun", "/usr/bin/wltest", "--client", (char *)NULL);
+        return fail("cannot execute /usr/bin/wlrun");
+    }
+
+    char *end;
+    long fd = strtol(socket, &end, 10);
+    if (fd < 3 || fd > INT_MAX || *end || fstat(fd, &st) || !S_ISSOCK(st.st_mode))
+        return fail("invalid WAYLAND_SOCKET");
+    struct wl_display *d = wl_display_connect(NULL);
+    if (!d) return fail("cannot connect to the display");
+    int result = client(d);
+    wl_display_disconnect(d);
     return result;
 }

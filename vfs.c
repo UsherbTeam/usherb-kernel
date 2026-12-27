@@ -15,8 +15,6 @@
 #include <stdint.h>
 
 #include "runtime.h"
-extern const char *process_path(void);
-extern const char *process_init_path(void);
 
 enum {
     EPERM = 1, ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
@@ -31,7 +29,7 @@ enum {
 };
 enum kind {
     FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE,
-    PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE
+    PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
        RDHUP = 0x2000 };
@@ -57,6 +55,7 @@ static int status(int fs_result)
  * Close-on-exec and the working directory belong to the calling process. */
 struct file {
     unsigned refs, flags;
+    uint64_t proc_tag;
     enum kind kind;
     union { unsigned shm; int semaphore; };
     union {
@@ -70,7 +69,8 @@ struct file {
     char path[PATH];
 };
 struct descriptor { struct file *file; int cloexec; };
-struct context { struct descriptor fd[NFD]; char cwd[PATH]; };
+struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; };
+static uint64_t generation[VFS_SLOTS], next_generation;
 static struct context contexts[VFS_SLOTS];
 static unsigned active_slot;
 #define current (contexts[active_slot])
@@ -85,6 +85,7 @@ static struct file *get(int fd)
 }
 
 #include "ipc.inc"
+#include "proc.inc"
 
 static int file_readable(struct file *f)
 {
@@ -133,6 +134,7 @@ int vfs_framebuffer(int fd)
 static void release_file(struct file *f)
 {
     if (!f || --f->refs) return;
+    f->proc_tag = 0;
     unwatch(f);
     if (f->kind == EPOLL_NODE) f->set->used = 0;
     if (f->kind == SOCKET_NODE) close_endpoint(f->socket);
@@ -154,6 +156,7 @@ static void drop(int fd)
 void vfs_fork(unsigned slot)
 {
     if (slot >= VFS_SLOTS || slot == active_slot) return;
+    generation[slot] = ++next_generation;
     contexts[slot] = current;
     for (int i = 0; i < NFD; ++i)
         if (get(i)) ++get(i)->refs;
@@ -300,7 +303,6 @@ static const char *const commands[] = {
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
 static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
-static int proc_dir(const char *p) { return EQ(p, "/proc/self") || EQ(p, "/proc/1"); }
 static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
 
 /* Reserve the entire input directory. A missing event device must never
@@ -343,9 +345,10 @@ static int command(const char *p)
 
 static const char *link_target(const char *p)
 {
-    if (EQ(p, "/proc/self/exe")) return process_path();
-    if (EQ(p, "/proc/1/exe")) return process_init_path();
-    if (EQ(p, "/proc/self/cwd")) return current.cwd;
+    struct proc_view v;
+    if (proc_lookup(p, &v) && EQ(v.leaf, "/exe")) return v.path;
+    if (EQ(p, "/proc/self/cwd"))
+        return current.cwd_tag == proc_tag(current.cwd) ? current.cwd : NULL;
     unsigned fd = 0;
     if (EQ(p, "/dev/stdin")) fd = 0;
     else if (EQ(p, "/dev/stdout")) fd = 1;
@@ -361,7 +364,7 @@ static const char *link_target(const char *p)
             if (fd >= NFD) return NULL;
         }
     }
-    return get(fd) ? get(fd)->path : NULL;
+    return get(fd) && !proc_stale(get(fd)) ? get(fd)->path : NULL;
 }
 
 /* These paths are part of the kernel's namespace even without a data disk.
@@ -375,8 +378,7 @@ static int base_dir(const char *p)
 
 static int special(const char *p)
 {
-    return EQ(p, "/dev") || EQ(p, "/proc") ||
-           !strncmp(p, "/dev/", 5) || !strncmp(p, "/proc/", 6);
+    return EQ(p, "/dev") || !strncmp(p, "/dev/", 5) || proc_tree(p);
 }
 
 static int virtual_dir(const char *p)
@@ -396,6 +398,7 @@ static int is_directory(const char *p)
     if (target) p = target;
     if (*p != '/' || bound_name(p)) return -ENOTDIR;
     if (virtual_dir(p)) return 0;
+    if (proc_tree(p)) return proc_kind(p) < 0 ? -ENOENT : -ENOTDIR;
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     size_t unused;
     if (tty_device(p) || framebuffer(p) || command(p) || package_file(p, &unused))
@@ -413,8 +416,9 @@ static int resolve(int at, const char *p, char *out, int creating_dir)
         struct file *f = get(at);
         if (!f) return -EBADF;
         if (f->kind != DIR_NODE) return -ENOTDIR;
+        if (proc_stale(f)) return -ENOENT;
         base = f->path;
-    }
+    } else if (current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
     strcpy(out, base);
     size_t used = strlen(out);
     while (*p) {
@@ -453,6 +457,8 @@ static int user_path(int at, unsigned long addr, int flags, char *path, int crea
     if (*p) return resolve(at, p, path, creating_dir);
     if (!(flags & EMPTY_PATH)) return -ENOENT;
     if (at != CWD && !get(at)) return -EBADF;
+    if (at == CWD ? current.cwd_tag != proc_tag(current.cwd) : proc_stale(get(at)))
+        return -ENOENT;
     strcpy(path, at == CWD ? current.cwd : get(at)->path);
     return 0;
 }
@@ -487,6 +493,7 @@ static int inspect(const char *path, size_t *size)
     if (package_file(path, size)) return PACKAGE_NODE;
     *size = 0;
     if (virtual_dir(path)) return DIR_NODE;
+    if (proc_tree(path)) return proc_kind(path);
     if (archive_only) return -ENOENT;
     char buf[FS_MAX_FILE + 1];
     int rc = status(fs_read(path, buf));
@@ -503,12 +510,12 @@ static int open_file(const char *p, unsigned flags)
     struct file *f = free_file();
     if (!f) return -EMFILE;
     const char *target = link_target(p);
-    if (target && (flags & NOFOLLOW)) return -ELOOP;
+    if ((target || EQ(p, "/proc/self")) && (flags & NOFOLLOW)) return -ELOOP;
     if (target) p = target;
     size_t size;
     int type = inspect(p, &size);
     if (type == -ENOENT && (flags & CREATE) && !(flags & DIRECTORY)) {
-        if (input_child(p)) return -EROFS;
+        if (input_child(p) || proc_tree(p)) return -EROFS;
         TRY(status(fs_touch(p)));
         /* A new inode is empty. Do not truncate it again or flush a second
            metadata transaction while opening a new redirected file. */
@@ -522,7 +529,7 @@ static int open_file(const char *p, unsigned flags)
     if (type == COMMAND || type == SHM_NODE || type == SOCKET_NODE ||
         type == EPOLL_NODE || type == EVENT_NODE)
         return -EACCES;
-    if (type == PACKAGE_NODE && (flags & (3 | TRUNC))) return -EROFS;
+    if ((type == PACKAGE_NODE || type == PROC_NODE) && (flags & (3 | TRUNC))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
     if (type == FB_NODE) {
@@ -540,7 +547,7 @@ static int open_file(const char *p, unsigned flags)
     f->refs = 1;
     f->flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC);
     f->kind = type;
-    strcpy(f->path, p);
+    proc_open_name(f, p);
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
     return fd;
 }
@@ -548,6 +555,7 @@ static int open_file(const char *p, unsigned flags)
 int vfs_init(void)
 {
     active_slot = 0;
+    generation[0] = ++next_generation;
     memset(files, 0, sizeof files);
     memset(ipc, 0, sizeof *ipc);
     memset(contexts, 0, sizeof contexts);
@@ -616,6 +624,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     }
     if (f->kind == EVENT_NODE) return event_io(f, buf, count, writing);
     if (f->kind == SHM_NODE) return shm_io(f, buf, count, writing);
+    if (f->kind == PROC_NODE) return writing ? -EROFS : proc_read(f, buf, count);
     if (f->kind == PIPE_NODE || f->kind == SOCKET_NODE) {
         struct vector v = { (unsigned long)buf, count };
         if (f->kind == PIPE_NODE) return pipe_io(f, &v, 1, count, writing);
@@ -710,6 +719,7 @@ static long seek(int fd, long offset, int whence)
     if (!f) return -EBADF;
     if (f->kind == NULL_NODE) return 0;
     if (unseekable(f)) return -ESPIPE;
+    if (proc_stale(f)) return -ENOENT;
     size_t base = 0;
     if (whence == 1) base = f->pos;
     else if (whence == 2) {
@@ -744,6 +754,11 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
 {
     if (!user_writable(dst, sizeof(struct linux_stat))) return -EFAULT;
     const char *target = link_target(p);
+    char self[11];
+    if (nofollow && EQ(p, "/proc/self")) {
+        proc_number(self, process_id());
+        target = self;
+    }
     if (target && !nofollow) p = target;
     struct linux_stat s = { .dev = 1, .ino = file_id(p), .links = 1, .blksize = 1024 };
     int type;
@@ -752,7 +767,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
         s.size = strlen(target);
     } else type = inspect(p, &s.size);
     if (type < 0) return type;
-    if (type == FILE_NODE || (type == DIR_NODE && !proc_dir(p) && !fd_dir(p) && !EQ(p, INPUT_DIR))) {
+    if (type == FILE_NODE || (type == DIR_NODE && !proc_tree(p) && !fd_dir(p) && !EQ(p, INPUT_DIR))) {
         int ino = fs_ino(p);
         if (ino > 0) s.ino = (unsigned)ino;
         else if (type == DIR_NODE && virtual_dir(p))
@@ -764,8 +779,9 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     }
     switch (type) {
     case DIR_NODE:
-        s.mode = EQ(p, INPUT_DIR) ? 0040555 : 0040755;
+        s.mode = (EQ(p, INPUT_DIR) || proc_tree(p)) ? 0040555 : 0040755;
         s.links = 2; s.size = 1024; break;
+    case PROC_NODE: s.mode = 0100444; break;
     case INPUT_NODE:
         s.mode = 0020444;
         s.rdev = (13u << 8) | (64u + input_device(p)); /* Linux evdev */
@@ -799,9 +815,10 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         return 0;
     }
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
+    if (EQ(p, "/proc")) { proc_list(emit); return 0; }
     if (proc_dir(p)) {
-        if (EQ(p, "/proc/1")) emit("exe", 0);
-        else { emit("cwd", 0); emit("exe", 0); emit("fd", 1); }
+        if (EQ(p, "/proc/self")) { emit("cwd", 0); emit("fd", 1); }
+        emit("exe", 0); emit("stat", 0); emit("status", 0);
         return 0;
     }
     if (fd_dir(p)) {
@@ -813,6 +830,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         }
         return 0;
     }
+    if (proc_tree(p)) return proc_kind(p) < 0 ? -ENOENT : -ENOTDIR;
     int rc = status(fs_list(p, emit));
     if (rc < 0) {
         if (!virtual_dir(p)) return rc;
@@ -835,7 +853,6 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         if (display_ready()) emit("fb0", 0);
         emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
     }
-    if (EQ(p, "/proc")) { emit("self", 1); emit("1", 1); }
     return 0;
 }
 
@@ -843,12 +860,15 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 static struct {
     char *buf;
     size_t limit, used, index, skip;
-    int full, in_dev, in_input, in_proc;
+    int full, in_dev, in_input;
+    const char *proc_dir;
 } listing;
 
 static void emit_entry(const char *name, int is_dir)
 {
-    if (listing.full || listing.index++ < listing.skip) return;
+    if (listing.full) return;
+    if (proc_cookie) listing.index = proc_cookie;
+    if (listing.index++ < listing.skip) return;
     size_t n = strlen(name) + 1;
     uint16_t span = (19 + n + 7) & ~7u;
     if (span > listing.limit - listing.used) { listing.full = 1; return; }
@@ -866,12 +886,20 @@ static void emit_entry(const char *name, int is_dir)
     }
     uint64_t ino = file_id(socket_entry ? socket_entry : (device ? device : name));
     if (listing.in_dev && EQ(name, "input")) ino = file_id(INPUT_DIR);
+    if (listing.proc_dir && name[0] != '.') {
+        char full[64]; /* /proc, a decimal PID or self, and a fixed leaf */
+        char *end = proc_text(full, listing.proc_dir);
+        *end++ = '/';
+        strcpy(end, name);
+        ino = file_id(full);
+    }
     memset(p, 0, span);
     memcpy(p, &ino, 8);
     memcpy(p + 8, &listing.index, 8);
     memcpy(p + 16, &span, 2);
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
-    if (listing.in_proc && EQ(name, "exe")) p[18] = 10; /* DT_LNK */
+    if (listing.proc_dir && (EQ(name, "self") || EQ(name, "exe") || EQ(name, "cwd")))
+        p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
     memcpy(p + 19, name, n);
     listing.used += span;
@@ -882,11 +910,12 @@ static long entries(int fd, unsigned long buf, size_t count)
     struct file *f = get(fd);
     if (!f) return -EBADF;
     if (f->kind != DIR_NODE) return -ENOTDIR;
+    if (proc_stale(f)) return -ENOENT;
     if (!user_writable(buf, count)) return -EFAULT;
     listing.buf = (char *)buf;
     listing.in_dev = EQ(f->path, "/dev");
     listing.in_input = EQ(f->path, INPUT_DIR);
-    listing.in_proc = proc_dir(f->path);
+    listing.proc_dir = (EQ(f->path, "/proc") || proc_dir(f->path)) ? f->path : NULL;
     listing.limit = count;
     listing.skip = f->pos;
     listing.used = listing.index = listing.full = 0;
@@ -894,7 +923,7 @@ static long entries(int fd, unsigned long buf, size_t count)
     emit_entry("..", 1);
     TRY(vfs_list(f->path, emit_entry));
     if (listing.full && !listing.used) return -EINVAL;
-    f->pos = listing.index - listing.full;
+    if (listing.index > listing.skip) f->pos = listing.index - listing.full;
     return listing.used;
 }
 
@@ -1074,7 +1103,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (!file) return -EBADF;
         drop(fd);
         return 0;
-    case 5: return file ? attributes(file->path, b, 0) : -EBADF; /* fstat */
+    case 5: /* fstat */
+        if (!file) return -EBADF;
+        return proc_stale(file) ? -ENOENT : attributes(file->path, b, 0);
     case 8: return seek(fd, b, c);
     case 16: return terminal(fd, b, c);
     case 17: case 18: { /* pread64 / pwrite64 */
@@ -1103,6 +1134,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 319: return memfd_create(a, b);
     case 74: case 75: return file ? 0 : -EBADF; /* disk writes are synchronous */
     case 79: { /* getcwd */
+        if (current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
         size_t n = strlen(current.cwd) + 1;
         if (n > b) return -ERANGE;
         if (!user_writable(a, n)) return -EFAULT;
@@ -1112,7 +1144,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 81: /* fchdir */
         if (!file) return -EBADF;
         if (file->kind != DIR_NODE) return -ENOTDIR;
+        if (proc_stale(file)) return -ENOENT;
         strcpy(current.cwd, file->path);
+        current.cwd_tag = file->proc_tag;
         return 0;
     case 217: return entries(fd, b, c); /* getdents64 */
     case 292: /* dup3 */
@@ -1147,7 +1181,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
             !(kind == PACKAGE_NODE && pkg_exec(p))) return -EACCES;
         if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE)) return -EACCES;
-        if ((b & 2) && EQ(p, INPUT_DIR)) return -EROFS;
+        if ((b & 2) && (EQ(p, INPUT_DIR) || proc_tree(p))) return -EROFS;
         if ((b & 2) && (kind == PACKAGE_NODE ||
             (kind == DIR_NODE && virtual_dir(p) && fs_is_dir(p)))) return -EROFS;
         return 0;
@@ -1155,9 +1189,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 80: /* chdir */
         TRY(is_directory(path));
         strcpy(current.cwd, target ? target : path);
+        current.cwd_tag = proc_tag(current.cwd);
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
         size_t unused;
+        if (proc_tree(path)) return (target || inspect(path, &unused) >= 0) ? -EEXIST : -EROFS;
         if (bound_name(path)) return -EEXIST;
         if (input_child(path)) return input_device(path) >= 0 ? -EEXIST : -EROFS;
         if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
@@ -1166,6 +1202,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     }
     case 87: case 263: { /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
+        if (proc_tree(path)) return -EROFS;
         struct binding *binding = bound_name(path);
         if (binding) { memset(binding, 0, sizeof *binding); return 0; }
         if (input_child(path)) return input_device(path) >= 0 ? -EACCES : -ENOENT;
@@ -1181,6 +1218,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return status(fs_remove(path));
     }
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
+        char self[11];
+        if (EQ(path, "/proc/self")) {
+            proc_number(self, process_id());
+            target = self;
+        }
         if (!target) {
             size_t unused;
             TRY(inspect(path, &unused));

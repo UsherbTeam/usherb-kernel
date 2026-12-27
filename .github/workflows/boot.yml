@@ -38,7 +38,7 @@ jobs:
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
       - name: Test scheduling, IPC, Wayland, framebuffer, Bash and ext2 in QEMU
-        run: make test
+        run: make -k test
       - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
         run: |
           cp data.img build/empty.img
@@ -135,6 +135,7 @@ jobs:
             examples/wmtest.c
             examples/wltest.c
             examples/wlserver.c
+            examples/wlrun.c
             examples/wmfont.h
             hrghuiet.py
             user/fbtest.h

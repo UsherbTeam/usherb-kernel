@@ -245,7 +245,8 @@ static const char *const applets[] = {
     "/usr/bin/cut",      "/usr/bin/date",     "/usr/bin/diff",     "/usr/bin/dirname",
     "/usr/bin/env",      "/usr/bin/expr",     "/usr/bin/fold",     "/usr/bin/grep",
     "/usr/bin/head",     "/usr/bin/hexdump",  "/usr/bin/id",       "/usr/bin/nproc",
-    "/usr/bin/od",       "/usr/bin/paste",    "/usr/bin/printf",   "/usr/bin/readlink",
+    "/usr/bin/od",       "/usr/bin/paste",    "/usr/bin/printf",   "/usr/bin/ps",
+    "/usr/bin/readlink",
     "/usr/bin/realpath", "/usr/bin/sed",      "/usr/bin/seq",      "/usr/bin/sha256sum",
     "/usr/bin/sleep",    "/usr/bin/sort",     "/usr/bin/stat",     "/usr/bin/tail",
     "/usr/bin/tee",      "/usr/bin/tr",       "/usr/bin/uniq",     "/usr/bin/wc"

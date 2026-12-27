@@ -142,16 +142,25 @@ static void finish(int status)
         if (tasks[i].state != FREE && tasks[i].parent == active) tasks[i].parent = 0;
     current.group = runtime_pgid();
     current.status = status;
-    current.stopped = current.changed = current.fatal = 0;
+    current.stopped = current.fatal = 0;
+    current.changed = 1;
     vfs_close_all();
     runtime_drop(current.parent);
-    current.state = ZOMBIE;
+    current.state = runtime_no_zombie(current.parent) ? FREE : ZOMBIE;
 }
 
 static int child_event(void)
 {
-    for (unsigned i = 1; i < SLOTS; ++i)
-        if (tasks[i].parent == active && tasks[i].state == ZOMBIE) return 1;
+    /* PID 1 uses a self-pipe for SIGCHLD. Interrupt it at most once per
+     * child. An unreaped zombie must not turn every poll into EINTR. */
+    if (active) return 0;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        struct task *t = &tasks[i];
+        if (!t->parent && t->state == ZOMBIE && t->changed) {
+            t->changed = 0;
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -189,9 +198,10 @@ static long wait_child(int target, word status, unsigned options, word usage)
 static long send_signal(int target, unsigned sig)
 {
     if (!sig || sig > 64) return runtime_call(62, target, sig, 0, 0, 0, 0);
-    if (sig != 9 && sig != 19 && sig != 18) return -38;
+    if (sig != 9 && sig != 19 && sig != 18 && sig != 15) return -38;
     if (target == 1) return -1; /* PID 1 owns system shutdown. */
     unsigned hits = 0;
+    int failure = -3;
     for (unsigned i = 1; i < SLOTS; ++i) {
         struct task *t = &tasks[i];
         if (!live(i) || (target > 0 && t->pid != target)) continue;
@@ -200,14 +210,18 @@ static long send_signal(int target, unsigned sig)
             long group = runtime_call(121, t->pid, 0, 0, 0, 0, 0);
             if (group != (target ? -(long)target : runtime_pgid())) continue;
         }
-        if (sig == 9) t->fatal = sig;
+        if (sig == 15) {
+            int disposition = runtime_disposition(i, sig);
+            if (disposition < 0) { failure = disposition; continue; }
+            if (!disposition) t->fatal = sig;
+        } else if (sig == 9) t->fatal = sig;
         else if (t->stopped != (sig == 19)) {
             t->stopped = sig == 19;
             t->changed = 1;
         }
         ++hits;
     }
-    return hits ? 0 : -3;
+    return hits ? 0 : failure;
 }
 
 /* A retry must keep its original deadline across unrelated input and ticks.
@@ -410,7 +424,7 @@ static long exec_tool(struct regs *r)
     }
     unsigned match = 0;
     while (names[match] && strcmp(names[match], cmd)) ++match;
-    if (!names[match]) return -8;
+    if (!names[match]) return -2;
 
     char strings[4096];
     unsigned offsets[MAX_ARGS], used = 0, argc = 0;

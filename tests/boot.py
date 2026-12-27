@@ -22,6 +22,7 @@ class Console:
     def __init__(self, process, monitor):
         self.process = process
         self.monitor = monitor
+        self.resets = 0
 
     def qmp(self, command, **arguments):
         msg = {"execute": command, "arguments": arguments}
@@ -29,6 +30,8 @@ class Console:
         while True:
             response = json.loads(self.monitor.readline())
             if "event" in response:
+                if response["event"] == "RESET":
+                    self.resets += 1
                 continue
             if "error" in response:
                 raise RuntimeError(response)
@@ -344,6 +347,12 @@ def test():
         vm.run("nproc", "1")
         vm.run("sleep 0.01 && echo slept", "slept")
         vm.run("sleep 0.1 & job=$!; echo foreground; wait $job && echo joined", "joined")
+        processes = vm.run("ps -o pid,ppid,comm")
+        if not re.search(r"^\s*1\s+0\s+runit\s*$", processes, re.M):
+            raise AssertionError(f"Missing PID 1 from ps: {processes!r}")
+        if not re.search(r"^\s*\d+\s+1\s+bash\s*$", processes, re.M):
+            raise AssertionError(f"Missing supervised shell from ps: {processes!r}")
+        vm.run("busybox grep '^PPid:' /proc/1/status | awk '{print $2}'", "0")
         vm.run("busybox seq 1 20000 | busybox wc -l | awk '{print $1+0}'", "20000",
                timeout=45)
         vm.run("hello", "Hello, world!")
@@ -402,8 +411,15 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        restarted = vm.run("reboot", timeout=45)
-        if "Usherb: console stopped" not in restarted or BANNER not in restarted:
+        vm.qmp("query-status")
+        before = vm.resets
+        try:
+            restarted = vm.run("reboot", timeout=60)
+        finally:
+            state = vm.qmp("query-status")
+            print(f"Guest reset events: {vm.resets - before}, QEMU status: {state['status']}")
+        if (vm.resets <= before or "Usherb: console stopped" not in restarted or
+                "Usherb: resetting PC." not in restarted or BANNER not in restarted):
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")

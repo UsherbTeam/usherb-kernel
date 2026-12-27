@@ -459,6 +459,24 @@ static long signal_mask(word how, word set, word old, word size)
     return 0;
 }
 
+int runtime_no_zombie(unsigned parent)
+{
+    if (parent >= RUNTIME_SLOTS) return 0;
+    const struct action *a = &spaces[parent].state.actions[17-1]; /* SIGCHLD */
+    return a->handler == 1 || (a->flags & 2); /* SIG_IGN or SA_NOCLDWAIT */
+}
+
+/* Return 1 for an ignored signal, 0 for immediate default disposition.
+ * Do not substitute termination for a blocked or caught user signal. */
+int runtime_disposition(unsigned slot, unsigned sig)
+{
+    if (slot >= RUNTIME_SLOTS || !sig || sig > 64) return -EINVAL;
+    const struct runtime *p = &spaces[slot].state;
+    word handler = p->actions[sig-1].handler;
+    if (handler == 1) return 1;
+    return handler || (p->mask & (1UL << (sig-1))) ? -ENOSYS : 0;
+}
+
 int runtime_pgid(void) { return current.pgid; }
 int runtime_sid(void) { return current.sid; }
 
