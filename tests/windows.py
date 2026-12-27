@@ -161,6 +161,8 @@ def run_windows(vm):
     wait("Dolphin raised", lambda f: both(f, True))
     click(1195, 93)
     wait("Dolphin minimized", lambda f: controls(f, k, True) and desktop_right(f))
+    # The pointer covers the exact minimize-button pixel checked by both().
+    move(1260, 48)
     choose(0)
     wait("same Dolphin restored", lambda f: both(f, True) and painted(f, d)
          and log.count(FIRST) == 2 and EXIT not in log)

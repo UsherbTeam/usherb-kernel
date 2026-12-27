@@ -151,6 +151,10 @@ static void release_rights(const struct rights *r)
 void vfs_release_send(unsigned slot)
 {
     if (slot >= VFS_SLOTS) return;
+#ifdef NATIVE_DESKTOP
+    /* The scheduler also calls this on interrupted or abandoned opens. */
+    fifo_cancel(slot);
+#endif
     struct pending_send *pending = &ipc->pending[slot];
     if (!pending->saved) return;
     release_rights(&pending->batch);

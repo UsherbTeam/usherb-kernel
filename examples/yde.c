@@ -21,7 +21,7 @@
 #include "linuxapps.h"
 
 enum { TERM, FILES, EDIT, ABOUT, LOCAL_APPS, APPS = LOCAL_APPS + LINUX_APPS };
-enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT };
+enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT, ACT_FORWARDED };
 enum { MENU_CLOSED, MENU_MAIN, MENU_QT, MENU_LINUX };
 
 struct win { int open, x, y, w, h; };
@@ -1435,9 +1435,24 @@ static void cycle_focus(void)
         if (visible_window(order[i])) { raise_win(order[i]); break; }
 }
 
-/* value: 1 press, 0 release, 2 repeat */
-static int ui_key(unsigned code, int value)
+static int client_key(int i, const struct input_event *event)
 {
+#ifdef NATIVE_DESKTOP
+    if (event->code < BTN_MISC && guest[i].state == YDE_CONNECTED) {
+        owner[event->code] = event->value ? i+1 : 0;
+        native_key(i, event);
+        return ACT_FORWARDED;
+    }
+#endif
+    client_event(i, EV_KEY, event->code, event->value);
+    return ACT_NONE;
+}
+
+/* value: 1 press, 0 release, 2 repeat */
+static int ui_key(const struct input_event *event)
+{
+    unsigned code = event->code;
+    int value = event->value;
     if (code >= KEY_CNT) return ACT_NONE;
 #ifdef NATIVE_DESKTOP
     if (value == 1) logout_window = -1;
@@ -1458,7 +1473,7 @@ static int ui_key(unsigned code, int value)
     }
     if (!value) {
         if (code == BTN_LEFT) drag = -1;
-        if (owner[code]) client_event(owner[code]-1, EV_KEY, code, 0);
+        if (owner[code]) return client_key(owner[code]-1, event);
         return ACT_NONE;
     }
     if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE)
@@ -1492,7 +1507,7 @@ static int ui_key(unsigned code, int value)
     } else if (top >= LOCAL_APPS) {
         if (alts && (code == KEY_F4 || code == KEY_F9)) {
             if (value == 1) hide_window(top, code == KEY_F4);
-        } else if (value == 1 || owner[code]) client_event(top-LOCAL_APPS, EV_KEY, code, value);
+        } else if (value == 1 || owner[code]) return client_key(top-LOCAL_APPS, event);
     } else if (code == KEY_F2) {
         if (value == 1) russian = !russian;
     } else if (code == KEY_ESC) {
@@ -1672,6 +1687,7 @@ static int drain(int fd)
     static int dropped[2];
     int *lost = &dropped[fd == mouse];
     struct input_event e[32];
+    int forwarded = 0, desktop_changed = 0;
     ssize_t n;
     while ((n = read(fd, e, sizeof e)) > 0) {
         int x = 0, y = 0;
@@ -1679,6 +1695,7 @@ static int drain(int fd)
             unsigned type = e[i].type, code = e[i].code;
             int value = e[i].value;
             if (type == EV_SYN && code == SYN_DROPPED) {
+                desktop_changed = 1;
                 *lost = 1;
                 x = y = 0;
                 release_input();
@@ -1693,14 +1710,16 @@ static int drain(int fd)
                 if (x || y) { ui_move(x, y, 0); x = y = 0; }
                 if (type == EV_REL && code == REL_WHEEL) ui_move(0, 0, value);
                 if (type == EV_KEY) {
-                    int action = ui_key(code, value);
-                    if (action != ACT_NONE) return action;
+                    int action = ui_key(&e[i]);
+                    if (action == ACT_FORWARDED) forwarded = 1;
+                    else if (action == ACT_NONE) desktop_changed = 1;
+                    else return action;
                 }
             }
         }
         if (x || y) ui_move(x, y, 0);
     }
-    return ACT_NONE;
+    return fd == keyboard && forwarded && !desktop_changed ? ACT_FORWARDED : ACT_NONE;
 }
 
 static int tick(void)
@@ -1812,6 +1831,13 @@ int main(int argc, char **argv)
         for (int i = 0; i < 2 && running; ++i) {
             if (!p[i].revents) continue;
             int action = drain(p[i].fd);
+            /* Ordinary client keystrokes leave the desktop unchanged.
+             * Avoid a full repaint between press and release. A concurrent
+             * mouse or terminal update still requires composition. */
+            if (action == ACT_FORWARDED) {
+                if (repaint == 1) repaint = 0;
+                continue;
+            }
             if (action == ACT_NONE) continue;
             if (action == ACT_EXIT) {
 #ifdef NATIVE_DESKTOP

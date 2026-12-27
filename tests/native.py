@@ -130,7 +130,49 @@ def multilib():
         vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 socket32", "socket32 OK", timeout=40)
         (MACHINE.parent / "socket32-ok").touch()
         vm.run("crossmsg", "crossmsg OK", timeout=60)
+        vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 signals32", "signals32 OK", timeout=70)
+        vm.run("desktopuser --lib32 /usr/bin/valve32", "valve32 OK", timeout=70)
+        (MACHINE.parent / "ipc32-ok").touch()
     (MACHINE.parent / "crossmsg-ok").touch()
+
+
+def observe_steam(vm, download=False):
+    """No personal profile, account or stored client files in this VM."""
+    import struct
+    cmd = "steam-probe --run" if download else "desktopuser --lib32 /opt/audit/steam"
+    offset = Path("trace.bin").stat().st_size
+    vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
+    vm.process.stdin.flush()
+    log = bytearray()
+    deadline = time.monotonic() + (300 if download else 45)
+    watching = False
+    while time.monotonic() < deadline:
+        if not select.select([vm.process.stdout], [], [], .25)[0]:
+            continue
+        data = os.read(vm.process.stdout.fileno(), 8192)
+        if not data:
+            raise RuntimeError("VM stopped during bootstrap")
+        log.extend(data)
+        if b"CPU fault" in log or b"Halted." in log or len(log) > 160000:
+            raise RuntimeError("Unexpected kernel failure during bootstrap")
+        if download and not watching and b"Starting Valve bootstrap on Usherb" in log:
+            watching = True
+            deadline = time.monotonic() + 45
+        if log.endswith(PROMPT):
+            break
+    print(log[:5000].decode("ascii", "replace"), flush=True)
+    save_frame(vm, "native-steam-download" if download else "native-steam-probe")
+    if download and b"Steam sealed i386 ELF SHA256 OK" not in log:
+        raise AssertionError("Guest could not fetch and seal the Valve bootstrap")
+    # Only this one executable in the fresh VM uses int 0x80 here.
+    trace = Path("trace.bin").read_bytes()[offset:]
+    seen = [(p, nr-32768, status) for p, nr, status, _ in
+            struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]) if 32768 <= nr < 33280]
+    if len(seen) < 10:
+        raise AssertionError("No sustained i386 execution from the Valve package")
+    print("Steam i386 bootstrap entered the kernel", len(seen), "times")
+    print("Steam i386 last calls", seen[-20:])
+    print("Steam UI and login: UNCONFIRMED")
 
 
 def check_valve_libraries():
@@ -148,16 +190,7 @@ def check_valve_libraries():
         print("Valve bootstrap dependencies resolved in Usherb.")
         vm.run("desktopuser --test", "desktopuser OK", timeout=60)
         vm.run("desktopuser --lib32 /usr/bin/elf32pie && echo guest32-ok", "guest32-ok", timeout=40)
-        # Capture the exact next startup dependency. Never count lack of
-        # output, a running process, or an exit status as a functioning UI.
-        vm.process.stdin.write(b"desktopuser --lib32 /opt/audit/steam; echo bootstrap-rc=$?\n")
-        vm.process.stdin.flush()
-        try:
-            vm.expect(timeout=42)
-        except TimeoutError as exc:
-            print("Steam did not exit during the observation window", repr(exc))
-        save_frame(vm, "native-steam-probe")
-        print("Steam UI and login: UNCONFIRMED")
+        observe_steam(vm)
 
 
 def scheduler_snapshot(vm):
@@ -475,6 +508,9 @@ if __name__ == "__main__":
             application("firefox", direct=True, online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
+        elif sys.argv[1:] == ["steam-start"]:
+            with session(nat=True) as vm:
+                observe_steam(vm, download=True)
         elif sys.argv[1:] == ["steam-fetch"]:
             with session(nat=True) as vm:
                 vm.run("steam-probe --check", "Steam sealed i386 ELF SHA256 OK", timeout=270)

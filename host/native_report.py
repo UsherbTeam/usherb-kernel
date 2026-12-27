@@ -23,6 +23,8 @@ def report():
               + ("PASS" if (BUILD / "socket32-ok").is_file() else "UNCONFIRMED"),
               "Descriptor transfer amd64 <-> i386     "
               + ("PASS" if (BUILD / "crossmsg-ok").is_file() else "UNCONFIRMED"),
+              "i386 SysV semaphores, FIFO and epoll    "
+              + ("PASS" if (BUILD / "ipc32-ok").is_file() else "UNCONFIRMED"),
               "E1000 parallel TCP transfers            "
               + ("PASS" if (BUILD / "tcp-ok").is_file() else "UNCONFIRMED"),
               "Resolver and certificate-verified HTTPS "

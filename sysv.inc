@@ -96,7 +96,7 @@ static long sem_get(int key, int n, int flags)
     return s->id;
 }
 
-static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value)
+static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned long value)
 {
     int index = id & 1023;
     if (!id || index >= SEM_SETS || ipc->sems[index].id != id) return -EINVAL;
@@ -105,15 +105,33 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value
     if (nr == 66) { /* semctl */
         n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }
+        if (n == 13 || n == 17) { /* GETALL, SETALL */
+            uint16_t values[SEM_MAX] = {0};
+            size_t bytes = (unsigned)s->count * sizeof values[0];
+            if (n == 13) {
+                if (!user_writable(value, bytes)) return -EFAULT;
+                for (int j = 0; j < s->count; ++j) values[j] = s->value[j];
+                memcpy((void *)value, values, bytes);
+            } else {
+                if (!user_ok(value, bytes)) return -EFAULT;
+                memcpy(values, (const void *)value, bytes);
+                for (int j = 0; j < s->count; ++j)
+                    if (values[j] > 32767) return -ERANGE;
+                for (int j = 0; j < s->count; ++j) s->value[j] = values[j];
+                memset(s->undo, 0, sizeof s->undo);
+            }
+            return 0;
+        }
         if (arg >= (unsigned)s->count) return -EINVAL;
         if (n == 12) return s->value[arg]; /* GETVAL */
         if (n != 16) return -EINVAL;
         if ((unsigned)value > 32767) return -ERANGE;
-        s->value[arg] = value;
+        s->value[arg] = (unsigned)value;
         for (int i = 0; i < VFS_SLOTS; ++i) s->undo[i][arg] = 0;
         return 0;
     }
     struct operation { unsigned short index; short delta, flags; };
+    _Static_assert(sizeof(struct operation) == 6, "Linux sembuf");
     if (!n || n > SEM_BATCH) return -EINVAL;
     if (!user_ok(arg, sizeof(struct operation) * n)) return -EFAULT;
     int next[SEM_MAX], undo[SEM_MAX];
@@ -121,7 +139,8 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value
     memcpy(undo, s->undo[active_slot], sizeof undo);
     /* A batch either commits in full or is retried by the scheduler. */
     for (unsigned i = 0; i < n; ++i) {
-        struct operation op = ((struct operation *)arg)[i];
+        struct operation op;
+        memcpy(&op, (const void *)(arg + i * sizeof op), sizeof op);
         int j = op.index;
         if (j >= s->count || (op.flags & ~(SEM_UNDO | IPC_NOWAIT))) return -EINVAL;
         if ((!op.delta && next[j]) || next[j] + op.delta < 0)

@@ -141,6 +141,7 @@ static struct thread_state {
     word fs, gs, mask, clear_tid;
 #ifdef NATIVE_DESKTOP
     struct altstack alt;
+    uint32_t robust32;
 #endif
     unsigned owner;
     int tid;
@@ -1491,6 +1492,38 @@ static long signal_action(word sig, word action, word old, word size)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+/* The i386 kernel sigaction is 20 bytes, including an unaligned 64-bit
+   mask. libc's public struct sigaction has a different layout. Only the
+   native ABI has a usable signal frame and restorer at present. */
+long runtime_sigaction32(word sig, word action, word old, word size)
+{
+    struct action32 { uint32_t handler, flags, restorer, low, high; };
+    _Static_assert(sizeof(struct action32) == 20, "i386 rt_sigaction");
+    if (size != 8 || sig < 1 || sig > 64 ||
+        (action && (sig == 9 || sig == 19))) return -EINVAL;
+    struct action *slot = &current.actions[sig - 1];
+    if (slot->handler > 1) return -ENOSYS;
+    struct action32 in = {0};
+    if (action) {
+        if (!user_ok(action, sizeof in)) return -EFAULT;
+        memcpy(&in, (const void *)action, sizeof in);
+        if (in.handler > 1) return -ENOSYS;
+    }
+    if (old) {
+        struct action32 out = {slot->handler, slot->flags, slot->restorer,
+                               slot->mask, slot->mask >> 32};
+        if (put(old, &out, sizeof out)) return -EFAULT;
+    }
+    if (action) {
+        word mask = ((word)in.high << 32) | in.low;
+        *slot = (struct action){in.handler, in.flags, in.restorer, mask & ~CANT_MASK};
+        if (sig == 17) current.pending.signo = 0;
+    }
+    return 0;
+}
+#endif
+
 static long signal_mask(word how, word set, word old, word size)
 {
     if (size != 8) return -EINVAL;
@@ -1772,6 +1805,94 @@ static word futex_key(word addr, int private)
     return (1UL << 63) | ((word)VM_SLOT << 48) | addr;
 }
 
+#ifdef NATIVE_DESKTOP
+struct robust_head32 { uint32_t first; int32_t offset; uint32_t pending; };
+_Static_assert(sizeof(struct robust_head32) == 12, "i386 robust_list_head");
+
+long runtime_robust32(unsigned nr, word a, word b, word c)
+{
+    const uint32_t size = sizeof(struct robust_head32);
+    if (nr == 311) {
+        if (b != size) return -EINVAL;
+        /* Registration saves an address. The list is owned by userspace
+           and can move or disappear before the thread actually exits. */
+        local.robust32 = a;
+        return 0;
+    }
+    if (nr != 312) return -ENOSYS;
+    const struct thread_state *t = &local;
+    if (a) {
+        unsigned i = 0;
+        while (i < RUNTIME_SLOTS && threads[i].tid != (int)a) ++i;
+        if (i == RUNTIME_SLOTS) return -ESRCH;
+        t = &threads[i];
+        /* No cross-process ptrace permission model. */
+        if (t->owner != active) return -EPERM;
+    }
+    if (put(c, &size, sizeof size)) return -EFAULT;
+    return put(b, &t->robust32, sizeof t->robust32);
+}
+
+/* Cleanup is best effort. Never allocate a demand page on a fatal exit
+   or after exec's memory preflight. Exclude devices, kernel aliases,
+   unmapped pages and read-only locks even though CR0.WP is clear. */
+static int robust_range32(word addr, word bytes, int write)
+{
+    if (addr >= SHM_USER) {
+        const struct mapping *m = shared_range(addr, bytes);
+        return m && (m->prot & (write ? WRITE : READ | WRITE));
+    }
+    if (addr < FIRST || addr >= LAST || bytes > LAST - addr) return 0;
+    word need = write ? 7 : 5; /* present, user and optionally writable */
+    for (word p = addr & ~(word)(PAGE - 1); p < addr + bytes; p += PAGE)
+        if ((ptes[(p - FIRST) / PAGE] & need) != need) return 0;
+    return 1;
+}
+
+static void owner_died32(uint32_t node, int32_t offset, unsigned tid, int pending)
+{
+    const uint32_t waiters = 0x80000000u, died = 0x40000000u, id = 0x3fffffffu;
+    int64_t at = (int64_t)node + offset;
+    if (at < 0 || at > UINT32_MAX - 3 || (at & 3) ||
+        !robust_range32(at, sizeof(uint32_t), 1)) return;
+    uint32_t *lock = (uint32_t *)(word)at;
+    uint32_t value = __atomic_load_n(lock, __ATOMIC_RELAXED);
+    if ((value & id) == tid) {
+        uint32_t replace = (value & waiters) | died;
+        if (!__atomic_compare_exchange_n(lock, &value, replace, 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+        if (!(value & waiters)) return;
+    } else if (!pending || (value & id)) return;
+    /* Also finish a pending unlock that cleared the TID but had not yet
+       notified its waiter. Wake by physical key for shared memfds. */
+    task_futex_wake(futex_key(at, 0), ~0u, 1);
+}
+
+static void robust_exit32(struct thread_state *t)
+{
+    uint32_t addr = t->robust32;
+    t->robust32 = 0;
+    struct robust_head32 head;
+    if (!addr || !t->tid || !robust_range32(addr, sizeof head, 0)) return;
+    memcpy(&head, (const void *)(word)addr, sizeof head);
+    uint32_t link = head.first;
+    /* Linux limits the walk to 2048 entries. The low bit tags a PI
+       mutex, which must never be treated as an ordinary futex here. */
+    for (unsigned i = 0; i < 2048; ++i) {
+        uint32_t node = link & ~1u;
+        uint32_t next;
+        if (!node || node == addr || !robust_range32(node, sizeof next, 0)) break;
+        memcpy(&next, (const void *)(word)node, sizeof next);
+        if (!(link & 1) && node != (head.pending & ~1u))
+            owner_died32(node, head.offset, t->tid, 0);
+        if ((next & ~1u) == node) break;
+        link = next;
+    }
+    if (head.pending && !(head.pending & 1) && head.pending != addr)
+        owner_died32(head.pending, head.offset, t->tid, 1);
+}
+#endif
+
 /* The legacy futex ABI tests the limit after waking its first match,
    including when a caller passes zero for either count. */
 static long wake_key(word key, unsigned mask, int count)
@@ -1928,6 +2049,10 @@ void runtime_init(void)
         wall_origin = rtc() * 1000;
         initialized = 1;
     } else {
+#ifdef NATIVE_DESKTOP
+        /* The previous user mappings still belong to the calling thread. */
+        robust_exit32(&local);
+#endif
         record_peak(private_pages());
     }
     for (unsigned i = 0; i < 64; ++i) {
@@ -2195,6 +2320,9 @@ void runtime_clone_thread(unsigned slot, int tid, word tls, word clear_tid)
 
 void runtime_thread_exit(void)
 {
+#ifdef NATIVE_DESKTOP
+    robust_exit32(&local);
+#endif
     /* Recheck the address at exit: a sibling could have unmapped the
        stack. Store zero before waking the waiter in pthread_join(). */
     word addr = local.clear_tid;
@@ -2233,6 +2361,10 @@ void runtime_drop(unsigned parent_slot)
         }
     }
 #ifdef NATIVE_DESKTOP
+    /* The whole group still has one installed VM at this point. */
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (threads[i].owner == active && threads[i].robust32)
+            robust_exit32(&threads[i]);
     if (!--vm_refs[VM_SLOT]) {
         runtime_unmap_shared();
         release_private();

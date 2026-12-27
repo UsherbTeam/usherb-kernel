@@ -211,12 +211,18 @@ elf32test
 LC_ALL=C LD_LIBRARY_PATH=/lib32 elf32pie
 LC_ALL=C LD_LIBRARY_PATH=/lib32 elf32exec
 LC_ALL=C LD_LIBRARY_PATH=/lib32 socket32
+LC_ALL=C LD_LIBRARY_PATH=/lib32 signals32
+desktopuser --lib32 /usr/bin/valve32
 crossmsg
 ```
 
 При успехе первая команда пишет `elf32test OK`, две следующие —
 `elf32dynamic OK` и ёмкость Home в МиБ. Для нового диска ожидается 8064 МиБ.
 `socket32` проверяет оба интерфейса локальных сокетов Linux i386.
+`signals32` проверяет маски сигналов и освобождение блокировок при выходе.
+Обработчики сигналов с пользовательскими функциями i386 пока не поддерживаются.
+`valve32` проверяет семафоры System V, epoll и временные именованные каналы.
+Создавать их можно из сеанса UID 1000 в `/home/guest` и `/tmp/guest` (до 16 имён).
 `crossmsg` запускает 32-битный процесс из 64-битного, передаёт открытый
 дескриптор в обе стороны и проверяет данные отправителя. Ожидаемые сообщения —
 `socket32 OK` и `crossmsg OK`. Это локальная связь через AF_UNIX.

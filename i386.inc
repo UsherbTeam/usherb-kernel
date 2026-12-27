@@ -3,6 +3,8 @@
  * pointer is zero-extended, a signed fd or offset is interpreted separately.
  * Never dispatch an unrecognized number through the amd64 table. */
 extern long runtime_clock32(unsigned nr, word a, word b, word c);
+extern long runtime_sigaction32(word sig, word action, word old, word size);
+extern long runtime_robust32(unsigned nr, word a, word b, word c);
 extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
 extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
@@ -102,6 +104,58 @@ static long clone32(struct regs *r, word flags, word stack, word parent_tid,
     return fork_child(r, (flags & set) ? child_tid : 0, (flags & clear) ? child_tid : 0, 0, 0);
 }
 
+/* time64 on i386 has a 32-bit tv_nsec and four bytes of padding. */
+static long timeout64_32(word addr, word *ms)
+{
+    if (!addr) { *ms = FOREVER; return 0; }
+    struct { int64_t seconds; int32_t nsec, padding; } ts;
+    if (!user_ok(addr, sizeof ts)) return -14;
+    memcpy(&ts, (const void *)addr, sizeof ts);
+    if (ts.seconds < 0 || (uint32_t)ts.nsec >= 1000000000u) return -22;
+    if ((word)ts.seconds > (~0UL - 1000) / 1000) return -75;
+    *ms = (word)ts.seconds * 1000 + ((word)ts.nsec + 999999) / 1000000;
+    return 0;
+}
+
+/* IPC multiplexer uses a 32-bit pointer to union semun, unlike direct
+ * semctl which passes the union in a register. sembuf is six bytes on
+ * both ABIs. Timeouts are relative and never restart on a retry. */
+static long sem_wait32(word id, word ops, word count, word timeout, int wide)
+{
+    if (timeout && !current.timed) {
+        word ms;
+        if (wide) {
+            long rc = timeout64_32(timeout, &ms);
+            if (rc) return rc;
+        } else {
+            int32_t ts[2];
+            if (!user_ok(timeout, sizeof ts)) return -14;
+            memcpy(ts, (const void *)timeout, sizeof ts);
+            if (ts[0] < 0 || (uint32_t)ts[1] >= 1000000000u) return -22;
+            ms = (word)ts[0] * 1000 + ((word)ts[1] + 999999) / 1000000;
+        }
+        timer(ms);
+    }
+    long rc = vfs_call(65, id, ops, count, 0, 0, 0);
+    return rc == BLOCKED && expired(&current) ? -11 : rc;
+}
+
+static long ipc32(word call, word id, word second, word third, word ptr, word fifth)
+{
+    switch (call & 0xffffu) {
+    case 1: return sem_wait32(id, ptr, second, 0, 0); /* SEMOP */
+    case 2: return vfs_call(64, id, second, third, 0, 0, 0); /* SEMGET */
+    case 3: { /* SEMCTL */
+        uint32_t arg;
+        if (!user_ok(ptr, sizeof arg)) return -14;
+        memcpy(&arg, (const void *)ptr, sizeof arg);
+        return vfs_call(66, id, second, third, arg, 0, 0);
+    }
+    case 4: return sem_wait32(id, ptr, second, fifth, 0);
+    default: return -38;
+    }
+}
+
 static long invoke32(struct regs *r)
 {
     unsigned nr = (uint32_t)r->rax;
@@ -158,7 +212,29 @@ static long invoke32(struct regs *r)
     case 122: return runtime_call(63, a, 0, 0, 0, 0, 0);
     case 158: return 0; /* int80_dispatch yields below */
     case 168: return poll_read(a, b, (int)c < 0 ? FOREVER : c);
+    case 117: return ipc32(a, b, c, d, e, f);
+    case 393: return vfs_call(64, a, b, c, 0, 0, 0);
+    case 394: return vfs_call(66, a, b, c, d, 0, 0);
+    case 420: return sem_wait32(a, b, c, d, 1);
+    case 254: return vfs_call(213, a, 0, 0, 0, 0, 0);
+    case 255: return vfs_call(233, a, b, c, d, 0, 0);
+    case 256: case 319: case 441: {
+        /* epoll_event is 12 bytes on both ABIs. The scheduler retries
+           with the original epoll open description and deadline. */
+        if (nr != 256 && e) return f != 8 ? -22 : !user_ok(e, 8) ? -14 : -38;
+        word timeout = (int32_t)d < 0 ? FOREVER : d;
+        if (nr == 441) {
+            long rc = timeout64_32(d, &timeout);
+            if (rc) return rc;
+        }
+        return file_result32(a, poll_result(vfs_epoll((int)a, b, (int)c), timeout));
+    }
+    case 323: return vfs_call(284, a, 0, 0, 0, 0, 0);
+    case 328: return vfs_call(290, a, b, 0, 0, 0, 0);
+    case 329: return vfs_call(291, a, 0, 0, 0, 0, 0);
     case 172: return vfs_call(157, a, b, c, d, e, 0); /* prctl */
+    case 174: return runtime_sigaction32(a, b, c, d);
+    /* Both ABIs use eight kernel signal-mask bytes, little endian. */
     case 175: return runtime_call(14, a, b, c, d, 0, 0); /* rt_sigprocmask */
     case 176: return runtime_call(127, a, b, 0, 0, 0, 0);
     case 240: case 422: /* Untimed futex or explicit 64-bit timespec. */
@@ -166,6 +242,7 @@ static long invoke32(struct regs *r)
         return runtime_call(202, a, b, c, d, e, f);
     case 243: case 244: return thread_area32(a, nr == 243);
     case 258: return runtime_call(218, a, 0, 0, 0, 0, 0);
+    case 311: case 312: return runtime_robust32(nr, a, b, c);
     case 318: return runtime_call(309, a, b, 0, 0, 0, 0);
     case 76: case 191: return runtime_getrlimit32(a, b, nr == 76);
     case 340: return runtime_call(302, a, b, c, d, 0, 0); /* prlimit64 */
@@ -208,6 +285,10 @@ static long invoke32(struct regs *r)
     case 8: return vfs_call(85, a, b, 0, 0, 0, 0);
     case 10: return vfs_call(87, a, 0, 0, 0, 0, 0);
     case 12: return vfs_call(80, a, 0, 0, 0, 0, 0);
+    case 14: return vfs_call(133, a, b, c, 0, 0, 0);
+    case 15: return vfs_call(90, a, b, 0, 0, 0, 0);
+    case 94: return vfs_call(91, a, b, 0, 0, 0, 0);
+    case 306: return vfs_call(268, a, b, c, 0, 0, 0);
     case 19: {
         long pos = vfs_call(8, a, (int)b, c, 0, 0, 0);
         return pos > INT32_MAX ? -75 : pos;
@@ -246,6 +327,7 @@ static long invoke32(struct regs *r)
     case 220: return vfs_call(217, a, b, c, 0, 0, 0);
     case 295: return vfs_call(257, a, b, c, d, 0, 0);
     case 296: return vfs_call(258, a, b, c, 0, 0, 0);
+    case 297: return vfs_call(259, a, b, c, d, 0, 0);
     case 300: return vfs_compat_stat((int)a, b, c, d);
     case 301: return vfs_call(263, a, b, c, 0, 0, 0);
     case 302: return vfs_call(264, a, b, c, d, 0, 0);

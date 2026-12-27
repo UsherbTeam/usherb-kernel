@@ -102,11 +102,9 @@ static void native_flush(struct native_window *w)
         w->count = 0;
 }
 
-static void linux_input(int i, int type, int code, int value, int x, int y)
+/* Leave room for an absolute position, SYN_REPORT and a button. */
+static void native_reserve(struct native_window *w)
 {
-    struct native_window *w = &native[i];
-    if (!w->surface) return;
-    int move = type == EV_REL && code == REL_X;
     if (w->count > 92) native_flush(w);
     if (w->count > 92) {
         /* Recover the modifier and button state on sustained overload. */
@@ -114,6 +112,23 @@ static void linux_input(int i, int type, int code, int value, int x, int y)
         w->pending[0] = (struct input_event){ .type = EV_SYN, .code = SYN_DROPPED };
         w->pending[1] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
     }
+}
+
+/* Retain PS/2 timestamps and the order of modifier and key transitions.
+ * linux_tick flushes the batch before presenting the next frame. */
+static void native_key(int i, const struct input_event *event)
+{
+    struct native_window *w = &native[i];
+    native_reserve(w);
+    w->pending[w->count++] = *event;
+}
+
+static void linux_input(int i, int type, int code, int value, int x, int y)
+{
+    struct native_window *w = &native[i];
+    if (!w->surface) return;
+    int move = type == EV_REL && code == REL_X;
+    native_reserve(w);
     int start = w->count;
     if (type == EV_REL || (type == EV_KEY && code >= BTN_MISC)) {
         w->pending[w->count++] = (struct input_event){ .type = EV_ABS, .code = ABS_X,

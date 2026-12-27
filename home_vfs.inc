@@ -3,6 +3,7 @@
    Never redirect an existing handle to a different file on replacement. */
 static int home_busy(const char *path)
 {
+    if (fifo_below(path)) return 1;
     for (unsigned i = 0; i < NOPEN; ++i)
         if (files[i].refs && beneath(files[i].path, path)) return 1;
     for (unsigned i = 0; i < VFS_SLOTS; ++i)
@@ -33,6 +34,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     TRY(user_path(nr == 82 ? CWD : (int)c, nr == 82 ? b : d, 0, dest, 0));
     if (!may_change(old) || !may_change(dest)) return -EACCES;
     /* Open files follow a rename. Keep their ownership domain stable. */
+    if (fifo_below(old) || fifo_below(dest)) return -EBUSY;
     if (desktop_tree(old) != desktop_tree(dest)) return -18;
     if (!home_path(old) || !home_path(dest)) return -18; /* EXDEV */
     size_t length;

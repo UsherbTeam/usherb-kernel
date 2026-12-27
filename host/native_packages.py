@@ -103,7 +103,7 @@ def collect():
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
-                   "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
+                   "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "valve32", "signals32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it

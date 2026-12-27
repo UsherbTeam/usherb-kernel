@@ -68,6 +68,9 @@ static int status(int fs_result)
  * Close-on-exec and the working directory belong to the calling process. */
 struct file {
     unsigned refs, flags, lock;
+#ifdef NATIVE_DESKTOP
+    unsigned fifo_epoch;
+#endif
     uint64_t proc_tag;
     unsigned long token;
     enum kind kind;
@@ -96,9 +99,18 @@ struct record_lock {
     unsigned long first, end;
     int ino, pid, type;
 };
+struct fifo {
+    uint64_t ino;
+    unsigned mode, readers, writers;
+    char path[PATH];
+};
+struct fifo_wait { struct file *file; int cloexec; unsigned epoch; };
+static void fifo_cancel(unsigned slot);
 struct desktop_files {
     struct context tasks[VFS_SLOTS];
     struct file open[NOPEN];
+    struct fifo fifos[NPIPE];
+    struct fifo_wait fifo_waits[VFS_SLOTS];
     unsigned nlocks;
     struct record_lock locks[NLOCK], staged[NLOCK + 2];
 };
@@ -172,6 +184,7 @@ static int may_change(const char *p) { (void)p; return 1; }
 #ifdef NATIVE_DESKTOP
 #include "inet_vfs.inc"
 #include "pty.inc"
+#include "fifo.inc"
 #endif
 #include "proc.inc"
 
@@ -198,6 +211,11 @@ static short file_poll(struct file *f, short events)
 {
     if (!f) return NVAL;
 #ifdef NATIVE_DESKTOP
+    if (f->kind == PIPE_NODE && !f->pipe->writers && fifo_meta(f->pipe)->ino) {
+        short ready = f->pipe->length ? events & (IN | RDNORM) : 0;
+        if (f->fifo_epoch != fifo_meta(f->pipe)->writers) ready |= HUP;
+        return ready;
+    }
     if (f->kind == INET_NODE) return ip_poll(f, events);
     if (pt_fd(f)) return pt_poll(f, events);
 #endif
@@ -246,6 +264,9 @@ static void release_file(struct file *f)
     if (f->kind == PIPE_NODE) {
         if ((f->flags & 3) != 1) --f->pipe->readers;
         if (f->flags & 3) --f->pipe->writers;
+#ifdef NATIVE_DESKTOP
+        fifo_idle(f->pipe);
+#endif
     }
 }
 
@@ -355,6 +376,9 @@ int vfs_enter_desktop(void)
 
 static struct channel *pipe_target(const char *p)
 {
+#ifdef NATIVE_DESKTOP
+    if (*p == '/') return fifo_find(p);
+#endif
     /* Only link_target and fd-based stat can supply a non-absolute name. */
     if (strncmp(p, "pipe:[", 6) || p[6] < '0' || p[6] > '9' ||
         p[7] < '0' || p[7] > '9' || p[8] != ']' || p[9]) return NULL;
@@ -388,6 +412,9 @@ static int make_pipe(unsigned long addr, unsigned flags)
     if (!user_writable(addr, sizeof pair)) return -EFAULT;
     for (unsigned i = 0; i < NPIPE; ++i) {
         struct channel *q = &ipc->pipes[i];
+#ifdef NATIVE_DESKTOP
+        if (table->fifos[i].ino) continue;
+#endif
         if (q->readers || q->writers) continue;
         q->head = q->length = 0;
         pair[0] = pipe_end(q, flags);
@@ -576,6 +603,7 @@ static int is_directory(const char *p)
     if (*p != '/' || bound_name(p)) return -ENOTDIR;
 #ifdef NATIVE_DESKTOP
     if (!desktop_visible(p)) return -EACCES;
+    if (fifo_find(p)) return -ENOTDIR;
     if (home_path(p)) {
         unsigned long bytes;
         int rc = home_stat(p, &bytes);
@@ -723,6 +751,9 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
 {
 #ifndef NATIVE_DESKTOP
     (void)mode;
+#else
+    struct fifo_wait *wait = &table->fifo_waits[process_slot()];
+    if (wait->file) return fifo_resume(wait);
 #endif
     int fd = free_fd(0);
     if (fd < 0) return fd;
@@ -769,7 +800,14 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     else if ((flags & CREATE) && (flags & EXCL)) return -EEXIST;
     if ((flags & DIRECTORY) && type != DIR_NODE) return -ENOTDIR;
     if (type == DIR_NODE && (flags & 3)) return -EISDIR;
-    if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
+    if (type == PIPE_NODE) {
+        struct channel *q = pipe_target(p);
+        if (!q) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+        if (fifo_meta(q)->ino) return fifo_open(q, flags);
+#endif
+        return pipe_end(q, flags);
+    }
     if (type == URANDOM_NODE && (flags & (3 | TRUNC))) return -EACCES;
 #ifdef NATIVE_DESKTOP
     if (type == TTY_NODE) {
@@ -1158,7 +1196,20 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case URANDOM_NODE: s.mode = 0020444; s.rdev = 0x109; s.blksize = 4096; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
-    case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
+    case PIPE_NODE:
+        s.mode = 0010600; s.dev = 2; s.blksize = 4096;
+#ifdef NATIVE_DESKTOP
+        {
+            struct channel *q = pipe_target(p);
+            if (q && fifo_meta(q)->ino) {
+                const struct fifo *fifo = fifo_meta(q);
+                s.mode = 0010000 | fifo->mode;
+                s.ino = fifo->ino;
+                s.links = !!fifo->path[0];
+            }
+        }
+#endif
+        break;
     case SHM_NODE:
         s.mode = 0100777;
 #ifdef NATIVE_DESKTOP
@@ -1280,6 +1331,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 #ifdef NATIVE_DESKTOP
     if (home_path(p)) {
         TRY(home_list(p, emit));
+        fifo_list(p, emit);
         list_sockets(p, emit);
         return 0;
     }
@@ -1357,6 +1409,7 @@ static void emit_entry(const char *name, int is_dir)
     if (listing.in_dev && EQ(name, "input")) ino = file_id(INPUT_DIR);
 #ifdef NATIVE_DESKTOP
     if (listing.in_dev && EQ(name, "pts")) ino = file_id(PTS_DIR);
+    if (listing_fifo) ino = listing_fifo->ino;
 #endif
     if (listing.proc_dir && name[0] != '.') {
         char full[64]; /* proc task entries and short /proc/self/fd or /dev/fd links */
@@ -1375,6 +1428,9 @@ static void emit_entry(const char *name, int is_dir)
          EQ(name, "exe") || EQ(name, "cwd")))
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
+#ifdef NATIVE_DESKTOP
+    if (listing_fifo) p[18] = 1; /* DT_FIFO */
+#endif
     memcpy(p + 19, name, n);
     listing.used += span;
 }
@@ -1652,10 +1708,19 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 65: case 66: return sem_op(nr, a, b, c, d);
     case 220: /* glibc routes semop through semtimedop with NULL timeout. */
         return d ? -EOPNOTSUPP : sem_op(65, a, b, c, 0);
+    case 133: case 259: { /* mknod / mknodat: desktop FIFO only */
+        char path[PATH];
+        TRY(user_path(nr == 133 ? CWD : fd, nr == 133 ? a : b, 0, path, 0));
+        return fifo_create(path, nr == 133 ? b : c);
+    }
     case 90: case 91: case 268: case 452: { /* chmod family */
         char path[PATH];
         if (nr == 91) {
             if (!file) return -EBADF;
+            if (file->kind == PIPE_NODE && fifo_meta(file->pipe)->ino) {
+                fifo_meta(file->pipe)->mode = b & 0777;
+                return 0;
+            }
             if (!may_change(file->path)) return -EACCES;
             if (pt_fd(file) && file->device < 0) {
                 pt_get(file)->mode = b & 07777;
@@ -1668,6 +1733,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
                       nr == 452 ? d : 0, path, 0));
         if (!may_change(path)) return -EACCES;
+        struct channel *q = fifo_find(path);
+        if (q) {
+            fifo_meta(q)->mode = (nr == 90 ? b : c) & 0777;
+            return 0;
+        }
         unsigned device = pt_device(path);
         if (device >= 0x8800u && device < 0x8800u + PT_COUNT) {
             pts->pairs[device - 0x8800u].mode = (nr == 90 ? b : c) & 07777;
@@ -1687,6 +1757,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         char path[PATH];
         TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, 0));
         if (!may_change(path)) return -EACCES;
+        struct channel *q = fifo_find(path);
+        if (q) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+            fifo_meta(q)->path[0] = 0;
+            fifo_idle(q);
+            return 0;
+        }
         struct binding *bound = bound_name(path);
         if (bound && process_uid() && bound->uid != process_uid()) return -EACCES;
         if (home_path(path) && !bound) {
@@ -1773,6 +1851,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         int kind = inspect(p, &size);
         if (kind < 0) return kind;
 #ifdef NATIVE_DESKTOP
+        struct channel *fifo = fifo_find(p);
+        if (fifo && b && (process_uid() != DESKTOP_UID ||
+                          (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;
         if (process_uid() && (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE))
             return -EACCES;
         if (process_uid() && (b & 2) && !desktop_tree(p) && kind != NULL_NODE &&
@@ -1799,6 +1880,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (bound_name(path)) return -EEXIST;
         if (input_child(path)) return input_device(path) >= 0 ? -EEXIST : -EROFS;
 #ifdef NATIVE_DESKTOP
+        if (fifo_find(path)) return -EEXIST;
         if (pt_child(path)) return pt_device(path) ? -EEXIST : -EROFS;
 #endif
         if (target || tty_device(path) || framebuffer(path) || urandom(path) || command(path) ||

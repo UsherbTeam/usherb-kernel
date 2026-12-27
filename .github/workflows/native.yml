@@ -133,6 +133,13 @@ jobs:
       - name: Exercise guest TCP, DNS and HTTPS
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         run: python3 tests/native.py network
+      - name: Check i386 IPC, robust locks and the signed Valve bootstrap
+        if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' && steps.valve.outcome == 'success' }}
+        run: |
+          failed=0
+          python3 tests/native.py valve || failed=1
+          python3 tests/native.py multilib || failed=1
+          exit "$failed"
       - name: Capture application startup and input with guest diagnostics
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         env:
@@ -141,10 +148,7 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(firefox-web steam-fetch windows multilib kpty firefox firefox-url)
-          if [[ "${{ steps.valve.outcome }}" == success ]]; then
-            tests=(valve "${tests[@]}")
-          fi
+          tests=(firefox-web steam-start windows kpty firefox firefox-url)
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
           # Lossless frames from fresh disposable profiles.

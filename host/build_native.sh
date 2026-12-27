@@ -13,7 +13,7 @@ done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \
     tests/memops.c -o build/memopstest
 gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/stackattrs.c -o build/stackattrs32
-for test in clock32 socket32; do
+for test in clock32 socket32 valve32 signals32; do
     gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/$test.c -o build/$test
 done
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/crossmsg.c -o build/crossmsg32
