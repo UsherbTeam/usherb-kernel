@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "kernel.h"
 #include "input.h"
+#include "ide.h"
 #include "display.h"
 #include "packages.h"
 #include "net.h"
@@ -277,6 +278,9 @@ void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
+#ifdef USHERB_INSTALLER
+    installer_main();
+#else
     console_write("Usherb Kernel " USHERB_VERSION " (x86_64)\n");
     if (!display_init()) console_write("Graphics: /dev/fb0 ready. Try fbtest in window mode.\n");
     if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
@@ -288,4 +292,5 @@ void kernel_main(void) {
     console_write("Usherb recovery console\n");
     shell_run();
     machine_halt();
+#endif
 }

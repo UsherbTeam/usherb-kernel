@@ -20,11 +20,27 @@ jobs:
         run: |
           version=$(python3 host/version.py)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Assemble a buildable graphics source kit from this exact revision
+        run: |
+          mkdir -p build/graphics
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1 -C build/graphics
+          cd build/graphics
+          for f in GRAPHICS.md examples/wmtest.c examples/wmfont.h framebuffer.c display.c input.c \
+                   Makefile host/boot_image.py ipc.inc runtime.c vfs.c examples/wlserver.c \
+                   examples/xdgtest.c examples/qtplot.cpp; do test -s "$f"; done
+          make -n build/usherb.elf > /dev/null
+      - name: Upload graphics examples, driver sources and image build files
+        uses: actions/upload-artifact@v7
+        with:
+          name: usherb-graphics-dev-${{ steps.release.outputs.version }}
+          path: build/graphics/
+          if-no-files-found: error
+          retention-days: 14
       - name: Install build and emulation tools
         run: |
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-dev libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-dev libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
           /bin/bash-static --version
           file /bin/bash-static
       - name: Test the private package helper and disk safeguards
@@ -38,10 +54,9 @@ jobs:
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
       - name: Test scheduling, threads, IPC, xdg-shell, Qt, framebuffer, Bash and ext2 in QEMU
-        run: make -k test
+        run: make -k test test-vmware
       - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
         run: |
-          cp data.img build/empty.img
           sh -n run.sh
           # Isolated Pacman database on an Ubuntu runner, with no system upgrades.
           arch="$RUNNER_TEMP/arch"
@@ -113,6 +128,15 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+      - name: Include notices in the VMware bundle
+        run: cp -r notices build/vmware/
+      - name: Upload the VMware Workstation BIOS installer and blank virtual disk
+        uses: actions/upload-artifact@v7
+        with:
+          name: usherb-vmware-x86_64-${{ steps.release.outputs.version }}
+          path: build/vmware/
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload the ISO and a clean, unused data disk
         uses: actions/upload-artifact@v7
         with:
@@ -154,6 +178,7 @@ jobs:
             PACKAGES.md
             README.md
             VM.md
+            VMWARE.md
             notices/
             LICENSE
           if-no-files-found: error

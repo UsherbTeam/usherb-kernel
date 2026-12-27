@@ -2,8 +2,16 @@
 #include "ide.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-/* ATA PIO on QEMU's shared legacy IDE channel. */
+enum {
+    SECTOR = 512, DATA_SECTORS = 8192, PACKAGE_SECTORS = 131073,
+    VM_SECTORS = 327680, DATA_LBA = VM_SECTORS - DATA_SECTORS,
+    MARKER_LBA = DATA_LBA - 1
+};
+static const uint8_t installed[SECTOR] = "USHERB-VM-INSTALLED-1";
+
+/* ATA PIO on the legacy primary IDE channel. */
 static inline void out8(uint16_t port, uint8_t value)
 {
     __asm__ volatile ("outb %0,%1" :: "a"(value), "Nd"(port));
@@ -32,7 +40,6 @@ static int wait_ata(int need_data)
     return -1;
 }
 
-
 static void select_drive(int slave)
 {
     out8(0x1f6, slave ? 0xf0 : 0xe0);
@@ -40,10 +47,34 @@ static void select_drive(int slave)
     out8(0x3f6, 2);
 }
 
-int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
+/* Only 512-byte logical sectors and unambiguous ATA LBA capacities. */
+static unsigned master_sectors(void)
 {
-    unsigned limit = slave ? 131073 : 8192; /* 64 MiB plus header, or 4 MiB */
-    if (!count || lba >= limit || count > limit - lba) return -1;
+    select_drive(0);
+    if (wait_ata(0) < 0) return 0;
+    for (unsigned port = 0x1f2; port <= 0x1f5; ++port) out8(port, 0);
+    out8(0x1f7, 0xec); /* IDENTIFY DEVICE */
+    if (wait_ata(1) < 0) return 0;
+
+    uint16_t id[256], *p = id;
+    size_t words = 256;
+    __asm__ volatile ("cld; rep insw" : "+D"(p), "+c"(words)
+                      : "d"((uint16_t)0x1f0) : "memory");
+    if (wait_ata(0) < 0 || (id[0] & 0x8000) || !(id[49] & 0x200)) return 0;
+    if ((id[106] & 0xd000) == 0x5000) return 0; /* larger logical sector */
+    if ((id[83] & 0xc400) == 0x4400 &&
+        (id[100] != id[60] || id[101] != id[61] || id[102] || id[103]))
+        return 0;
+    return id[60] | ((unsigned)id[61] << 16);
+}
+
+static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
+{
+    unsigned limit = slave ? PACKAGE_SECTORS : VM_SECTORS;
+    if (!data || !count || lba >= limit || count > limit - lba) return -1;
+#ifdef USHERB_INSTALLER
+    if (slave) return -1;
+#endif
     select_drive(slave);
     if (wait_ata(0) < 0) return -1;
     uint8_t *p = data;
@@ -71,10 +102,134 @@ int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
     return 0;
 }
 
-int ide_flush(int slave)
+static int raw_flush(int slave)
 {
     select_drive(slave);
     if (wait_ata(0) < 0) return -1;
     out8(0x1f7, 0xe7);
     return wait_ata(0);
 }
+
+#ifndef USHERB_INSTALLER
+
+/* A fixed virtual IDE disk is either a raw ext2 image or an installed VM.
+   Expose only its data area to the filesystem, including on writes. */
+static int data_offset(void)
+{
+    static int offset = -1;
+    if (offset >= 0) return offset;
+    unsigned sectors = master_sectors();
+    if (sectors == DATA_SECTORS) offset = 0;
+    if (sectors == VM_SECTORS) {
+        uint8_t marker[SECTOR];
+        if (!raw_transfer(0, MARKER_LBA, 1, marker, 0) &&
+            !memcmp(marker, installed, SECTOR)) offset = DATA_LBA;
+    }
+    return offset;
+}
+
+int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
+{
+    if (slave == 1) return raw_transfer(1, lba, count, data, write);
+    if (slave || !count || lba >= DATA_SECTORS || count > DATA_SECTORS - lba)
+        return -1;
+    int offset = data_offset();
+    if (offset < 0) return -1;
+    return raw_transfer(0, offset + lba, count, data, write);
+}
+
+int ide_flush(int slave)
+{
+    if (slave == 1) return raw_flush(1);
+    if (slave || data_offset() < 0) return -1;
+    return raw_flush(0);
+}
+
+#else
+
+#include "fs.h"
+
+/* In the installer, GRUB supplies empty.img and the hybrid boot ISO. */
+extern uint32_t bash_bytes, package_bytes;
+static const uint8_t *const empty = (const void *)(196UL << 20);
+static const uint8_t *const image = (const void *)(352UL << 20);
+static const uint8_t target[SECTOR] = "USHERB-VM-TARGET-1";
+
+/* fs_mount() validates the in-memory ext2 source. No normal disk writes. */
+int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
+{
+    if (slave || write || !data || bash_bytes != DATA_SECTORS * SECTOR ||
+        !count || lba >= DATA_SECTORS || count > DATA_SECTORS - lba) return -1;
+    memcpy(data, empty + lba * SECTOR, count * SECTOR);
+    return 0;
+}
+
+int ide_flush(int slave)
+{
+    (void)slave;
+    return -1;
+}
+
+static int images_valid(void)
+{
+    if (bash_bytes != DATA_SECTORS * SECTOR || package_bytes % SECTOR ||
+        package_bytes < 17 * 2048 || package_bytes > (128u << 20)) return 0;
+    if (image[510] != 0x55 || image[511] != 0xaa) return 0;
+    unsigned code = 0;
+    for (unsigned i = 0; i < 440; ++i) code |= image[i];
+    const uint8_t *pvd = image + 16 * 2048;
+    if (!code || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) || pvd[6] != 1)
+        return 0;
+    uint32_t blocks;
+    memcpy(&blocks, pvd + 80, sizeof blocks);
+    return blocks >= 17 && blocks <= package_bytes / 2048 && fs_mount() == 0;
+}
+
+/* Compare every byte, in 1 MiB chunks. A NULL source denotes all zeros. */
+static int matches(unsigned lba, unsigned count, const uint8_t *source)
+{
+    uint64_t *scratch = (void *)(8UL << 20);
+    while (count) {
+        unsigned batch = count > 2048 ? 2048 : count;
+        unsigned bytes = batch * SECTOR;
+        if (raw_transfer(0, lba, batch, scratch, 0) < 0) return 0;
+        if (source) {
+            if (memcmp(scratch, source, bytes)) return 0;
+            source += bytes;
+        } else {
+            for (unsigned i = 0; i < bytes / sizeof *scratch; ++i)
+                if (scratch[i]) return 0;
+        }
+        count -= batch;
+        lba += batch;
+    }
+    return 1;
+}
+
+static int write_master(unsigned lba, unsigned count, const uint8_t *source)
+{
+    return raw_transfer(0, lba, count, (void *)source, 1);
+}
+
+int ide_install_prepared(void)
+{
+    if (!images_valid() || master_sectors() != VM_SECTORS ||
+        !matches(0, 1, target) || !matches(1, VM_SECTORS - 1, NULL) ||
+        master_sectors() != VM_SECTORS || !matches(0, 1, target))
+        return -1;
+
+    /* Keep sector zero unbootable until the rest has passed readback. */
+    unsigned body = package_bytes / SECTOR - 1;
+    if (write_master(1, body, image + SECTOR) ||
+        write_master(DATA_LBA, DATA_SECTORS, empty) ||
+        write_master(MARKER_LBA, 1, installed) || raw_flush(0) ||
+        !matches(1, body, image + SECTOR) ||
+        !matches(DATA_LBA, DATA_SECTORS, empty) ||
+        !matches(MARKER_LBA, 1, installed) || !matches(0, 1, target))
+        return -2;
+
+    if (write_master(0, 1, image) || raw_flush(0) || !matches(0, 1, image))
+        return -2;
+    return 0;
+}
+#endif

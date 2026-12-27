@@ -1,4 +1,6 @@
-# Запуск Usherb Kernel
+# Запуск Usherb Kernel в QEMU
+
+Для VMware Workstation откройте [инструкцию по установке](VMWARE.md).
 
 Для готовой сборки нужны Linux или WSL2, QEMU для x86-64 и Python 3.
 Установка ОС внутри виртуальной машины не требуется.
@@ -8,14 +10,14 @@
 1. Войдите в GitHub с доступом к приватному репозиторию.
 2. Откройте [Boot GNU Bash on Usherb для ветки codex/usherb-console](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console).
    Выберите успешный запуск нужного выпуска.
-3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.4`
-   это `usherb-bash-x86_64-0.6.4`. Соответствующие исходники находятся
-   в `usherb-sources-0.6.4`. Срок хранения в Actions — 14 дней.
+3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.5`
+   это `usherb-bash-x86_64-0.6.5`. Соответствующие исходники находятся
+   в `usherb-sources-0.6.5`. Срок хранения в Actions — 14 дней.
 4. Распакуйте весь ZIP в новую папку. Сохраните структуру каталогов `build/` и `host/`.
 
 ### Обновление
 
-При переходе с 0.4, 0.5, 0.6, 0.6.1, 0.6.2 или 0.6.3 закройте QEMU, сохраните старую
+При переходе с 0.4, 0.5, 0.6, 0.6.1, 0.6.2 0.6.3 или 0.6.4 закройте QEMU, сохраните старую
 папку и распакуйте новый архив отдельно.
 Чтобы перенести свои файлы и программы, скопируйте `data.img` и `packages.img`
 в новую папку до первого запуска. Старая папка `build/` не нужна.
@@ -67,10 +69,10 @@ sh run.sh
 | `sh run.sh --kvm` | Ускорение CPU на Linux x86-64 при доступе к `/dev/kvm` |
 | `sh run.sh --offline` | Без сетевой карты и помощника загрузки пакетов |
 
-Виртуальная машина использует PC i440FX, SeaBIOS, один процессор и 1 ГиБ ОЗУ.
-С версии 0.6.4 используйте новый `run.sh`. Если запускаете QEMU вручную,
-задайте `-m 1024M`. Устанавливать Wayland на хосте для запуска ZIP не нужно.
-Ядро отображает первые 288 МиБ памяти. Оно загружается с ISO при каждом старте.
+Виртуальная машина использует PC i440FX, SeaBIOS, один процессор и 2 ГиБ ОЗУ.
+С версии 0.6.5 используйте новый `run.sh`. Если запускаете QEMU вручную,
+задайте `-m 2048M`. Устанавливать Wayland на хосте для запуска ZIP не нужно.
+Ядро загружается с ISO при каждом старте.
 UEFI, SATA и VirtIO для этой конфигурации не поддерживаются.
 
 Для [графики](GRAPHICS.md) выберите `sh run.sh --window`. В Windows
@@ -154,7 +156,7 @@ debugfs -R 'cat /tmp/hello.sh' data.img
 
 ```sh
 sudo apt update
-sudo apt install git build-essential libwayland-dev bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 seabios python3
+sudo apt install git build-essential pkg-config qtbase5-dev libwayland-dev libwayland-bin wayland-protocols qemu-system-gui bash-static apt dpkg grub-common grub-pc-bin mtools xorriso e2fsprogs qemu-system-x86 seabios python3
 git clone --branch codex/usherb-console https://github.com/UsherbTeam/usherb-kernel.git usherb-vm
 cd usherb-vm
 make -j2

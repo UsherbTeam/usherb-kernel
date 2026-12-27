@@ -326,7 +326,7 @@ void pkg_list(const char *dir, void (*emit)(const char *, int))
 int pkg_init(void)
 {
     if (!package_bytes) return 0;
-    if (package_bytes > (24UL << 20)) return -1;
+    if (package_bytes > (128UL << 20)) return -1;
     int rc = index_tar((const unsigned char *)(352UL << 20), package_bytes, 1);
     if (rc < 0) return rc;
 

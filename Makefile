@@ -123,3 +123,36 @@ clean:
 	rm -rf build
 
 -include $(OBJECTS:.o=.d) build/tools.d build/wmtest.d
+
+# The installer has its own entry path. The regular kernel never links
+# the installer code. Build the VMware bundle only on explicit request.
+INSTALL_OBJECTS := $(filter-out build/ide.o build/kernel.o,$(OBJECTS)) \
+                   build/setup-ide.o build/setup-kernel.o build/setup-installer.o
+build/setup-%.o: %.c Makefile build/usherb_version.h | build
+	$(CC) $(CFLAGS) -DUSHERB_INSTALLER -c $< -o $@
+
+build/install64.elf: $(INSTALL_OBJECTS) link.ld
+	$(LD) -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --build-id=none -nostdlib -T link.ld -o $@ $(INSTALL_OBJECTS)
+
+build/install.elf: build/install64.elf
+	$(OBJCOPY) -O elf32-i386 $< $@
+	grub-file --is-x86-multiboot $@
+
+build/empty.img: | build
+	sh mkfs.sh "$@"
+
+build/install.iso: build/install.elf build/empty.img build/usherb.iso boot/grub/installer.cfg
+	mkdir -p build/setup/boot/grub
+	version=$$(python3 host/version.py) && sed "s/@VERSION@/$$version/g" boot/grub/installer.cfg > build/setup/boot/grub/grub.cfg
+	cp build/install.elf build/empty.img build/usherb.iso build/setup/boot/
+	grub-mkrescue -d /usr/lib/grub/i386-pc -o $@ build/setup
+
+.PHONY: vmware test-vmware
+vmware: build/install.iso
+	python3 host/vmware.py
+	cp build/install.iso VMWARE.md LICENSE build/vmware/
+
+test-vmware: vmware
+	python3 tests/vmware.py
+
+-include build/setup-kernel.d build/setup-ide.d build/setup-installer.d
