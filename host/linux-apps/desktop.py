@@ -69,6 +69,8 @@ def send(msg):
 def desktop(name):
     from Xlib import X, display, error
     os.makedirs(os.environ["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
+    os.makedirs("/tmp/.X11-unix", exist_ok=True)
+    os.chmod("/tmp/.X11-unix", 0o1777)
     apps = {
         "dolphin": ["dolphin", "/home/desktop"],
         "kate": ["kate", "--new"], "konsole": ["konsole", "--separate"],

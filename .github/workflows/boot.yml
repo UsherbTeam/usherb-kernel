@@ -180,6 +180,10 @@ jobs:
             build/qtplot.p*
             build/yde.p*
             run.sh
+            vmware-packages.py
+            host/vmware.py
+            host/linux_apps.py
+            host/linux-apps/
             host/packages.py
             host/dependencies.py
             host/providers.py

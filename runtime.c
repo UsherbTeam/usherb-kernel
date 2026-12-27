@@ -22,7 +22,7 @@ enum {
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
     FB_USER = 320 << 20, SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
-    READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
+    READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8, SHARED_RO = 16
 };
 
 #define FS_BASE 0xc0000100u
@@ -387,6 +387,14 @@ static long map_private(word hint, word length, word prot, word flags,
     const word supported = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED |
         MAP_FIXED_NOREPLACE | MAP_32BIT | MAP_DENYWRITE | MAP_EXECUTABLE |
         MAP_STACK | MAP_NORESERVE | MAP_POPULATE;
+    /* Package file bytes are immutable, so a private copy has identical
+       read semantics to MAP_SHARED. Never upgrade such a copy to writable. */
+    unsigned shared = 0;
+    if ((flags & 3) == 1 && !(flags & MAP_ANONYMOUS) && vfs_is_package(fd)) {
+        if (prot & WRITE) return -13;
+        shared = SHARED_RO;
+        flags = (flags & ~1UL) | MAP_PRIVATE;
+    }
     if (!(flags & MAP_PRIVATE) || (flags & ~supported)) return -ENOSYS;
     if (!length || (prot & ~7UL) || offset % PAGE) return -EINVAL;
     if (length > MAP_END - MAP_START) return -ENOMEM;
@@ -410,7 +418,7 @@ static long map_private(word hint, word length, word prot, word flags,
     clear_bytes(addr + bytes, span - bytes);
     word first = (addr - FIRST) / PAGE;
     for (word j = 0; j < pages; ++j) {
-        current.pages[first + j] = ALLOCATED | prot;
+        current.pages[first + j] = ALLOCATED | shared | prot;
         update(first + j, j * PAGE < bytes ? PTE_DIRTY : 0);
     }
     flush();
@@ -427,13 +435,15 @@ static long change_pages(word addr, word length, word prot, int unmap)
     word end = start + (length + PAGE - 1) / PAGE;
     if (unmap) record_peak(private_pages());
     if (!unmap)
-        for (word i = start; i < end; ++i)
+        for (word i = start; i < end; ++i) {
             if (!current.pages[i]) return -ENOMEM;
+            if ((prot & WRITE) && (current.pages[i] & SHARED_RO)) return -13;
+        }
     word base = backing(active);
     for (word i = start; i < end; ++i) {
         word dirty = ptes[i] & PTE_DIRTY;
         if (unmap && dirty) clear_bytes(base + i * PAGE, PAGE);
-        current.pages[i] = unmap ? 0 : ALLOCATED | prot;
+        current.pages[i] = unmap ? 0 : ALLOCATED | prot | (current.pages[i] & SHARED_RO);
         update(i, unmap ? 0 : dirty);
     }
     flush();
@@ -899,7 +909,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     word zero = 0;
     switch (nr) {
     case 9:
-        if ((d & 1) && !(d & MAP_ANONYMOUS))
+        if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);
         return map_private(a, b, c, d, (int)e, f);
     case 10:

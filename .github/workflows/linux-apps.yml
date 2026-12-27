@@ -15,7 +15,26 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
-      - name: Prepare a signed Arch package cache
-        run: python3 host/linux_apps.py
-      - name: Install and open KDE, Firefox and Qt 6 Widgets
+      - name: Build the Arch cache, Usherb and the guest installation template
+        run: |
+          python3 host/linux_apps.py &
+          builder=$!
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
+          make -j2
+          make vmware
+          wait "$builder"
+      - name: Install and open KDE, Firefox and Qt 6 Widgets from YDE over E1000
+        run: python3 tests/desktop_vm.py
+      - name: Check each container standalone
         run: python3 tests/linux_apps.py
+      - name: Capture actual screens from Usherb
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: usherb-linux-windows
+          path: |
+            build/linux-*.p*
+            build/desktop-failure.p*
+          if-no-files-found: ignore
+          retention-days: 14

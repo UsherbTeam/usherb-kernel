@@ -25,6 +25,7 @@ int vfs_resolve(const char *arg, char *out); /* out must hold 512 bytes */
 int vfs_list(const char *path, void (*emit)(const char *name, int is_dir));
 void vfs_output(int fd, const char *text);
 /* Borrowed source for an immediate MAP_PRIVATE copy. */
+int vfs_is_package(int fd);
 const unsigned char *vfs_mapping(int fd, unsigned long *size);
 /* Access bits for a framebuffer fd: read = 1, write = 2, other fd = 0. */
 int vfs_framebuffer(int fd);

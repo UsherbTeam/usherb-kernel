@@ -12,13 +12,17 @@ import secrets
 import socketserver
 import subprocess
 import sys
+import threading
+import socket
+from contextlib import contextmanager
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "host"))
 from vmware import PAIR_OFFSET, PAIR_LABEL, PKG_LABEL, PKG_SECTORS
 from serve import REQUEST, FALLBACK, TIMEOUT, download_error
+import linux_apps
 
-HEADER = re.compile(rb"GET /v2/([0-9a-f]{64})/([0-9a-f]{32})(/v1/[^ ]+) HTTP/1\.0\r\n")
+HEADER = re.compile(rb"GET /v2/([0-9a-f]{64})/([0-9a-f]{32})(/(?:v1|gui)/[^ ]+) HTTP/1\.0\r\n")
 
 
 def pair(folder):
@@ -95,7 +99,7 @@ def worker(path):
     sys.stdout.buffer.write(data)
 
 
-def respond(src, dst, key, connection=None):
+def respond(src, dst, key, connection=None, desktop=None):
     line = src.readline(256)
     m = HEADER.fullmatch(line)
     if not m:
@@ -104,7 +108,9 @@ def respond(src, dst, key, connection=None):
     req = nonce + path
     if not hmac.compare_digest(mac.decode(), hmac.new(key, b"request:" + req, "sha256").hexdigest()):
         return
-    if not REQUEST.fullmatch(b"GET " + path + b" HTTP/1.0\r\n"):
+    package = REQUEST.fullmatch(b"GET " + path + b" HTTP/1.0\r\n")
+    gui = linux_apps.ROUTE.fullmatch(path)
+    if not package and not gui:
         return
     for _ in range(24):
         header = src.readline(512)
@@ -118,7 +124,19 @@ def respond(src, dst, key, connection=None):
         # Keep the short read deadline for request headers, but allow a
         # large authenticated reply to drain through the guest's TCP window.
         connection.settimeout(120)
-    body = fetch(path)
+    if gui:
+        body = desktop.dispatch(path) if desktop is not None else b"E"
+    elif package[1] is None and package[2] == b"pacman" and package[3].decode() in linux_apps.NAMES:
+        if desktop is None:
+            body = b"ERROR Start vmware-packages.py --linux-apps on the host for this application."
+        else:
+            try:
+                body = linux_apps.install(package[3].decode())
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print("Linux package build failed:", exc, file=sys.stderr)
+                body = b"ERROR Check Docker and refresh the Arch cache with --prepare-linux-apps."
+    else:
+        body = fetch(path)
     auth = hmac.new(key, b"response:" + req, hashlib.sha256)
     auth.update(body)
     dst.write(b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: "
@@ -133,25 +151,87 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         if ipaddress.IPv4Address(self.client_address[0]) in self.server.network:
-            respond(self.rfile, self.wfile, self.server.key, self.connection)
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            respond(self.rfile, self.wfile, self.server.key, self.connection,
+                    getattr(self.server, "desktop", None))
+
+
+
+class Listener(socketserver.TCPServer):
+    allow_reuse_address = os.name != "nt"
+
+
+def prepare_if_needed():
+    try:
+        subprocess.run(["docker", "info"], check=True, stdout=subprocess.DEVNULL)
+        if subprocess.run(["docker", "image", "inspect", linux_apps.BASE],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            linux_apps.prepare()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit("Install and start Docker with Linux containers first.") from exc
+
+
+@contextmanager
+def local_service(folder):
+    """Use a separate per-machine package disk with a dedicated QEMU pairing."""
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if folder.is_symlink() or not folder.is_dir():
+        raise SystemExit("Unexpected QEMU application directory")
+    disk = folder / "Packages-flat.vmdk"
+    if not disk.exists():
+        with disk.open("xb") as f:
+            f.write(PKG_LABEL)
+            f.seek(PAIR_OFFSET)
+            f.write(PAIR_LABEL)
+            f.truncate(PKG_SECTORS * 512)
+    with Listener(("127.0.0.1", 18080), Handler) as server:
+        server.network = ipaddress.ip_network("127.0.0.0/8")
+        server.key = pair(folder)
+        server.desktop = linux_apps.Desktop()
+        loop = threading.Thread(target=server.serve_forever, daemon=True)
+        loop.start()
+        try:
+            yield disk
+        finally:
+            server.shutdown()
+            loop.join()
+            server.desktop.stop()
 
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--worker":
         worker(sys.argv[2].encode("ascii"))
         return
-    if len(sys.argv) != 1:
-        raise SystemExit("Usage: python3 vmware-packages.py")
+    if sys.argv[1:] == ["--prepare-linux-apps"]:
+        linux_apps.prepare()
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "--qemu-linux-apps":
+        prepare_if_needed()
+        with local_service(HERE / "linux-apps-data") as disk:
+            raise SystemExit(subprocess.call([*sys.argv[2:], "-drive",
+                             f"file={disk},format=raw,if=ide,index=1"]))
+    if sys.argv[1:] not in ([], ["--linux-apps"]):
+        raise SystemExit("Usage: python3 vmware-packages.py [--linux-apps | --prepare-linux-apps]")
     addr = vmnet()
-    with socketserver.TCPServer((str(addr.ip), 18080), Handler) as server:
+    enabled = len(sys.argv) == 2
+    if enabled:
+        prepare_if_needed()
+    with Listener((str(addr.ip), 18080), Handler) as server:
         server.network = addr.network
         server.key = pair(HERE)
+        server.desktop = linux_apps.Desktop() if enabled else None
         print(f"Usherb VMnet8 package bridge on {addr.ip}:18080. Start the VM now. Ctrl+C to stop.",
               flush=True)
+        if enabled:
+            print("Linux apps enabled. Use a private VMnet8 only. Display and input are not encrypted.",
+                  flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            if enabled:
+                server.desktop.stop()
 
 
 if __name__ == "__main__":

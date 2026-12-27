@@ -10,6 +10,7 @@ CDPATH= cd -P -- "${here:-/}"
 window=no
 video=std
 network=yes
+apps=no
 qemu=${QEMU:-qemu-system-x86_64}
 disk=${DISK:-data.img}
 accel=tcg
@@ -18,6 +19,7 @@ iso=build/usherb.iso
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --window) window=yes ;;
+        --linux-apps) window=yes; apps=yes ;;
         --vmware-vga) video=vmware ;;
         --offline) network=no ;;
         --kvm)
@@ -32,7 +34,7 @@ while [ "$#" -gt 0 ]; do
             shift
             python3 host/packages.py "$manager" "$@"
             break ;;
-        *) echo "Usage: sh run.sh [--offline] [--window] [--vmware-vga] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
+        *) echo "Usage: sh run.sh [--offline] [--window] [--vmware-vga] [--linux-apps] [--kvm] [--sync | --apt NAME ... | --pacman NAME ...]" >&2
            exit 2 ;;
     esac
     shift
@@ -76,6 +78,17 @@ fi
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Install Python 3 to initialize the Usherb package disk." >&2
     exit 1
+fi
+if [ "$apps" = yes ]; then
+    if [ "$network" != yes ]; then
+        echo "--linux-apps requires the private host connection. Remove --offline." >&2
+        exit 2
+    fi
+    exec python3 -B vmware-packages.py --qemu-linux-apps "$qemu" \
+        -machine pc -vga "$video" -accel "$accel" -cpu "$cpu" -m 2048M -boot order=d \
+        -cdrom "$iso" -drive "file=$disk,format=raw,if=ide,index=0" \
+        -monitor none -netdev "user,id=nat,net=192.168.76.0/24,host=192.168.76.1,dns=192.168.76.3,dhcpstart=192.168.76.128" \
+        -device e1000,netdev=nat "$@"
 fi
 python3 -B host/serve.py --init
 if [ "$network" = yes ]; then

@@ -17,21 +17,36 @@
 #include <time.h>
 #include <unistd.h>
 #include "yde_gfx.h"
+#include "linuxapps.h"
 
-enum { TERM, FILES, EDIT, ABOUT, APPS };
+enum { TERM, FILES, EDIT, ABOUT, LOCAL_APPS, APPS = LOCAL_APPS + LINUX_APPS };
 enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT };
-enum { MENU_CLOSED, MENU_MAIN, MENU_QT };
+enum { MENU_CLOSED, MENU_MAIN, MENU_QT, MENU_LINUX };
 
 struct win { int open, x, y, w, h; };
 static struct win win[APPS] = {
     { 0, 40, 60, 704, 432 }, { 0, 150, 90, 486, 420 },
     { 0, 220, 130, 540, 380 }, { 0, 230, 190, 400, 210 }
 };
-static int order[APPS] = { TERM, FILES, EDIT, ABOUT };
-static int mx = W / 2, my = H / 2, drag = -1, dx, dy;
+static int order[APPS];
+static int mx, my, drag = -1, dx, dy;
 static int menu, sel, russian, shift, ctrl;
 static char clock_text[6], about[4][64];
-static const wchar_t *const names[APPS] = { L"Терминал", L"Файлы", L"Редактор", L"О системе" };
+static const wchar_t *const names[LOCAL_APPS] = { L"Терминал", L"Файлы", L"Редактор", L"О системе" };
+
+/* Linux clients share YDE's stacking order but have independent lifetimes.
+ * A hidden client retains its session until explicitly closed. */
+enum { YDE_STOPPED, YDE_CONNECTED, YDE_DISCONNECTED };
+static struct {
+    int state, installed;
+    char error[128];
+} guest[LINUX_APPS];
+
+static int top_win(void);
+static void raise_win(int id);
+static void release_input(void);
+static void linux_menu(void);
+static void open_linux(int i);
 
 /* ---------- UTF-8 ---------- */
 static int encode(wchar_t c, char *o)
@@ -233,9 +248,15 @@ static int qt_available(const char *name)
     struct stat marker, program;
     char path[sizeof QT_BIN + QT_NAME + sizeof QT_SUFFIX];
     snprintf(path, sizeof path, QT_BIN "%.*s" QT_SUFFIX, QT_NAME, name);
-    if (lstat(path, &marker) || !S_ISREG(marker.st_mode) ||
+    if (lstat(path, &marker) || !S_ISREG(marker.st_mode) || marker.st_size != 7 ||
         !(marker.st_mode & 0444) || (marker.st_mode & 0333))
         return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char tag[7];
+    ssize_t n = read(fd, tag, sizeof tag);
+    close(fd);
+    if (n != 7 || (memcmp(tag, "qt5-wl\n", 7) && memcmp(tag, "qt6-wl\n", 7))) return 0;
     path[sizeof QT_BIN - 1 + strlen(name)] = 0;
     return !lstat(path, &program) && S_ISREG(program.st_mode) &&
            program.st_dev == marker.st_dev && (program.st_mode & 0111) && !access(path, X_OK);
@@ -312,13 +333,20 @@ static int term_submit(void)
      * A running terminal program still receives all of its own stdin. */
     int action = ACT_NONE;
     char *command = line + strspn(line, " \t");
-    if (!busy && !strncmp(command, "qt", 2) &&
-        (!command[2] || command[2] == ' ' || command[2] == '\t')) {
-        char *name = command + 2;
+    size_t verb = strcspn(command, " \t");
+    int remote = verb == 5 && !strncmp(command, "linux", 5);
+    if (!busy && (remote || (verb == 2 && !strncmp(command, "qt", 2)))) {
+        char *name = command + verb;
         name += strspn(name, " \t");
         size_t len = strlen(name);
         while (len && (name[len-1] == ' ' || name[len-1] == '\t')) name[--len] = 0;
-        if (!len) qt_menu();
+        if (remote && len) {
+            int i = 0;
+            while (i < LINUX_APPS && strcmp(name, linux_names[i])) ++i;
+            if (i < LINUX_APPS) open_linux(i);
+            else launch_error("Неизвестное приложение. Нажмите F3 для выбора.");
+        } else if (remote) linux_menu();
+        else if (!len) qt_menu();
         else action = qt_request(name);
     } else if (!busy && !strcmp(line, "clear")) emit('\f');
     else if (shell_pid > 0) {
@@ -413,6 +441,7 @@ static int doc_bytes(void)
 
 static void raise_win(int id)
 {
+    if (top_win() != id) release_input();
     int i = 0;
     while (order[i] != id) ++i;
     for (; i < APPS - 1; ++i) order[i] = order[i + 1];
@@ -616,14 +645,33 @@ static void files_key(unsigned code)
 static const struct { unsigned icon; const wchar_t *label; } items[] = {
     { 0xf120, L"Терминал" }, { 0xf07b, L"Файлы" }, { 0xf044, L"Редактор" },
     { 0xf05a, L"О системе" }, { 0xf2d2, L"Окна Wayland" }, { 0xf201, L"График Qt" },
-    { 0xf067, L"Приложения Qt" }, { 0xf011, L"Выйти в консоль" }
+    { 0xf067, L"Приложения Qt" }, { 0xf011, L"Выйти в консоль" },
+    { 0xf2d2, L"Linux-приложения" }
 };
-enum { ITEMS = COUNT(items), QT_ITEM = ITEMS - 2,
-       MENU_W = 300, MENU_X = (W - MENU_W) / 2, MENU_Y = 120,
-       ROW = 44, MENU_H = ITEMS * ROW + 16, QT_ROWS = ITEMS - 3 };
+enum { ITEMS = COUNT(items), QT_ITEM = 6, LINUX_ITEM = 8,
+       MENU_W = 300, ROW = 44, MENU_H = ITEMS * ROW + 16,
+       QT_ROWS = 5, LINUX_ROWS = 6 };
+static int menu_x, menu_y;
 
 static void ui_init(void)
 {
+    mx = W / 2;
+    my = H / 2;
+    menu_x = (W - MENU_W) / 2;
+    menu_y = 120 + (H - 600) / 2;
+    for (int i = 0; i < APPS; ++i) order[i] = i;
+
+    /* Spread the first windows across opposite corners of the work area. */
+    static const int grid[][2] = {
+        {0,0}, {2,2}, {1,1}, {2,0}, {0,2}, {1,0}, {1,2}, {0,1}, {2,1}
+    };
+    int width = APP_WIDTH + 2, height = APP_HEIGHT + TITLE + 2;
+    for (int i = 0; i < LINUX_APPS; ++i) {
+        const int *cell = grid[i % COUNT(grid)];
+        int x = 18 + (W - width - 36) * cell[0] / 2;
+        int y = 48 + (H - height - 64) * cell[1] / 2;
+        win[LOCAL_APPS+i] = (struct win){ 0, x, y, width, height };
+    }
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             uint32_t c = mix(0x151826, 0x0b0c12, y * 255 / H);
@@ -741,8 +789,103 @@ static void draw_edit(const struct win *w, int focused)
     else text(w->x + w->w - 16 - 16 * CELL, y, L"Ctrl+S сохранить", MUTED, 0);
 }
 
+/* ---------- Linux application windows ---------- */
+static void connection_lost(int i)
+{
+    const char *why = linux_status(i);
+    snprintf(guest[i].error, sizeof guest[i].error, "%s",
+             why ? why : "Connection lost. Open the application again to retry.");
+    guest[i].state = YDE_DISCONNECTED;
+    linux_close(i);
+}
+
+static void open_linux(int i)
+{
+    int id = LOCAL_APPS + i;
+    if (guest[i].state != YDE_CONNECTED) {
+        if (!linux_installed(i)) {
+            char hint[128];
+            snprintf(hint, sizeof hint, "Для установки введите: pacman -S %s", linux_names[i]);
+            launch_error(hint);
+            return;
+        }
+        if (linux_open(i) < 0) connection_lost(i);
+        else guest[i].state = YDE_CONNECTED;
+    }
+    raise_win(id);
+}
+
+static void hide_window(int id, int close_session)
+{
+    release_input();
+    win[id].open = 0;
+    if (id >= LOCAL_APPS && close_session) {
+        int i = id - LOCAL_APPS;
+        if (guest[i].state == YDE_CONNECTED) linux_close(i);
+        guest[i].state = YDE_STOPPED;
+    }
+}
+
+/* One visible connection per pass, round robin. Never read or poll hidden
+ * clients here. Input handling gets a turn between updates. */
+static int update_linux(int *visible)
+{
+    static int next;
+    *visible = 0;
+    for (int n = 0; n < LINUX_APPS; ++n) {
+        int i = next;
+        next = (next + 1) % LINUX_APPS;
+        if (!win[LOCAL_APPS+i].open || guest[i].state != YDE_CONNECTED) continue;
+        *visible = 1;
+        int changed = linux_tick(i);
+        if (changed < 0) {
+            connection_lost(i);
+            if (top_win() == LOCAL_APPS+i) release_input();
+        }
+        return changed != 0;
+    }
+    return 0;
+}
+
+static void draw_linux(int i, int focused)
+{
+    const struct win *w = &win[LOCAL_APPS+i];
+    int x = w->x, y = w->y;
+    uint32_t edge = focused ? 0x4a5175 : 0x2a2d3b;
+    /* Draw the decoration separately. Do not shade or blend client pixels. */
+    box(x, y, w->w, TITLE + 12, 12, edge, 255);
+    box(x+1, y+1, w->w-2, TITLE + 12, 11, PANEL, 255);
+    letter(x+16, y+8, 0xf2d2, focused ? ACCENT : MUTED, 0);
+    utf(x+44, y+8, linux_names[i], 32, focused ? TEXT : MUTED, 1);
+    box(x+w->w-62, y+17, 12, 3, 0, focused ? TEXT : MUTED, 255);
+    box(x+w->w-28, y+12, 12, 12, 6, focused ? 0xff6b81 : 0x4a4d5e, 255);
+    box(x, y+TITLE, w->w, 1, 0, edge, 255);
+    box(x, y+w->h-1, w->w, 1, 0, edge, 255);
+
+    x++;
+    y += TITLE + 1;
+    const char *status = guest[i].state == YDE_CONNECTED ? linux_status(i) : guest[i].error;
+    const uint32_t *pixels = status ? NULL : linux_pixels(i);
+    for (int row = 0; row < APP_HEIGHT; ++row) {
+        uint32_t *dst = pix + (y + row)*W + x;
+        dst[-1] = dst[APP_WIDTH] = edge;
+        if (pixels) memcpy(dst, pixels + row*APP_WIDTH, APP_WIDTH * sizeof *dst);
+        else for (int j = 0; j < APP_WIDTH; ++j) dst[j] = PANEL;
+    }
+    if (!pixels) {
+        if (!status) status = "Waiting for the first frame...";
+        utf(x+18, y+20, status, (APP_WIDTH-36)/CELL, TEXT, 0);
+        if (guest[i].state == YDE_DISCONNECTED)
+            text(x+18, y+50, L"Нажмите F3 и откройте приложение снова.", MUTED, 0);
+    }
+}
+
 static void draw_window(int id, int focused)
 {
+    if (id >= LOCAL_APPS) {
+        draw_linux(id - LOCAL_APPS, focused);
+        return;
+    }
     const struct win *w = &win[id];
     shadow(w->x, w->y, w->w, w->h);
     box(w->x - 1, w->y - 1, w->w + 2, w->h + 2, 13, focused ? 0x4a5175 : 0x2a2d3b, 255);
@@ -775,36 +918,77 @@ static int qt_first(void) { return sel / QT_ROWS * QT_ROWS; }
 
 static void draw_qt_menu(void)
 {
-    int x = MENU_X + 20;
-    letter(x, MENU_Y + 18, items[QT_ITEM].icon, ACCENT, 0);
-    text(x + 30, MENU_Y + 18, items[QT_ITEM].label, TEXT, 1);
+    int x = menu_x + 20;
+    letter(x, menu_y + 18, items[QT_ITEM].icon, ACCENT, 0);
+    text(x + 30, menu_y + 18, items[QT_ITEM].label, TEXT, 1);
     if (!qt_count) {
-        text(x, MENU_Y + 78, qt_error ? L"Ошибка чтения /usr/bin" : L"Приложений пока нет", TEXT, 0);
-        text(x, MENU_Y + 124, L"В терминале YDE введите:", MUTED, 0);
-        text(x, MENU_Y + 154, L"pacman -S qtclock qtcalc", ACCENT, 0);
-        button(x, MENU_Y + 218, 234, 0xf120, L"Enter — в терминал");
+        text(x, menu_y + 78, qt_error ? L"Ошибка чтения /usr/bin" : L"Приложений пока нет", TEXT, 0);
+        text(x, menu_y + 124, L"В терминале YDE введите:", MUTED, 0);
+        text(x, menu_y + 154, L"pacman -S qtclock qtcalc", ACCENT, 0);
+        button(x, menu_y + 218, 234, 0xf120, L"Enter — в терминал");
     } else {
         for (int j = 0; j < QT_ROWS && qt_first() + j < qt_count; ++j) {
-            int i = qt_first() + j, y = MENU_Y + 8 + (j + 1) * ROW;
-            if (i == sel) box(MENU_X + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
+            int i = qt_first() + j, y = menu_y + 8 + (j + 1) * ROW;
+            if (i == sel) box(menu_x + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
             letter(x, y + 10, 0xf15b, i == sel ? ACCENT : MUTED, 0);
             utf(x + 30, y + 10, qt_apps[i], QT_NAME, TEXT, 0);
         }
-        text(x, MENU_Y + 282, L"В терминале: qt <имя>", MUTED, 0);
+        text(x, menu_y + 282, L"В терминале: qt <имя>", MUTED, 0);
         if (qt_count > QT_ROWS) {
             char page[32];
             snprintf(page, sizeof page, "Ещё  %d/%d", sel/QT_ROWS + 1,
                      (qt_count + QT_ROWS - 1)/QT_ROWS);
-            box(MENU_X + 166, MENU_Y + 316, 116, 28, 8, 0xffffff, 20);
-            utf(MENU_X + 176, MENU_Y + 320, page, 11, TEXT, 0);
+            box(menu_x + 166, menu_y + 316, 116, 28, 8, 0xffffff, 20);
+            utf(menu_x + 176, menu_y + 320, page, 11, TEXT, 0);
         }
     }
-    text(x, MENU_Y + 320, L"Esc — назад", MUTED, 0);
+    text(x, menu_y + 320, L"Esc — назад", MUTED, 0);
+}
+
+static void linux_menu(void)
+{
+    release_input();
+    menu = MENU_LINUX;
+    sel = 0;
+    for (int i = 0; i < LINUX_APPS; ++i)
+        guest[i].installed = guest[i].state == YDE_CONNECTED || linux_installed(i);
+}
+
+static int linux_first(void) { return sel / LINUX_ROWS * LINUX_ROWS; }
+
+static void draw_linux_menu(void)
+{
+    int x = menu_x + 20;
+    letter(x, menu_y + 18, items[LINUX_ITEM].icon, ACCENT, 0);
+    text(x + 30, menu_y + 18, items[LINUX_ITEM].label, TEXT, 1);
+    int first = linux_first();
+    for (int j = 0; j < LINUX_ROWS && first+j < LINUX_APPS; ++j) {
+        int i = first+j, y = menu_y + 8 + (j + 1) * ROW;
+        if (i == sel) box(menu_x + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
+        letter(x, y+10, 0xf2d2, i == sel ? ACCENT : MUTED, 0);
+        utf(x+30, y+10, linux_names[i], 14, TEXT, 0);
+        const wchar_t *label = !guest[i].installed ? L"Нет" :
+            guest[i].state != YDE_CONNECTED ? L"Запуск" :
+            win[LOCAL_APPS+i].open ? L"Открыто" : L"Скрыто";
+        text(x+184, y+10, label, guest[i].installed ? ACCENT : MUTED, 0);
+    }
+    char hint[64];
+    snprintf(hint, sizeof hint, "%s %s",
+             guest[sel].installed ? "linux" : "pacman -S", linux_names[sel]);
+    utf(x, menu_y+322, hint, 28, ACCENT, 0);
+    text(x, menu_y+364, L"Esc — назад", MUTED, 0);
+    if ((int)LINUX_APPS > LINUX_ROWS) {
+        char page[32];
+        snprintf(page, sizeof page, "Ещё  %d/%d", sel/LINUX_ROWS + 1,
+                 (LINUX_APPS + LINUX_ROWS - 1)/LINUX_ROWS);
+        box(menu_x + 166, menu_y + 360, 116, 28, 8, 0xffffff, 20);
+        utf(menu_x + 176, menu_y + 364, page, 11, TEXT, 0);
+    }
 }
 
 static void ui_draw(void)
 {
-    memcpy(pix, wall, sizeof pix);
+    memcpy(pix, wall, (size_t)W * H * sizeof *pix);
     int top = top_win();
     if (top < 0 && !menu) text((W - 21 * CELL) / 2, H - 48, L"F1 — меню приложений", MUTED, 0);
     for (int i = 0; i < APPS; ++i)
@@ -818,14 +1002,16 @@ static void ui_draw(void)
     text(W - 41, 7, russian ? L"RU" : L"EN", TEXT, 1);
     if (menu) {
         box(0, BAR, W, H - BAR, 0, 0, 90);
-        shadow(MENU_X, MENU_Y, MENU_W, MENU_H);
-        box(MENU_X, MENU_Y, MENU_W, MENU_H, 14, PANEL, menu == MENU_QT ? 255 : 250);
+        int h = menu == MENU_QT ? MENU_H - ROW : MENU_H;
+        shadow(menu_x, menu_y, MENU_W, h);
+        box(menu_x, menu_y, MENU_W, h, 14, PANEL, menu == MENU_MAIN ? 250 : 255);
         if (menu == MENU_QT) draw_qt_menu();
+        else if (menu == MENU_LINUX) draw_linux_menu();
         else for (int i = 0; i < ITEMS; ++i) {
-            int y = MENU_Y + 8 + i * ROW;
-            if (i == sel) box(MENU_X + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
-            letter(MENU_X + 20, y + 10, items[i].icon, i == sel ? ACCENT : MUTED, 0);
-            text(MENU_X + 50, y + 10, items[i].label, TEXT, 0);
+            int y = menu_y + 8 + i * ROW;
+            if (i == sel) box(menu_x + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
+            letter(menu_x + 20, y + 10, items[i].icon, i == sel ? ACCENT : MUTED, 0);
+            text(menu_x + 50, y + 10, items[i].label, TEXT, 0);
         }
     }
     draw_cursor();
@@ -840,18 +1026,20 @@ static void app_open(int id)
 
 static void menu_back(void)
 {
-    if (menu == MENU_QT) {
+    if (menu == MENU_QT || menu == MENU_LINUX) {
+        sel = menu == MENU_QT ? QT_ITEM : LINUX_ITEM;
         menu = MENU_MAIN;
-        sel = QT_ITEM;
     } else menu = MENU_CLOSED;
 }
 
 static int choose(int i)
 {
-    int qt = menu == MENU_QT;
+    int qt = menu == MENU_QT, remote = menu == MENU_LINUX;
     menu = MENU_CLOSED;
-    if (qt && !qt_count) app_open(TERM);
-    else if (!qt && i < APPS) app_open(i);
+    if (remote) open_linux(i);
+    else if (qt && !qt_count) app_open(TERM);
+    else if (!qt && i < LOCAL_APPS) app_open(i);
+    else if (!qt && i == LINUX_ITEM) linux_menu();
     else if (!qt && i == QT_ITEM) qt_menu();
     else if ((qt || i == 4 || i == 5) && busy) {
         /* wlrun, server and client need three free process slots. */
@@ -894,33 +1082,86 @@ static void files_click(const struct win *w)
 }
 
 /* Hit testing and hover share the same visible rows, even on later pages. */
+static int menu_count(void)
+{
+    return menu == MENU_LINUX ? LINUX_APPS : menu == MENU_QT ? qt_count : ITEMS;
+}
+
 static int menu_row(void)
 {
-    int qt = menu == MENU_QT;
-    int first = qt ? qt_first() : 0;
-    int rows = qt ? QT_ROWS : ITEMS;
-    for (int i = 0; i < rows; ++i)
-        if ((!qt || first+i < qt_count) &&
-            inside(MENU_X, MENU_Y + 8 + (i+qt)*ROW, MENU_W, ROW)) return first+i;
+    int first = menu == MENU_LINUX ? linux_first() : menu == MENU_QT ? qt_first() : 0;
+    int rows = menu == MENU_LINUX ? LINUX_ROWS : menu == MENU_QT ? QT_ROWS : ITEMS;
+    for (int i = 0; i < rows && first+i < menu_count(); ++i)
+        if (inside(menu_x, menu_y + 8 + (i + (menu != MENU_MAIN))*ROW, MENU_W, ROW))
+            return first+i;
     return -1;
 }
 
-static int click(void)
+static void menu_step(int delta)
 {
-    if (inside(0, 0, 108, BAR)) { menu = menu ? MENU_CLOSED : MENU_MAIN; sel = 0; return ACT_NONE; }
-    if (inside(W - 56, 0, 56, BAR)) { russian = !russian; return ACT_NONE; }
+    int count = menu_count();
+    if (count) sel = (sel + count + delta) % count;
+}
+
+static void next_page(void)
+{
+    int next = menu == MENU_LINUX ? linux_first() + LINUX_ROWS : qt_first() + QT_ROWS;
+    sel = next < menu_count() ? next : 0;
+}
+
+static void toggle_menu(void)
+{
+    release_input();
+    menu = menu ? MENU_CLOSED : MENU_MAIN;
+    sel = 0;
+}
+
+static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* An up event belongs to the same client as the corresponding down, even
+ * across title bars. On a focus change release all delivered keys first. */
+static unsigned char owner[KEY_CNT]; /* index + 1, zero for desktop events */
+static unsigned shifts, ctrls, alts;
+
+static void client_event(int i, int type, unsigned code, int value)
+{
+    const struct win *w = &win[LOCAL_APPS+i];
+    if (guest[i].state != YDE_CONNECTED) return;
+    if (type == EV_KEY) owner[code] = value ? i+1 : 0;
+    linux_input(i, type, code, value, clamp(mx - w->x - 1, 0, APP_WIDTH-1),
+                clamp(my - w->y - TITLE - 1, 0, APP_HEIGHT-1));
+}
+
+static void release_input(void)
+{
+    drag = -1;
+    for (unsigned code = 0; code < KEY_CNT; ++code)
+        if (owner[code]) client_event(owner[code]-1, EV_KEY, code, 0);
+    memset(owner, 0, sizeof owner);
+    shifts = ctrls = shift = ctrl = 0;
+}
+
+static int in_client(const struct win *w)
+{
+    return inside(w->x + 1, w->y + TITLE + 1, APP_WIDTH, APP_HEIGHT);
+}
+
+static int click(unsigned code)
+{
+    int left = code == BTN_LEFT;
+    if (left && inside(0, 0, 108, BAR)) { toggle_menu(); return ACT_NONE; }
+    if (left && inside(W - 56, 0, 56, BAR)) { russian = !russian; return ACT_NONE; }
     if (menu) {
+        if (!left) return ACT_NONE;
         int row = menu_row();
         if (row >= 0) return choose(row);
-        if (menu == MENU_QT && !qt_count && inside(MENU_X + 20, MENU_Y + 218, 234, 28))
+        if (menu == MENU_QT && !qt_count && inside(menu_x + 20, menu_y + 218, 234, 28))
             return choose(0);
-        if (menu == MENU_QT && inside(MENU_X + 8, MENU_Y + 310, 144, 40))
-            menu_back();
-        else if (menu == MENU_QT && qt_count > QT_ROWS &&
-                 inside(MENU_X + 166, MENU_Y + 316, 116, 28)) {
-            int next = qt_first() + QT_ROWS;
-            sel = next < qt_count ? next : 0;
-        } else menu = MENU_CLOSED;
+        int y = menu_y + (menu == MENU_LINUX ? 360 : 316);
+        if (menu != MENU_MAIN && inside(menu_x + 8, y - 6, 144, 40)) menu_back();
+        else if (menu != MENU_MAIN && inside(menu_x + 166, y, 116, 28) &&
+                 menu_count() > (menu == MENU_LINUX ? LINUX_ROWS : QT_ROWS)) next_page();
+        else menu = MENU_CLOSED;
         return ACT_NONE;
     }
     for (int i = APPS - 1; i >= 0; --i) {
@@ -928,7 +1169,12 @@ static int click(void)
         struct win *w = &win[id];
         if (!w->open || !inside(w->x, w->y, w->w, w->h)) continue;
         raise_win(id);
-        if (inside(w->x + w->w - 36, w->y + 4, 28, 28)) w->open = 0;  /* state is kept */
+        if (id >= LOCAL_APPS && in_client(w))
+            client_event(id-LOCAL_APPS, EV_KEY, code, 1);
+        else if (!left) break;
+        else if (inside(w->x + w->w - 36, w->y + 4, 28, 28)) hide_window(id, 1);
+        else if (id >= LOCAL_APPS && inside(w->x + w->w - 70, w->y + 4, 28, 28))
+            hide_window(id, 0);
         else if (my < w->y + TITLE) { drag = id; dx = mx - w->x; dy = my - w->y; }
         else if (id == FILES) files_click(w);
         break;
@@ -936,80 +1182,104 @@ static int click(void)
     return ACT_NONE;
 }
 
-static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-
-static void ui_move(int x, int y)
+static void ui_move(int x, int y, int wheel)
 {
     mx = clamp(mx + x, 0, W - 1);
     my = clamp(my + y, 0, H - 1);
+    int top = top_win();
     if (drag >= 0) {
         win[drag].x = clamp(mx - dx, 0, W - win[drag].w);
         win[drag].y = clamp(my - dy, BAR, H - win[drag].h);
-    }
-    if (menu) {
+    } else if (menu) {
         int row = menu_row();
-        if (row >= 0) sel = row;
+        if (wheel) menu_step(wheel > 0 ? -1 : 1);
+        else if (row >= 0) sel = row;
+    } else if (top >= LOCAL_APPS && (in_client(&win[top]) ||
+               owner[BTN_LEFT] || owner[BTN_MIDDLE] || owner[BTN_RIGHT])) {
+        client_event(top-LOCAL_APPS, EV_REL, wheel ? REL_WHEEL : REL_X, wheel);
     }
+}
+
+static void cycle_focus(void)
+{
+    for (int i = 0; i < APPS; ++i)
+        if (win[order[i]].open) { raise_win(order[i]); break; }
 }
 
 /* value: 1 press, 0 release, 2 repeat */
 static int ui_key(unsigned code, int value)
 {
-    static unsigned shifts, ctrls;
+    if (code >= KEY_CNT) return ACT_NONE;
+    if (code == KEY_LEFTALT || code == KEY_RIGHTALT) {
+        unsigned bit = code == KEY_LEFTALT ? 1 : 2;
+        alts = value ? alts | bit : alts & ~bit;
+    }
     if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) {
         unsigned bit = code == KEY_LEFTSHIFT ? 1 : 2;
         shifts = value ? shifts | bit : shifts & ~bit;
         shift = shifts != 0;
-        return ACT_NONE;
     }
     if (code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL) {
         unsigned bit = code == KEY_LEFTCTRL ? 1 : 2;
         ctrls = value ? ctrls | bit : ctrls & ~bit;
         ctrl = ctrls != 0;
+    }
+    if (!value) {
+        if (code == BTN_LEFT) drag = -1;
+        if (owner[code]) client_event(owner[code]-1, EV_KEY, code, 0);
         return ACT_NONE;
     }
-    if (code == BTN_LEFT) {
-        if (value == 1) return click();
-        if (!value) drag = -1;
-        return ACT_NONE;
-    }
-    if (!value) return ACT_NONE;
-    if (value == 2 && (code == KEY_F1 || code == KEY_LEFTMETA || code == KEY_F2))
-        return ACT_NONE;
+    if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE)
+        return value == 1 ? click(code) : ACT_NONE;
+
     int top = top_win();
-    if (code == KEY_F1 || code == KEY_LEFTMETA) { menu = menu ? MENU_CLOSED : MENU_MAIN; sel = 0; }
-    else if (code == KEY_F2) russian = !russian;
-    else if (menu) {
-        int count = menu == MENU_QT ? qt_count : ITEMS;
-        if (count && code == KEY_UP) sel = (sel + count - 1) % count;
-        else if (count && (code == KEY_DOWN || code == KEY_TAB)) sel = (sel + 1) % count;
+    if (code == KEY_F1 || code == KEY_LEFTMETA) {
+        if (value == 1) toggle_menu();
+    } else if (code == KEY_F3) {
+        if (value == 1) {
+            if (menu == MENU_LINUX) menu = MENU_CLOSED;
+            else linux_menu();
+        }
+    } else if (menu) {
+        if (code == KEY_UP) menu_step(-1);
+        else if (code == KEY_DOWN || code == KEY_TAB) menu_step(1);
         else if (code == KEY_ENTER && value == 1) return choose(sel);
-        else if (value == 1 && (code == KEY_ESC || (menu == MENU_QT && code == KEY_LEFT)))
+        else if (value == 1 && (code == KEY_ESC || (menu != MENU_MAIN && code == KEY_LEFT)))
             menu_back();
-        else if (value == 1 && menu == MENU_MAIN && sel == QT_ITEM && code == KEY_RIGHT)
-            qt_menu();
+        else if (value == 1 && menu == MENU_MAIN && code == KEY_RIGHT) {
+            if (sel == QT_ITEM) qt_menu();
+            if (sel == LINUX_ITEM) linux_menu();
+        } else if (code == KEY_PAGEDOWN && menu != MENU_MAIN) next_page();
+    } else if (alts && code == KEY_TAB) {
+        if (value == 1) cycle_focus();
+    } else if (top >= LOCAL_APPS) {
+        if (alts && (code == KEY_F4 || code == KEY_F9)) {
+            if (value == 1) hide_window(top, code == KEY_F4);
+        } else if (value == 1 || owner[code]) client_event(top-LOCAL_APPS, EV_KEY, code, value);
+    } else if (code == KEY_F2) {
+        if (value == 1) russian = !russian;
     } else if (code == KEY_ESC) {
         if (top == FILES && naming) naming = 0;
-        else if (top >= 0) win[top].open = 0;
+        else if (top >= 0) hide_window(top, 0);
         else menu = MENU_MAIN, sel = 0;
     } else if (code == KEY_TAB) {
-        for (int i = 0; i < APPS; ++i)
-            if (win[order[i]].open) { raise_win(order[i]); break; }
+        if (value == 1) cycle_focus();
     } else if (top == TERM) return term_key(code);
     else if (top == FILES) files_key(code);
     else if (top == EDIT) edit_key(code);
     return ACT_NONE;
 }
 
-enum { BYTES = W * H * 4 };
-static uint32_t *front;
+static uint32_t *front, *previous;
+static size_t front_bytes;
+static int presented;
 static int keyboard = -1, mouse = -1;
 
 static void release(void)
 {
     if (keyboard >= 0) close(keyboard);
     if (mouse >= 0) close(mouse);
-    if (front) munmap(front, BYTES);
+    if (front) munmap(front, front_bytes);
     keyboard = mouse = -1;
     front = NULL;
 }
@@ -1021,12 +1291,30 @@ static int acquire(void)
     struct fb_fix_screeninfo f;
     struct fb_var_screeninfo v;
     void *p = MAP_FAILED;
-    if (!ioctl(fd, FBIOGET_FSCREENINFO, &f) && !ioctl(fd, FBIOGET_VSCREENINFO, &v) &&
-        v.xres == W && v.yres == H && v.bits_per_pixel == 32 && f.line_length == W * 4)
-        p = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    /* The last unmap restores VGA. Reapply the requested mode on every
+     * acquisition, including when a standalone Wayland client exits. */
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &v)) goto done;
+    if (v.xres != (unsigned)W || v.yres != (unsigned)H || v.bits_per_pixel != 32) {
+        v.xres = v.xres_virtual = W;
+        v.yres = v.yres_virtual = H;
+        v.xoffset = v.yoffset = 0;
+        v.bits_per_pixel = 32;
+        v.activate = FB_ACTIVATE_NOW;
+        if (ioctl(fd, FBIOPUT_VSCREENINFO, &v) || ioctl(fd, FBIOGET_VSCREENINFO, &v))
+            goto done;
+    }
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &f) ||
+        v.xres != (unsigned)W || v.yres != (unsigned)H || v.xoffset || v.yoffset ||
+        v.bits_per_pixel != 32 || f.line_length != (unsigned)W * 4 ||
+        f.smem_len < (size_t)W * H * 4 || v.red.offset != 16 ||
+        v.green.offset != 8 || v.blue.offset) goto done;
+    front_bytes = f.smem_len;
+    p = mmap(NULL, front_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+done:
     close(fd);
     if (p == MAP_FAILED) return -1;
     front = p;
+    presented = 0;
     keyboard = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     mouse = open("/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     return keyboard < 0 || mouse < 0 ? -1 : 0;
@@ -1035,9 +1323,14 @@ static int acquire(void)
 static void show(void)
 {
     ui_draw();
+    /* Compare in ordinary memory instead of reading back uncached VRAM. */
     for (int y = 0; y < H; ++y)
-        if (memcmp(front + y * W, pix + y * W, W * 4))
+        if (!presented || memcmp(previous + y * W, pix + y * W, W * 4))
             memcpy(front + y * W, pix + y * W, W * 4);
+    uint32_t *tmp = previous;
+    previous = pix;
+    pix = tmp;
+    presented = 1;
 }
 
 /* Give the screen and input to another program, then take them back. */
@@ -1064,11 +1357,8 @@ static int launch(char *const argv[])
             snprintf(problem, sizeof problem, "%s: ошибка запуска или работы (код %d)", argv[1], code);
         }
     }
-    drag = -1;
-    ui_key(KEY_LEFTSHIFT, 0);
-    ui_key(KEY_RIGHTSHIFT, 0);
-    ui_key(KEY_LEFTCTRL, 0);
-    ui_key(KEY_RIGHTCTRL, 0);
+    release_input();
+    alts = 0;
     if (acquire()) {
         fputs("yde: Framebuffer or input unavailable after launch\n", stderr);
         return -1;
@@ -1082,37 +1372,67 @@ static int launch(char *const argv[])
 
 static int drain(int fd)
 {
-    static int dropped;
+    static int dropped[2];
+    int *lost = &dropped[fd == mouse];
     struct input_event e[32];
     ssize_t n;
-    while ((n = read(fd, e, sizeof e)) > 0)
+    while ((n = read(fd, e, sizeof e)) > 0) {
+        int x = 0, y = 0;
         for (int i = 0; i < (int)(n / sizeof e[0]); ++i) {
-            int action = ACT_NONE;
-            if (e[i].type == EV_SYN && e[i].code == SYN_DROPPED) {
-                dropped = 1;
-                drag = -1;
-            } else if (dropped) {
-                dropped = !(e[i].type == EV_SYN && e[i].code == SYN_REPORT);
-            } else if (e[i].type == EV_REL) {
-                if (e[i].code == REL_X) ui_move(e[i].value, 0);
-                if (e[i].code == REL_Y) ui_move(0, e[i].value);
-            } else if (e[i].type == EV_KEY) {
-                action = ui_key(e[i].code, e[i].value);
+            unsigned type = e[i].type, code = e[i].code;
+            int value = e[i].value;
+            if (type == EV_SYN && code == SYN_DROPPED) {
+                *lost = 1;
+                x = y = 0;
+                release_input();
+                alts = 0;
+            } else if (*lost) {
+                *lost = !(type == EV_SYN && code == SYN_REPORT);
+            } else if (type == EV_REL && code == REL_X) x += value;
+            else if (type == EV_REL && code == REL_Y) y += value;
+            else {
+                /* Deliver a single position for the two axes of a packet,
+                 * before any button transition at that position. */
+                if (x || y) { ui_move(x, y, 0); x = y = 0; }
+                if (type == EV_REL && code == REL_WHEEL) ui_move(0, 0, value);
+                if (type == EV_KEY) {
+                    int action = ui_key(code, value);
+                    if (action != ACT_NONE) return action;
+                }
             }
-            if (action != ACT_NONE) return action;
         }
+        if (x || y) ui_move(x, y, 0);
+    }
     return ACT_NONE;
 }
 
-static void tick(void)
+static int tick(void)
 {
+    static time_t minute = -1;
     time_t now = time(NULL);
+    if (minute == now / 60) return 0;
+    minute = now / 60;
     struct tm *t = localtime(&now);
     if (t) strftime(clock_text, sizeof clock_text, "%H:%M", t);
+    return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "1024x768")) W = 1024, H = 768;
+    else if (argc == 2 && !strcmp(argv[1], "1280x720")) W = 1280, H = 720;
+    else if (argc != 1 && (argc != 2 || strcmp(argv[1], "800x600"))) {
+        fputs("Usage: yde [800x600|1024x768|1280x720]\n", stderr);
+        return 2;
+    }
+    size_t bytes = (size_t)W * H * sizeof *pix;
+    pix = malloc(bytes);
+    previous = malloc(bytes);
+    wall = malloc(bytes);
+    if (!pix || !previous || !wall) {
+        fputs("yde: Cannot allocate display buffers\n", stderr);
+        return 1;
+    }
     static char *const windows[] = { "/usr/bin/wlrun", "xdgtest", NULL };
     static char *const plot[] = { "/usr/bin/wlrun", "qtplot", "3", NULL };
     static char *const qt[] = { "/usr/bin/wlrun", qt_path, NULL };
@@ -1124,7 +1444,7 @@ int main(void)
     snprintf(about[0], 64, "Yaherb DE (yde)");
     snprintf(about[1], 64, "Kernel %.40s", os.release);
     snprintf(about[2], 64, "Arch %.40s", os.machine);
-    snprintf(about[3], 64, "Screen 800x600, software rendering");
+    snprintf(about[3], 64, "Screen %dx%d, software rendering", W, H);
     if (acquire()) {
         release();
         fputs("yde: Framebuffer or input unavailable\n", stderr);
@@ -1132,15 +1452,17 @@ int main(void)
     }
     puts("yde ready. Enter in the serial console returns.");
     fflush(stdout);
-    int running = 1, result = 0;
+    int running = 1, result = 0, repaint = 1;
     while (running) {
-        tick();
-        show();
+        int visible;
+        repaint |= update_linux(&visible);
+        if (tick() || repaint) show();
         struct pollfd p[4] = {
             { keyboard, POLLIN, 0 }, { mouse, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 },
             { out_fd, POLLIN, 0 }
         };
-        if (poll(p, 4, 1000) < 0) {
+        repaint = poll(p, 4, visible ? 16 : 1000);
+        if (repaint < 0) {
             if (errno == EINTR) continue;
             result = 1;
             break;
@@ -1162,7 +1484,13 @@ int main(void)
             break;                      /* descriptors changed */
         }
     }
+    release_input();
+    for (int i = 0; i < LINUX_APPS; ++i)
+        if (guest[i].state == YDE_CONNECTED) linux_close(i);
     term_stop();
     release();
+    free(wall);
+    free(previous);
+    free(pix);
     return result;
 }

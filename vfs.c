@@ -592,6 +592,12 @@ int vfs_init(void)
     return rc;
 }
 
+int vfs_is_package(int fd)
+{
+    struct file *f = get(fd);
+    return f && f->kind == PACKAGE_NODE;
+}
+
 /* The private mapping path copies bytes synchronously, including keymaps
  * sent over Wayland as sealed memfds. MAP_SHARED uses vfs_shm_get instead.
  * Never lend a pointer to a write-only file or a non-file descriptor. */

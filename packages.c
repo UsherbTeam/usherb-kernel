@@ -159,9 +159,12 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
             else if (!e->executable && !strncmp(e->path, "/usr/bin/", 9)) {
                 file = e->path + 9;
                 unsigned len = strlen(file);
-                if (len <= 6 || len > 30 || strcmp(file + len - 6, ".qtapp") ||
-                    !pkg_valid_name(file, len - 6) || e->size != 7 ||
-                    (memcmp(e->data, "qt5-wl\n", 7) && memcmp(e->data, "qt6-wl\n", 7))) return -1;
+                if (len <= 6 || len > 30 || !pkg_valid_name(file, len - 6)) return -1;
+                if (!strcmp(file + len - 6, ".qtapp")) {
+                    if (e->size != 7 || (memcmp(e->data, "qt5-wl\n", 7) &&
+                                         memcmp(e->data, "qt6-wl\n", 7))) return -1;
+                } else if (strcmp(file + len - 6, ".lxapp") || e->size != 8 ||
+                           memcmp(e->data, "linux-1\n", 8)) return -1;
             }
             else if (e->executable && !strncmp(e->path, "/usr/bin/", 9)) file = e->path + 9;
             else if (e->executable && !strncmp(e->path, "/bin/", 5)) file = e->path + 5;

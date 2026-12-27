@@ -6,14 +6,15 @@
 #include <wchar.h>
 #include "yde_font.h"
 
-enum { W = 800, H = 600, BAR = 34, TITLE = 36 };
+enum { BAR = 34, TITLE = 36 };
+static int W = 800, H = 600;
 #define ACCENT 0x7c9cff
 #define TEXT   0xe8eaf2
 #define MUTED  0x8b90a5
 #define PANEL  0x1b1d27
 #define COUNT(a) (int)(sizeof(a) / sizeof((a)[0]))
 
-static uint32_t pix[W * H], wall[W * H];
+static uint32_t *pix, *wall;
 static uint32_t mix(uint32_t dst, uint32_t src, unsigned a)
 {
     uint32_t r = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * (255 - a)) / 255;

@@ -29,10 +29,10 @@ def menu(vm, selection):
         for _ in range(selection):
             key(vm, "down")
     else:
-        for _ in range(8 - selection):
+        for _ in range(9 - selection):
             key(vm, "up")
     # Fully opaque sample from each Nerd Font icon in the highlighted row.
-    x, y = [(5, 5), (5, 4), (13, 5), (10, 3), (9, 3), (4, 5), (9, 5), (10, 4)][selection]
+    x, y = [(5, 5), (5, 4), (13, 5), (10, 3), (9, 3), (4, 5), (9, 5), (10, 4), (9,3)][selection]
     check_pixels(vm, f"menu item {selection}", [(270+x, 138+44*selection+y, ACCENT)])
     key(vm, "ret")
 

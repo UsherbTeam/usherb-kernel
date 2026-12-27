@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 
 from dependencies import resolve
+from linux_apps import NAMES
 from packages import ROOT, DELTA_LIMIT, read_package, register_qt_clients, require, save
 
 # A new client built with qtwindow.cpp can opt into either delivery path.
@@ -67,5 +68,6 @@ def include_repo(files):
                 delta = Path(work) / "qt.tar"
                 save(delta, items, [f"{manager} {name} {version}"], DELTA_LIMIT)
                 files[f"usr/lib/usherb-repo/{name}.tar"] = (False, delta.read_bytes())
+    listing.extend(f"linux-apps {name} Arch container\n" for name in NAMES)
     files["usr/lib/usherb-repo/index"] = (False, "".join(listing).encode("ascii"))
     (repo / "index").write_text("".join(records), encoding="ascii")

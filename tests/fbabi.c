@@ -8,7 +8,9 @@
 #include <asm/fcntl.h>
 #include <asm/errno.h>
 
-#define CHECK(condition) do { if (!(condition)) sys(__NR_exit, __LINE__, 0, 0, 0, 0, 0); } while (0)
+/* Keep the expected SIGILL status distinct from a failed assertion. */
+#define CHECK(condition) do { if (!(condition)) \
+    sys(__NR_exit, __LINE__ == 132 ? 255 : __LINE__, 0, 0, 0, 0, 0); } while (0)
 
 static long sys(long nr, long a, long b, long c, long d, long e, long f)
 {
@@ -22,6 +24,55 @@ static long sys(long nr, long a, long b, long c, long d, long e, long f)
 }
 
 #define call(n, a, b, c) sys(__NR_##n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
+
+static void check_mode(long fd, unsigned w, unsigned h)
+{
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo f;
+    CHECK(!call(ioctl, fd, FBIOGET_VSCREENINFO, &v));
+    CHECK(!call(ioctl, fd, FBIOGET_FSCREENINFO, &f));
+    CHECK(v.xres == w && v.yres == h && v.xres_virtual == w && v.yres_virtual == h);
+    CHECK(v.activate == FB_ACTIVATE_NOW && v.bits_per_pixel == 32 && !v.xoffset && !v.yoffset);
+    CHECK(f.line_length == w * 4 && f.smem_len == w * h * 4);
+    CHECK(!f.smem_start && !f.mmio_start);
+}
+
+static long request_mode(long fd, unsigned w, unsigned h, unsigned activate)
+{
+    struct fb_var_screeninfo v;
+    CHECK(!call(ioctl, fd, FBIOGET_VSCREENINFO, &v));
+    v.xres = v.xres_virtual = w;
+    v.yres = v.yres_virtual = h;
+    v.activate = activate;
+    long result = call(ioctl, fd, FBIOPUT_VSCREENINFO, &v);
+    if (!result) CHECK(v.xres == w && v.yres == h && v.activate == activate);
+    return result;
+}
+
+/* Both larger modes cross the first 2 MiB page-directory boundary. */
+static long map_large(long fd, unsigned w, unsigned h)
+{
+    long bytes = w * h * 4, rw = PROT_READ | PROT_WRITE;
+    CHECK(!request_mode(fd, w, h, FB_ACTIVATE_NOW));
+    check_mode(fd, w, h);
+    CHECK(!call(lseek, fd, 0, 1));
+    CHECK(call(lseek, fd, 0, 2) == bytes);
+    CHECK(sys(__NR_mmap, 0, bytes + 1, rw, MAP_SHARED, fd, 0) == -EINVAL);
+    long ptr = sys(__NR_mmap, 0, bytes, rw, MAP_SHARED, fd, 0);
+    CHECK(ptr > 0);
+    volatile unsigned *pixels = (volatile unsigned *)ptr;
+    unsigned last = w * h - 1, sample = 0;
+    CHECK(!pixels[0] && !pixels[last]);
+    pixels[last] = 0xabcdef;
+    CHECK(sys(__NR_pread64, fd, (long)&sample, 4, bytes - 4, 0, 0) == 4);
+    CHECK(sample == 0xabcdef);
+    struct fb_draw_op corner = {USHERB_FB_PIXEL, 0x13579b, w - 1, h - 1, 0, 0};
+    CHECK(!call(ioctl, fd, USHERB_FB_DRAW, &corner));
+    CHECK(request_mode(fd, 800, 600, FB_ACTIVATE_NOW) == -EBUSY);
+    check_mode(fd, w, h);
+    CHECK(pixels[last] == 0x13579b && !pixels[last - 1]);
+    return ptr;
+}
 
 void _start(void)
 {
@@ -136,7 +187,36 @@ void _start(void)
     CHECK(sys(__NR_mmap, 0, bytes, rw, MAP_SHARED, fd, 0) < 0);
     ptr = sys(__NR_mmap, 0, bytes, PROT_READ, MAP_SHARED, fd, 0);
     CHECK(ptr > 0);
-    /* Leave both descriptor and mapping live: recovery must release both. */
+    CHECK(!call(munmap, ptr, bytes, 0));
+    CHECK(!call(close, fd, 0, 0));
+
+    fd = call(open, "/dev/fb0", O_RDWR, 0);
+    CHECK(fd >= 0);
+    CHECK(call(write, fd, &pixel, 4) == 4);
+    CHECK(!request_mode(fd, 1280, 720, FB_ACTIVATE_TEST));
+    CHECK(request_mode(fd, 1280, 768, FB_ACTIVATE_TEST) == -EINVAL);
+    check_mode(fd, 800, 600);
+    CHECK(call(lseek, fd, 0, 1) == 4);
+    CHECK(sys(__NR_pread64, fd, (long)&sample, 4, 0, 0, 0) == 4 && sample == pixel);
+    other = call(open, "/dev/fb0", O_RDWR, 0);
+    CHECK(other >= 0 && request_mode(fd, 1024, 768, FB_ACTIVATE_NOW) == -EBUSY);
+    CHECK(!call(close, other, 0, 0));
+
+    ptr = map_large(fd, 1024, 768);
+    CHECK(!call(munmap, ptr, 1024 * 768 * 4, 0));
+    CHECK(!request_mode(fd, 800, 600, FB_ACTIVATE_NOW));
+    check_mode(fd, 800, 600);
+    ptr = map_large(fd, 1280, 720);
+    CHECK(!call(close, fd, 0, 0));
+    CHECK(((volatile unsigned *)ptr)[1280 * 720 - 1] == 0x13579b);
+    CHECK(!call(munmap, ptr, 1280 * 720 * 4, 0));
+
+    fd = call(open, "/dev/fb0", O_RDWR, 0);
+    CHECK(fd >= 0);
+    check_mode(fd, 800, 600);
+    /* Leave a large mapping and descriptor live. tests/abi.py checks the
+       default mode after SIGILL recovery on both standard VGA and SVGA. */
+    map_large(fd, 1280, 720);
     __asm__ volatile ("ud2");
     __builtin_unreachable();
 }

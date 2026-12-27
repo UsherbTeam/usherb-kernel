@@ -115,6 +115,16 @@ long online_call(unsigned long op, unsigned long arg, unsigned long path)
 {
     if (op == ADD_APT || op == ADD_PACMAN || op == CACHE_APT || op == CACHE_PACMAN)
         return fetch_package(op, (const char *)arg);
+    if (op == GUI_REQUEST) {
+        char host[16], url[96];
+        const char *failure;
+        if (!user_str(arg, sizeof url) || !user_writable(path, GUI_CAPACITY)) return -14;
+        strcpy(url, (const char *)arg);
+        if (strncmp(url, "/gui/", 5)) return -22;
+        if (net_init() || net_vm_host(host)) return -100;
+        int n = bridge_fetch(host, url, (unsigned char *)path, GUI_CAPACITY, &failure);
+        return n > 0 ? n : -5;
+    }
     if (op == NET_STATUS) {
         if (net_init()) return error("Network offline");
         char status[128];
