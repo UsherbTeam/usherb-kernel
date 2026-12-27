@@ -53,7 +53,7 @@ class Console:
         self.process.stdin.flush()
         output = self.expect(f"root@usherb:{cwd}# ".encode())
         # Check complete output lines, so echoed input cannot pass as a result.
-        if "recovery console" in output or "CPU exception" in output:
+        if "recovery console" in output or "CPU fault vector=" in output:
             raise AssertionError("Bash left user mode unexpectedly")
         if "Function not implemented" in output or "pgrp pipe" in output:
             raise AssertionError(f"unhandled shell operation: {output!r}")
@@ -135,6 +135,29 @@ def test():
         vm.run('cat /tmp/log', "two")
         vm.run('who=$(printf Usherb); echo "hello $who"', "hello Usherb")
         vm.run('unamx\be', "Usherb")
+        vm.process.stdin.write(b"echo must-not-run;" + b" " * 1024 + b"\x04")
+        vm.process.stdin.flush()
+        overlong = vm.expect()
+        if "Line discarded." not in overlong or "\nmust-not-run\n" in overlong:
+            raise AssertionError("Ctrl+D should discard an overlong command")
+        vm.run("uname -m", "x86_64")
+        vm.run("uname -r", "0.2")
+        vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
+        vm.run("cat < /tmp/log", "two")
+        vm.run("cat - < /tmp/log", "one")
+        vm.run("mkdir /tmp/trailing/// && echo dir-ok", "dir-ok")
+        vm.run("mkdir /tmp/missing/sub/ 2>/dev/null || echo missing", "missing")
+        vm.run("touch /tmp/a /tmp/b")
+        vm.run("[[ /tmp/a -ef /tmp/b ]] || echo distinct", "distinct")
+        vm.run("[[ /tmp/a -ef /tmp/./a ]] && echo same", "same")
+        vm.run("exec 3>/tmp/held; echo original >&3")
+        vm.run("rm /tmp/held 2>/dev/null || echo busy", "busy")
+        vm.run("exec 3>&-; cat /tmp/held", "original")
+        vm.run("rm /tmp/held && echo removed", "removed")
+        vm.run("write /tmp/short keep")
+        vm.run('printf -v x "%01025d" 0; write /tmp/short "$x" 2>/dev/null || echo refused', "refused")
+        vm.run("cat /tmp/short", "keep")
+        vm.run("sh /tmp/hello.sh", "script-ok")
         vm.run("ls /", "etc/")
         vm.run("cat /etc/os-release", "ID=usherb")
         vm.run("mkdir /tmp/test")

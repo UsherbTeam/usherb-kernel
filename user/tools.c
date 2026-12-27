@@ -66,27 +66,38 @@ static int list(const char *dir)
 
 static int cat(const char *path)
 {
-    long fd = call(2, (long)path, 0, 0);
+    int from_stdin = equal(path, "-");
+    long fd = from_stdin ? 0 : call(2, (long)path, 0, 0);
     if (fd < 0) return error("cat", path);
     char buf[1024];
     int failed = 0;
     for (;;) {
         long n = call(0, fd, (long)buf, sizeof buf);
         if (!n) break;
-        if (n < 0 || call(1, 1, (long)buf, n) != n) {
-            failed = error("cat", path);
-            break;
+        if (n < 0) { failed = error("cat", path); break; }
+        for (long offset = 0; offset < n; ) {
+            long wrote = call(1, 1, (long)(buf + offset), n - offset);
+            if (wrote <= 0) { failed = error("cat", "stdout"); break; }
+            offset += wrote;
         }
+        if (failed) break;
     }
-    call(3, fd, 0, 0);
+    if (!from_stdin) call(3, fd, 0, 0);
     return failed;
 }
 
 static int utility(int argc, char **argv)
 {
     const char *cmd = argv[0];
-    if (equal(cmd, "uname"))
-        return send(1, argc > 1 ? "Usherb usherb 0.2 x86_64\n" : "Usherb\n");
+    if (equal(cmd, "uname")) {
+        if (argc == 1 || (argc == 2 && equal(argv[1], "-s"))) return send(1, "Usherb\n");
+        if (argc == 2 && equal(argv[1], "-m")) return send(1, "x86_64\n");
+        if (argc == 2 && equal(argv[1], "-r")) return send(1, "0.2\n");
+        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb 0.2 x86_64\n");
+        send(2, "Usage: uname [-s|-m|-r|-a]\n");
+        return 2;
+    }
+    if (equal(cmd, "cat") && argc == 1) return cat("-");
     if (equal(cmd, "clear")) return send(1, "\033[2J\033[H");
     if (equal(cmd, "reboot") || equal(cmd, "halt"))
         return call(169, 0xfee1dead, 672274793,
@@ -95,16 +106,25 @@ static int utility(int argc, char **argv)
     if (argc < 2) { send(2, "A path is required.\n"); return 2; }
     if (equal(cmd, "write")) {
         if (argc < 3) { send(2, "Usage: write FILE TEXT\n"); return 2; }
+        /* Check the whole line before truncating a pre-existing file. */
+        char line[1024];
+        size_t used = 0;
+        for (int i = 2; i < argc; ++i) {
+            if (i > 2) {
+                if (used == sizeof line - 1) return error(cmd, "line too long");
+                line[used++] = ' ';
+            }
+            for (const char *s = argv[i]; *s; ++s) {
+                if (used == sizeof line - 1) return error(cmd, "line too long");
+                line[used++] = *s;
+            }
+        }
+        line[used++] = '\n';
         long fd = call(2, (long)argv[1], 01101, 0644);
         if (fd < 0) return error(cmd, argv[1]);
-        int status = 0;
-        for (int i = 2; i < argc; ++i) {
-            if (i > 2) status |= send(fd, " ");
-            status |= send(fd, argv[i]);
-        }
-        status |= send(fd, "\n");
+        long wrote = call(1, fd, (long)line, used);
         call(3, fd, 0, 0);
-        return status;
+        return wrote == (long)used ? 0 : error(cmd, argv[1]);
     }
     int status = 0;
     for (int i = 1; i < argc; i++) {

@@ -86,7 +86,7 @@ static long exec_tool(struct regs *r)
     if (!strncmp(path, "/bin/", 5)) cmd = path + 5;
     else if (!strncmp(path, "/usr/bin/", 9)) cmd = path + 9;
     else return -2;
-    if (!strcmp(cmd, "bash")) {
+    if (!strcmp(cmd, "bash") || !strcmp(cmd, "sh")) {
         /* Bash can replace the current image. Preserve both argument vectors
            outside userspace until the new initial stack has been built. */
         const char *vec[2][MAX_ARGS] = {{0}};
@@ -109,6 +109,7 @@ static long exec_tool(struct regs *r)
             }
         }
         if (!argc) return -22;
+        if (argc == 1) vec[0][argc++] = "--noediting";
         return launch_bash(argc, vec[0], vec[1]);
     }
     unsigned match = 0;

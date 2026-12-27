@@ -238,7 +238,7 @@ int tty_read(char *dst, unsigned long count) {
         int full = 0;
         for (;;) {
             int c = console_getc();
-            if (c == 4) break; /* EOF */
+            if (c == 4 && !full) break; /* EOF must never submit a truncated command. */
             if (c == 3 || c == 21) {
                 end = 0;
                 full = 0;
@@ -246,7 +246,7 @@ int tty_read(char *dst, unsigned long count) {
                 line[end++] = '\n';
                 break;
             }
-            if (c == '\n') {
+            if (c == '\n' || c == 4) {
                 console_putc('\n');
                 if (full) {
                     console_write("Input too long. Line discarded.\n");

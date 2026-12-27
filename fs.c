@@ -287,6 +287,12 @@ static int walk(const char *path, struct inode *node, struct location *last)
     return ino;
 }
 
+int fs_ino(const char *path)
+{
+    struct inode node;
+    return walk(path, &node, NULL);
+}
+
 int fs_is_dir(const char *path)
 {
     struct inode n;

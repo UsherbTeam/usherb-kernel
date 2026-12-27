@@ -10,7 +10,7 @@
 extern int tty_read(char *dst, unsigned long count);
 
 enum {
-    ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EEXIST = 17,
+    ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
     ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
     EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
@@ -213,7 +213,7 @@ static int control(int fd, int cmd, int arg)
 }
 
 static const char *const commands[] = {
-    "bash", "ls", "uname", "cat", "mkdir", "touch", "rm", "write",
+    "bash", "sh", "ls", "uname", "cat", "mkdir", "touch", "rm", "write",
     "clear", "reboot", "halt"
 };
 
@@ -262,7 +262,7 @@ static int is_directory(const char *p)
 
 const char *vfs_cwd(void) { return current.cwd; }
 
-static int resolve(int at, const char *p, char *out)
+static int resolve(int at, const char *p, char *out, int creating_dir)
 {
     const char *base = current.cwd;
     if (*p == '/') base = "/";
@@ -290,18 +290,24 @@ static int resolve(int at, const char *p, char *out)
             used += n;
         }
         out[used] = 0;
-        if (*p) TRY(is_directory(out));
+        if (*p) {
+            const char *next = p;
+            while (*next == '/') ++next;
+            /* mkdir may create a missing leaf even with a trailing slash. */
+            int rc = is_directory(out);
+            if (rc < 0 && !(creating_dir && !*next && rc == -ENOENT)) return rc;
+        }
     }
     return 0;
 }
 
-int vfs_resolve(const char *arg, char *out) { return resolve(CWD, arg, out); }
+int vfs_resolve(const char *arg, char *out) { return resolve(CWD, arg, out, 0); }
 
-static int user_path(int at, unsigned long addr, int flags, char *path)
+static int user_path(int at, unsigned long addr, int flags, char *path, int creating_dir)
 {
     if (!user_str(addr, PATH)) return -EFAULT;
     const char *p = (const char *)addr;
-    if (*p) return resolve(at, p, path);
+    if (*p) return resolve(at, p, path, creating_dir);
     if (!(flags & EMPTY_PATH)) return -ENOENT;
     if (at != CWD && !get(at)) return -EBADF;
     strcpy(path, at == CWD ? current.cwd : get(at)->path);
@@ -460,7 +466,7 @@ static uint64_t file_id(const char *p)
 {
     uint64_t id = 2;
     while (*p) id = id * 31 + (unsigned char)*p++;
-    return id | 1;
+    return id ? id : 1;
 }
 
 static int attributes(const char *p, unsigned long dst, int nofollow)
@@ -475,6 +481,14 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
         s.size = strlen(target);
     } else type = inspect(p, &s.size);
     if (type < 0) return type;
+    if (type == FILE_NODE || (type == DIR_NODE && !proc_dir(p) && !fd_dir(p))) {
+        int ino = fs_ino(p);
+        if (ino < 0) return status(ino);
+        s.ino = (unsigned)ino;
+    } else {
+        /* Synthetic devices and commands have their own inode namespace. */
+        s.dev = 3;
+    }
     switch (type) {
     case DIR_NODE: s.mode = 0040755; s.links = 2; s.size = 1024; break;
     case TTY_NODE: s.mode = 0020666; s.rdev = 0x500; break;
@@ -656,7 +670,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         at = fd;
         a = b; b = c; c = d;
     }
-    TRY(user_path(at, a, nr == 262 || nr == 439 ? c : 0, path));
+    TRY(user_path(at, a, nr == 262 || nr == 439 ? c : 0, path, nr == 83 || nr == 258));
     const char *target = link_target(path);
     switch (nr) {
     case 2: case 257: return open_file(path, b); /* open / openat */
@@ -681,6 +695,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 87: case 263: /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
         if (target || command(path)) return -EACCES;
+        /* Descriptors are backed by paths. Until unlink can retain a detached
+           inode, do not let an old descriptor overwrite a replacement file. */
+        for (unsigned i = 0; i < NOPEN; ++i)
+            if (files[i].refs && files[i].kind == FILE_NODE && EQ(files[i].path, path))
+                return -EBUSY;
         return status(fs_remove(path));
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
         if (!target) {

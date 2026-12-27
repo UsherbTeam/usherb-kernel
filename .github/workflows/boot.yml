@@ -26,6 +26,11 @@ jobs:
         run: make -j2
       - name: Test GNU Bash scripts, keyboard, VGA and ext2 persistence
         run: make test
+      - name: Boot the release twice through the shell launcher
+        run: |
+          cp data.img build/empty.img
+          sh -n run.sh
+          python3 tests/launcher.py
       - name: Collect matching source packages and notices
         run: |
           mkdir -p sources notices
@@ -61,7 +66,8 @@ jobs:
           name: usherb-bash-x86_64
           path: |
             build/usherb.iso
-            data.img
+            build/empty.img
+            run.sh
             README.md
             VM.md
             notices/
