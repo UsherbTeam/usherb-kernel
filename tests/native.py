@@ -91,6 +91,38 @@ def resources():
         vm.run("resourcestest", "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
 
+def multilib():
+    """Run real dynamic i386 binaries with Valve's bootstrap dependencies."""
+    errors = []
+    for name in ("elf32pie", "elf32exec"):
+        try:
+            with session() as vm:
+                output = vm.run(f"LC_ALL=C LD_LIBRARY_PATH=/lib32 {name}; echo rc=$?",
+                                "elf32dynamic OK", timeout=60)
+                if "rc=0" not in output.splitlines():
+                    raise AssertionError("Unexpected i386 process exit")
+                vm.run("echo bash64-restored", "bash64-restored")
+        except (RuntimeError, TimeoutError, AssertionError) as exc:
+            print(repr(exc), flush=True)
+            errors.append(name)
+    if errors:
+        raise AssertionError("i386 glibc probe failed: " + ", ".join(errors))
+    (MACHINE.parent / "glibc32-ok").touch()
+
+
+def check_valve_libraries():
+    """The dynamic linker only traces dependencies. Do not start Steam."""
+    with session() as vm:
+        out = vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 /lib/ld-linux.so.2 "
+                     "--list /opt/audit/steam.elf; echo trace-rc=$?", "trace-rc=0", timeout=90)
+        for soname in ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1"):
+            if not any(line.strip().startswith(soname + " => /") for line in out.splitlines()):
+                raise AssertionError("Unresolved Valve bootstrap dependency " + soname)
+        if "not found" in out:
+            raise AssertionError("Some libraries were not resolved")
+        print("Valve bootstrap dependencies resolved in Usherb. The client was not run.")
+
+
 def scheduler_snapshot(vm):
     """Read the emulated scheduler on a test timeout. No guest files are saved."""
     import struct
@@ -234,6 +266,10 @@ if __name__ == "__main__":
         os.chdir(work)
         if sys.argv[1:] == ["resources"]:
             resources()
+        elif sys.argv[1:] == ["multilib"]:
+            multilib()
+        elif sys.argv[1:] == ["valve"]:
+            check_valve_libraries()
         elif sys.argv[1:] == ["kpty"]:
             with session() as vm:
                 vm.run("kptytest --no-utmp", "kptytest OK", timeout=50)

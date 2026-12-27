@@ -57,8 +57,8 @@ jobs:
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
           failed=0
-          printf '%s\n' kate dolphin konsole firefox | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          cat build/{kate,dolphin,konsole,firefox}.log
+          printf '%s\n' firefox multilib kate dolphin konsole | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
+          cat build/{kate,dolphin,konsole,firefox,multilib}.log
           exit "$failed"
       - name: Save actual desktop frames
         if: always()
@@ -119,24 +119,29 @@ jobs:
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
+      - name: Read signed Steam bootstrap into the disposable VM builder only
+        id: valve
+        run: python3 host/steam_audit.py --diagnostic-object "$RUNNER_TEMP/valve.elf"
       - name: Assemble a diagnostic VM without publishing any disks
-        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+        id: diagnostic
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ "${{ steps.valve.outcome }}" == success ]]; then
+            export USHERB_ELF_AUDIT="$RUNNER_TEMP/valve.elf"
+          fi
+          NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Capture application startup and input with guest diagnostics
+        if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         env:
           WAYLAND_TEST_TRACE: "1"
         run: |
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
-          strings -el /usr/lib/x86_64-linux-gnu/libKF5Pty.so.5 | grep -i utemp || true
-          dpkg -L libutempter0 | grep /utempter$ || true
           failed=0
-          printf '%s\n' kpty firefox konsole kate dolphin | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          cat build/{kpty,firefox,konsole,kate,dolphin}.log
-          # Original QMP screendumps from the disposable test machine.
-          for app in kate dolphin konsole; do
-            frame="build/native-$app-input.png"
-            if [[ -s "$frame" && $(stat -c %s "$frame") -lt 180000 ]]; then
-              base64 -w 2048 "$frame" | sed "s/^/QMP-$app /"
-            fi
-          done
+          tests=(firefox multilib kpty)
+          if [[ "${{ steps.valve.outcome }}" == success ]]; then
+            tests+=(valve)
+          fi
+          printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
+          for probe in "${tests[@]}"; do cat "build/$probe.log"; done
           exit "$failed"

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Load Linux/amd64 executables and their optional ELF interpreter.
-   Native builds also support fixed, static Linux/i386 executables. */
+   Native builds also support Linux/i386 and its packaged interpreter. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -260,16 +260,35 @@ struct __attribute__((packed)) segment32 {
 _Static_assert(sizeof(struct header32) == 52 && sizeof(struct segment32) == 32,
                "i386 ELF headers");
 
-/* Translate only the static i386 subset. Do all offset and address
-   arithmetic after widening to 64 bits, before replacing the old image. */
-static bool inspect32(struct elf *out, const uint8_t *image, size_t size,
-                      struct program_header converted[128])
+#define I386_LINKER "/lib/ld-linux.so.2"
+
+/* Dynamic metadata must actually be present at its specified address in a
+   file-backed load segment. Offsets here have already been range-checked. */
+static bool backed32(const struct program_header segments[], unsigned count,
+                     const struct program_header *s)
 {
-    enum { EM_386 = 3, PT_DYNAMIC = 2, PT_TLS = 7, PT_GNU_STACK = 0x6474e551 };
+    for (unsigned i = 0; i < count; ++i) {
+        const struct program_header *p = &segments[i];
+        if (p->type == PT_LOAD && s->offset >= p->offset &&
+            s->offset + s->filesz <= p->offset + p->filesz &&
+            s->vaddr == p->vaddr + (s->offset - p->offset)) return true;
+    }
+    return false;
+}
+
+/* Widen all offsets and addresses before doing arithmetic. The interpreter
+   must itself be an i386 ET_DYN without a second interpreter. */
+static bool inspect32(struct elf *out, const uint8_t *image, size_t size,
+                      struct program_header converted[128], bool interpreter)
+{
+    enum { EM_386 = 3, PT_DYNAMIC = 2, PT_PHDR = 6, PT_TLS = 7,
+           PT_GNU_STACK = 0x6474e551 };
     const struct header32 *h = (const void *)image;
     if (size < sizeof *h || memcmp(h->ident, "\177ELF\001\001\001", 7) ||
         (h->ident[7] != 0 && h->ident[7] != 3) ||
-        h->machine != EM_386 || h->type != ET_EXEC || h->version != 1 || h->flags ||
+        h->machine != EM_386 || h->version != 1 || h->flags ||
+        (h->type != ET_EXEC && h->type != ET_DYN) ||
+        (interpreter && h->type != ET_DYN) ||
         h->ehsize != sizeof *h || h->phentsize != sizeof(struct segment32) ||
         !h->phnum || h->phnum > 128 || h->phoff < sizeof *h || h->phoff % 4 ||
         h->phoff > size || h->phnum * sizeof(struct segment32) > size - h->phoff)
@@ -277,24 +296,61 @@ static bool inspect32(struct elf *out, const uint8_t *image, size_t size,
 
     const struct segment32 *p = (const void *)(image + h->phoff);
     uintptr_t end = h->phoff + h->phnum * sizeof *p;
-    uintptr_t phdr = 0;
-    bool entry_valid = false;
+    const struct program_header *interp = NULL, *dynamic = NULL, *tls = NULL;
     for (unsigned i = 0; i < h->phnum; ++i) {
         const struct segment32 *in = &p[i];
         struct program_header *s = &converted[i];
         *s = (struct program_header){in->type, in->flags, in->offset, in->vaddr,
                                     in->paddr, in->filesz, in->memsz, in->align};
-        if (s->type == PT_INTERP || s->type == PT_DYNAMIC || s->type == PT_TLS ||
-            (s->type == PT_GNU_STACK && (s->flags & PF_X))) return false;
+        if (s->type == PT_GNU_STACK && (s->flags & PF_X)) return false;
+        if (s->type != PT_LOAD && s->type != PT_INTERP && s->type != PT_DYNAMIC &&
+            s->type != PT_TLS && s->type != PT_PHDR) continue;
+        if (s->offset > size || s->filesz > size - s->offset || s->filesz > s->memsz)
+            return false;
+        if (s->align > 1 && ((s->align & (s->align - 1)) ||
+            ((s->vaddr ^ s->offset) & (s->align - 1)))) return false;
+        if (s->type == PT_INTERP) {
+            if (interpreter || interp || s->filesz != sizeof I386_LINKER ||
+                memcmp(image + s->offset, I386_LINKER, sizeof I386_LINKER)) return false;
+            interp = s;
+        } else if (s->type == PT_DYNAMIC) {
+            if (dynamic || !s->filesz || s->filesz % 8 || s->filesz > 32768) return false;
+            dynamic = s;
+        } else if (s->type == PT_TLS) {
+            if (tls || s->memsz > ELF32_LD_LOW - ELF32_MAP_LOW) return false;
+            tls = s;
+        }
+    }
+
+    if (interpreter || interp) {
+        if (!dynamic || !backed32(converted, h->phnum, dynamic) ||
+            (interp && !backed32(converted, h->phnum, interp)) ||
+            (tls && tls->filesz && !backed32(converted, h->phnum, tls))) return false;
+        /* Require an in-bounds DT_NULL terminator. The actual relocations
+           and library search are entirely the job of ld.so in ring 3. */
+        uintptr_t off = 0;
+        for (; off < dynamic->filesz; off += 8) {
+            uint32_t tag;
+            memcpy(&tag, image + dynamic->offset + off, sizeof tag);
+            if (!tag) break;
+        }
+        if (off == dynamic->filesz) return false;
+    } else if (h->type != ET_EXEC || dynamic || tls) return false;
+
+    uintptr_t low = interpreter ? ELF32_LD_LOW : interp ? ELF32_APP_LOW : USER_LOW;
+    uintptr_t limit = interpreter ? ELF32_LD_END : interp ? ELF32_APP_END : ELF32_STACK_BOTTOM;
+    uintptr_t bias = h->type == ET_DYN ? low : 0;
+    uintptr_t phdr = 0;
+    bool entry_valid = false;
+    for (unsigned i = 0; i < h->phnum; ++i) {
+        const struct program_header *s = &converted[i];
         if (s->type != PT_LOAD) continue;
-        if (s->offset > size || s->filesz > size - s->offset || s->filesz > s->memsz ||
-            s->vaddr < USER_LOW || s->vaddr >= ELF32_STACK_BOTTOM ||
-            s->memsz > ELF32_STACK_BOTTOM - s->vaddr ||
+        if (s->vaddr < low - bias || s->vaddr >= limit - bias ||
+            s->memsz > limit - bias - s->vaddr ||
             !(s->flags & PF_R) || (s->flags & ~7u) ||
             ((s->flags & PF_W) && (s->flags & PF_X)) ||
             ((s->vaddr ^ s->offset) & (PAGE - 1))) return false;
-        if (s->align > 1 && ((s->align & (s->align - 1)) ||
-            ((s->vaddr ^ s->offset) & (s->align - 1)))) return false;
+        if (s->align > 1 && (bias & (s->align - 1))) return false;
         if (!s->memsz) continue;
         /* Require disjoint pages so permissions never combine into W+X. */
         for (unsigned j = 0; j < i; ++j) {
@@ -305,12 +361,17 @@ static bool inspect32(struct elf *out, const uint8_t *image, size_t size,
                 return false;
         }
         if (s->offset <= h->phoff && end <= s->offset + s->filesz)
-            phdr = s->vaddr + h->phoff - s->offset;
+            phdr = bias + s->vaddr + h->phoff - s->offset;
         if ((s->flags & PF_X) && h->entry >= s->vaddr && h->entry - s->vaddr < s->filesz)
             entry_valid = true;
     }
     if (!phdr || !entry_valid) return false;
-    *out = (struct elf){ image, converted, h->phnum, 0, phdr, h->entry, NULL };
+    for (unsigned i = 0; i < h->phnum; ++i)
+        if (converted[i].type == PT_PHDR &&
+            (converted[i].vaddr + bias != phdr || converted[i].offset != h->phoff ||
+             converted[i].filesz != end - h->phoff)) return false;
+    *out = (struct elf){ image, converted, h->phnum, bias, phdr, h->entry + bias,
+                         interp ? I386_LINKER : NULL };
     return true;
 }
 #endif
@@ -320,9 +381,25 @@ static int launch(const char *path, const uint8_t *image, size_t size,
     struct elf program, linker = {0};
     bool compat = false;
 #ifdef NATIVE_DESKTOP
-    struct program_header converted[128];
+    struct program_header converted[128], ld32[128];
+    bool direct_loader = false;
     compat = size >= 5 && !memcmp(image, "\177ELF\001", 5);
-    if (compat && !inspect32(&program, image, size, converted)) return -ENOEXEC;
+#ifdef NATIVE_DIAGNOSTICS
+    /* Only the diagnostic image can invoke the packaged i386 linker as
+       the main executable. Allow dependency listing with an absolute
+       target and a clean environment, never a normal application launch. */
+    if (compat && !strcmp(path, I386_LINKER)) {
+        if (argc != 3 || strcmp(argv[1], "--list") || argv[2][0] != '/')
+            return -ENOEXEC;
+        static const char *const audit_env[] = {
+            "LC_ALL=C", "LD_LIBRARY_PATH=/lib32:/usr/lib32", NULL
+        };
+        env = audit_env;
+        direct_loader = true;
+    }
+#endif
+    if (compat && !inspect32(&program, image, size, converted, direct_loader))
+        return -ENOEXEC;
 #endif
     if (!compat && !inspect_elf(&program, image, size, false)) return -ENOEXEC;
     const char *adjusted[MAX_POINTERS + 1];
@@ -332,7 +409,7 @@ static int launch(const char *path, const uint8_t *image, size_t size,
         const char *app = !strncmp(path, "/usr/bin/", 9) ? path + 9 :
                           !strncmp(path, "/bin/", 5) ? path + 5 : NULL;
         char marker[128] = "/usr/lib/usherb-arch/app-";
-        if (app && strlen(app) < sizeof marker - strlen(marker)) {
+        if (!compat && app && strlen(app) < sizeof marker - strlen(marker)) {
             strcpy(marker + strlen(marker), app);
             if (pkg_lookup(marker, NULL)) {
                 interpreter = "/usr/lib/usherb-arch/ld-linux-x86-64.so.2";
@@ -349,7 +426,10 @@ static int launch(const char *path, const uint8_t *image, size_t size,
         }
         const uint8_t *ld = pkg_lookup(interpreter, &bytes);
         if (!ld) return -ENOENT;
-        if (!inspect_elf(&linker, ld, bytes, true)) return -ENOEXEC;
+#ifdef NATIVE_DESKTOP
+        if (compat && !inspect32(&linker, ld, bytes, ld32, true)) return -ENOEXEC;
+#endif
+        if (!compat && !inspect_elf(&linker, ld, bytes, true)) return -ENOEXEC;
     }
 
     if (argc > MAX_POINTERS - 2) return -E2BIG;
@@ -400,7 +480,23 @@ static int launch(const char *path, const uint8_t *image, size_t size,
     protect_segments(modes, pages, compat);
     uintptr_t sp = initial_stack(path, &program, linker.bias, argc, argv, envc, env, compat);
 #ifdef NATIVE_DESKTOP
-    if (compat) enter_user32(program.entry, sp);
+    if (compat) {
+        /* Direct --list reserves the normal ET_EXEC interval for ld.so's
+           MAP_FIXED requests, so place its own break above that interval. */
+        uintptr_t heap = direct_loader ? ELF32_APP_END : 0;
+        if (program.interp) {
+            for (unsigned i = 0; i < program.count; ++i) {
+                const struct program_header *p = &program.segments[i];
+                if (p->type == PT_LOAD && p->memsz) {
+                    uintptr_t end = program.bias + p->vaddr + p->memsz;
+                    if (end > heap) heap = end;
+                }
+            }
+            heap = (heap + PAGE - 1) & ~(uintptr_t)(PAGE - 1);
+        }
+        runtime_finish32(heap, direct_loader);
+        enter_user32(program.interp ? linker.entry : program.entry, sp);
+    }
 #endif
     enter_user(program.interp ? linker.entry : program.entry, sp);
 }

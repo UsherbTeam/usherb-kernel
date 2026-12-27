@@ -848,8 +848,10 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
 {
     struct endpoint *s = f->socket;
     if (s->state != CONNECTED) return -ENOTCONN;
-    unsigned allowed = MSG_DONTWAIT | MSG_NOSIGNAL |
-                       (writing ? MSG_MORE : MSG_PEEK | MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    /* Linux tolerates MSG_CMSG_CLOEXEC on sendmsg (e.g. Firefox's Wayland
+     * proxy). Only the receiving call controls the new descriptor flags. */
+    unsigned allowed = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC |
+                       (writing ? MSG_MORE : MSG_PEEK | MSG_WAITALL);
     int packet = s->type != SOCK_STREAM;
     if (packet) allowed |= writing ? MSG_EOR : MSG_TRUNC;
     if (flags & ~allowed) return -EOPNOTSUPP;

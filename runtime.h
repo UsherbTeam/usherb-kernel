@@ -21,8 +21,18 @@ int runtime_sigreturn(struct regs *frame);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);
 int runtime_exec_room(unsigned long bytes);
+/* Native i386: private DSO mappings, interpreter, program and heap must
+   fit below the existing user stack. Static executables retain their
+   original full image range and do not get a dynamic mmap arena. */
+#define ELF32_MAP_LOW      (4UL << 20)
+#define ELF32_LD_LOW       (80UL << 20)
+#define ELF32_LD_END       (88UL << 20)
+#define ELF32_APP_LOW      (96UL << 20)
+#define ELF32_APP_END      (152UL << 20)
+#define ELF32_HEAP_END     (172UL << 20)
 #define ELF32_STACK_BOTTOM (180UL << 20)
 void runtime_init32(void);
+void runtime_finish32(unsigned long heap_start, int direct_loader);
 #else
 #define RUNTIME_SLOTS 8
 #endif

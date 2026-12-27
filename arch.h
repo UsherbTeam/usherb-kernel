@@ -4,6 +4,9 @@
 #ifdef NATIVE_DESKTOP
 /* GDT entry 7, following the 16-byte TSS descriptor. */
 #define USER32_CS 0x3b
+/* Match the Linux x86-64 GDT indexes exported by set_thread_area. */
+#define TLS32_FIRST 12
+#define TLS32_COUNT 3
 #endif
 
 #ifndef __ASSEMBLER__
@@ -26,6 +29,9 @@ int start_init(void);
 void process_init(void);
 void int80_entry(void);
 void int80_dispatch(struct regs *r);
+void compat_reset(void);
+void compat_save(void);
+void compat_restore(void);
 _Noreturn void enter_user32(uintptr_t ip, uintptr_t sp);
 #endif
 int process_wants_reboot(void);

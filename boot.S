@@ -303,6 +303,7 @@ long_mode:
 #ifdef NATIVE_DESKTOP
 .global enter_user32
 enter_user32:
+    movb $1, compat_live(%rip)
     movl $(USER32_CS), %edx
     jmp .Luser
 #endif
@@ -357,6 +358,18 @@ enter_user:
     pushq %rax
 .endm
 
+.macro save_user
+    save_gprs
+#ifdef NATIVE_DESKTOP
+    /* The selector may have changed since set_thread_area returned. Drop
+       cached 32-bit segment bases before saving a different task's MSRs. */
+    cmpb $0, compat_live(%rip)
+    je .Lflat\@
+    call compat_save
+.Lflat\@:
+#endif
+.endm
+
 .macro restore_gprs
     popq %rax
     popq %rdi
@@ -383,7 +396,7 @@ syscall_entry:
     pushq %r11
     pushq $0x23
     pushq %rcx
-    save_gprs
+    save_user
     movq %rsp, %rdi
     call syscall_dispatch
     jmp user_return
@@ -394,7 +407,7 @@ syscall_entry:
 .global int80_entry
 int80_entry:
     cld
-    save_gprs
+    save_user
     movq %rsp, %rdi
     call int80_dispatch
     jmp user_return
@@ -410,7 +423,7 @@ compat_no_syscall:
     movl %ecx, %ecx
     pushq %rcx
     movl $-38, %eax
-    save_gprs
+    save_user
     jmp user_return
 #endif
 
@@ -419,7 +432,7 @@ irq_timer:
     testb $3, 8(%rsp)
     jz irq_wake                  /* interrupt during a kernel idle wait */
     cld
-    save_gprs
+    save_user
     movb $0x20, %al
     outb %al, $0x20
     movq %rsp, %rdi
@@ -437,10 +450,12 @@ resume_task:
     rep movsq
 user_return:
 #ifdef NATIVE_DESKTOP
-    /* Unlike 64-bit code, i386 data accesses use the DS/ES descriptors.
-       Another process may have left these selectors null. */
+    /* The interrupted SS might refer to a now-cleared TLS descriptor.
+       Return through the fixed flat ring-3 stack segment in both ABIs. */
+    movq $0x1b, 152(%rsp)
     cmpq $(USER32_CS), 128(%rsp)
     jne .Lsegments_ready
+    call compat_restore
     movw $0x1b, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -534,6 +549,10 @@ tss_desc:
         .error "wrong i386 userspace selector"
     .endif
     .quad 0x00cffa000000ffff     /* 0x3b user code, D=1 L=0, flat 4 GiB */
+    .zero (TLS32_FIRST * 8) - (. - gdt)
+.global tls32_gdt
+tls32_gdt:
+    .zero TLS32_COUNT * 8
 #endif
 gdt_pointer:
     .word gdt_pointer - gdt - 1

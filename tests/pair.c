@@ -41,7 +41,7 @@ static ssize_t pass(int fd, int right)
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
     memcpy(CMSG_DATA(c), &right, sizeof right);
-    return sendmsg(fd, &m, MSG_NOSIGNAL);
+    return sendmsg(fd, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
 }
 
 static int receive(int fd, int flags)
@@ -51,14 +51,14 @@ static int receive(int fd, int flags)
     union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } buf = {0};
     struct msghdr m = { .msg_iov = vec, .msg_iovlen = 2,
                         .msg_control = buf.data, .msg_controllen = sizeof buf.data };
-    CHECK(recvmsg(fd, &m, MSG_CMSG_CLOEXEC | flags) == ((flags & MSG_TRUNC) ? 5 : 3));
+    CHECK(recvmsg(fd, &m, flags) == ((flags & MSG_TRUNC) ? 5 : 3));
     CHECK(!strcmp(bytes, "ABC") && (m.msg_flags & MSG_TRUNC) && !(m.msg_flags & MSG_CTRUNC));
     struct cmsghdr *c = CMSG_FIRSTHDR(&m);
     CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
           c->cmsg_len == CMSG_LEN(sizeof(int)));
     int right;
     memcpy(&right, CMSG_DATA(c), sizeof right);
-    CHECK(fcntl(right, F_GETFD) == FD_CLOEXEC);
+    CHECK(fcntl(right, F_GETFD) == ((flags & MSG_CMSG_CLOEXEC) ? FD_CLOEXEC : 0));
     return right;
 }
 
@@ -69,7 +69,7 @@ static void rights(int a, int b)
     CHECK(pass(a, data[1]) == 5);
     CHECK(close(data[1]) == 0);
     CHECK(write(a, "next", 4) == 4);
-    int peek = receive(b, MSG_PEEK | MSG_TRUNC);
+    int peek = receive(b, MSG_CMSG_CLOEXEC | MSG_PEEK | MSG_TRUNC);
     CHECK(close(peek) == 0);
     int copy = receive(b, 0);
     CHECK(write(copy, "s", 1) == 1);

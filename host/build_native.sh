@@ -13,6 +13,16 @@ gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -W
 as --32 tests/elf32.S -o build/elf32.o
 ld -m elf_i386 -nostdlib -static -z noexecstack --build-id=none -o build/elf32test build/elf32.o
 python3 tests/elf32.py build/elf32test
+for kind in pie exec; do
+    case "$kind" in
+      pie) flags=(-fPIE -pie) ;;
+      exec) flags=(-fno-pie -no-pie) ;;
+    esac
+    gcc -m32 -O2 -Wall -Wextra -fno-builtin-puts "${flags[@]}" -Wl,--build-id=none \
+        tests/elf32dynamic.c -o build/elf32"$kind" -Wl,--no-as-needed \
+        -l:libdl.so.2 -l:librt.so.1 -l:libm.so.6 -l:libpthread.so.0
+    readelf -Whld build/elf32"$kind" | grep -E 'Class:|Machine:|Type:|interpreter:|NEEDED'
+done
 gcc -O2 -Wall -Wextra -no-pie -fno-pie tests/elf32check.c -o build/elf32check
 gcc -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Ibuild -Wl,--build-id=none \
     tests/wlsession.c build/xdg-shell-protocol.o -lwayland-client -o build/wlsession

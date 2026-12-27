@@ -909,12 +909,8 @@ void vfs_output(int fd, const char *text)
     (void)transfer(fd, (char *)text, strlen(text), 1);
 }
 
-static long vectored(int fd, unsigned long p, size_t count, int writing)
+static long transfer_vectors(int fd, struct file *f, size_t count, size_t bytes, int writing)
 {
-    struct file *f = get(fd);
-    if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
-    size_t bytes;
-    TRY(vectors_copy(p, count, writing, &bytes));
     if (f->kind == SOCKET_NODE)
         return stream_io(f, ipc->vectors, count, bytes, writing, 0, NULL);
     if (f->kind == PIPE_NODE) return pipe_io(f, ipc->vectors, count, bytes, writing);
@@ -929,6 +925,15 @@ static long vectored(int fd, unsigned long p, size_t count, int writing)
         if ((size_t)n != v.len) break;
     }
     return total;
+}
+
+static long vectored(int fd, unsigned long p, size_t count, int writing)
+{
+    struct file *f = get(fd);
+    if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
+    size_t bytes;
+    TRY(vectors_copy(p, count, writing, &bytes));
+    return transfer_vectors(fd, f, count, bytes, writing);
 }
 
 static int unseekable(const struct file *f)
@@ -1046,6 +1051,10 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     *out = s;
     return 0;
 }
+
+#ifdef NATIVE_DESKTOP
+#include "stat32.inc"
+#endif
 
 static int attributes(const char *p, unsigned long dst, int nofollow)
 {

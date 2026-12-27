@@ -15,7 +15,10 @@ def report():
         results = ["PASS" if (BUILD / (name + "." + step + "-ok")).is_file()
                    else "UNCONFIRMED" for step in ("version", "frame", "input")]
         lines.append(f"{name:13} {results[0]:12} {results[1]:12} {results[2]}")
-    lines += ["", "PASS only covers the tested operation. It does not certify full application functionality.",
+    lines += ["", "i386 dynamic PIE and ET_EXEC with glibc  "
+              + ("PASS" if (BUILD / "glibc32-ok").is_file() else "UNCONFIRMED"),
+              "Steam is not bundled. The diagnostic VM checks ELF dependencies only.",
+              "", "PASS only covers the tested operation. It does not certify full application functionality.",
               "UNCONFIRMED means the operation failed or did not complete during the probe.",
               "Input tests use the guest keyboard and mouse. Kate saves a file, Dolphin creates a directory,",
               "Konsole runs a Bash command and Firefox loads a local two-colour HTML document."]

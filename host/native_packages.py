@@ -102,8 +102,20 @@ def collect():
     for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
+                   "elf32pie", "elf32exec",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
+    # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it
+    # separate from /lib/x86_64-linux-gnu, including the i386 ELF loader.
+    for name in ("ld-linux.so.2", "libc.so.6", "libdl.so.2", "librt.so.1",
+                 "libm.so.6", "libpthread.so.0"):
+        source = Path("/usr/lib32") / name
+        blob = volume.add(source, "/lib32/" + name)
+        if not blob.startswith(b"\x7fELF\x01\x01") or blob[18:20] != b"\x03\x00":
+            raise ValueError(f"Expected ELF32 EM_386: {source}")
+        volume.add(source)
+        if name == "ld-linux.so.2":
+            volume.add(source, "/lib/" + name)
     volume.dependencies(BUILD / "kptytest")
     volume.dependencies(BUILD / "wlsession")
     # KPtyProcess registers Konsole sessions before exec'ing Bash.
@@ -183,6 +195,12 @@ def collect():
         b'<cachedir>/tmp/fonts</cachedir></fontconfig>\n')
     volume.files["/usr/share/usherb/native-list"] = "".join(
         f"native {name} {installed(name)}\n" for name in PROGRAMS).encode("ascii")
+    if os.getenv("USHERB_ELF_AUDIT"):
+        if os.getenv("NATIVE_DIAGNOSTICS") != "1":
+            raise ValueError("The installer object is restricted to the disposable test VM")
+        # ld.so --list reads this object only in an unpublished diagnostic
+        # image. It is not in PATH and no login, update or launcher runs.
+        volume.files["/opt/audit/steam.elf"] = Path(os.environ["USHERB_ELF_AUDIT"]).read_bytes()
     volume.versions()
     print("Native payload", len(volume.files), "files,",
           sum(map(len, volume.files.values())) >> 20, "MiB")

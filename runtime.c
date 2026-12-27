@@ -52,6 +52,8 @@ struct vm_state {
     word heap, fb_length, fb_prot;
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
+    word heap32_start;
+    int compat, direct_loader;
 #ifdef NATIVE_DIAGNOSTICS
     struct moz_image moz[3];
 #endif
@@ -831,6 +833,15 @@ enum {
 #ifdef NATIVE_DESKTOP
 static int native_range(word addr, word bytes)
 {
+    if (maps.compat) {
+        if (!maps.heap32_start) return 0;
+        if (addr >= ELF32_MAP_LOW && addr < ELF32_LD_LOW)
+            return bytes <= ELF32_LD_LOW - addr;
+        /* The diagnostic interpreter may map an ET_EXEC at its fixed
+           link address. Its own image and brk are outside this interval. */
+        return maps.direct_loader && addr >= ELF32_APP_LOW &&
+               addr < ELF32_APP_END && bytes <= ELF32_APP_END - addr;
+    }
     return (addr >= MAP_START && addr < MAP_END && bytes <= MAP_END - addr) ||
            (addr >= HIGH && addr < TOP && bytes <= TOP - addr);
 }
@@ -857,6 +868,8 @@ static word free_run(word base, word end, word bytes)
 static long placement(word hint, word count, word flags)
 {
     word bytes = count * PAGE;
+    if (maps.compat && (!maps.heap32_start ||
+        bytes > ELF32_LD_LOW - ELF32_MAP_LOW)) return -ENOMEM;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (hint % PAGE) return -EINVAL;
         if (!native_range(hint, bytes)) return -ENOMEM;
@@ -868,7 +881,8 @@ static long placement(word hint, word count, word flags)
     if (native_range(hint, bytes) && (!(flags & MAP_32BIT) || hint < HIGH) &&
         free_run(hint, hint + bytes, bytes)) return hint;
     word addr;
-    if (flags & MAP_32BIT) addr = free_run(MAP_START, MAP_END, bytes);
+    if (maps.compat) addr = free_run(ELF32_MAP_LOW, ELF32_LD_LOW, bytes);
+    else if (flags & MAP_32BIT) addr = free_run(MAP_START, MAP_END, bytes);
     else {
         addr = free_run(maps.hint, TOP, bytes);
         if (!addr && maps.hint != HIGH) addr = free_run(HIGH, TOP, bytes);
@@ -1721,6 +1735,11 @@ void runtime_init(void)
         runtime_unmap_shared();
         release_private();
     }
+    /* A successful exec clears the i386 TLS descriptors and layout
+       only after a vfork child has detached from the old VM. */
+    compat_reset();
+    maps.compat = maps.direct_loader = 0;
+    maps.heap32_start = 0;
     current.pending.signo = 0;
     saved_signals[running].stack = 0;
 #ifdef NATIVE_DIAGNOSTICS
@@ -1750,7 +1769,7 @@ void runtime_init(void)
 }
 
 #ifdef NATIVE_DESKTOP
-/* Static i386 ET_EXECs commonly start at 0x08048000 in the low mmap
+/* i386 ET_EXECs commonly start at 0x08048000 in the low mmap
    arena. Reserve low pages lazily as RW for loading, including the 16 MiB
    non-executable stack. The loader seals all image pages and denies the
    gaps before iretq. No old mapping survives runtime_init. */
@@ -1761,6 +1780,50 @@ void runtime_init32(void)
     for (word i = 0; i < PAGES; ++i)
         ptes[i] = META(ALLOCATED | READ | WRITE);
     flush();
+}
+
+/* Called after the loader has installed the final segment protections.
+   A PROT_NONE gap in the new image contains no data. Return these unused
+   PTEs to the free-run search without touching the actual load segments. */
+void runtime_finish32(word heap_start, int direct_loader)
+{
+    _Static_assert(FIRST <= ELF32_MAP_LOW && ELF32_MAP_LOW < ELF32_LD_LOW &&
+                   ELF32_LD_LOW < ELF32_LD_END && ELF32_LD_END <= ELF32_APP_LOW &&
+                   ELF32_APP_LOW < ELF32_APP_END && ELF32_APP_END < ELF32_HEAP_END &&
+                   ELF32_HEAP_END < ELF32_STACK_BOTTOM, "i386 layout");
+    for (word i = 0; i < (ELF32_STACK_BOTTOM - FIRST) / PAGE; ++i)
+        if (ptes[i] == META(ALLOCATED)) ptes[i] = 0;
+    maps.compat = 1;
+    maps.direct_loader = direct_loader;
+    maps.heap = maps.heap32_start = heap_start;
+    flush();
+}
+
+static word compat_brk(word requested)
+{
+    if (!maps.heap32_start || requested < maps.heap32_start ||
+        requested > ELF32_HEAP_END) return maps.heap;
+    word old = (maps.heap + PAGE - 1) & ~(word)(PAGE - 1);
+    word end = (requested + PAGE - 1) & ~(word)(PAGE - 1);
+    /* Heap pages are disjoint from both placement ranges. Reject any
+       unexpected overlap before making a single change. */
+    for (word a = old; a < end; a += PAGE)
+        if (*leaf(a)) return maps.heap;
+    for (word a = old; a < end; a += PAGE)
+        *leaf(a) = META(ALLOCATED | READ | WRITE | ANONYMOUS);
+    if (end < old) record_peak(maps.resident);
+    for (word a = end; a < old; a += PAGE) {
+        volatile word *p = leaf(a);
+        word frame = *p & PHYSICAL;
+        if (frame) {
+            give_frame(frame);
+            --maps.resident;
+        }
+        *p = 0;
+    }
+    if (old != end) flush();
+    maps.heap = requested;
+    return requested;
 }
 
 /* The first touch of each anonymous page supplies clean memory. */
@@ -1933,6 +1996,9 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     word zero = 0;
     switch (nr) {
     case 9:
+#ifdef NATIVE_DESKTOP
+        if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
+#endif
         if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);
         return map_private(a, b, c, d, (int)e, f);
@@ -1942,6 +2008,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 #endif
     case 10:
 #ifdef NATIVE_DESKTOP
+        if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
         if (a >= HIGH) return change_pages(a, b, c, 0);
 #endif
         if (a >= SHM_USER) return change_shm(a, b, c, 0);
@@ -1968,6 +2035,9 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a >= SHM_USER) return change_shm(a, b, 0, 1);
         return change_pages(a, b, 0, 1);
     case 12: /* brk returns the unchanged break on failure */
+#ifdef NATIVE_DESKTOP
+        if (maps.compat) return compat_brk(a);
+#endif
         if (a >= HEAP && a <= MAP_START) {
             if (a > maps.heap) {
 #ifdef NATIVE_DESKTOP

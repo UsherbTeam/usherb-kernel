@@ -5,6 +5,7 @@ Never install it on the runner, run maintainer scripts, log into Steam or
 copy the redistributable into a VM archive. Only inspect the file headers.
 """
 import hashlib
+import argparse
 from pathlib import Path
 import subprocess as sp
 import tarfile
@@ -52,7 +53,7 @@ def acquire(work):
     return work/"package"
 
 
-def inspect(work):
+def inspect(work, bootstrap=None):
     directory = acquire(work)
     programs = 0
     for archive in sorted(directory.rglob("*.tar*")):
@@ -73,15 +74,27 @@ def inspect(work):
                 target.write_bytes(data)
                 info = sp.check_output(["readelf", "-Whld", target], text=True)
                 print("Valve bootstrap", entry.name, len(data))
+                if bootstrap and entry.name.removeprefix("./") == "ubuntu12_32/steam":
+                    if (not data.startswith(b"\x7fELF\x01\x01") or data[18:20] != b"\x03\x00"
+                            or "Requesting program interpreter: /lib/ld-linux.so.2]" not in info):
+                        raise RuntimeError("Valve bootstrap ABI changed. Review the new binary first.")
+                    with bootstrap.open("xb") as out:
+                        out.write(data)
+                    print("Isolated diagnostic object", hashlib.sha256(data).hexdigest())
                 for line in info.splitlines():
                     if any(s in line for s in ("Class:", "Machine:", "Requesting program interpreter", "NEEDED")):
                         print(line.strip())
                 programs += 1
     if not programs:
         raise RuntimeError("No bootstrap ELF found in this installer. Check the package layout.")
+    if bootstrap and not bootstrap.is_file():
+        raise RuntimeError("No compatible client object for the diagnostic VM")
     print("Installer inspection only. No Steam process has been started.")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--diagnostic-object", type=Path)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        inspect(Path(temp))
+        inspect(Path(temp), args.diagnostic_object)

@@ -62,6 +62,9 @@ static unsigned active;
 #define current (tasks[active])
 #define owner (tasks[current.leader])
 #define executable (owner.path)
+#ifdef NATIVE_DESKTOP
+#include "tls32.inc"
+#endif
 static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
 
@@ -160,6 +163,9 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     t->state = RUN;
     t->frame = *r;
     t->frame.rax = 0;
+#ifdef NATIVE_DESKTOP
+    compat[slot] = compat[active];
+#endif
     save_fx(t);
     return t;
 }
@@ -616,10 +622,24 @@ static const char *script_shell(const char *path)
     return NULL;
 }
 
+static int exec_arg(word base, unsigned index, size_t width, const char **arg)
+{
+    word offset = index * width;
+    if (base > ~0UL - offset || !user_ok(base + offset, width)) return -14;
+    word ptr = 0;
+    memcpy(&ptr, (const void *)(base + offset), width);
+    *arg = (const char *)ptr;
+    return 0;
+}
+
 /* Dispatch small compiled user programs by their virtual filesystem paths.
  * Copy argv first so no pointers into the old image survive the replacement. */
 static long exec_tool(struct regs *r)
 {
+    size_t width = sizeof(word);
+#ifdef NATIVE_DESKTOP
+    if (r->cs == USER32_CS) width = 4;
+#endif
     static const char *const names[] = {
         "ls", "cat", "uname", "mkdir", "touch", "rm", "write", "clear",
         "reboot", "halt", "pkg", "apt", "pacman", "net", "fbtest", NULL
@@ -653,9 +673,8 @@ static long exec_tool(struct regs *r)
             unsigned long base = v ? r->rdx : r->rsi;
             if (!base) continue;
             for (unsigned i = 0; ; ++i) {
-                unsigned long addr = base + i * sizeof(char *);
-                if (!user_ok(addr, sizeof(char *))) return -14;
-                const char *arg = *(char *const *)addr;
+                const char *arg;
+                if (exec_arg(base, i, width, &arg)) return -14;
                 if (!arg) break;
                 if (i == MAX_ARGS - 1 || !user_str((unsigned long)arg, capacity - used))
                     return -7;
@@ -692,9 +711,8 @@ static long exec_tool(struct regs *r)
     char strings[4096];
     unsigned offsets[MAX_ARGS], used = 0, argc = 0;
     for (; argc < MAX_ARGS; ++argc) {
-        unsigned long addr = r->rsi + argc * sizeof(char *);
-        if (!user_ok(addr, sizeof(char *))) return -14;
-        const char *arg = *(char *const *)addr;
+        const char *arg;
+        if (exec_arg(r->rsi, argc, width, &arg)) return -14;
         if (!arg) break;
         if (!argc) arg = cmd;
         else if (!user_str((unsigned long)arg, sizeof strings - used)) return -7;
@@ -763,31 +781,7 @@ static long thread_signal(int pid, int tid, unsigned sig)
 }
 
 #ifdef NATIVE_DESKTOP
-/* The int 0x80 table has different numbers, register order and pointer
-   widths. Only translate calls with an identical data layout. No fallback
-   into the native syscall table for an unimplemented i386 ABI. */
-static long invoke32(struct regs *r)
-{
-    unsigned nr = (unsigned)r->rax;
-    unsigned arg = (unsigned)r->rbx;
-    switch (nr) {
-    case 1: exit_thread((arg & 255) << 8); return 0;
-    case 252: finish((arg & 255) << 8); return 0;
-    case 20: return process_id();
-    case 64: return process_parent_id();
-    case 224: return process_tid();
-    case 158: return 0; /* sched_yield */
-    case 6: return vfs_call(3, arg, 0, 0, 0, 0, 0);
-    case 3: case 4: { /* read / write */
-        unsigned bytes = (unsigned)r->rdx;
-        if (bytes > 0x7ffff000u) bytes = 0x7ffff000u;
-        long rc = vfs_call(nr == 4, arg, (unsigned)r->rcx, bytes, 0, 0, 0);
-        if (rc == BLOCKED) current.wait_file = vfs_fd_token((int)arg);
-        return rc;
-    }
-    default: return -38;
-    }
-}
+#include "i386.inc"
 #endif
 
 static long invoke(struct regs *r)
@@ -1026,9 +1020,17 @@ void int80_dispatch(struct regs *r)
     current.wait_file = 0;
     unsigned nr = (unsigned)r->rax;
     long rc = invoke32(r);
-    if (rc == BLOCKED) current.state = RETRY;
-    else r->rax = (unsigned)rc;
-    if (current.state != RUN || owner.stopped || owner.fatal || nr == 158)
+#ifdef NATIVE_DIAGNOSTICS
+    /* High bit distinguishes int 0x80 records from native syscall numbers. */
+    diagnostic(current.pid, 0x8000u | (nr & 0x7fffu), rc, nr == 192 ? r->rsi : 0);
+#endif
+    if (rc == BLOCKED) {
+        if (current.state == RUN) current.state = RETRY;
+    } else {
+        r->rax = (uint32_t)rc;
+        current.timed = 0;
+    }
+    if (current.state != RUN || owner.stopped || owner.fatal || nr == 158 || nr == 37)
         schedule(r);
 }
 #endif
@@ -1074,6 +1076,9 @@ void syscall_dispatch(struct regs *r)
 void process_fault(unsigned vector)
 {
     if (!current.leader) return;
+#ifdef NATIVE_DESKTOP
+    if (compat_live) compat_save();
+#endif
     unsigned signal;
     switch (vector) {
     case 0: case 16: case 19: signal = 8; break;

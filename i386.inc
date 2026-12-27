@@ -1,0 +1,163 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by process.c, for compatibility mode int $0x80 only. A 32-bit
+ * pointer is zero-extended, a signed fd or offset is interpreted separately.
+ * Never dispatch an unrecognized number through the amd64 table. */
+extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
+extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
+
+static long file_result32(int fd, long result)
+{
+    if (result == BLOCKED) current.wait_file = vfs_fd_token(fd);
+    return result;
+}
+
+static long clone32(struct regs *r, word flags, word stack, word parent_tid,
+                    word tls, word child_tid)
+{
+    /* i386 passes a pointer to a descriptor, not an FS base. Install it
+     * only in the new thread, inheriting the caller's selector number. */
+    if (flags & 0x10000) {
+        struct user_desc32 desc = {0};
+        unsigned slot = free_slot();
+        if (slot == SLOTS) return -11;
+        if (flags & 0x80000) {
+            if (!user_ok(tls, sizeof desc)) return -14;
+            memcpy(&desc, (const void *)tls, sizeof desc);
+            if (desc.entry - TLS32_FIRST >= TLS32_COUNT) return -22;
+            int rc = desc32_valid(&desc);
+            if (rc) return rc;
+        }
+        /* No preemption or allocation between free_slot and clone_thread. */
+        long id = clone_thread(r, flags & ~0x80000UL, stack, parent_tid, child_tid, 0);
+        if (id > 0 && (flags & 0x80000))
+            compat[slot].tls[desc.entry - TLS32_FIRST] = desc;
+        return id;
+    }
+    if (flags == (0x100 | 0x4000 | 17))
+        return fork_child(r, 0, 0, 1, stack);
+    const word set = 0x01000000, clear = 0x00200000;
+    if ((flags & ~(set | clear)) != 17 || stack) return -22;
+    if ((flags & (set | clear)) && !user_writable(child_tid, sizeof(int))) return -14;
+    return fork_child(r, (flags & set) ? child_tid : 0, (flags & clear) ? child_tid : 0, 0, 0);
+}
+
+static long invoke32(struct regs *r)
+{
+    unsigned nr = (uint32_t)r->rax;
+    word a = (uint32_t)r->rbx, b = (uint32_t)r->rcx, c = (uint32_t)r->rdx;
+    word d = (uint32_t)r->rsi, e = (uint32_t)r->rdi, f = (uint32_t)r->rbp;
+    const word max_io = 0x7ffff000u;
+    switch (nr) {
+    case 1: exit_thread((a & 255) << 8); return 0;
+    case 252: finish((a & 255) << 8); return 0;
+    case 2: case 190: return fork_child(r, 0, 0, nr == 190, 0);
+    case 120: return clone32(r, a, b, c, d, e);
+    case 7: case 114:
+        if (nr == 114 && d) return -38; /* i386 rusage has 32-bit timeval */
+        return wait_child((int)a, b, (unsigned)c, 0);
+    case 11: {
+        if (active != current.leader || has_siblings()) return -16;
+        struct regs args = *r;
+        args.rdi = a; args.rsi = b; args.rdx = c;
+        long rc = exec_tool(&args);
+        if (!rc) *r = args; /* built-in 64-bit applet */
+        return rc;
+    }
+    case 20: return process_id();
+    case 64: return process_parent_id();
+    case 224: return process_tid();
+    case 37: return send_signal((int)a, b);
+    case 238: return thread_signal(0, (int)a, b);
+    case 270: return (int)a > 0 ? thread_signal((int)a, (int)b, c) : -22;
+    case 57: return runtime_call(109, a, b, 0, 0, 0, 0);
+    case 65: return runtime_pgid();
+    case 66: return runtime_call(112, 0, 0, 0, 0, 0, 0);
+    case 132: case 147: return runtime_call(nr == 132 ? 121 : 124, a, 0, 0, 0, 0, 0);
+    case 24: case 199: return runtime_call(102, 0, 0, 0, 0, 0, 0);
+    case 47: case 200: return runtime_call(104, 0, 0, 0, 0, 0, 0);
+    case 49: case 201: return runtime_call(107, 0, 0, 0, 0, 0, 0);
+    case 50: case 202: return runtime_call(108, 0, 0, 0, 0, 0, 0);
+    case 60: return runtime_call(95, a, 0, 0, 0, 0, 0);
+    case 122: return runtime_call(63, a, 0, 0, 0, 0, 0);
+    case 158: return 0; /* int80_dispatch yields below */
+    case 168: return poll_read(a, b, (int)c < 0 ? FOREVER : c);
+    case 172: return vfs_call(157, a, b, c, d, e, 0); /* prctl */
+    case 175: return runtime_call(14, a, b, c, d, 0, 0); /* rt_sigprocmask */
+    case 176: return runtime_call(127, a, b, 0, 0, 0, 0);
+    case 240: case 422: /* Untimed futex or explicit 64-bit timespec. */
+        if (nr == 240 && d && ((b & 127) == 0 || (b & 127) == 9)) return -38;
+        return runtime_call(202, a, b, c, d, e, f);
+    case 243: case 244: return thread_area32(a, nr == 243);
+    case 258: return runtime_call(218, a, 0, 0, 0, 0, 0);
+    case 318: return runtime_call(309, a, b, 0, 0, 0, 0);
+    case 340: return runtime_call(302, a, b, c, d, 0, 0); /* prlimit64 */
+    case 355: return runtime_call(318, a, b, c, 0, 0, 0);
+    case 403: case 406: return runtime_call(nr == 403 ? 228 : 229, a, b, 0, 0, 0, 0);
+    case 407: return runtime_call(230, a, b, c, d, 0, 0);
+
+    case 45: return runtime_call(12, a, 0, 0, 0, 0, 0);
+    case 91: return runtime_call(11, a, b, 0, 0, 0, 0);
+    case 125: return runtime_call(10, a, b, c, 0, 0, 0);
+    case 163: return runtime_call(25, a, b, c, d, e, 0);
+    case 192: return runtime_call(9, a, b, c, d, (int)e, f << 12); /* mmap2 */
+    case 219: return runtime_call(28, a, b, c, 0, 0, 0);
+
+    case 3: case 4:
+        return file_result32(a, vfs_call(nr == 4, a, b, c > max_io ? max_io : c, 0, 0, 0));
+    case 145: case 146:
+        return file_result32(a, vfs_compat_vec(a, b, c, nr == 146));
+    case 180: case 181:
+        return file_result32(a, vfs_call(nr == 180 ? 17 : 18, a, b,
+                             c > max_io ? max_io : c, (e << 32) | d, 0, 0));
+    case 5: return vfs_call(2, a, b, c, 0, 0, 0);
+    case 6: return vfs_call(3, a, 0, 0, 0, 0, 0);
+    case 8: return vfs_call(85, a, b, 0, 0, 0, 0);
+    case 10: return vfs_call(87, a, 0, 0, 0, 0, 0);
+    case 12: return vfs_call(80, a, 0, 0, 0, 0, 0);
+    case 19: {
+        long pos = vfs_call(8, a, (int)b, c, 0, 0, 0);
+        return pos > INT32_MAX ? -75 : pos;
+    }
+    case 33: return vfs_call(21, a, b, 0, 0, 0, 0);
+    case 39: return vfs_call(83, a, b, 0, 0, 0, 0);
+    case 40: return vfs_call(84, a, 0, 0, 0, 0, 0);
+    case 41: return vfs_call(32, a, 0, 0, 0, 0, 0);
+    case 42: return vfs_call(22, a, 0, 0, 0, 0, 0);
+    case 54: /* Only identical wire layouts; fb_fix_screeninfo is different. */
+        if (b != 0x5401 && b != 0x540f && b != 0x5413 && b != 0x541b &&
+            b != 0x5421 && b != 0x5429 && b != 0x802c542a) return -25;
+        return vfs_call(16, a, b, c, 0, 0, 0);
+    case 55: case 221: /* No struct flock or flock64 conversion yet. */
+        if (b > 4 && b != 1030 && b != 1033 && b != 1034) return -38;
+        return vfs_call(72, a, b, c, 0, 0, 0);
+    case 63: return vfs_call(33, a, b, 0, 0, 0, 0);
+    case 85: return vfs_call(89, a, b, c, 0, 0, 0);
+    case 93: return vfs_call(77, a, (int)b, 0, 0, 0, 0);
+    case 118: case 148: return vfs_call(nr == 118 ? 74 : 75, a, 0, 0, 0, 0, 0);
+    case 133: return vfs_call(81, a, 0, 0, 0, 0, 0);
+    case 140: { /* _llseek(fd, high, low, result, whence) */
+        if (!user_writable(d, sizeof(word))) return -14;
+        long pos = vfs_call(8, a, (b << 32) | c, e, 0, 0, 0);
+        if (pos < 0) return pos;
+        memcpy((void *)d, &pos, sizeof pos);
+        return 0;
+    }
+    case 183: return vfs_call(79, a, b, 0, 0, 0, 0);
+    case 194: return vfs_call(77, a, (c << 32) | b, 0, 0, 0, 0);
+    case 195: case 196: return vfs_compat_stat(-100, a, b, nr == 196 ? 0x100 : 0);
+    case 197: return (int)a < 0 ? -9 : vfs_compat_stat(a, 0, b, 0x1000);
+    case 220: return vfs_call(217, a, b, c, 0, 0, 0);
+    case 295: return vfs_call(257, a, b, c, d, 0, 0);
+    case 296: return vfs_call(258, a, b, c, 0, 0, 0);
+    case 300: return vfs_compat_stat((int)a, b, c, d);
+    case 301: return vfs_call(263, a, b, c, 0, 0, 0);
+    case 305: return vfs_call(267, a, b, c, d, 0, 0);
+    case 307: return vfs_call(269, a, b, c, 0, 0, 0);
+    case 330: return vfs_call(292, a, b, c, 0, 0, 0);
+    case 331: return vfs_call(293, a, b, 0, 0, 0, 0);
+    case 356: return vfs_call(319, a, b, 0, 0, 0, 0);
+    case 383: return vfs_call(332, a, b, c, d, e, 0); /* statx */
+    case 439: return vfs_call(439, a, b, c, d, 0, 0);
+    default: return -38;
+    }
+}
