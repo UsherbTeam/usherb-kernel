@@ -13,8 +13,13 @@
 
 #define MIB (1024UL * 1024UL)
 #define USER_LOW (4 * MIB)
+#ifdef NATIVE_DESKTOP
+#define INTERP_LOW (92 * MIB)
+#define IMAGE_END (96 * MIB)
+#else
 #define INTERP_LOW (14 * MIB)
 #define IMAGE_END (16 * MIB)
+#endif
 #define USER_END (196 * MIB)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -45,7 +50,12 @@ enum {
     ET_EXEC = 2, ET_DYN = 3, EM_X86_64 = 62, PT_LOAD = 1, PT_INTERP = 3,
     PF_X = 1, PF_W = 2, PF_R = 4, PAGE = 4096,
     IMAGE_PAGES = (IMAGE_END - USER_LOW) / PAGE, MAPPED = 8,
-    MAX_POINTERS = 128, ARG_BYTES = 128 * 1024,
+#ifdef NATIVE_DESKTOP
+    MAX_POINTERS = 512,
+#else
+    MAX_POINTERS = 128,
+#endif
+    ARG_BYTES = 128 * 1024,
     ENOENT = 2, E2BIG = 7, ENOEXEC = 8
 };
 
@@ -81,6 +91,9 @@ static uint64_t startup_word(uint32_t cpu_ecx) {
 }
 
 int start_init(void) {
+#ifdef NATIVE_DESKTOP
+    process_init();
+#endif
     static const char *const args[] = { INIT_PATH, NULL };
     static const char *const env[] = {
         "HOME=/root", "PATH=/bin:/usr/bin", "TERM=dumb", "NO_COLOR=1",
@@ -261,6 +274,21 @@ static int launch(const char *path, const uint8_t *image, size_t size,
     }
     if (total > ARG_BYTES) return -E2BIG;
 
+#ifdef NATIVE_DESKTOP
+    /* Count file-backed pages conservatively before discarding the old
+       image. Anonymous BSS pages are populated on first access. */
+    size_t need = ARG_BYTES + 4 * PAGE;
+    const struct elf *objects[] = {&program, &linker};
+    for (unsigned i = 0; i < COUNT(objects); ++i) {
+        const struct elf *obj = objects[i];
+        for (unsigned j = 0; j < obj->count; ++j) {
+            const struct program_header *p = &obj->segments[j];
+            if (p->type == PT_LOAD && p->filesz)
+                need += p->filesz + 2 * PAGE;
+        }
+    }
+    if (!runtime_exec_room(need)) return -12;
+#endif
     runtime_init();
     vfs_exec();
     runtime_clear_user();
@@ -274,8 +302,8 @@ static int launch(const char *path, const uint8_t *image, size_t size,
 
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
     if (!bash_bytes) {
-        console_write("Bash ELF: expected a Bash module <= 8 MiB, optional archive "
-                      "<= 128 MiB and a 2048 MiB VM\n");
+        console_write("Bash ELF: expected a Bash module <= 8 MiB and an optional "
+                      "archive <= 128 MiB\n");
         return -1;
     }
     launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, argc, argv, env);
@@ -298,7 +326,18 @@ static void hex(uintptr_t value) {
 }
 
 _Noreturn void arch_fault(const uintptr_t *frame, uintptr_t cr2) {
-    if ((frame[3] & 3) == 3) process_fault(frame[0]);
+    if ((frame[3] & 3) == 3) {
+#ifdef NATIVE_DESKTOP
+        console_write("\nUser fault vector="); hex(frame[0]);
+        console_write(" error="); hex(frame[1]);
+        console_write(" rip="); hex(frame[2]);
+        if (frame[0] == 14) {
+            console_write(" cr2="); hex(cr2);
+        }
+        console_write("\n");
+#endif
+        process_fault(frame[0]);
+    }
     console_write("\nCPU fault vector="); hex(frame[0]);
     console_write(" error="); hex(frame[1]);
     console_write("\nrip="); hex(frame[2]);

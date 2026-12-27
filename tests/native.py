@@ -4,6 +4,10 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
+import select
+import time
+from qt import save_frame
+from yde import key, READY
 import tempfile
 from boot import boot, ROOT, PROMPT
 
@@ -24,6 +28,37 @@ def session():
         if "Native desktop disk mounted." not in banner:
             raise AssertionError("Native application volume unavailable")
         yield vm
+
+
+def application(name):
+    with session() as vm:
+        vm.process.stdin.write(b"yde\n")
+        vm.process.stdin.flush()
+        vm.expect(READY, timeout=40)
+        time.sleep(.8)
+        key(vm, "f3")
+        for _ in range(("dolphin", "kate", "konsole", "firefox").index(name)):
+            key(vm, "down")
+        key(vm, "ret")
+        log = bytearray()
+        end = time.monotonic() + 70
+        while time.monotonic() < end:
+            if select.select([vm.process.stdout], [], [], .25)[0]:
+                data = os.read(vm.process.stdout.fileno(), 4096)
+                if not data:
+                    raise RuntimeError("VM exited")
+                log.extend(data)
+                print(data.decode(errors="replace").strip(), flush=True)
+                if b"Usherb QPA: first frame" in log or b"User fault" in log or b"native exit" in log:
+                    break
+        time.sleep(2)
+        w, h, frame = vm.screenshot()
+        save_frame(vm, "native-" + name)
+        colors = len(set(frame[i:i+3] for i in range(0, len(frame), 45)))
+        print(name, "frame size", w, h, "sample colors", colors)
+        if b"Usherb QPA: first frame" not in log or (w, h) != (800, 600) or colors < 8:
+            raise AssertionError(name + " failed to present its own window")
+        key(vm, "f4", "alt")
 
 
 def versions():
@@ -47,4 +82,7 @@ def versions():
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
-        versions()
+        if len(sys.argv) > 1:
+            application(sys.argv[1])
+        else:
+            versions()

@@ -1413,6 +1413,9 @@ static int launch(char *const argv[])
         int status;
         pid_t rc;
         do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
+#ifdef NATIVE_DESKTOP
+        if (argv[0] == native_path && rc > 0) fprintf(stderr, "native exit %s status=%d\n", app, status);
+#endif
         if (rc < 0)
             snprintf(problem, sizeof problem, "Ошибка ожидания %s: %s", app, strerror(errno));
         else if (!WIFEXITED(status) || WEXITSTATUS(status)) {

@@ -20,8 +20,25 @@ jobs:
       - name: Build native kernel and root volume
         run: make -j3 NATIVE_DESKTOP=1 build/usherb.iso build/empty.img build/qpa/libqusherb.so
       - name: Assemble a standalone VMware machine
+        id: image
         run: |
           python3 host/native_packages.py build/desktop.img
           python3 host/native_vm.py 3072
       - name: Execute each distribution ELF in Usherb without networking
         run: python3 tests/native.py
+      - name: Exercise guest graphics with real input and capture the screen
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: |
+          failed=0
+          for app in kate dolphin konsole; do
+            python3 tests/native.py "$app" || failed=1
+          done
+          exit "$failed"
+      - name: Save actual desktop frames
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-screens
+          path: build/native-*.p*
+          if-no-files-found: ignore
+          retention-days: 14

@@ -18,7 +18,11 @@ enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
     EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38, EOVERFLOW = 75,
     PAGE = 4096, FIRST = 4 << 20, LAST = 196 << 20,
+#ifdef NATIVE_DESKTOP
+    HEAP = 96 << 20, MAP_START = 128 << 20, MAP_END = 180 << 20,
+#else
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
+#endif
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
     SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
@@ -39,25 +43,45 @@ struct runtime {
     int pid, pgid, sid;
     word fb_length, fb_prot;
     struct action actions[64];
+#ifdef NATIVE_DESKTOP
+    word resident, tables, hint;
+#else
     unsigned char pages[PAGES];
+#endif
 };
 
-/* boot.S clears this supervisor-only region. Each slot owns its lower
-   page tables, so switching tasks never copies the 192 MiB user image. */
+#ifdef NATIVE_DESKTOP
+#define HIGH (4UL << 30)
+#define TOP (20UL << 30)
+#define DIRECTORIES ((TOP - HIGH) >> 21)
+#endif
+
+/* boot.S clears this supervisor-only region. Each address space owns
+   page tables, so switching tasks never copies the user image. */
 struct space {
     struct runtime state;
     _Alignas(PAGE) volatile word user[PAGES];
     word pixels[FB_WINDOW / PAGE];
     word shared[SHM_SLOTS][WINDOW / PAGE];
+#ifdef NATIVE_DESKTOP
+    _Alignas(PAGE) word directory[DIRECTORIES];
+#endif
 };
+#ifdef NATIVE_DESKTOP
+#define spaces ((struct space *)(480UL << 20))
+_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (24UL << 20), "native page tables");
+#else
 #define spaces ((struct space *)(304UL << 20))
-_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (12UL << 20), "page table reserve");
+_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (6UL << 20), "page table reserve");
+#endif
 _Static_assert(FB_MAX_BYTES <= FB_WINDOW && FB_USER % (2UL << 20) == 0 &&
                FB_WINDOW % (2UL << 20) == 0 &&
                (FB_USER >> 30) == ((FB_USER + FB_WINDOW - 1) >> 30), "framebuffer window");
 _Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
+#ifndef NATIVE_DESKTOP
 _Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= FB_USER,
                "supervisor identity map");
+#endif
 /* Scheduler slots carry their own TLS and signal mask. Only leaders own
    page tables. The leader's address space outlives its initiating thread. */
 static struct thread_state {
@@ -97,10 +121,13 @@ static void flush(void)
     __asm__ volatile ("mov %0,%%cr3" :: "r"(cr3()) : "memory");
 }
 
+#ifndef NATIVE_DESKTOP
 static word backing(unsigned slot)
 {
     return (480UL << 20) + slot * (LAST - FIRST);
 }
+
+#endif
 
 /* Linux tasks have identical virtual ranges but different physical frames.
    Keep supervisor writes possible even to read-only pages (CR0.WP clear). */
@@ -113,10 +140,186 @@ static word private_entry(word physical, unsigned mode, word dirty)
     return physical | flags | (dirty & PTE_DIRTY);
 }
 
+#ifndef NATIVE_DESKTOP
 static void update(word i, word dirty)
 {
     ptes[i] = private_entry(backing(active) + i * PAGE, current.pages[i], dirty);
 }
+
+#endif
+
+#ifdef NATIVE_DESKTOP
+/* The small images below 196 MiB retain their fixed ELF and stack ABI.
+   Large allocations use sparse x86-64 tables above 4 GiB. Keep the low
+   identity map supervisor-only outside explicitly mapped user windows. */
+#define PHYSICAL 0x000ffffffffff000UL
+#define FRAME_FIRST (512UL << 20)
+#define FRAME_END   (2016UL << 20)
+#define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
+#define BLOCK (512UL * PAGE)
+#define ANONYMOUS 32u
+/* x86-64 bits 52..57 of a 4-KiB leaf are software-available. An allocated
+   nonpresent leaf represents a zero-filled page, with its permissions. */
+#define MODE(x) ((unsigned)(((x) >> 52) & 63))
+#define META(mode) ((word)(mode) << 52)
+
+static word recycled, virgin = FRAME_FIRST, available = FRAME_COUNT;
+
+static word frame_alias(word frame)
+{
+    return frame;
+}
+
+/* Kernel mode is nonpreemptible. Batch callers count their needs before
+   replacing any PTE. A page is cleared or completely copied before use. */
+static word take_frame(void)
+{
+    word frame = recycled;
+    if (frame) recycled = *(word *)frame_alias(frame);
+    else {
+        frame = virgin;
+        virgin += PAGE;
+    }
+    --available;
+    return frame;
+}
+
+static void give_frame(word frame)
+{
+    *(word *)frame_alias(frame) = recycled;
+    recycled = frame;
+    ++available;
+}
+
+static void clear_bytes(word dst, word count);
+static void copy_bytes(word dst, word src, word count);
+
+static word native_entry(word frame, unsigned mode)
+{
+    return META(mode) | (frame ? private_entry(frame, mode, 0) : 0);
+}
+
+static volatile word *leaf(word addr)
+{
+    if (addr >= FIRST && addr < LAST) return &ptes[(addr - FIRST) / PAGE];
+    if (addr < HIGH || addr >= TOP) return NULL;
+    word dir = spaces[active].directory[(addr - HIGH) / BLOCK];
+    if (!dir) return NULL;
+    volatile word *table = (volatile word *)frame_alias(dir & PHYSICAL);
+    return &table[(addr / PAGE) & 511];
+}
+
+static int populate(volatile word *p)
+{
+    word old = *p;
+    if (old & 1) return 1;
+    if (!available) return 0;
+    word frame = take_frame();
+    clear_bytes(frame_alias(frame), PAGE);
+    *p = native_entry(frame, MODE(old));
+    ++current.resident;
+    return 1;
+}
+
+int runtime_fault(word addr, word error)
+{
+    /* Never fix up a protection violation or a reserved-bit fault. */
+    if (!initialized || (error & (1 | 8))) return 0;
+    volatile word *p = leaf(addr);
+    if (!p || (*p & 1)) return 0;
+    unsigned mode = MODE(*p);
+    if (!(mode & ALLOCATED) || !(mode & 7) ||
+        ((error & 2) && !(mode & WRITE)) || ((error & 16) && !(mode & EXEC))) return 0;
+    if (!populate(p)) return 0;
+    __asm__ volatile ("invlpg (%0)" :: "r"(addr) : "memory");
+    return 1;
+}
+
+/* Pre-fault kernel copy buffers so an out-of-memory condition is returned
+   to the caller instead of faulting halfway through a kernel memcpy. */
+static int native_access(word addr, word size, unsigned mask)
+{
+    word limit = addr >= HIGH ? TOP : LAST;
+    if (addr < FIRST || addr >= limit || size > limit - addr ||
+        size > (available + current.resident) * PAGE) return 0;
+    for (word a = addr & ~(word)(PAGE - 1); a < addr + size; a += PAGE) {
+        volatile word *p = leaf(a);
+        if (!p || !(MODE(*p) & mask) || !populate(p)) return 0;
+    }
+    return 1;
+}
+
+static void release_leaves(volatile word *table, word count)
+{
+    for (word i = 0; i < count; ++i) {
+        word frame = table[i] & PHYSICAL;
+        if (frame) give_frame(frame);
+        table[i] = 0;
+    }
+}
+
+static void release_private(void)
+{
+    release_leaves(ptes, PAGES);
+    for (word i = 0; i < DIRECTORIES; ++i) {
+        word table = spaces[active].directory[i] & PHYSICAL;
+        if (!table) continue;
+        release_leaves((volatile word *)frame_alias(table), 512);
+        spaces[active].directory[i] = 0;
+        give_frame(table);
+    }
+    current.tables = current.resident = 0;
+    current.hint = HIGH;
+    flush();
+}
+
+int runtime_exec_room(word bytes)
+{
+    return bytes <= (available + current.resident + current.tables) * PAGE;
+}
+
+static void copy_leaves(volatile word *target, const volatile word *source, word count)
+{
+    for (word i = 0; i < count; ++i) {
+        word old = source[i], frame = old & PHYSICAL;
+        if (frame) {
+            word copy = take_frame();
+            copy_bytes(frame_alias(copy), frame_alias(frame), PAGE);
+            target[i] = native_entry(copy, MODE(old));
+        } else target[i] = old;
+    }
+}
+
+static void copy_private(struct space *child, const struct space *parent)
+{
+    copy_leaves(child->user, parent->user, PAGES);
+    for (word i = 0; i < DIRECTORIES; ++i) {
+        word source = parent->directory[i] & PHYSICAL;
+        if (!source) {
+            child->directory[i] = 0;
+            continue;
+        }
+        word table = take_frame();
+        copy_leaves((volatile word *)frame_alias(table),
+                    (const volatile word *)frame_alias(source), 512);
+        child->directory[i] = table | 7;
+    }
+}
+
+/* Re-expanding brk exposes zeroes even when part of an old page remains.
+   Empty demand pages have no data to clear. */
+static void heap_clear(word addr, word length)
+{
+    while (length) {
+        word off = addr % PAGE, n = PAGE - off;
+        if (n > length) n = length;
+        word frame = *leaf(addr) & PHYSICAL;
+        if (frame) clear_bytes(frame_alias(frame) + off, n);
+        addr += n;
+        length -= n;
+    }
+}
+#endif
 
 /* No user instruction or interrupt-driven switch occurs while the directory
    is being replaced. The kernel, GRUB modules and physical aliases stay put. */
@@ -128,6 +331,10 @@ static void install_space(void)
     word *l2 = (word *)(l3[0] & mask);
     word *video = (word *)(l3[FB_USER >> 30] & mask);
     struct space *s = &spaces[active];
+#ifdef NATIVE_DESKTOP
+    for (word i = 0; i < DIRECTORIES; i += 512)
+        l3[(HIGH >> 30) + i / 512] = (word)&s->directory[i] | 7;
+#endif
     for (word i = 0; i < PAGES; i += 512)
         l2[(FIRST >> 21) + i / 512] = (word)&s->user[i] | 7;
     for (word i = 0; i < FB_WINDOW / PAGE; i += 512)
@@ -256,6 +463,9 @@ static const struct mapping *shared_range(word addr, word size)
 
 static int user_access(word addr, word size, unsigned mask)
 {
+#ifdef NATIVE_DESKTOP
+    if (addr >= HIGH || addr < LAST) return native_access(addr, size, mask);
+#endif
     if (addr >= FB_USER) {
         word offset = addr - FB_USER;
         return offset < current.fb_length && size <= current.fb_length - offset &&
@@ -265,11 +475,15 @@ static int user_access(word addr, word size, unsigned mask)
         const struct mapping *m = shared_range(addr, size);
         return m && (m->prot & mask);
     }
+#ifdef NATIVE_DESKTOP
+    return 0;
+#else
     if (addr < FIRST || addr >= LAST || size > LAST - addr) return 0;
     if (!size) return 1;
     for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
         if (!(current.pages[i] & mask)) return 0;
     return 1;
+#endif
 }
 
 int user_ok(word addr, word size)
@@ -298,6 +512,9 @@ static long put(word addr, const void *value, word size)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+static word private_pages(void) { return current.resident; }
+#else
 /* RAM is mapped eagerly. Use the private pages actually materialized by
    loading files or writing memory as an RSS estimate. Sample before losing
    dirty bits (exec, munmap, fixed overlays), on fork, exit and on request. */
@@ -308,6 +525,7 @@ static word private_pages(void)
         if (ptes[i] & PTE_DIRTY) ++n;
     return n;
 }
+#endif
 
 static void record_peak(word pages)
 {
@@ -354,6 +572,188 @@ enum {
     MAP_FIXED_NOREPLACE = 0x100000
 };
 
+#ifdef NATIVE_DESKTOP
+static int native_range(word addr, word bytes)
+{
+    return (addr >= MAP_START && addr < MAP_END && bytes <= MAP_END - addr) ||
+           (addr >= HIGH && addr < TOP && bytes <= TOP - addr);
+}
+
+/* No fixed VMA count: scan software allocation bits, skipping absent 2 MiB
+   tables in a single step. Most new mappings start at the last free hint. */
+static word free_run(word base, word end, word bytes)
+{
+    word start = base;
+    for (word addr = base; addr < end;) {
+        volatile word *p = leaf(addr);
+        if (!p) {
+            addr = (addr & ~(BLOCK - 1)) + BLOCK;
+            if (addr > end) addr = end;
+        } else {
+            addr += PAGE;
+            if (*p) start = addr;
+        }
+        if (addr - start >= bytes) return start;
+    }
+    return 0;
+}
+
+static long placement(word hint, word count, word flags)
+{
+    word bytes = count * PAGE;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (hint % PAGE) return -EINVAL;
+        if (!native_range(hint, bytes)) return -ENOMEM;
+        if ((flags & MAP_FIXED_NOREPLACE) && !free_run(hint, hint + bytes, bytes))
+            return -EEXIST;
+        return hint;
+    }
+    hint -= hint % PAGE;
+    if (native_range(hint, bytes) && (!(flags & MAP_32BIT) || hint < HIGH) &&
+        free_run(hint, hint + bytes, bytes)) return hint;
+    word addr;
+    if (flags & MAP_32BIT) addr = free_run(MAP_START, MAP_END, bytes);
+    else {
+        addr = free_run(current.hint, TOP, bytes);
+        if (!addr && current.hint != HIGH) addr = free_run(HIGH, TOP, bytes);
+    }
+    return addr ? (long)addr : -ENOMEM;
+}
+
+static word table_cost(word addr, word span)
+{
+    word needed = 0;
+    if (addr >= HIGH)
+        for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK)
+            if (!leaf(a)) ++needed;
+    return needed;
+}
+
+static void install_tables(word addr, word span)
+{
+    if (addr < HIGH) return;
+    for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK) {
+        word *dir = &spaces[active].directory[(a - HIGH) / BLOCK];
+        if (*dir) continue;
+        word page = take_frame();
+        clear_bytes(frame_alias(page), PAGE);
+        *dir = page | 7;
+        ++current.tables;
+    }
+}
+
+static void trim_tables(word addr, word span)
+{
+    if (addr < HIGH) return;
+    if (addr < current.hint) current.hint = addr;
+    for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK) {
+        word *dir = &spaces[active].directory[(a - HIGH) / BLOCK];
+        if (!*dir) continue;
+        word frame = *dir & PHYSICAL;
+        volatile word *table = (volatile word *)frame_alias(frame);
+        unsigned i = 0;
+        while (i < 512 && !table[i]) ++i;
+        if (i < 512) continue;
+        *dir = 0;
+        give_frame(frame);
+        --current.tables;
+    }
+}
+
+static long native_map(word addr, word span, unsigned mode, const unsigned char *file,
+                       word bytes, word flags)
+{
+    /* Validate the entire fixed overlay before discarding old mappings.
+       Immutable package and memfd bytes are copied from supervisor aliases.
+       Reservations beyond EOF and anonymous pages stay lazy. */
+    word need = table_cost(addr, span);
+    for (word i = 0; i < bytes; i += PAGE) {
+        volatile word *p = leaf(addr + i);
+        if (!p || !(*p & PHYSICAL)) ++need;
+    }
+    if (need > available) return -ENOMEM;
+    install_tables(addr, span);
+    for (word i = 0; i < span; i += PAGE) {
+        volatile word *p = leaf(addr + i);
+        word frame = *p & PHYSICAL;
+        if (i < bytes) {
+            if (!frame) {
+                frame = take_frame();
+                ++current.resident;
+            }
+            word n = bytes - i < PAGE ? bytes - i : PAGE;
+            copy_bytes(frame_alias(frame), (word)(file + i), n);
+            if (n < PAGE) clear_bytes(frame_alias(frame) + n, PAGE - n);
+        } else if (frame) {
+            give_frame(frame);
+            --current.resident;
+            frame = 0;
+        }
+        *p = native_entry(frame, mode);
+    }
+    if (addr >= HIGH && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+        current.hint = addr + span;
+    flush();
+    return addr;
+}
+
+static long change_pages(word addr, word length, word prot, int unmap)
+{
+    if (addr % PAGE || (prot & ~7UL)) return -EINVAL;
+    if (unmap && (!length || !native_range(addr, length))) return -EINVAL;
+    if (!(addr >= FIRST && addr < LAST && length <= LAST - addr) &&
+        !(addr >= HIGH && addr < TOP && length <= TOP - addr)) return -ENOMEM;
+    if (!length) return 0;
+    word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
+    if (!unmap) {
+        for (word a = addr; a < addr + span; a += PAGE) {
+            volatile word *p = leaf(a);
+            if (!p || !(MODE(*p) & ALLOCATED)) return -ENOMEM;
+            if ((prot & WRITE) && (MODE(*p) & SHARED_RO)) return -13;
+        }
+    }
+    record_peak(current.resident);
+    for (word a = addr; a < addr + span; a += PAGE) {
+        volatile word *p = leaf(a);
+        if (!p) continue;
+        word frame = *p & PHYSICAL;
+        if (unmap) {
+            if (frame) {
+                give_frame(frame);
+                --current.resident;
+            }
+            *p = 0;
+        } else *p = native_entry(frame, (MODE(*p) & ~7u) | prot);
+    }
+    if (unmap) trim_tables(addr, span);
+    flush();
+    return 0;
+}
+
+/* Linux MADV_DONTNEED on private anonymous mappings is a useful way for
+   allocators to return physical pages without giving up a virtual arena. */
+static long advise(word addr, word length, word how)
+{
+    if (addr % PAGE || !native_range(addr, length)) return -EINVAL;
+    if (how <= 3 || how == 14 || how == 15 || how == 16 || how == 17) return 0;
+    if (how != 4) return -EINVAL;
+    for (word a = addr; a < addr + length; a += PAGE) {
+        volatile word *p = leaf(a);
+        if (!p || !(MODE(*p) & ANONYMOUS)) return -EINVAL;
+    }
+    record_peak(current.resident);
+    for (word a = addr; a < addr + length; a += PAGE) {
+        volatile word *p = leaf(a);
+        word frame = *p & PHYSICAL;
+        if (!frame) continue;
+        give_frame(frame);
+        --current.resident;
+        *p = META(MODE(*p));
+    }
+    flush();
+    return 0;
+}
+#else
 static int vacant(word addr, word count)
 {
     word first = (addr - FIRST) / PAGE;
@@ -381,7 +781,9 @@ static long placement(word hint, word count, word flags)
     return -ENOMEM;
 }
 
-/* Eager private mappings. ld.so first reserves the object's complete span,
+#endif
+
+/* Private mappings. ld.so first reserves the object's complete span,
    then overlays its PT_LOAD segments and anonymous BSS with MAP_FIXED.
    No file storage or supervisor mapping is ever exposed directly to ring 3. */
 static long map_private(word hint, word length, word prot, word flags,
@@ -400,22 +802,33 @@ static long map_private(word hint, word length, word prot, word flags,
     }
     if (!(flags & MAP_PRIVATE) || (flags & ~supported)) return -ENOSYS;
     if (!length || (prot & ~7UL) || offset % PAGE) return -EINVAL;
+#ifdef NATIVE_DESKTOP
+    if (length > TOP - HIGH) return -ENOMEM;
+#else
     if (length > MAP_END - MAP_START) return -ENOMEM;
+#endif
     word pages = (length + PAGE - 1) / PAGE;
     word span = pages * PAGE;
     long result = placement(hint, pages, flags);
     if (result < 0) return result;
 
     word addr = (word)result, bytes = 0;
+    const unsigned char *file = NULL;
     if (flags & MAP_FIXED) record_peak(private_pages());
     if (!(flags & MAP_ANONYMOUS)) {
         word size;
-        const unsigned char *file = vfs_mapping(fd, &size);
+        file = vfs_mapping(fd, &size);
         if (!file) return -EBADF;
         if (offset >= size) return -EINVAL;
         bytes = size - offset < span ? size - offset : span;
-        copy_bytes(addr, (word)(file + offset), bytes);
+        file += offset;
     }
+#ifdef NATIVE_DESKTOP
+    unsigned mode = ALLOCATED | shared | prot;
+    if (flags & MAP_ANONYMOUS) mode |= ANONYMOUS;
+    return native_map(addr, span, mode, file, bytes, flags);
+#else
+    if (file) copy_bytes(addr, (word)file, bytes);
     /* Include the final page's available file bytes. A reservation extending
        beyond EOF is zero-filled, as this kernel has no SIGBUS delivery. */
     clear_bytes(addr + bytes, span - bytes);
@@ -426,8 +839,10 @@ static long map_private(word hint, word length, word prot, word flags,
     }
     flush();
     return result;
+#endif
 }
 
+#ifndef NATIVE_DESKTOP
 static long change_pages(word addr, word length, word prot, int unmap)
 {
     if (addr % PAGE || (prot & ~7UL)) return -EINVAL;
@@ -452,6 +867,8 @@ static long change_pages(word addr, word length, word prot, int unmap)
     flush();
     return 0;
 }
+
+#endif
 
 static long signal_action(word sig, word action, word old, word size)
 {
@@ -551,8 +968,13 @@ static long set_group(int pid, int group)
 static long limits(int pid, word resource, word next, word old)
 {
     static const word maximum[16] = {
+#ifdef NATIVE_DESKTOP
+        ~0UL, ~0UL, TOP - HIGH, LAST - MAP_END, 0, FRAME_END - FRAME_FIRST,
+        RUNTIME_SLOTS, 512, 0, TOP - HIGH + LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
+#else
         ~0UL, ~0UL, MAP_START - HEAP, LAST - MAP_END, 0, LAST - FIRST,
         RUNTIME_SLOTS, 256, 0, LAST - FIRST, 0, 0, 0, 0, 0, ~0UL
+#endif
     };
     if (!process_state(pid)) return -ESRCH;
     if (resource >= 16) return -EINVAL;
@@ -673,7 +1095,8 @@ static word futex_key(word addr, int private)
 {
     const struct mapping *m = private ? NULL : shared_range(addr, 4);
     if (m) return m->physical + (addr - SHM_USER) % WINDOW;
-    return (1UL << 63) | ((word)active << 32) | addr;
+    /* Slot tags must not collide with 64-bit mmap addresses. */
+    return (1UL << 63) | ((word)active << 48) | addr;
 }
 
 static long futex(word addr, unsigned op, unsigned val, word timeout, unsigned mask)
@@ -709,10 +1132,15 @@ static long sys_info(word addr)
     /* Offsets in x86-64 struct sysinfo, including the two alignment gaps. */
     word info[14] = {0};
     info[0] = uptime_ms() / 1000;
+#ifdef NATIVE_DESKTOP
+    info[4] = FRAME_COUNT * PAGE;
+    info[5] = available * PAGE;
+#else
     info[4] = LAST - FIRST;
     info[5] = MAP_START - current.heap;
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
         if (!current.pages[i]) info[5] += PAGE;
+#endif
     for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
         if (threads[i].tid) ++info[10];
     info[13] = 1;
@@ -754,7 +1182,9 @@ void runtime_init(void)
     if (!initialized) {
         /* First use, also on a warm reboot: GRUB scratch and old images
            cannot leak to a new task. Unused slots consume no boot time. */
+#ifndef NATIVE_DESKTOP
         clear_bytes(backing(0), LAST - FIRST);
+#endif
         current.pid = process_id();
         local.tid = current.pid;
         current.umask = 0022;
@@ -768,7 +1198,11 @@ void runtime_init(void)
         word ignored = current.actions[i].handler == 1;
         current.actions[i] = (struct action){ .handler = ignored };
     }
+#ifdef NATIVE_DESKTOP
+    release_private();
+#else
     memset(current.pages, 0, sizeof current.pages);
+#endif
     current.heap = HEAP;
     local.fs = local.gs = local.clear_tid = 0;
     set_base(FS_BASE, 0);
@@ -776,13 +1210,23 @@ void runtime_init(void)
     nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
     for (word i = 0; i < PAGES; ++i) {
         word addr = FIRST + i * PAGE;
+#ifdef NATIVE_DESKTOP
+        if (addr < MAP_START || addr >= MAP_END)
+            ptes[i] = META(ALLOCATED | READ | WRITE | EXEC);
+#else
         if (addr < MAP_START || addr >= MAP_END)
             current.pages[i] = ALLOCATED | READ | WRITE | EXEC;
         update(i, ptes[i]);
+#endif
     }
     install_space();
 }
 
+#ifdef NATIVE_DESKTOP
+/* The first touch of each anonymous page supplies clean memory. */
+void runtime_user_zeroed(void) {}
+void runtime_clear_user(void) {}
+#else
 /* A clean PTE denotes a page known to contain only zeroes. A dirty page
    may contain any data, including an ELF segment that is now read-only.
    Changing permissions never discards this history. CR3 reloads invalidate
@@ -804,10 +1248,15 @@ void runtime_clear_user(void)
     flush();
 }
 
+#endif
+
 int runtime_fork(unsigned slot, int child_pid, word clear_tid)
 {
     if (slot == active || slot >= RUNTIME_SLOTS || spaces[slot].state.pid || child_pid <= 0 ||
         process_state(child_pid)) return -EAGAIN;
+#ifdef NATIVE_DESKTOP
+    if (current.resident + current.tables > available) return -ENOMEM;
+#endif
     if (current.fb_length && display_acquire() < 0) return -EIO;
 
     struct space *child = &spaces[slot];
@@ -826,6 +1275,10 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid)
         memcpy(child->shared[i], parent->shared[i], sizeof child->shared[i]);
     }
 
+#ifdef NATIVE_DESKTOP
+    copy_private(child, parent);
+    word copied = current.resident;
+#else
     /* Every initialized private PTE is present, even for supervisor-only
        holes. Scrub a slot once, then only its previous dirty pages need
        clearing when the new parent has zeroes in those positions. */
@@ -842,6 +1295,7 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid)
         }
         child->user[i] = private_entry(addr, current.pages[i], dirty);
     }
+#endif
     record_peak(copied);
     child->state.self = (struct usage){ .peak_pages = copied };
     return 0;
@@ -896,6 +1350,9 @@ void runtime_drop(unsigned parent_slot)
             merge_usage(&parent->children, &current.children);
         }
     }
+#ifdef NATIVE_DESKTOP
+    release_private();
+#endif
     /* Leave PTE dirty history intact for the next occupant. The scheduler
        must switch to a live slot before returning to user mode. */
     for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
@@ -915,10 +1372,19 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);
         return map_private(a, b, c, d, (int)e, f);
+#ifdef NATIVE_DESKTOP
+    case 28: return advise(a, b, c);
+#endif
     case 10:
+#ifdef NATIVE_DESKTOP
+        if (a >= HIGH) return change_pages(a, b, c, 0);
+#endif
         if (a >= SHM_USER) return change_shm(a, b, c, 0);
         return change_pages(a, b, c, 0);
     case 11:
+#ifdef NATIVE_DESKTOP
+        if (a >= HIGH) return change_pages(a, b, 0, 1);
+#endif
         if (a == FB_USER && current.fb_length) {
             if (b != current.fb_length &&
                 b != ((current.fb_length + PAGE - 1) & ~(word)(PAGE - 1))) return -EINVAL;
@@ -929,8 +1395,13 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return change_pages(a, b, 0, 1);
     case 12: /* brk returns the unchanged break on failure */
         if (a >= HEAP && a <= MAP_START) {
-            if (a > current.heap)
+            if (a > current.heap) {
+#ifdef NATIVE_DESKTOP
+                heap_clear(current.heap, a - current.heap);
+#else
                 clear_bytes(current.heap, a - current.heap);
+#endif
+            }
             current.heap = a;
         }
         return current.heap;

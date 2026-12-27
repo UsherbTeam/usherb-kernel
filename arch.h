@@ -16,6 +16,9 @@ _Noreturn void resume_task(const struct regs *frame);
 void syscall_dispatch(struct regs *r);
 #define INIT_PATH "/sbin/runit"
 int start_init(void);
+#ifdef NATIVE_DESKTOP
+void process_init(void);
+#endif
 int process_wants_reboot(void);
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]);
 

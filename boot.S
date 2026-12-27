@@ -136,6 +136,14 @@ _start:
     movl $(16*1024*1024/4), %ecx
     rep stosl
 
+#ifdef NATIVE_DESKTOP
+    /* Metadata for process page tables, scheduler and exec arguments.
+       The frame pool starting at 512 MiB is scrubbed on allocation. */
+    movl $(480*1024*1024), %edi
+    movl $(32*1024*1024/4), %ecx
+    rep stosl
+#endif
+
     /* Leave 320..352 MiB for shared mappings, SVGA FIFO and NIC MMIO.
        The second directory also holds the user framebuffer (2016..2032
        MiB). Its RAM pages and kernel VRAM alias remain supervisor-only
@@ -281,6 +289,24 @@ enter_user:
     pushq %rax
 .endm
 
+.macro restore_gprs
+    popq %rax
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %r10
+    popq %r8
+    popq %r9
+    popq %rcx
+    popq %r11
+    popq %rbx
+    popq %rbp
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+.endm
+
 syscall_entry:
     movq %rsp, user_rsp(%rip)
     leaq stack_top(%rip), %rsp
@@ -318,21 +344,7 @@ resume_task:
 user_return:
     andq $0x240dd5, 136(%rsp)
     orq $0x202, 136(%rsp)
-    popq %rax
-    popq %rdi
-    popq %rsi
-    popq %rdx
-    popq %r10
-    popq %r8
-    popq %r9
-    popq %rcx
-    popq %r11
-    popq %rbx
-    popq %rbp
-    popq %r12
-    popq %r13
-    popq %r14
-    popq %r15
+    restore_gprs
     iretq
 
 /* Only wake the polling loop. A slave IRQ also occupies master IRQ2. */
@@ -364,6 +376,27 @@ exception_\n:
 fault_common:
     cli
     cld
+#ifdef NATIVE_DESKTOP
+    /* A demand fault must resume the exact interrupted machine state,
+       including in a kernel copy to a newly installed user image. */
+    cmpq $14, (%rsp)
+    jne .Lfatal
+    save_gprs
+    movq %rsp, %rbx
+    movq %cr2, %rdi
+    movq 128(%rbx), %rsi        /* 15 registers, then vector and error */
+    andq $-16, %rsp
+    call runtime_fault
+    movq %rbx, %rsp
+    testl %eax, %eax
+    jz .Lunhandled
+    restore_gprs
+    addq $16, %rsp
+    iretq
+.Lunhandled:
+    addq $120, %rsp
+.Lfatal:
+#endif
     movq %rsp, %rdi
     movq %cr2, %rsi
     leaq fault_stack_top(%rip), %rsp

@@ -15,7 +15,11 @@
 #define TOOLS (182 * MIB)
 #define TOOL_ARG (TOOLS + 0x10000)
 #define TOOL_TOP (183 * MIB)
+#ifdef NATIVE_DESKTOP
+#define MAX_ARGS 192
+#else
 #define MAX_ARGS 64
+#endif
 #define SLOTS RUNTIME_SLOTS
 #define BLOCKED VFS_RETRY
 #define FOREVER (~0UL)
@@ -37,9 +41,21 @@ struct task {
 };
 
 _Static_assert(SLOTS == VFS_SLOTS, "one file table per address space");
+#ifdef NATIVE_DESKTOP
+/* The desktop build reserves 504..506 MiB outside the kernel ELF. */
+#define tasks ((struct task *)(504UL * MIB))
+_Static_assert(sizeof(struct task) * SLOTS <= MIB, "task reserve");
+void process_init(void)
+{
+    tasks[0].pid = 1;
+    tasks[0].state = RUN;
+    strcpy(tasks[0].path, INIT_PATH);
+}
+#else
 static struct task tasks[SLOTS] = {
     [0] = { .pid = 1, .path = INIT_PATH, .state = RUN }
 };
+#endif
 static unsigned active;
 #define current (tasks[active])
 #define owner (tasks[current.leader])
@@ -490,7 +506,16 @@ static long exec_tool(struct regs *r)
         /* An ELF program replaces the current image. Preserve both argument vectors
            outside userspace until the new initial stack has been built. */
         const char *vec[2][MAX_ARGS] = {{0}};
+#ifdef NATIVE_DESKTOP
+        /* exec is non-preemptible. Retain the strings across image reset
+           without consuming a second 128 KiB kernel stack. */
+        char (*storage)[128 * 1024] = (void *)(505UL * MIB);
+        char *values = *storage;
+        const size_t capacity = sizeof *storage;
+#else
         char values[8192];
+        const size_t capacity = sizeof values;
+#endif
         size_t used = 0;
         unsigned argc = 0;
         for (int v = 0; v < 2; v++) {
@@ -501,7 +526,7 @@ static long exec_tool(struct regs *r)
                 if (!user_ok(addr, sizeof(char *))) return -14;
                 const char *arg = *(char *const *)addr;
                 if (!arg) break;
-                if (i == MAX_ARGS - 1 || !user_str((unsigned long)arg, sizeof values - used))
+                if (i == MAX_ARGS - 1 || !user_str((unsigned long)arg, capacity - used))
                     return -7;
                 vec[v][i] = strcpy(values + used, arg);
                 used += strlen(arg) + 1;
@@ -552,6 +577,9 @@ static long exec_tool(struct regs *r)
     size_t length = (unsigned long)_binary_applets_bin_end -
                     (unsigned long)_binary_applets_bin_start;
     if (length > TOOL_ARG - TOOLS) return -8;
+#ifdef NATIVE_DESKTOP
+    if (!runtime_exec_room(TOOL_TOP - TOOLS)) return -12;
+#endif
     runtime_init();
     runtime_clear_user();
     current.execed = 1;

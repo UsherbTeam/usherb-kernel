@@ -2,7 +2,14 @@
 #ifndef USHERB_RUNTIME_H
 #define USHERB_RUNTIME_H
 
+#ifdef NATIVE_DESKTOP
+#define RUNTIME_SLOTS 32
+/* Called from the page-fault gate. Return 1 only for a valid demand page. */
+int runtime_fault(unsigned long addr, unsigned long error);
+int runtime_exec_room(unsigned long bytes);
+#else
 #define RUNTIME_SLOTS 8
+#endif
 
 /* Linux x86-64 register order. Negative results are Linux error numbers. */
 long runtime_call(long nr, unsigned long a, unsigned long b, unsigned long c,

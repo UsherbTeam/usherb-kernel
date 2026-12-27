@@ -2,7 +2,11 @@
 #ifndef USHERB_VFS_H
 #define USHERB_VFS_H
 
+#ifdef NATIVE_DESKTOP
+#define VFS_SLOTS 32
+#else
 #define VFS_SLOTS 8
+#endif
 /* Internal scheduler sentinel. Never return this value to userspace. */
 #define VFS_RETRY (-4096)
 
