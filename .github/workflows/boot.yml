@@ -27,7 +27,8 @@ jobs:
           cd build/graphics
           for f in GRAPHICS.md examples/wmtest.c examples/wmfont.h framebuffer.c display.c svga.c svga.h input.c \
                    Makefile host/boot_image.py ipc.inc runtime.c vfs.c examples/wlserver.c \
-                   examples/xdgtest.c examples/qtplot.cpp examples/yde.c examples/yde_gfx.h \
+                   e1000.c net.c examples/qtwindow.cpp examples/qtcalc.cpp examples/qtclock.cpp \
+                   examples/qtpaint.cpp examples/xdgtest.c examples/qtplot.cpp examples/yde.c examples/yde_gfx.h \
                    examples/yde_font.h examples/YDE-FONTS.txt; do test -s "$f"; done
           make -n build/usherb.elf > /dev/null
       - name: Upload graphics examples, driver sources and image build files
@@ -60,18 +61,23 @@ jobs:
           python3 tests/zstd_stream.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test scheduling, threads, IPC, framebuffer, Bash and ext2 in QEMU
+      - name: Test E1000 DHCP, external DNS, paired VMnet8 packages and rejection of changed responses
         id: core
-        run: make -k test-version test-boot test-abi
+        run: |
+          for f in build/qt-repo/*.pkg.tar.zst; do pacman -Qip "$f"; done
+          make test-vmnet
       - name: Test xdg-shell windows and Qt 5 pixels in QEMU
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
         run: make -k test-wayland test-qt test-yde
-      - name: Test VMware SVGA II, yde and Qt on two installed disk boots in QEMU
+      - name: Test VMware NAT, SVGA II, Qt package installation in YDE and offline restart
         if: ${{ !cancelled() && steps.core.outcome != 'skipped' }}
         run: make test-vmware
+      - name: Test scheduling, threads, IPC, framebuffer, Bash and ext2 in QEMU
+        run: make -k test-version test-boot test-abi
       - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
         run: |
           sh -n run.sh
+          cp -r build/qt-repo .
           # Isolated Pacman database on an Ubuntu runner, with no system upgrades.
           arch="$RUNNER_TEMP/arch"
           mkdir -p "$arch/db/sync" "$arch/cache" "$arch/keys"
@@ -114,7 +120,7 @@ jobs:
           dpkg-query -W -f='${source:Package}=${source:Version}\n' bash-static grub-pc-bin > notices/source-versions
           dpkg-query -W -f='${Built-Using}\n${Static-Built-Using}\n' bash-static |
             tr ',' '\n' | sed -nE 's/^ *([a-z0-9.+-]+) *\(= ([^)]*)\) *$/\1=\2/p' >> notices/source-versions
-          cp build/qt-notices/* examples/YDE-FONTS.txt notices/
+          cp build/qt-notices/* examples/YDE-FONTS.txt SHA256-LICENSE.txt notices/
           cat build/qt-sources >> notices/source-versions
           for deb in build/debs/*.deb; do
             pkg=$(dpkg-deb -f "$deb" Package)
@@ -145,7 +151,7 @@ jobs:
       - name: Include notices and captured SVGA frames in the VMware bundle
         run: |
           cp -r notices build/vmware/
-          cp build/vmware-yde.p* build/vmware-qtplot.p* build/vmware/
+          cp build/vmware-yde.p* build/vmware-qtplot.p* build/vmware-apps.p* build/vmware-qtpaint.p* build/vmware/
       - name: Upload the VMware Workstation BIOS installer and blank virtual disk
         uses: actions/upload-artifact@v7
         with:
@@ -180,7 +186,13 @@ jobs:
             examples/wmtest.c
             examples/wltest.c
             examples/xdgtest.c
+            qt-repo/
             examples/qtplot.cpp
+            examples/qtwindow.cpp
+            examples/qtwindow.h
+            examples/qtcalc.cpp
+            examples/qtclock.cpp
+            examples/qtpaint.cpp
             examples/yde.c
             examples/yde_gfx.h
             examples/yde_font.h

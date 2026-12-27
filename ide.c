@@ -87,9 +87,9 @@ static void select_drive(int slave)
 }
 
 /* Only 512-byte logical sectors and unambiguous ATA LBA capacities. */
-static unsigned master_sectors(void)
+static unsigned drive_sectors(int slave)
 {
-    select_drive(0);
+    select_drive(slave);
     if (wait_ata(0) < 0) return 0;
     for (unsigned port = 0x1f2; port <= 0x1f5; ++port) out8(port, 0);
     out8(0x1f7, 0xec); /* IDENTIFY DEVICE */
@@ -110,6 +110,7 @@ static unsigned master_sectors(void)
 static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 {
     unsigned limit = slave ? PACKAGE_SECTORS : VM_SECTORS;
+    if (slave && !write && lba == PACKAGE_SECTORS && count == 1) ++limit;
     if (!data || !count || lba >= limit || count > limit - lba) return -1;
 #ifdef USHERB_INSTALLER
     if (slave) return -1;
@@ -156,6 +157,27 @@ static int raw_flush(int slave)
     return wait_ata(0);
 }
 
+/* Read-only pairing sector beyond the addressable package store. */
+int ide_bridge_key(unsigned char key[32])
+{
+#ifdef USHERB_INSTALLER
+    (void)key;
+    return -1;
+#else
+    static const char tag[16] = "USHERB-PAIR-1";
+    uint8_t sector[512];
+    if (drive_sectors(1) != 65 * 2048 ||
+        raw_transfer(1, PACKAGE_SECTORS, 1, sector, 0) ||
+        memcmp(sector, tag, sizeof tag)) return -1;
+    unsigned any = 0;
+    for (unsigned i = 0; i < 32; ++i) any |= sector[16 + i];
+    if (!any) return -1;
+    memcpy(key, sector + 16, 32);
+    memset(sector, 0, sizeof sector);
+    return 0;
+#endif
+}
+
 #ifndef USHERB_INSTALLER
 
 /* A fixed virtual IDE disk is either a raw ext2 image or an installed VM.
@@ -164,7 +186,7 @@ static int data_offset(void)
 {
     static int offset = -1;
     if (offset >= 0) return offset;
-    unsigned sectors = master_sectors();
+    unsigned sectors = drive_sectors(0);
     if (sectors == DATA_SECTORS) offset = 0;
     if (sectors == VM_SECTORS) {
         uint8_t marker[SECTOR];
@@ -176,7 +198,7 @@ static int data_offset(void)
 
 int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 {
-    if (slave == 1) return raw_transfer(1, lba, count, data, write);
+    if (slave == 1) return lba < PACKAGE_SECTORS ? raw_transfer(1, lba, count, data, write) : -1;
     if (slave || !count || lba >= DATA_SECTORS || count > DATA_SECTORS - lba)
         return -1;
     int offset = data_offset();
@@ -279,9 +301,9 @@ static int write_verified(unsigned lba, unsigned count, const uint8_t *source)
 
 int ide_install_prepared(void)
 {
-    if (!images_valid() || master_sectors() != VM_SECTORS ||
+    if (!images_valid() || drive_sectors(0) != VM_SECTORS ||
         !matches(0, 1, target) || !matches(1, VM_SECTORS - 1, NULL) ||
-        master_sectors() != VM_SECTORS || !matches(0, 1, target))
+        drive_sectors(0) != VM_SECTORS || !matches(0, 1, target))
         return -1;
 
     /* Keep sector zero unbootable until the rest has passed readback. */

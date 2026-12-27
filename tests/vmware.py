@@ -12,7 +12,8 @@ import time
 
 from boot import BANNER, ROOT, boot
 from qt import check_pixels, run_qtplot, until
-from yde import key, run_yde
+from yde import key, run_yde, run_qt_packages
+from vmnet import network_args, check_network, pair_disk, check_qt_download
 
 
 BUILD = ROOT / "build"
@@ -46,7 +47,10 @@ def check_bundle():
     settings = {
         "firmware": "bios", "bios.bootOrder": "cdrom,hdd",
         "guestOS": "other-64", "numvcpus": "1", "memsize": "2048",
-        "ethernet0.present": "FALSE", "svga.present": "TRUE", "mks.enable3d": "FALSE",
+        "ethernet0.present": "TRUE", "ethernet0.connectionType": "nat",
+        "ethernet0.virtualDev": "e1000", "ethernet0.startConnected": "TRUE",
+        "ide0:1.present": "TRUE", "ide0:1.fileName": "Packages.vmdk",
+        "svga.present": "TRUE", "mks.enable3d": "FALSE",
         "svga.autodetect": "FALSE", "svga.maxWidth": "800", "svga.maxHeight": "600",
         "svga.vramSize": "16777216", "usb.present": "FALSE",
         "ehci.present": "FALSE", "usb_xhci.present": "FALSE",
@@ -173,7 +177,8 @@ def test():
     # Exercise regeneration on a private copy of the builder and bundle.
     template = Path("build/vmware")
     template.mkdir(parents=True)
-    for name in ("Usherb.vmx", "Usherb.vmdk", "Usherb-flat.vmdk"):
+    for name in ("Usherb.vmx", "Usherb.vmdk", "Usherb-flat.vmdk",
+                 "Packages.vmdk", "Packages-flat.vmdk"):
         shutil.copyfile(BUNDLE / name, template / name)
     disk = template / "Usherb-flat.vmdk"
     Path("host").mkdir()
@@ -185,6 +190,14 @@ def test():
                                         template / "Usherb.vmdk"])
         if json.loads(info)["virtual-size"] != SIZE:
             raise AssertionError("Invalid VMDK capacity")
+
+    packages = template / "Packages-flat.vmdk"
+    if shutil.which("qemu-img"):
+        info = subprocess.check_output(["qemu-img", "info", "--output=json", "-f", "vmdk",
+                                        template / "Packages.vmdk"])
+        if json.loads(info)["virtual-size"] != 65 << 20:
+            raise AssertionError("Invalid package VMDK")
+    pair_disk(template)
 
     installer(disk, CANCELLED, choice=b"2")
     installer(disk, CANCELLED, confirmation=b"ABORT")
@@ -212,7 +225,8 @@ def test():
 
     for first in (True, False):
         # No CD-ROM attached. Force two separate cold starts from IDE.
-        with boot(disk, video="vmware", iso=None, memory="2048M") as vm:
+        with boot(disk, packages, video="vmware", iso=None, memory="2048M",
+                  network=network_args() if first else None) as vm:
             banner = vm.expect(timeout=60)
             if BANNER not in banner or "Filesystem unavailable" in banner:
                 raise AssertionError("HDD boot or ext2 mount failed")
@@ -224,12 +238,19 @@ def test():
             if first:
                 vm.run("echo cold-boot-ok > /tmp/installed")
                 check_framebuffer(vm)
+                check_network(vm)
                 run_yde(vm, capture="vmware-yde")
+                vm.run("type -P qtcalc || echo absent", "absent")
+                run_qt_packages(vm, install=True)
+                check_qt_download(vm)
             else:
+                vm.run("net status", "Network offline")
+                vm.run("pacman -S qtpaint", "Already installed: qtpaint")
                 run_qtplot(vm, capture="vmware-qtplot")
+                run_qt_packages(vm, install=False)
             vm.run("cat /tmp/installed", "cold-boot-ok")
     check_installed(disk, pristine=False)
-    print("QEMU VMware SVGA II/IDE installer guards, cold boots, PS/2, yde and Qt passed.")
+    print("VMware SVGA II, E1000 DHCP, YDE pacman, Qt Calc/Clock/Paint and offline restart passed.")
 
 
 if __name__ == "__main__":

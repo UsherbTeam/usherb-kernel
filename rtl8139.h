@@ -2,10 +2,12 @@
 #ifndef USHERB_RTL8139_H
 #define USHERB_RTL8139_H
 
-/* Single CPU, synchronous calls. Ethernet buffers exclude the four-byte FCS.
+/* RTL8139 or Intel E1000. Single CPU, synchronous calls.
+   Ethernet buffers exclude the four-byte FCS.
    init/send return 0 on success. recv returns frame size or 0 if idle.
    All three return -1 for offline, invalid input or device failure. */
 int nic_init(unsigned char mac[6]);
+int nic_is_e1000(void);
 int nic_send(const void *frame, unsigned length);
 int nic_recv(void *frame, unsigned capacity);
 

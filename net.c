@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-flight IPv4 client for QEMU's default user network. No interrupt
-   handler shares these buffers. All wire fields are explicitly big-endian. */
+/* Single-flight IPv4 client for QEMU and VMware NAT. No interrupt handler
+   shares these buffers. All wire fields are explicitly big-endian. */
 #include <stdint.h>
 #include "net.h"
 #include "rtl8139.h"
@@ -8,11 +8,13 @@
 
 typedef uint8_t byte;
 enum { ETH = 14, IP = 20, TCP = 6, UDP = 17, MSS = 1460, WINDOW = 16384 };
-static const byte local[4] = {10, 0, 2, 15}, router[4] = {10, 0, 2, 2};
-static const byte resolver[4] = {10, 0, 2, 3};
+static byte local[4], router[4], resolver[4];
+static uint32_t mask;
+static unsigned long expires;
+static const byte broadcast[6] = {255,255,255,255,255,255};
 static byte mac[6], rx[1600], tx[1600];
 static uint16_t ip_id, port_counter;
-static int online;
+static int online, dynamic;
 static const char *reason = "Network not initialized";
 
 const char *net_error(void) { return reason; }
@@ -42,23 +44,21 @@ static unsigned pseudo(const byte *ip, unsigned length)
     return sum(ip + 12, 8, ip[9] + length);
 }
 
-int net_init(void)
-{
-    if (!online) {
-        if (nic_init(mac) < 0) return fail("RTL8139 unavailable");
-        ip_id = port_counter = (uint16_t)net_millis();
-        online = 1;
-    }
-    reason = "OK";
-    return 0;
-}
-
 static unsigned new_port(void) { return 49152u + (++port_counter & 16383u); }
+
+static int lease_expired(void)
+{
+    return expires && net_millis() >= expires;
+}
 
 static int transmit(unsigned n)
 {
+    if (online && lease_expired()) return fail("DHCP lease expired. Retry the request");
     if (n < 60) { memset(tx + n, 0, 60 - n); n = 60; }
-    if (nic_send(tx, n) < 0) return fail("Ethernet transmit failed");
+    if (nic_send(tx, n) < 0) {
+        if (dynamic) online = 0;
+        return fail("Ethernet transmit failed");
+    }
     return 0;
 }
 
@@ -71,7 +71,6 @@ static void ethernet(const byte *target, unsigned type)
 
 static int arp(const byte *ip, const byte *dest)
 {
-    static const byte broadcast[6] = {255,255,255,255,255,255};
     ethernet(dest ? dest : broadcast, 0x0806);
     byte *a = tx + ETH;
     put16(a, 1); put16(a + 2, 0x0800);
@@ -89,11 +88,14 @@ static int arp(const byte *ip, const byte *dest)
 static int receive(void)
 {
     int n = nic_recv(rx, sizeof rx);
-    if (n < 0) return fail("Ethernet receive failed");
+    if (n < 0) {
+        if (dynamic) online = 0;
+        return fail("Ethernet receive failed");
+    }
     if (n < ETH) return 0;
     if (read16(rx + 12) != 0x0806) return n;
     const byte *a = rx + ETH;
-    if (n < ETH + 28 || read16(a) != 1 || read16(a + 2) != 0x0800 ||
+    if (!online || n < ETH + 28 || read16(a) != 1 || read16(a + 2) != 0x0800 ||
         a[4] != 6 || a[5] != 4 || memcmp(a + 24, local, 4) ||
         memcmp(rx + 6, a + 8, 6)) return 0;
     if (read16(a + 6) == 1) return arp(a + 14, a + 8);
@@ -104,10 +106,10 @@ struct peer { byte ip[4], mac[6]; };
 
 static int route(struct peer *to)
 {
-    const byte *next = memcmp(to->ip, local, 3) ? router : to->ip;
+    const byte *next = ((read32(to->ip) ^ read32(local)) & mask) ? router : to->ip;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         /* Some slirp versions only advertise the gateway's own MAC. */
-        if (attempt == 2) next = router;
+        if (attempt == 2 && !dynamic) next = router;
         if (arp(next, NULL) < 0) return -1;
         unsigned long start = net_millis();
         while (net_millis() - start < 600) {
@@ -120,7 +122,8 @@ static int route(struct peer *to)
             }
         }
     }
-    return fail("No ARP response on QEMU user network");
+    return fail(dynamic ? "No ARP response on NAT network" :
+                "No ARP response on QEMU user network");
 }
 
 static byte *ip_packet(const struct peer *to, unsigned protocol, unsigned n)
@@ -139,19 +142,21 @@ static byte *ip_packet(const struct peer *to, unsigned protocol, unsigned n)
     return ip + IP;
 }
 
-/* Return only complete, unfragmented datagrams for the active flow. */
+/* Return only complete, unfragmented datagrams for the active flow.
+   Only DHCP uses a NULL peer and validates its IP endpoints separately. */
 static int packet(const struct peer *from, unsigned protocol,
                   unsigned remote, unsigned local_port, const byte **payload)
 {
     int n = receive();
     if (n <= 0) return n;
-    if (n < ETH + IP || read16(rx + 12) != 0x0800 || memcmp(rx, mac, 6)) return 0;
+    if (n < ETH + IP || read16(rx + 12) != 0x0800 ||
+        (memcmp(rx, mac, 6) && (from || memcmp(rx, broadcast, 6)))) return 0;
     const byte *ip = rx + ETH;
     unsigned ihl = (ip[0] & 15) * 4, length = read16(ip + 2);
     if ((ip[0] >> 4) != 4 || ihl < IP || length > (unsigned)n - ETH ||
         length < ihl + (protocol == TCP ? 20u : 8u) || ip[9] != protocol ||
-        (read16(ip + 6) & 0x3fff) || memcmp(ip + 12, from->ip, 4) ||
-        memcmp(ip + 16, local, 4) || checksum(ip, ihl, 0)) return 0;
+        (read16(ip + 6) & 0x3fff) || checksum(ip, ihl, 0)) return 0;
+    if (from && (memcmp(ip + 12, from->ip, 4) || memcmp(ip + 16, local, 4))) return 0;
     const byte *p = ip + ihl;
     length -= ihl;
     if (read16(p) != remote || read16(p + 2) != local_port) return 0;
@@ -160,6 +165,173 @@ static int packet(const struct peer *from, unsigned protocol,
         checksum(p, length, pseudo(ip, length))) return 0;
     *payload = p;
     return (int)length;
+}
+
+/* Minimal DHCPv4 for an Ethernet NAT. No address is in use until a
+   matching ACK has supplied a complete IPv4 configuration. */
+enum { DISCOVER = 1, OFFER = 2, REQUEST = 3, DHCP_ACK = 5, NAK = 6 };
+struct lease {
+    uint32_t address, server, mask, gateway, dns, seconds;
+};
+
+static int dhcp_send(uint32_t xid, const struct lease *offer, unsigned seconds)
+{
+    static const struct peer all = {{255,255,255,255}, {255,255,255,255,255,255}};
+    enum { SIZE = 8 + 300 }; /* UDP and a padded BOOTP datagram */
+    byte *udp = ip_packet(&all, UDP, SIZE);
+    memset(udp, 0, SIZE);
+    put16(udp, 68); put16(udp + 2, 67); put16(udp + 4, SIZE);
+    byte *p = udp + 8;
+    p[0] = 1; p[1] = 1; p[2] = 6;
+    put32(p + 4, xid); put16(p + 8, seconds);
+    put16(p + 10, 0x8000); /* broadcast reply */
+    memcpy(p + 28, mac, 6);
+    put32(p + 236, 0x63825363);
+    byte *q = p + 240;
+    *q++ = 53; *q++ = 1; *q++ = offer ? REQUEST : DISCOVER;
+    *q++ = 61; *q++ = 7; *q++ = 1; memcpy(q, mac, 6); q += 6;
+    if (offer) {
+        *q++ = 50; *q++ = 4; put32(q, offer->address); q += 4;
+        *q++ = 54; *q++ = 4; put32(q, offer->server); q += 4;
+    }
+    *q++ = 55; *q++ = 4; /* subnet, router, DNS, lease duration */
+    *q++ = 1; *q++ = 3; *q++ = 6; *q++ = 51;
+    *q = 255;
+    unsigned check = checksum(udp, SIZE, pseudo(tx + ETH, SIZE));
+    put16(udp + 6, check ? check : 0xffff);
+    return transmit(ETH + IP + SIZE);
+}
+
+static int unicast(uint32_t ip)
+{
+    unsigned first = ip >> 24;
+    return first && first != 127 && first < 224;
+}
+
+/* Return the message type or zero for unrelated/malformed packets. */
+static int dhcp_reply(uint32_t xid, const byte *p, unsigned size, struct lease *l)
+{
+    if (size < 240 || p[0] != 2 || p[1] != 1 || p[2] != 6 ||
+        read32(p + 4) != xid || memcmp(p + 28, mac, 6) ||
+        read32(p + 236) != 0x63825363) return 0;
+    uint32_t src = read32(rx + ETH + 12), dest = read32(rx + ETH + 16);
+    l->address = read32(p + 16);
+    if (!unicast(src) || (dest != 0xffffffffu && dest != l->address)) return 0;
+    unsigned type = 0;
+    for (unsigned i = 240; i < size;) {
+        unsigned code = p[i++];
+        if (!code) continue;
+        if (code == 255) {
+            if (type == NAK && !l->server) l->server = src;
+            return unicast(l->server) ? (int)type : 0;
+        }
+        if (i == size) return 0;
+        unsigned len = p[i++];
+        if (len > size - i) return 0;
+        const byte *v = p + i;
+        i += len;
+        uint32_t *field;
+        switch (code) {
+        case 53:
+            if (len != 1 || type || !*v) return 0;
+            type = *v;
+            continue;
+        case 54: field = &l->server; break;
+        case 1: field = &l->mask; break;
+        case 3: field = &l->gateway; break;
+        case 6: field = &l->dns; break;
+        case 51: field = &l->seconds; break;
+        default: continue;
+        }
+        /* The first router and DNS server suffice. Other values are scalars. */
+        if (*field || !len || (len & 3) ||
+            (code != 3 && code != 6 && len != 4)) return 0;
+        *field = read32(v);
+        if (!*field) return 0;
+    }
+    return 0; /* no END option */
+}
+
+static int usable_lease(const struct lease *l)
+{
+    uint32_t hosts = ~l->mask, network = l->address & l->mask;
+    if (!l->mask || hosts < 3 || (hosts & (hosts + 1)) || !l->seconds ||
+        !unicast(l->address) || !unicast(l->gateway) || !unicast(l->dns) ||
+        (l->gateway & l->mask) != network || l->address == l->gateway ||
+        l->address == l->dns) return 0;
+    uint32_t last = network | hosts;
+    return l->address != network && l->address != last &&
+           l->gateway != network && l->gateway != last &&
+           l->dns != network && l->dns != last;
+}
+
+static int dhcp_step(uint32_t xid, unsigned long started,
+                     const struct lease *offer, struct lease *result)
+{
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        unsigned long start = net_millis();
+        if (dhcp_send(xid, offer, (start - started) / 1000)) return -1;
+        while (net_millis() - start < 800 + 400 * attempt) {
+            const byte *udp;
+            int n = packet(NULL, UDP, 67, 68, &udp);
+            if (n < 0) return -1;
+            if (n < 8) continue;
+            struct lease l = {0};
+            int type = dhcp_reply(xid, udp + 8, (unsigned)n - 8, &l);
+            if (offer) {
+                if (l.server != offer->server) continue;
+                if (type == NAK) return fail("DHCP request rejected");
+                if (type != DHCP_ACK || l.address != offer->address ||
+                    !usable_lease(&l)) continue;
+            } else if (type != OFFER || !unicast(l.address) ||
+                       l.address == l.server || !l.seconds) continue;
+            *result = l;
+            return 0;
+        }
+    }
+    return fail(offer ? "No valid DHCP ACK" : "No DHCP offer");
+}
+
+static int configure_dhcp(void)
+{
+    static uint32_t counter;
+    unsigned long started = net_millis();
+    uint32_t xid = (uint32_t)started ^ read32(mac + 2) ^ (++counter * 0x9e3779b9u);
+    struct lease offer, lease;
+    memset(local, 0, 4); /* DISCOVER and REQUEST use 0.0.0.0 */
+    if (dhcp_step(xid, started, NULL, &offer) ||
+        dhcp_step(xid, started, &offer, &lease)) return -1;
+    put32(local, lease.address);
+    put32(router, lease.gateway);
+    put32(resolver, lease.dns);
+    mask = lease.mask;
+    expires = lease.seconds == 0xffffffffu ? 0 : net_millis() + lease.seconds * 1000UL;
+    return 0;
+}
+
+int net_init(void)
+{
+    /* No background worker. Reacquire on the next operation after expiry. */
+    if (!online || lease_expired()) {
+        if (!online) {
+            if (nic_init(mac) < 0) return fail("Ethernet adapter or link unavailable");
+            ip_id = port_counter = (uint16_t)net_millis();
+            dynamic = nic_is_e1000();
+        }
+        online = 0;
+        if (dynamic) {
+            if (configure_dhcp()) return -1;
+        } else {
+            put32(local, 0x0a00020f);
+            put32(router, 0x0a000202);
+            put32(resolver, 0x0a000203);
+            mask = 0xffffff00u;
+            expires = 0;
+        }
+        online = 1;
+    }
+    reason = "OK";
+    return 0;
 }
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
@@ -465,7 +637,11 @@ static int exchange(struct connection *c, const byte *request, unsigned size,
     c->seq += size;
     for (;;) {
         unsigned long now = net_millis();
-        if (now - start > 240000 ||
+        /* Allow steady transfers at 128 KiB/s beyond the initial four
+           minutes, capped at ten minutes. Stalls still time out quickly. */
+        unsigned bytes = r->sized ? r->expected : r->capacity;
+        unsigned long extra = bytes / 1024 * 8UL;
+        if (now - start > 240000UL + (extra < 360000UL ? extra : 360000UL) ||
             now - progress > (r->header_size ? 15000UL : 120000UL))
             return fail("HTTP response timed out");
         if (!confirmed && now - sent >= 1500) {
@@ -516,6 +692,49 @@ static char *append(char *p, const char *s)
     return p;
 }
 
+static char *number(char *p, unsigned value)
+{
+    unsigned divisor = 1;
+    while (value / divisor >= 10) divisor *= 10;
+    do {
+        *p++ = '0' + (value / divisor) % 10;
+        divisor /= 10;
+    } while (divisor);
+    return p;
+}
+
+static char *address(char *p, const byte ip[4])
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i) *p++ = '.';
+        p = number(p, ip[i]);
+    }
+    return p;
+}
+
+void net_status(char out[128])
+{
+    if (!online) { strcpy(out, "Network offline\n"); return; }
+    unsigned prefix = 0;
+    for (uint32_t m = mask; m; m <<= 1) ++prefix;
+    char *p = append(out, dynamic ? "e1000 " : "rtl8139 ");
+    p = address(p, local);
+    *p++ = '/';
+    p = number(p, prefix);
+    p = address(append(p, " gateway "), router);
+    p = address(append(p, " dns "), resolver);
+    strcpy(p, dynamic ? " DHCP\n" : "\n");
+}
+
+int net_vm_host(char out[16])
+{
+    if (!online || !dynamic) return -1;
+    byte host[4];
+    put32(host, (read32(local) & mask) + 1);
+    *address(out, host) = 0;
+    return 0;
+}
+
 int net_http(const char *host, unsigned port, const char *path, byte *out, unsigned capacity)
 {
     struct connection c;
@@ -534,12 +753,7 @@ int net_http(const char *host, unsigned port, const char *path, byte *out, unsig
     p = append(p, host);
     if (port != 80) {
         *p++ = ':';
-        unsigned divisor = 1;
-        while (port / divisor >= 10) divisor *= 10;
-        do {
-            *p++ = '0' + (port / divisor) % 10;
-            divisor /= 10;
-        } while (divisor);
+        p = number(p, port);
     }
     p = append(p, "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
     if (connect_tcp(&c)) return -1;

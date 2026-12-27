@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Import packaged executables as data. Never run them or maintainer scripts."""
-from dependencies import MissingLibraries, resolve, shell_script
+from dependencies import MissingLibraries, needed, resolve, shell_script
 from python_runtime import PythonRuntime
 from ports import neofetch
 from providers import Providers
@@ -85,8 +85,34 @@ class PacmanArchive(os.PathLike):
         return os.fspath(self.path)
 
 
+def project_package(name, work):
+    """Check a local Usherb repository record before parsing any executable."""
+    repo = ROOT / "qt-repo"
+    if not (repo / "index").is_file():
+        return None
+    for line in (repo / "index").read_text(encoding="ascii").splitlines():
+        pkg, version, digest = line.split()
+        if pkg != name:
+            continue
+        require(NAME.fullmatch(pkg) and SAFE.fullmatch(version) and
+                re.fullmatch("[a-f0-9]{64}", digest), "Invalid Usherb package metadata")
+        source = repo / f"{pkg}-{version}-x86_64.pkg.tar.zst"
+        require(not source.is_symlink() and source.is_file() and
+                0 < source.stat().st_size <= DELTA_LIMIT, "Invalid Usherb package size")
+        raw = source.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == digest, "Pacman archive checksum mismatch")
+        path = Path(tempfile.mkdtemp(dir=work)) / "package.pkg.tar.zst"
+        path.write_bytes(raw)
+        return PacmanArchive(path, pkg, version, "x86_64")
+    return None
+
+
 def fetch(manager, name, work):
     validate(manager, name)
+    if manager == "pacman":
+        project = project_package(name, work)
+        if project is not None:
+            return project
     if manager == "apt" or os.environ.get("USHERB_PACMAN_CONFIG"):
         # Respect an explicitly configured private or pinned repository.
         return fetch_configured(manager, name, work)
@@ -467,6 +493,20 @@ def arch_libc(files, manifest, work, programs):
         manifest.append(label)
 
 
+def register_qt_clients(files, programs):
+    """Only direct Qt 5 raster Wayland clients can use the current compositor."""
+    for path in programs:
+        name = path.removeprefix("usr/bin/")
+        if path == name or not NAME.fullmatch(name) or len(name) > 24:
+            continue
+        deps = set(needed(files[path][1]))
+        if {"libQt5Gui.so.5", "libwayland-client.so.0"} <= deps and not (
+                {"libQt5Widgets.so.5", "libQt5Quick.so.5"} & deps):
+            marker = path + ".qtapp"
+            require(marker not in files, "Conflicting package file")
+            files[marker] = (False, b"qt5-wl\n")
+
+
 def add_request(files, manifest, manager, name, work):
     validate(manager, name)
     if any(row.startswith(f"{manager} {name} ") for row in manifest):
@@ -510,6 +550,7 @@ def add_request(files, manifest, manager, name, work):
     if manager == "pacman":
         programs = [p for p, (exe, data) in files.items()
                     if exe and p not in initial and not shell_script(data)]
+        register_qt_clients(files, programs)
         newer = any(re.search(rb"GLIBC_2\.(?:4[0-9]|[5-9][0-9])\x00", data)
                     for path, (_, data) in files.items() if path not in initial)
         if programs and (name == "python" or newer):

@@ -3,6 +3,7 @@
    identity mapped below 4 MiB, so BSS addresses are also PCI DMA addresses. */
 #include <stdint.h>
 #include "rtl8139.h"
+#include "e1000.h"
 #include "string.h"
 
 enum {
@@ -152,8 +153,7 @@ static int reset_card(void) {
     return 0;
 }
 
-int nic_init(unsigned char mac[6]) {
-    if (!mac) return -1;
+static int rtl_init(unsigned char mac[6]) {
     port = find_card();
     if (!port || reset_card() < 0) return -1;
     unsigned any = 0;
@@ -165,6 +165,25 @@ int nic_init(unsigned char mac[6]) {
     return 0;
 }
 
+/* Keep RTL8139 first for existing QEMU machines. An E1000 may also
+   live behind a PCI bridge on VMware Workstation. */
+static int intel;
+
+int nic_is_e1000(void) { return intel; }
+
+int nic_init(unsigned char mac[6]) {
+    if (!mac) return -1;
+    uint32_t saved = in32(PCI_ADDRESS);
+    int rc = rtl_init(mac);
+    intel = 0;
+    if (rc < 0) {
+        rc = e1000_init(mac);
+        intel = rc == 0;
+    }
+    out32(PCI_ADDRESS, saved);
+    return rc;
+}
+
 static int recover(void) {
     /* A reset also brings our slot number and DMA cursor back in sync.
        The failed frame is lost, so let the transport decide on a retry. */
@@ -173,6 +192,7 @@ static int recover(void) {
 }
 
 int nic_send(const void *frame, unsigned length) {
+    if (intel) return e1000_send(frame, length);
     if (!port || !frame || length < HEADER || length > MAX_FRAME) return -1;
     if (in8(port + MEDIA) & LINK_DOWN) return -1;
     uint16_t status = port + TX_STATUS + 4*slot;
@@ -199,6 +219,7 @@ int nic_send(const void *frame, unsigned length) {
 }
 
 int nic_recv(void *frame, unsigned capacity) {
+    if (intel) return e1000_recv(frame, capacity);
     if (!port || !frame) return -1;
     uint8_t cmd = in8(port + COMMAND);
     if (cmd == 0xff || (cmd & ENABLE) != ENABLE) return offline();

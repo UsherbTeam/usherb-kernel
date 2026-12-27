@@ -12,7 +12,7 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -I. -MMD -MP
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
            build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
-           build/ide.o build/rtl8139.o build/net.o build/online.o build/display.o build/svga.o build/framebuffer.o build/input.o
+           build/ide.o build/rtl8139.o build/e1000.o build/net.o build/bridge.o build/sha256.o build/online.o build/display.o build/svga.o build/framebuffer.o build/input.o
 
 .PHONY: all clean run run-serial test bump-patch
 all: build/usherb.iso $(DISK)
@@ -75,8 +75,12 @@ build/wlserver: examples/wlserver.c build/xdg-shell-server-protocol.h build/xdg-
 build/xdgtest: examples/xdgtest.c examples/wmfont.h build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
 	$(CC) -std=gnu11 $(WLFLAGS) -fno-pie $< build/xdg-shell-protocol.o -o $@ -lwayland-client
 
-build/qtplot: examples/qtplot.cpp build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
-	$(CXX) -std=c++17 $(WLFLAGS) -fPIC $< build/xdg-shell-protocol.o -o $@ -lwayland-client $(shell pkg-config --cflags --libs Qt5Gui)
+QT_APPS := qtcalc qtclock qtpaint
+QT_CLIENTS := build/qtplot $(addprefix build/,$(QT_APPS))
+
+build/qtcalc build/qtpaint: examples/yde_font.h
+$(QT_CLIENTS): build/%: examples/%.cpp examples/qtwindow.cpp examples/qtwindow.h build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
+	$(CXX) -std=c++17 $(WLFLAGS) -fPIC $< examples/qtwindow.cpp build/xdg-shell-protocol.o -o $@ -lwayland-client $(shell pkg-config --cflags --libs Qt5Gui)
 
 build/wlrun: examples/wlrun.c Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
@@ -87,7 +91,7 @@ build/yde: examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | buil
 build/packages.tar: build/yde
 
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: build/qtplot build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
+build/packages.tar: $(QT_CLIENTS) host/qt_repo.py build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
@@ -152,10 +156,16 @@ build/install.iso: build/install.elf build/empty.img build/usherb.iso boot/grub/
 	cp build/install.elf build/empty.img build/usherb.iso build/setup/boot/
 	grub-mkrescue -d /usr/lib/grub/i386-pc -o $@ build/setup
 
-.PHONY: vmware test-vmware
+.PHONY: vmware test-vmware test-vmnet
 vmware: build/install.iso
 	python3 host/vmware.py
-	cp build/install.iso VMWARE.md LICENSE examples/YDE-FONTS.txt build/vmware/
+	cp build/install.iso VMWARE.md LICENSE examples/YDE-FONTS.txt SHA256-LICENSE.txt vmware-packages.py build/vmware/
+	mkdir -p build/vmware/host build/vmware/qt-repo
+	cp host/packages.py host/serve.py host/archmirror.py host/dependencies.py host/ports.py host/providers.py host/python_runtime.py host/zstd_stream.py host/vmware.py build/vmware/host/
+	cp build/qt-repo/* build/vmware/qt-repo/
+
+test-vmnet: vmware
+	python3 tests/vmnet.py
 
 test-vmware: vmware
 	python3 tests/vmware.py

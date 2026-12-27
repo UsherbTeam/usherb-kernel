@@ -244,13 +244,14 @@ class Console:
 
 
 @contextmanager
-def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M"):
+def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", network=None):
     args = [
         "qemu-system-x86_64", "-machine", "pc", "-vga", video, "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", memory,
-        "-boot", "order=d" if iso else "order=c", "-nic", "none", "-display", "none",
+        "-boot", "order=d" if iso else "order=c", "-display", "none",
         "-monitor", "none", "-serial", "stdio",
         "-qmp", "unix:monitor.sock,server=on,wait=off",
     ]
+    args += network or ["-nic", "none"]
     if iso:
         args += ["-cdrom", str(iso)]
     if disk:

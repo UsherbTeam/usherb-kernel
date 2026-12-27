@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "online.h"
 #include "net.h"
+#include "bridge.h"
 #include "packages.h"
 #include "runtime.h"
 #include "string.h"
@@ -31,7 +32,6 @@ static int fetch_package(unsigned long op, const char *name)
         vfs_output(1, "\n");
         return 0;
     }
-    if (net_init()) return error("Network offline. Start with sh run.sh");
     unsigned limit;
     unsigned char *data = pkg_buffer(&limit);
     if (!data) return error("Package disk unavailable or read-only");
@@ -41,9 +41,35 @@ static int fetch_package(unsigned long op, const char *name)
     strcpy(path, cache ? "/v1/cache/" : "/v1/");
     strcpy(path + strlen(path), deb ? "apt/" : "pacman/");
     strcpy(path + strlen(path), name);
-    vfs_output(2, deb ? "Downloading via host APT...\n" :
-                        "Downloading Arch package (SHA-256)...\n");
-    int n = net_http("10.0.2.100", 8080, path, data, limit);
+    /* The read-only boot catalog contains only installer payloads. A client
+       becomes visible to execve and YDE only after the package disk commit. */
+    const unsigned char *bundle = NULL;
+    unsigned long bytes = 0;
+    if (!cache && !deb) {
+        char local[96] = "/usr/lib/usherb-repo/";
+        strcpy(local + strlen(local), name);
+        strcpy(local + strlen(local), ".tar");
+        bundle = pkg_lookup(local, &bytes);
+    }
+    int n;
+    if (bundle) {
+        if (!bytes || bytes > limit) return error("Not enough space on the package disk");
+        vfs_output(2, "Installing from Usherb Qt repository...\n");
+        memcpy(data, bundle, bytes);
+        n = bytes;
+    } else {
+        if (net_init()) return error("Network offline. Check NAT and DHCP");
+        vfs_output(2, deb ? "Downloading via host APT...\n" :
+                            "Downloading Arch package (SHA-256)...\n");
+        char host[16];
+        if (net_vm_host(host) == 0) {
+            const char *failure;
+            n = bridge_fetch(host, path, data, limit, &failure);
+            if (n < 0) return error(failure);
+        } else {
+            n = net_http("10.0.2.100", 8080, path, data, limit);
+        }
+    }
     if (n < 0 && !strcmp(net_error(), "HTTP body exceeds buffer"))
         return error("Not enough space on the package disk");
     if (n < 0) return error(net_error());
@@ -86,7 +112,9 @@ long online_call(unsigned long op, unsigned long arg, unsigned long path)
         return fetch_package(op, (const char *)arg);
     if (op == NET_STATUS) {
         if (net_init()) return error("Network offline");
-        vfs_output(1, "rtl8139 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3\n");
+        char status[128];
+        net_status(status);
+        vfs_output(1, status);
         return 0;
     }
     if (!user_str(arg, 255)) return -14;

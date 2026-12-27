@@ -97,6 +97,8 @@ static int package(int argc, char **argv)
                        (equal(cmd, "pacman") && equal(argv[1], "-Q")))) ||
         (argc == 3 && equal(cmd, "apt") && equal(argv[1], "list") &&
          equal(argv[2], "--installed"))) return cat("/etc/usherb.packages");
+    if (argc == 2 && equal(cmd, "pacman") && equal(argv[1], "-Sl"))
+        return cat("/usr/lib/usherb-repo/index");
     long op = 0;
     if (argc >= 3 && equal(cmd, "apt")) {
         if (equal(argv[1], "install")) op = ADD_APT;
@@ -115,7 +117,7 @@ static int package(int argc, char **argv)
         return call(SYS_ONLINE, equal(argv[2], "apt") ? ADD_APT : ADD_PACMAN,
                     (long)argv[3], 0) < 0;
     send(2, "Usherb: apt install NAME... | pacman -S NAME... | pkg list\n"
-            "        apt download NAME... | pacman -Sw NAME...\n");
+            "        apt download NAME... | pacman -Sw NAME... | pacman -Sl\n");
     return 2;
 }
 

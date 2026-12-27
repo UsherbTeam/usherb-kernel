@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from boot import boot, ROOT
-from qt import check_pixels, check_plot, save_frame, until
+from qt import check_pixels, check_plot, pixel, save_frame, until
 
 
 ACCENT = 0x7c9cff
@@ -29,10 +29,10 @@ def menu(vm, selection):
         for _ in range(selection):
             key(vm, "down")
     else:
-        for _ in range(7 - selection):
+        for _ in range(8 - selection):
             key(vm, "up")
     # Fully opaque sample from each Nerd Font icon in the highlighted row.
-    x, y = [(5, 5), (5, 4), (13, 5), (10, 3), (9, 3), (4, 5), (10, 4)][selection]
+    x, y = [(5, 5), (5, 4), (13, 5), (10, 3), (9, 3), (4, 5), (9, 5), (10, 4)][selection]
     check_pixels(vm, f"menu item {selection}", [(270+x, 138+44*selection+y, ACCENT)])
     key(vm, "ret")
 
@@ -152,6 +152,15 @@ def serial_exit(vm, old_mode):
     until(vm, "text console after serial exit", any, old_mode)
 
 
+def exit_yde(vm, old_mode):
+    menu(vm, 7)
+    output = vm.expect(timeout=30)
+    if "exited unexpectedly" in output:
+        raise AssertionError(output)
+    vm.run("echo yde-status=$?", "yde-status=0")
+    until(vm, "text console after YDE", any, old_mode)
+
+
 def run_yde(vm, capture="yde"):
     for command in ("yde", "ude", "ushell", "ushow"):
         vm.run(f"type -P {command}", f"/usr/bin/{command}")
@@ -176,12 +185,7 @@ def run_yde(vm, capture="yde"):
     check_plot(vm)
     key(vm, "ret")
     check_pixels(vm, "Qt return", moved)
-    menu(vm, 6)
-    output = vm.expect(timeout=30)
-    if "exited unexpectedly" in output:
-        raise AssertionError(output)
-    vm.run("echo yde-status=$?", "yde-status=0")
-    until(vm, "text console after YDE", any, old_mode)
+    exit_yde(vm, old_mode)
 
     # The VGA console may substitute '?' for non-ASCII bytes. Compare the
     # complete UTF-8 content in Bash before it reaches the console.
@@ -191,6 +195,83 @@ def run_yde(vm, capture="yde"):
     vm.run("rm /root/notes && echo removed", "removed")
     launch(vm, "ude")
     serial_exit(vm, old_mode)
+
+
+def install_qt_apps(vm):
+    command = "pacman -S qtclock qtcalc"
+    check_pixels(vm, "empty Qt menu", text_samples(command, 270, 274, ink=ACCENT))
+    key(vm, "ret")  # The empty list offers to open YDE's terminal.
+    prompt = (114, 466, ACCENT)
+    check_pixels(vm, "package terminal", [(722, 78, FOCUSED), prompt])
+    for c in command:
+        code = {" ": "spc", "-": "minus"}.get(c, c.lower())
+        key(vm, code, "shift" if c.isupper() else None)
+    check_pixels(vm, "pacman command", text_samples(command, 113, 464, 0x10111a))
+    key(vm, "ret")
+
+    # The prompt disappears while the command is in flight. Its return
+    # depends on network and disk I/O, independently of the SVGA refresh.
+    deadline = time.monotonic() + 180
+    while True:
+        w, h, frame = vm.screenshot()
+        if (w, h) == (800, 600) and pixel(frame, 114, 466) == ACCENT:
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError("pacman did not return to the YDE terminal")
+        time.sleep(.5)
+
+    progress = "Installing from Usherb Qt repository..."
+    samples = [prompt]
+    for row, line in enumerate((progress, "Installed: qtclock", progress, "Installed: qtcalc")):
+        samples.extend(text_samples(line, 50, 124 + 20*row, 0x10111a))
+    check_pixels(vm, "both Qt packages installed", samples)
+
+
+def qt_window(vm, label, points):
+    # Both clients are 656x432 toplevels at the compositor's first origin.
+    check_pixels(vm, label, [(72+x, 84+y, rgb) for x, y, rgb in points])
+
+
+def run_qt_packages(vm, install):
+    """Run after booting the installed system, then again from its cold disk."""
+    old_mode = vm.screenshot()[:2]
+    launch(vm, "yde")
+    menu(vm, 6)
+    if install:
+        install_qt_apps(vm)
+        menu(vm, 6)
+
+    # Verify both package names in a freshly scanned, sorted list.
+    check_pixels(vm, "Qt applications", [(279, 192, ACCENT), (279, 236, 0x8b90a5)]
+                 + text_samples("qtcalc", 300, 182, bg=0x303856)
+                 + text_samples("qtclock", 300, 226))
+    if install:
+        save_frame(vm, "vmware-apps")
+        key(vm, "ret")
+        vm.expect(b"Qt Calc ready.\r\n", timeout=60)
+        bg, ink = 0x11141f, 0xe8eaf2
+        qt_window(vm, "calculator at zero", [(8, 8, 0x1b1d27), (544, 82, bg),
+                                             (544, 50, bg), (592, 82, bg), (608, 98, ink)])
+        for code in ("6", "x", "7", "ret"):
+            key(vm, code)
+        qt_window(vm, "calculator result 42", [(8, 8, 0x1b1d27), (544, 82, ink),
+                                               (544, 50, bg), (592, 82, ink), (608, 98, bg),
+                                               (528, 66, ink), (560, 98, ink), (576, 98, ink)])
+        key(vm, "esc")
+    else:
+        key(vm, "down")
+        check_pixels(vm, "Qt Clock selected", [(279, 192, 0x8b90a5), (279, 236, ACCENT)])
+        key(vm, "ret")
+        vm.expect(b"Qt Clock ready.\r\n", timeout=60)
+        qt_window(vm, "analog clock", [(8, 8, 0x0c1625), (184, 68, 0x142437),
+                                       (184, 82, 0x64e7cb), (184, 216, 0xff9668),
+                                       (450, 202, 0xedf5f5)])
+        key(vm, "spc")
+        qt_window(vm, "digital clock", [(184, 82, 0x0c1625), (232, 188, 0xedf5f5),
+                                        (424, 188, 0xff9668)])
+        key(vm, "ret")
+    check_pixels(vm, "YDE after Qt", [(23, 17, ACCENT), (401, 302, 0xffffff)])
+    exit_yde(vm, old_mode)
 
 
 if __name__ == "__main__":

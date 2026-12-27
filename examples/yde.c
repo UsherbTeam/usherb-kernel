@@ -19,7 +19,8 @@
 #include "yde_gfx.h"
 
 enum { TERM, FILES, EDIT, ABOUT, APPS };
-enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_EXIT };
+enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT };
+enum { MENU_CLOSED, MENU_MAIN, MENU_QT };
 
 struct win { int open, x, y, w, h; };
 static struct win win[APPS] = {
@@ -205,7 +206,91 @@ static void term_read(void)
     }
 }
 
-static void term_submit(void)
+/* The package catalog exposes regular, read-only markers. A marker never
+ * supplies a command line. Both launch paths verify the executable itself. */
+#define QT_BIN "/usr/bin/"
+#define QT_SUFFIX ".qtapp"
+enum { QT_NAME = 24, QT_LIMIT = 384 }; /* at most 768 catalog files, two per app */
+static char qt_apps[QT_LIMIT][QT_NAME + 1], qt_path[sizeof QT_BIN + QT_NAME];
+static int qt_count, qt_error;
+
+static int qt_name(const char *s)
+{
+    size_t n = strlen(s);
+    if (!n || n > QT_NAME) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || (i && strchr("._+-", c))) continue;
+        return 0;
+    }
+    return 1;
+}
+
+static int qt_available(const char *name)
+{
+    if (!qt_name(name)) return 0;
+    struct stat marker, program;
+    char path[sizeof QT_BIN + QT_NAME + sizeof QT_SUFFIX];
+    snprintf(path, sizeof path, QT_BIN "%.*s" QT_SUFFIX, QT_NAME, name);
+    if (lstat(path, &marker) || !S_ISREG(marker.st_mode) ||
+        !(marker.st_mode & 0444) || (marker.st_mode & 0333))
+        return 0;
+    path[sizeof QT_BIN - 1 + strlen(name)] = 0;
+    return !lstat(path, &program) && S_ISREG(program.st_mode) &&
+           program.st_dev == marker.st_dev && (program.st_mode & 0111) && !access(path, X_OK);
+}
+
+static int qt_compare(const void *a, const void *b) { return strcmp(a, b); }
+
+static void qt_menu(void)
+{
+    menu = MENU_QT;
+    sel = qt_count = qt_error = 0;
+    DIR *dir = opendir(QT_BIN);
+    if (!dir) { qt_error = 1; return; }
+    while (qt_count < QT_LIMIT) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { qt_error = errno; break; }
+        size_t n = strlen(entry->d_name);
+        if (n <= sizeof QT_SUFFIX - 1) continue;
+        n -= sizeof QT_SUFFIX - 1;
+        if (n > QT_NAME || strcmp(entry->d_name + n, QT_SUFFIX)) continue;
+        char *name = qt_apps[qt_count];
+        memcpy(name, entry->d_name, n);
+        name[n] = 0;
+        if (qt_available(name)) ++qt_count;
+    }
+    closedir(dir);
+    qsort(qt_apps, qt_count, sizeof qt_apps[0], qt_compare);
+}
+
+static void app_open(int id);
+
+static void launch_error(const char *message)
+{
+    back = 0;
+    app_open(TERM);
+    if (col) newline();
+    say(message);
+    say("\n");
+}
+
+static int qt_request(const char *name)
+{
+    if (!qt_name(name)) {
+        launch_error("Использование: qt <имя>  Например: qt qtclock");
+    } else if (!qt_available(name)) {
+        launch_error("Приложение Qt недоступно. Проверьте список в меню F1.");
+    } else {
+        snprintf(qt_path, sizeof qt_path, QT_BIN "%.*s", QT_NAME, name);
+        return ACT_QT;
+    }
+    return ACT_NONE;
+}
+
+static int term_submit(void)
 {
     char line[INPUT * 3 + 2];
     int n = 0;
@@ -223,21 +308,34 @@ static void term_submit(void)
         }
         hpos = nhist;
     } else { say(line); say("\n"); }
-    if (!busy && !strcmp(line, "clear")) emit('\f');
+    /* Intercept the YDE shortcut before forwarding ordinary input to Bash.
+     * A running terminal program still receives all of its own stdin. */
+    int action = ACT_NONE;
+    char *command = line + strspn(line, " \t");
+    if (!busy && !strncmp(command, "qt", 2) &&
+        (!command[2] || command[2] == ' ' || command[2] == '\t')) {
+        char *name = command + 2;
+        name += strspn(name, " \t");
+        size_t len = strlen(name);
+        while (len && (name[len-1] == ' ' || name[len-1] == '\t')) name[--len] = 0;
+        if (!len) qt_menu();
+        else action = qt_request(name);
+    } else if (!busy && !strcmp(line, "clear")) emit('\f');
     else if (shell_pid > 0) {
         line[n++] = '\n';
         if (write(busy ? in_fd : cmd_fd, line, n) != n) say("yde: ввод не отправлен\n");
         else busy = 1;
     }
     ilen = 0; input[0] = 0;
+    return action;
 }
 
-static void term_key(unsigned code)
+static int term_key(unsigned code)
 {
     if (ctrl && code == KEY_C) {
         term_stop(); say("^C\n"); term_start(); ilen = 0; input[0] = 0;
     } else if (ctrl && code == KEY_L) emit('\f');
-    else if (code == KEY_ENTER) term_submit();
+    else if (code == KEY_ENTER) return term_submit();
     else if (code == KEY_PAGEUP) back = back + ROWS / 2 > lines - 1 ? lines - 1 : back + ROWS / 2;
     else if (code == KEY_PAGEDOWN) back = back > ROWS / 2 ? back - ROWS / 2 : 0;
     else if (code == KEY_BACKSPACE) { if (ilen) input[--ilen] = 0; }
@@ -250,6 +348,7 @@ static void term_key(unsigned code)
         wchar_t c = ctrl ? 0 : typed(code, russian, shift);
         if (c && ilen < INPUT) { input[ilen++] = c; input[ilen] = 0; back = 0; }
     }
+    return ACT_NONE;
 }
 
 /* ---------- files ---------- */
@@ -517,10 +616,11 @@ static void files_key(unsigned code)
 static const struct { unsigned icon; const wchar_t *label; } items[] = {
     { 0xf120, L"Терминал" }, { 0xf07b, L"Файлы" }, { 0xf044, L"Редактор" },
     { 0xf05a, L"О системе" }, { 0xf2d2, L"Окна Wayland" }, { 0xf201, L"График Qt" },
-    { 0xf011, L"Выйти в консоль" }
+    { 0xf067, L"Приложения Qt" }, { 0xf011, L"Выйти в консоль" }
 };
-enum { ITEMS = 7, MENU_W = 300, MENU_X = (W - MENU_W) / 2, MENU_Y = 120,
-       ROW = 44, MENU_H = ITEMS * ROW + 16 };
+enum { ITEMS = COUNT(items), QT_ITEM = ITEMS - 2,
+       MENU_W = 300, MENU_X = (W - MENU_W) / 2, MENU_Y = 120,
+       ROW = 44, MENU_H = ITEMS * ROW + 16, QT_ROWS = ITEMS - 3 };
 
 static void ui_init(void)
 {
@@ -671,6 +771,37 @@ static void draw_cursor(void)
                 put(mx + i, my + j, shape[j][i] == '#' ? 0x0b0c12 : 0xffffff, 255);
 }
 
+static int qt_first(void) { return sel / QT_ROWS * QT_ROWS; }
+
+static void draw_qt_menu(void)
+{
+    int x = MENU_X + 20;
+    letter(x, MENU_Y + 18, items[QT_ITEM].icon, ACCENT, 0);
+    text(x + 30, MENU_Y + 18, items[QT_ITEM].label, TEXT, 1);
+    if (!qt_count) {
+        text(x, MENU_Y + 78, qt_error ? L"Ошибка чтения /usr/bin" : L"Приложений пока нет", TEXT, 0);
+        text(x, MENU_Y + 124, L"В терминале YDE введите:", MUTED, 0);
+        text(x, MENU_Y + 154, L"pacman -S qtclock qtcalc", ACCENT, 0);
+        button(x, MENU_Y + 218, 234, 0xf120, L"Enter — в терминал");
+    } else {
+        for (int j = 0; j < QT_ROWS && qt_first() + j < qt_count; ++j) {
+            int i = qt_first() + j, y = MENU_Y + 8 + (j + 1) * ROW;
+            if (i == sel) box(MENU_X + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
+            letter(x, y + 10, 0xf15b, i == sel ? ACCENT : MUTED, 0);
+            utf(x + 30, y + 10, qt_apps[i], QT_NAME, TEXT, 0);
+        }
+        text(x, MENU_Y + 282, L"В терминале: qt <имя>", MUTED, 0);
+        if (qt_count > QT_ROWS) {
+            char page[32];
+            snprintf(page, sizeof page, "Ещё  %d/%d", sel/QT_ROWS + 1,
+                     (qt_count + QT_ROWS - 1)/QT_ROWS);
+            box(MENU_X + 166, MENU_Y + 316, 116, 28, 8, 0xffffff, 20);
+            utf(MENU_X + 176, MENU_Y + 320, page, 11, TEXT, 0);
+        }
+    }
+    text(x, MENU_Y + 320, L"Esc — назад", MUTED, 0);
+}
+
 static void ui_draw(void)
 {
     memcpy(pix, wall, sizeof pix);
@@ -688,8 +819,9 @@ static void ui_draw(void)
     if (menu) {
         box(0, BAR, W, H - BAR, 0, 0, 90);
         shadow(MENU_X, MENU_Y, MENU_W, MENU_H);
-        box(MENU_X, MENU_Y, MENU_W, MENU_H, 14, PANEL, 250);
-        for (int i = 0; i < ITEMS; ++i) {
+        box(MENU_X, MENU_Y, MENU_W, MENU_H, 14, PANEL, menu == MENU_QT ? 255 : 250);
+        if (menu == MENU_QT) draw_qt_menu();
+        else for (int i = 0; i < ITEMS; ++i) {
             int y = MENU_Y + 8 + i * ROW;
             if (i == sel) box(MENU_X + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
             letter(MENU_X + 20, y + 10, items[i].icon, i == sel ? ACCENT : MUTED, 0);
@@ -706,15 +838,28 @@ static void app_open(int id)
     if (id == FILES) list();
 }
 
+static void menu_back(void)
+{
+    if (menu == MENU_QT) {
+        menu = MENU_MAIN;
+        sel = QT_ITEM;
+    } else menu = MENU_CLOSED;
+}
+
 static int choose(int i)
 {
-    menu = 0;
-    if (i < APPS) app_open(i);
-    else if ((i == 4 || i == 5) && busy) {
+    int qt = menu == MENU_QT;
+    menu = MENU_CLOSED;
+    if (qt && !qt_count) app_open(TERM);
+    else if (!qt && i < APPS) app_open(i);
+    else if (!qt && i == QT_ITEM) qt_menu();
+    else if ((qt || i == 4 || i == 5) && busy) {
         /* wlrun, server and client need three free process slots. */
+        back = 0;
         raise_win(TERM);
         say("\nДождитесь завершения команды или нажмите Ctrl+C.\n");
     }
+    else if (qt) return qt_request(qt_apps[i]);
     else if (i == 4) return ACT_WINDOWS;
     else if (i == 5) return ACT_PLOT;
     else if (dirty && !discard) {
@@ -748,14 +893,34 @@ static void files_click(const struct win *w)
     }
 }
 
+/* Hit testing and hover share the same visible rows, even on later pages. */
+static int menu_row(void)
+{
+    int qt = menu == MENU_QT;
+    int first = qt ? qt_first() : 0;
+    int rows = qt ? QT_ROWS : ITEMS;
+    for (int i = 0; i < rows; ++i)
+        if ((!qt || first+i < qt_count) &&
+            inside(MENU_X, MENU_Y + 8 + (i+qt)*ROW, MENU_W, ROW)) return first+i;
+    return -1;
+}
+
 static int click(void)
 {
-    if (inside(0, 0, 108, BAR)) { menu = !menu; sel = 0; return ACT_NONE; }
+    if (inside(0, 0, 108, BAR)) { menu = menu ? MENU_CLOSED : MENU_MAIN; sel = 0; return ACT_NONE; }
     if (inside(W - 56, 0, 56, BAR)) { russian = !russian; return ACT_NONE; }
     if (menu) {
-        for (int i = 0; i < ITEMS; ++i)
-            if (inside(MENU_X, MENU_Y + 8 + i * ROW, MENU_W, ROW)) return choose(i);
-        menu = 0;
+        int row = menu_row();
+        if (row >= 0) return choose(row);
+        if (menu == MENU_QT && !qt_count && inside(MENU_X + 20, MENU_Y + 218, 234, 28))
+            return choose(0);
+        if (menu == MENU_QT && inside(MENU_X + 8, MENU_Y + 310, 144, 40))
+            menu_back();
+        else if (menu == MENU_QT && qt_count > QT_ROWS &&
+                 inside(MENU_X + 166, MENU_Y + 316, 116, 28)) {
+            int next = qt_first() + QT_ROWS;
+            sel = next < qt_count ? next : 0;
+        } else menu = MENU_CLOSED;
         return ACT_NONE;
     }
     for (int i = APPS - 1; i >= 0; --i) {
@@ -781,9 +946,10 @@ static void ui_move(int x, int y)
         win[drag].x = clamp(mx - dx, 0, W - win[drag].w);
         win[drag].y = clamp(my - dy, BAR, H - win[drag].h);
     }
-    if (menu)
-        for (int i = 0; i < ITEMS; ++i)
-            if (inside(MENU_X, MENU_Y + 8 + i * ROW, MENU_W, ROW)) sel = i;
+    if (menu) {
+        int row = menu_row();
+        if (row >= 0) sel = row;
+    }
 }
 
 /* value: 1 press, 0 release, 2 repeat */
@@ -808,22 +974,28 @@ static int ui_key(unsigned code, int value)
         return ACT_NONE;
     }
     if (!value) return ACT_NONE;
+    if (value == 2 && (code == KEY_F1 || code == KEY_LEFTMETA || code == KEY_F2))
+        return ACT_NONE;
     int top = top_win();
-    if (code == KEY_F1 || code == KEY_LEFTMETA) { menu = !menu; sel = 0; }
+    if (code == KEY_F1 || code == KEY_LEFTMETA) { menu = menu ? MENU_CLOSED : MENU_MAIN; sel = 0; }
     else if (code == KEY_F2) russian = !russian;
     else if (menu) {
-        if (code == KEY_UP) sel = (sel + ITEMS - 1) % ITEMS;
-        else if (code == KEY_DOWN || code == KEY_TAB) sel = (sel + 1) % ITEMS;
-        else if (code == KEY_ENTER) return choose(sel);
-        else if (code == KEY_ESC) menu = 0;
+        int count = menu == MENU_QT ? qt_count : ITEMS;
+        if (count && code == KEY_UP) sel = (sel + count - 1) % count;
+        else if (count && (code == KEY_DOWN || code == KEY_TAB)) sel = (sel + 1) % count;
+        else if (code == KEY_ENTER && value == 1) return choose(sel);
+        else if (value == 1 && (code == KEY_ESC || (menu == MENU_QT && code == KEY_LEFT)))
+            menu_back();
+        else if (value == 1 && menu == MENU_MAIN && sel == QT_ITEM && code == KEY_RIGHT)
+            qt_menu();
     } else if (code == KEY_ESC) {
         if (top == FILES && naming) naming = 0;
         else if (top >= 0) win[top].open = 0;
-        else menu = 1, sel = 0;
+        else menu = MENU_MAIN, sel = 0;
     } else if (code == KEY_TAB) {
         for (int i = 0; i < APPS; ++i)
             if (win[order[i]].open) { raise_win(order[i]); break; }
-    } else if (top == TERM) term_key(code);
+    } else if (top == TERM) return term_key(code);
     else if (top == FILES) files_key(code);
     else if (top == EDIT) edit_key(code);
     return ACT_NONE;
@@ -878,16 +1050,34 @@ static int launch(char *const argv[])
         perror(argv[0]);
         _exit(127);
     }
-    if (pid > 0)
-        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    else
-        perror("yde: fork");
+    char problem[192] = "";
+    if (pid < 0) {
+        snprintf(problem, sizeof problem, "Не удалось запустить %s: %s", argv[1], strerror(errno));
+    } else {
+        int status;
+        pid_t rc;
+        do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
+        if (rc < 0)
+            snprintf(problem, sizeof problem, "Ошибка ожидания %s: %s", argv[1], strerror(errno));
+        else if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+            int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            snprintf(problem, sizeof problem, "%s: ошибка запуска или работы (код %d)", argv[1], code);
+        }
+    }
     drag = -1;
     ui_key(KEY_LEFTSHIFT, 0);
     ui_key(KEY_RIGHTSHIFT, 0);
     ui_key(KEY_LEFTCTRL, 0);
     ui_key(KEY_RIGHTCTRL, 0);
-    return acquire();
+    if (acquire()) {
+        fputs("yde: Framebuffer or input unavailable after launch\n", stderr);
+        return -1;
+    }
+    if (problem[0]) {
+        fprintf(stderr, "yde: %s exited unexpectedly\n", argv[1]);
+        launch_error(problem);
+    }
+    return 0;
 }
 
 static int drain(int fd)
@@ -925,6 +1115,7 @@ int main(void)
 {
     static char *const windows[] = { "/usr/bin/wlrun", "xdgtest", NULL };
     static char *const plot[] = { "/usr/bin/wlrun", "qtplot", "3", NULL };
+    static char *const qt[] = { "/usr/bin/wlrun", qt_path, NULL };
     ui_init();
     signal(SIGPIPE, SIG_IGN);
     wmemset(scroll[0], 0, COLS + 1);
@@ -964,7 +1155,10 @@ int main(void)
             int action = drain(p[i].fd);
             if (action == ACT_NONE) continue;
             if (action == ACT_EXIT) running = 0;
-            else if (launch(action == ACT_WINDOWS ? windows : plot)) running = 0, result = 1;
+            else {
+                char *const *argv = action == ACT_WINDOWS ? windows : action == ACT_PLOT ? plot : qt;
+                if (launch(argv)) running = 0, result = 1;
+            }
             break;                      /* descriptors changed */
         }
     }

@@ -292,7 +292,11 @@ void kernel_main(void) {
     if (vfs_init() < 0)
         console_write("Filesystem unavailable. Running without a data disk.\n");
     if (pkg_mount() < 0) console_write("Package disk invalid. Live installs disabled.\n");
-    if (net_init() == 0) console_write("RTL8139 ready. Try net status or pkg list.\n");
+    if (net_init() == 0) {
+        char status[128];
+        net_status(status);
+        console_write(status);
+    }
     if (start_init() < 0) console_write("Could not start /sbin/runit from the boot image.\n");
     console_write("Usherb recovery console\n");
     shell_run();

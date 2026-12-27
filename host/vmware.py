@@ -7,6 +7,11 @@ OUTPUT = Path(__file__).resolve().parents[1] / "build" / "vmware"
 SECTORS = 327680
 SIZE = SECTORS * 512
 LABEL = b"USHERB-VM-TARGET-1"
+PKG_SECTORS = 65 * 2048
+PKG_LABEL = b"USHERB-PKG-2".ljust(16, b"\0")
+# A sector outside the 64 MiB package store holds the optional bridge key.
+PAIR_OFFSET = (1 + 64 * 2048) * 512
+PAIR_LABEL = b"USHERB-PAIR-1".ljust(16, b"\0")
 
 # Limit the display to the guest's fixed mode. The driver checks the PCI
 # ID (15ad:0405) and sets 32 bpp on the adapter. Leave USB controllers
@@ -19,7 +24,11 @@ guestOS = "other-64"
 firmware = "bios"
 numvcpus = "1"
 memsize = "2048"
-ethernet0.present = "FALSE"
+ethernet0.present = "TRUE"
+ethernet0.startConnected = "TRUE"
+ethernet0.connectionType = "nat"
+ethernet0.virtualDev = "e1000"
+ethernet0.addressType = "generated"
 svga.present = "TRUE"
 svga.autodetect = "FALSE"
 svga.maxWidth = "800"
@@ -33,6 +42,9 @@ floppy0.present = "FALSE"
 ide0:0.present = "TRUE"
 ide0:0.fileName = "Usherb.vmdk"
 ide0:0.deviceType = "disk"
+ide0:1.present = "TRUE"
+ide0:1.fileName = "Packages.vmdk"
+ide0:1.deviceType = "disk"
 ide1:0.present = "TRUE"
 ide1:0.fileName = "install.iso"
 ide1:0.deviceType = "cdrom-image"
@@ -60,13 +72,28 @@ ddb.virtualHWVersion = "17"
 '''.encode("ascii")
 
 
+PKG_DESCRIPTOR = (DESCRIPTOR.replace(b"Usherb-flat", b"Packages-flat")
+                  .replace(b"CID=55534842", b"CID=55504b47")
+                  .replace(b"RW 327680 ", b"RW 133120 ")
+                  .replace(b'cylinders = "640"', b'cylinders = "260"'))
+
+
 def matches(path, prefix, size):
     if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
         return False
     with path.open("rb") as stream:
         if stream.read(len(prefix)) != prefix:
             return False
-        while block := stream.read(1024 * 1024):
+        while True:
+            start = stream.tell()
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
+            if prefix == PKG_LABEL and start <= PAIR_OFFSET < start + len(block):
+                pos = PAIR_OFFSET - start
+                if block[pos:pos + len(PAIR_LABEL)] != PAIR_LABEL:
+                    return False
+                block = block[:pos] + block[pos + len(PAIR_LABEL):]
             if block.count(0) != len(block):
                 return False
         return stream.tell() == size
@@ -81,6 +108,8 @@ def main():
     missing = []
     for name, prefix, size in (("Usherb-flat.vmdk", LABEL, SIZE),
                                ("Usherb.vmdk", DESCRIPTOR, len(DESCRIPTOR)),
+                               ("Packages-flat.vmdk", PKG_LABEL, PKG_SECTORS * 512),
+                               ("Packages.vmdk", PKG_DESCRIPTOR, len(PKG_DESCRIPTOR)),
                                ("Usherb.vmx", VMX, len(VMX))):
         path = OUTPUT / name
         if not path.exists() and not path.is_symlink():
@@ -91,6 +120,9 @@ def main():
     for path, prefix, size in missing:
         with path.open("xb") as stream:
             stream.write(prefix)
+            if prefix == PKG_LABEL:
+                stream.seek(PAIR_OFFSET)
+                stream.write(PAIR_LABEL)
             stream.truncate(size)
 
 

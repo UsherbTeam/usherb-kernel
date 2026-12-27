@@ -7,6 +7,9 @@ BASE = frozenset({
     "ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libpthread.so.0",
     "libresolv.so.2", "libdl.so.2", "librt.so.1", "libutil.so.1",
     "libpcre2-8.so.0", "libz.so.1", "libexpat.so.1",
+    # Supplied by the boot image for the Qt raster Wayland clients.
+    "libQt5Core.so.5", "libQt5Gui.so.5", "libwayland-client.so.0",
+    "libstdc++.so.6", "libgcc_s.so.1",
 })
 
 # SONAME -> (Ubuntu 24.04 / Debian t64, Arch). Only these literal package
