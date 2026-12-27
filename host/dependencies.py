@@ -6,7 +6,7 @@ import struct
 BASE = frozenset({
     "ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libpthread.so.0",
     "libresolv.so.2", "libdl.so.2", "librt.so.1", "libutil.so.1",
-    "libpcre2-8.so.0", "libz.so.1",
+    "libpcre2-8.so.0", "libz.so.1", "libexpat.so.1",
 })
 
 # SONAME -> (Ubuntu 24.04 / Debian t64, Arch). Only these literal package
@@ -40,7 +40,6 @@ PACKAGES = {
     "libmpfr.so.6": ("libmpfr6", "mpfr"),
     "libmpc.so.3": ("libmpc3", "libmpc"),
     "libffi.so.8": ("libffi8", "libffi"),
-    "libexpat.so.1": ("libexpat1", "expat"),
     "libuuid.so.1": ("libuuid1", "util-linux-libs"),
     "libacl.so.1": ("libacl1", "acl"),
     "libattr.so.1": ("libattr1", "attr"),
