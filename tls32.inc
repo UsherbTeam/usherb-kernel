@@ -8,7 +8,13 @@ struct segments32 {
     struct user_desc32 tls[TLS32_COUNT];
     uint16_t fs, gs;
 };
-static struct segments32 compat[SLOTS];
+/* Keep the scheduler's fixed stride and avoid a second large BSS array.
+   Slots are indexed by the scheduler, independently of the current PID. */
+_Static_assert((TASK_BASE + TASK_BYTES) % _Alignof(struct segments32) == 0,
+               "i386 TLS alignment");
+_Static_assert(TASK_BYTES + SLOTS * sizeof(struct segments32) <= MIB / 2,
+               "task and i386 TLS tables overlap the signal reserve");
+static struct segments32 *const compat = (void *)(TASK_BASE + TASK_BYTES);
 extern volatile uint64_t tls32_gdt[TLS32_COUNT];
 unsigned char compat_live; /* inspected by the assembly user entry stubs */
 

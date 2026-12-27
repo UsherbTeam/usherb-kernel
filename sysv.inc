@@ -3,12 +3,8 @@
    Use the same physical extent allocator and map reference counts as memfd.
    A deleted ID cannot refer to a newly created segment in the same slot. */
 enum { IPC_NEW = 01000, IPC_ONLY = 02000, IPC_NOWAIT = 04000, SEM_UNDO = 010000,
-       SEM_SETS = 32, SEM_MAX = 8, SEM_BATCH = 32 };
-struct sem_set {
-    int id, key, count, value[SEM_MAX], undo[VFS_SLOTS][SEM_MAX];
-};
+       SEM_BATCH = 32 };
 struct segment { int id, key, pid, mode; };
-static struct sem_set sems[SEM_SETS];
 static struct segment segments[SHM_COUNT];
 static unsigned ipc_sequence;
 static int ipc_id(unsigned index)
@@ -81,23 +77,27 @@ static long sem_get(int key, int n, int flags)
     if (n < 0 || n > SEM_MAX || (flags & ~03777)) return -EINVAL;
     int empty = -1;
     for (int i = 0; i < SEM_SETS; ++i) {
-        if (!sems[i].id) { if (empty < 0) empty = i; continue; }
-        if (!key || sems[i].key != key) continue;
+        if (!ipc->sems[i].id) { if (empty < 0) empty = i; continue; }
+        if (!key || ipc->sems[i].key != key) continue;
         if ((flags & (IPC_NEW | IPC_ONLY)) == (IPC_NEW | IPC_ONLY)) return -EEXIST;
-        return n > sems[i].count ? -EINVAL : sems[i].id;
+        return n > ipc->sems[i].count ? -EINVAL : ipc->sems[i].id;
     }
     if (key && !(flags & IPC_NEW)) return -ENOENT;
     if (!n) return -EINVAL;
     if (empty < 0) return -ENOSPC;
-    sems[empty] = (struct sem_set){.id = ipc_id(empty), .key = key, .count = n};
-    return sems[empty].id;
+    struct sem_set *s = &ipc->sems[empty];
+    memset(s, 0, sizeof *s);
+    s->id = ipc_id(empty);
+    s->key = key;
+    s->count = n;
+    return s->id;
 }
 
 static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value)
 {
     int index = id & 1023;
-    if (!id || index >= SEM_SETS || sems[index].id != id) return -EINVAL;
-    struct sem_set *s = &sems[index];
+    if (!id || index >= SEM_SETS || ipc->sems[index].id != id) return -EINVAL;
+    struct sem_set *s = &ipc->sems[index];
     if (nr == 66) { /* semctl */
         n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }
@@ -134,7 +134,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, int value
 static void sem_exit(void)
 {
     for (int i = 0; i < SEM_SETS; ++i) {
-        struct sem_set *s = &sems[i];
+        struct sem_set *s = &ipc->sems[i];
         if (!s->id) continue;
         for (int j = 0; j < s->count; ++j) {
             int v = s->value[j] + s->undo[active_slot][j];

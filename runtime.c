@@ -103,8 +103,16 @@ struct space {
 #endif
 };
 #ifdef NATIVE_DESKTOP
-#define spaces ((struct space *)(480UL << 20))
-_Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (20UL << 20), "native page tables overlap kernel .bss");
+/* boot.S clears this reserved slab, after the shared-memory pool.
+ * Each process leader owns an address space. Threads reuse their leader's
+ * directories and page tables without copying them. */
+#define SPACE_BASE (640UL << 20)
+#define SPACE_LIMIT (724UL << 20)
+#define spaces ((struct space *)SPACE_BASE)
+_Static_assert(VFS_SHM_END <= SPACE_BASE, "shared data overlaps page tables");
+_Static_assert(SPACE_BASE + sizeof(struct space) * RUNTIME_SLOTS <= SPACE_LIMIT,
+               "native page tables overlap the frame pool");
+_Static_assert(RUNTIME_SLOTS == VFS_SLOTS, "scheduler and VFS capacity mismatch");
 #else
 #define spaces ((struct space *)(304UL << 20))
 _Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (6UL << 20), "page table reserve");
@@ -229,7 +237,7 @@ static void update(word i, word dirty)
    Large allocations use sparse x86-64 tables above 4 GiB. Keep the low
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
-#define FRAME_FIRST VFS_SHM_END
+#define FRAME_FIRST SPACE_LIMIT
 _Static_assert(SHM_USER == (3UL << 30) && (word)SHM_USER + SHM_SLOTS * WINDOW == HIGH &&
                sizeof(spaces[0].shared) == PAGE, "one private directory for shared mappings");
 #define FRAME_END   LOW_PTES_START

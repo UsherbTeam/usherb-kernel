@@ -89,6 +89,7 @@ def resources():
         vm.run("memopstest", "memopstest OK", timeout=50)
         vm.run("spawntest", "spawntest OK", timeout=50)
         vm.run("sigstack", "sigstack OK", timeout=40)
+        vm.run("threadscale", "threadscale OK", timeout=90)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -146,7 +147,8 @@ def scheduler_snapshot(vm):
     # Match the desktop x86-64 task table in process.c. Only report wait
     # states and syscall numbers, never saved user buffers, paths or keys.
     path = Path("state.tmp")
-    vm.qmp("pmemsave", val=504 << 20, size=88 * 1280, filename=str(path))
+    slots = 384
+    vm.qmp("pmemsave", val=504 << 20, size=slots * 1280, filename=str(path))
     data = path.read_bytes()
     path.unlink()
     rows = []
@@ -155,14 +157,16 @@ def scheduler_snapshot(vm):
             struct.unpack_from("<11i", data, offset + 1184)
         if not state:
             continue
-        if not (0 < state < 8 and 0 < pid < 32768 and 0 <= leader < 88):
+        if not (0 < state < 8 and 0 < pid < 32768 and 0 <= leader < slots):
             print("Scheduler layout changed, skipping diagnostic")
             return
         nr, arg, op = struct.unpack_from("<3Q", data, offset)
         names = ("free", "run", "retry", "sleep", "futex", "vfork", "exited", "zombie")
         rows.append((pid, leader, names[state], nr if state in (2, 4) else None,
                      op if state == 4 else None))
-    print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows)
+    from collections import Counter
+    print("Guest tasks by leader", len(rows), Counter(t[1] for t in rows))
+    print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows[:100])
 
 
 def check_firefox_page(vm, direct):
@@ -362,6 +366,7 @@ if __name__ == "__main__":
                 vm.run("shmwindow", "shmwindow OK", timeout=60)
                 vm.run("sigstack", "sigstack OK", timeout=40)
                 vm.run("stackattrstest", "stackattrs OK", timeout=40)
+                vm.run("threadscale", "threadscale OK", timeout=90)
                 vm.run("kptytest --no-utmp", "kptytest OK", timeout=50)
                 vm.run("kptytest", "kptytest OK", timeout=55)
         elif sys.argv[1:] == ["theme"]:

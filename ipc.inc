@@ -74,6 +74,11 @@ struct shared_file { unsigned open, maps, seals, first; size_t length; };
 
 #ifdef NATIVE_DESKTOP
 enum { NSETS = 32, NWATCH = VFS_FD_LIMIT };
+/* Keep the per-task SEM_UNDO arrays in the IPC reserve, outside .bss. */
+enum { SEM_SETS = 32, SEM_MAX = 8 };
+struct sem_set {
+    int id, key, count, value[SEM_MAX], undo[VFS_SLOTS][SEM_MAX];
+};
 #else
 enum { NSETS = 8, NWATCH = 64 };
 #endif
@@ -86,6 +91,9 @@ struct pollset { unsigned used, cursor; struct watch watch[NWATCH]; };
  * VFS call. Copy iovec metadata out of userspace before writing any data. */
 struct ipc_pool {
     struct pending_send pending[VFS_SLOTS];
+#ifdef NATIVE_DESKTOP
+    struct sem_set sems[SEM_SETS];
+#endif
     struct pollset sets[NSETS];
     struct channel pipes[NPIPE];
     struct endpoint endpoints[NSOCK];
@@ -94,7 +102,9 @@ struct ipc_pool {
     struct vector vectors[IOV_MAX];
 };
 #ifdef NATIVE_DESKTOP
-_Static_assert(sizeof(struct ipc_pool) <= VFS_IPC_END - VFS_IPC_START, "desktop IPC reserve");
+_Static_assert(VFS_IPC_START < VFS_FILES_START &&
+               sizeof(struct ipc_pool) <= VFS_FILES_START - VFS_IPC_START,
+               "desktop IPC reserve must precede file tables");
 static struct ipc_pool *const ipc = (void *)VFS_IPC_START;
 #else
 _Static_assert(sizeof(struct ipc_pool) <= (3UL << 20), "reserved IPC space");

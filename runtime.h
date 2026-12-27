@@ -3,7 +3,7 @@
 #define USHERB_RUNTIME_H
 
 #ifdef NATIVE_DESKTOP
-#define RUNTIME_SLOTS 88
+#define RUNTIME_SLOTS 384
 unsigned runtime_umask(void);
 
 struct regs;

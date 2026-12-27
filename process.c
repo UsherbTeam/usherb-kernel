@@ -43,10 +43,14 @@ struct task {
 
 _Static_assert(SLOTS == VFS_SLOTS, "one file table per address space");
 #ifdef NATIVE_DESKTOP
-/* The desktop build reserves 504..506 MiB outside the kernel ELF. */
-#define tasks ((struct task *)(504UL * MIB))
-/* The upper half is the per-thread signal return reserve in runtime.c. */
-_Static_assert(sizeof(struct task) * SLOTS <= MIB / 2, "task reserve");
+/* boot.S clears this supervisor-only region. The lower 512 KiB at
+   504 MiB hold the task table followed by i386 TLS (tls32.inc).
+   runtime.c owns [504.5,505) MiB for protected signal return frames. */
+#define TASK_BASE (504UL * MIB)
+#define TASK_BYTES (SLOTS * sizeof(struct task))
+#define tasks ((struct task *)TASK_BASE)
+_Static_assert(sizeof(struct task) == 1280, "scheduler snapshot stride");
+_Static_assert(TASK_BYTES <= MIB / 2, "task reserve");
 void process_init(void)
 {
     tasks[0].pid = 1;

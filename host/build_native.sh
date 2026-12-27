@@ -13,6 +13,7 @@ gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -W
 gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/stackattrs.c -o build/stackattrs32
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/clock32.c -o build/clock32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
+gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/threadscale.c -o build/threadscale
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/sigstack.c -o build/sigstack
 as --32 tests/elf32.S -o build/elf32.o
 ld -m elf_i386 -nostdlib -static -z noexecstack --build-id=none -o build/elf32test build/elf32.o

@@ -165,11 +165,14 @@ _start:
     rep stosl
 
 #ifdef NATIVE_DESKTOP
-    /* Page tables [480,500), .bss [500,504), scheduler and exec [504,510).
-       VFS clears its IPC tables at 512 MiB in vfs_init. The frame pool
-       after those tables is scrubbed on allocation. */
-    movl $(480*1024*1024), %edi
-    movl $(30*1024*1024/4), %ecx
+    /* .bss [500,504), scheduler and exec [504,510). VFS clears
+       [512,540) separately. Keep the 510 MiB E820 copy untouched. */
+    movl $(500*1024*1024), %edi
+    movl $(10*1024*1024/4), %ecx
+    rep stosl
+    /* Match SPACE_BASE and SPACE_LIMIT in runtime.c. */
+    movl $(640*1024*1024), %edi
+    movl $(84*1024*1024/4), %ecx
     rep stosl
 #endif
 

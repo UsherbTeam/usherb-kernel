@@ -85,7 +85,6 @@ struct descriptor { struct file *file; int cloexec; };
 struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; };
 static uint64_t generation[VFS_SLOTS], next_generation;
 #ifdef NATIVE_DESKTOP
-/* This supervisor-only gap is reserved by the native memory manager. */
 /* Half-open byte ranges, keyed by home inode and owning process.
    A change can split one range into up to three. Stage it before commit. */
 enum { NLOCK = 384 };
@@ -99,10 +98,12 @@ struct desktop_files {
     unsigned nlocks;
     struct record_lock locks[NLOCK], staged[NLOCK + 2];
 };
-_Static_assert(sizeof(struct desktop_files) <= 1UL << 20, "desktop file tables");
-static struct desktop_files *const table = (void *)(308UL << 20);
+_Static_assert(VFS_FILES_START < VFS_IPC_END &&
+               sizeof(struct desktop_files) <= VFS_IPC_END - VFS_FILES_START,
+               "desktop file tables must precede shared memory");
+static struct desktop_files *const table = (void *)VFS_FILES_START;
 #define contexts (table->tasks)
-static struct file *const files = ((struct desktop_files *)(308UL << 20))->open;
+static struct file *const files = ((struct desktop_files *)VFS_FILES_START)->open;
 #else
 static struct context contexts[VFS_SLOTS];
 static struct file files[NOPEN];
@@ -720,13 +721,15 @@ int vfs_init(void)
     active_slot = 0;
     generation[0] = ++next_generation;
     memset(thread_names, 0, sizeof thread_names);
-    memset(files, 0, NOPEN * sizeof *files);
     memset(ipc, 0, sizeof *ipc);
 #ifdef NATIVE_DESKTOP
+    /* Neither the supervisor IPC pool nor this table is cleared by boot.S. */
+    memset(table, 0, sizeof *table);
     memset(pts, 0, sizeof *pts);
-    table->nlocks = 0;
-#endif
+#else
+    memset(files, 0, sizeof files);
     memset(contexts, 0, sizeof contexts);
+#endif
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
     for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2, 0));
