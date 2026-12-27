@@ -10,9 +10,9 @@
 extern int tty_read(char *dst, unsigned long count);
 
 enum {
-    ENOENT = 2, EIO = 5, EBADF = 9, EACCES = 13, EFAULT = 14, EEXIST = 17,
+    ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EEXIST = 17,
     ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
-    EFBIG = 27, ENOSPC = 28, ESPIPE = 29, ERANGE = 34, ENAMETOOLONG = 36,
+    EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
 };
 enum {
@@ -20,7 +20,17 @@ enum {
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
-enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE };
+enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE };
+
+/* These queues live in kernel memory across a synchronous child. Counts are
+ * open descriptions, so dup and inheritance only affect file.refs. */
+enum { NPIPE = 8, PIPE_SIZE = 8192 };
+struct channel {
+    unsigned readers, writers;
+    size_t head, length;
+    char data[PIPE_SIZE];
+};
+static struct channel channels[NPIPE];
 
 #define TRY(expr) do { int rc_ = (expr); if (rc_ < 0) return rc_; } while (0)
 #define EQ(s,t) (strcmp((s),(t)) == 0)
@@ -38,7 +48,7 @@ static int status(int fs_result)
 struct file {
     unsigned refs, flags;
     enum kind kind;
-    size_t pos;
+    union { size_t pos; struct channel *pipe; };
     char path[PATH];
 };
 struct descriptor { struct file *file; int cloexec; };
@@ -53,7 +63,11 @@ static struct file *get(int fd)
 
 static void drop(int fd)
 {
-    if (get(fd)) --current.fd[fd].file->refs;
+    struct file *f = get(fd);
+    if (f && --f->refs == 0 && f->kind == PIPE_NODE) {
+        if ((f->flags & 3) != 1) --f->pipe->readers;
+        if (f->flags & 3) --f->pipe->writers;
+    }
     current.fd[fd] = (struct descriptor){0};
 }
 
@@ -83,6 +97,90 @@ static int free_fd(int start)
     return start == NFD ? -EMFILE : start;
 }
 
+static struct file *free_file(void)
+{
+    for (unsigned i = 0; i < NOPEN; ++i)
+        if (!files[i].refs) return &files[i];
+    return NULL;
+}
+
+static struct channel *pipe_target(const char *p)
+{
+    /* Only link_target and fd-based stat can supply a non-absolute name. */
+    if (strncmp(p, "pipe:[", 6) || p[6] < '0' || p[6] >= '0' + NPIPE ||
+        p[7] != ']' || p[8]) return NULL;
+    return &channels[p[6] - '0'];
+}
+
+static int pipe_end(struct channel *q, unsigned flags)
+{
+    int fd = free_fd(0);
+    struct file *f = free_file();
+    if (fd < 0 || !f) return -EMFILE;
+    f->kind = PIPE_NODE;
+    f->pipe = q;
+    f->refs = 1;
+    f->flags = flags & (NONBLOCK | 3);
+    if ((flags & 3) != 1) ++q->readers;
+    if (flags & 3) ++q->writers;
+    strcpy(f->path, "pipe:[0]");
+    f->path[6] += q - channels;
+    current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+    return fd;
+}
+
+static int make_pipe(unsigned long addr, unsigned flags)
+{
+    int pair[2];
+    if (flags & ~(CLOEXEC | NONBLOCK)) return -EINVAL;
+    if (!user_writable(addr, sizeof pair)) return -EFAULT;
+    for (unsigned i = 0; i < NPIPE; ++i) {
+        struct channel *q = &channels[i];
+        if (q->readers || q->writers) continue;
+        q->head = q->length = 0;
+        pair[0] = pipe_end(q, flags);
+        if (pair[0] < 0) return pair[0];
+        pair[1] = pipe_end(q, flags | 1);
+        if (pair[1] < 0) {
+            drop(pair[0]);
+            return pair[1];
+        }
+        memcpy((void *)addr, pair, sizeof pair);
+        return 0;
+    }
+    return -EMFILE;
+}
+
+/* There is no runnable peer until the current task yields control. Return
+ * EAGAIN instead of sleeping forever, even on a descriptor without O_NONBLOCK. */
+static long pipe_io(struct channel *q, char *buf, size_t count, int writing)
+{
+    size_t pos = q->head;
+    if (writing) {
+        if (!q->readers) return -EPIPE;
+        size_t room = PIPE_SIZE - q->length;
+        if (!room || (count <= 4096 && count > room)) return -EAGAIN;
+        if (count > room) count = room;
+        pos = (pos + q->length) % PIPE_SIZE;
+    } else {
+        if (!q->length) return q->writers ? -EAGAIN : 0;
+        if (count > q->length) count = q->length;
+    }
+    size_t first = PIPE_SIZE - pos;
+    if (first > count) first = count;
+    if (writing) {
+        memcpy(q->data + pos, buf, first);
+        memcpy(q->data, buf + first, count - first);
+        q->length += count;
+    } else {
+        memcpy(buf, q->data + pos, first);
+        memcpy(buf + first, q->data, count - first);
+        q->head = (pos + count) % PIPE_SIZE;
+        q->length -= count;
+    }
+    return count;
+}
+
 static int duplicate(int src, int dst, int cloexec)
 {
     struct file *file = get(src);
@@ -105,6 +203,7 @@ static int control(int fd, int cmd, int arg)
     }
     case 1: return current.fd[fd].cloexec;
     case 2: current.fd[fd].cloexec = arg & 1; return 0;
+    case 1032: return f->kind == PIPE_NODE ? PIPE_SIZE : -EINVAL; /* F_GETPIPE_SZ */
     case 3: return f->flags;
     case 4:
         f->flags = (f->flags & ~(APPEND | NONBLOCK)) | (arg & (APPEND | NONBLOCK));
@@ -213,6 +312,7 @@ static int user_path(int at, unsigned long addr, int flags, char *path)
 static int inspect(const char *path, size_t *size)
 {
     *size = 0;
+    if (pipe_target(path)) return PIPE_NODE;
     if (EQ(path, "/dev/tty")) return TTY_NODE;
     if (EQ(path, "/dev/null")) return NULL_NODE;
     if (command(path)) return COMMAND;
@@ -229,9 +329,8 @@ static int open_file(const char *p, unsigned flags)
 {
     int fd = free_fd(0);
     if (fd < 0) return fd;
-    struct file *f = files;
-    while (f < files + NOPEN && f->refs) ++f;
-    if (f == files + NOPEN) return -EMFILE;
+    struct file *f = free_file();
+    if (!f) return -EMFILE;
     const char *target = link_target(p);
     if (target && (flags & NOFOLLOW)) return -ELOOP;
     if (target) p = target;
@@ -244,6 +343,7 @@ static int open_file(const char *p, unsigned flags)
     else if ((flags & CREATE) && (flags & EXCL)) return -EEXIST;
     if ((flags & DIRECTORY) && type != DIR_NODE) return -ENOTDIR;
     if (type == DIR_NODE && (flags & 3)) return -EISDIR;
+    if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
     if (type == COMMAND) return -EACCES;
     if (type == FILE_NODE && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
@@ -259,6 +359,7 @@ static int open_file(const char *p, unsigned flags)
 int vfs_init(void)
 {
     memset(files, 0, sizeof files);
+    memset(channels, 0, sizeof channels);
     memset(&current, 0, sizeof current);
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
@@ -271,6 +372,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
     if (!count) return 0;
+    if (f->kind == PIPE_NODE) return pipe_io(f->pipe, buf, count, writing);
     if (f->kind == DIR_NODE) return -EISDIR;
     if (f->kind == NULL_NODE) return writing ? (long)count : 0;
     if (f->kind == TTY_NODE) {
@@ -334,7 +436,7 @@ static long seek(int fd, long offset, int whence)
     struct file *f = get(fd);
     if (!f) return -EBADF;
     if (f->kind == NULL_NODE) return 0;
-    if (f->kind == TTY_NODE) return -ESPIPE;
+    if (f->kind == TTY_NODE || f->kind == PIPE_NODE) return -ESPIPE;
     size_t base = 0;
     if (whence == 1) base = f->pos;
     else if (whence == 2) { TRY(inspect(f->path, &base)); }
@@ -377,6 +479,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     case DIR_NODE: s.mode = 0040755; s.links = 2; s.size = 1024; break;
     case TTY_NODE: s.mode = 0020666; s.rdev = 0x500; break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
+    case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
     case COMMAND: s.mode = 0100755; break;
     case LINK_NODE: s.mode = 0120777; break;
     default: s.mode = 0100644; break;
@@ -458,6 +561,12 @@ static int terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    if (f->kind == PIPE_NODE && request == 0x541b) { /* FIONREAD */
+        int available = f->pipe->length;
+        if (!user_writable(arg, sizeof available)) return -EFAULT;
+        memcpy((void *)arg, &available, sizeof available);
+        return 0;
+    }
     if (f->kind != TTY_NODE) return -ENOTTY;
     static const struct {
         unsigned input, output, control, local;
@@ -501,7 +610,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 16: return terminal(fd, b, c);
     case 17: case 18: { /* pread64 / pwrite64 */
         if (!file) return -EBADF;
-        if (file->kind == TTY_NODE) return -ESPIPE;
+        if (file->kind == TTY_NODE || file->kind == PIPE_NODE) return -ESPIPE;
         if ((long)d < 0) return -EINVAL;
         if (c && !(nr == 18 ? user_ok : user_writable)(b, c)) return -EFAULT;
         size_t saved = file->pos;
@@ -511,6 +620,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return result;
     }
     case 19: case 20: return vectored(fd, b, c, nr == 20); /* readv / writev */
+    case 22: return make_pipe(a, 0); /* pipe */
+    case 293: return make_pipe(a, b); /* pipe2 */
     case 32: return control(fd, 0, 0); /* dup */
     case 33: return duplicate(fd, b, 0); /* dup2 */
     case 72: return control(fd, b, c); /* fcntl */

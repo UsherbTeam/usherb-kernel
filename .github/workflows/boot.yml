@@ -32,10 +32,19 @@ jobs:
           cp /usr/share/common-licenses/GPL-3 notices/
           for pkg in bash-static grub-pc-bin libc6-dev libtinfo6; do
             cp -L /usr/share/doc/$pkg/copyright notices/"$pkg".copyright
-            dpkg-query -W -f='${source:Package}=${source:Version}\n' "$pkg" >> notices/source-versions
           done
           cp "$RUNNER_TEMP/usherb.tar.gz" sources/
-          (cd sources && apt-get source --download-only $(sort -u ../notices/source-versions))
+          # Only Bash and GRUB are copied from installed binary packages.
+          # The host compiler's libc6-dev version does not identify Bash's static libc.
+          dpkg-query -W -f='${source:Package}=${source:Version}\n' bash-static grub-pc-bin > notices/source-versions
+          dpkg-query -W -f='${Built-Using}\n${Static-Built-Using}\n' bash-static |
+            tr ',' '\n' | sed -nE 's/^ *([a-z0-9.+-]+) *\(= ([^)]*)\) *$/\1=\2/p' >> notices/source-versions
+          for pkg in glibc ncurses; do
+            if ! grep -q "^$pkg=" notices/source-versions; then
+              echo "$pkg/noble" >> notices/source-versions
+            fi
+          done
+          (cd sources && apt-get source --only-source --download-only $(sort -u ../notices/source-versions))
       - name: Upload matching sources
         uses: actions/upload-artifact@v7
         with:

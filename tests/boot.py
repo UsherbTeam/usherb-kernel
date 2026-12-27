@@ -55,6 +55,8 @@ class Console:
         # Check complete output lines, so echoed input cannot pass as a result.
         if "recovery console" in output or "CPU exception" in output:
             raise AssertionError("Bash left user mode unexpectedly")
+        if "Function not implemented" in output or "pgrp pipe" in output:
+            raise AssertionError(f"unhandled shell operation: {output!r}")
         if result and result not in output.splitlines()[1:-1]:
             raise AssertionError(f"{cmd!r}: missing line {result!r} in {output!r}")
         return output
@@ -78,7 +80,7 @@ def boot(disk):
     args = [
         "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-m", "256M",
         "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
-        "-monitor", "none", "-serial", "stdio", "-no-reboot",
+        "-monitor", "none", "-serial", "stdio",
         "-qmp", "unix:monitor.sock,server=on,wait=off",
     ]
     if disk:
@@ -131,6 +133,7 @@ def test():
         vm.run('source /tmp/hello.sh', "script-ok")
         vm.run('echo one > /tmp/log; echo two >> /tmp/log')
         vm.run('cat /tmp/log', "two")
+        vm.run('who=$(printf Usherb); echo "hello $who"', "hello Usherb")
         vm.run('unamx\be', "Usherb")
         vm.run("ls /", "etc/")
         vm.run("cat /etc/os-release", "ID=usherb")
@@ -152,6 +155,10 @@ def test():
         assert "Filesystem unavailable" not in vm.expect()
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
+        vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
+        if "Usherb Kernel 0.2" not in vm.run("reboot"):
+            raise AssertionError("reboot did not start the kernel")
+        vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")
         assert "note" not in vm.run("ls /tmp/test")
     check_disk()
