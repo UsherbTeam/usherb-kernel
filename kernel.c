@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include "build/usherb_version.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include "kernel.h"
@@ -290,7 +291,7 @@ void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
-    console_write("Usherb Kernel 0.6 (x86_64)\n");
+    console_write("Usherb Kernel " USHERB_VERSION " (x86_64)\n");
     if (!display_init()) console_write("Graphics: /dev/fb0 ready. Try fbtest in window mode.\n");
     if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
     if (vfs_init() < 0)

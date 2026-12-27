@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include "build/usherb_version.h"
 #include "runtime.h"
 #include "string.h"
 #include "vfs.h"
@@ -525,7 +526,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return b ? -ENOSYS : 0;
     case 63: {
         static const char name[6][65] = {
-            "Usherb", "usherb", "0.6", "Usherb Kernel", "x86_64", "(none)"
+            "Usherb", "usherb", USHERB_VERSION, "Usherb Kernel", "x86_64", "(none)"
         };
         return put(a, name, sizeof name);
     }

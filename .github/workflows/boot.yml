@@ -15,6 +15,11 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Read kernel release
+        id: release
+        run: |
+          version=$(python3 host/version.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install build and emulation tools
         run: |
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
@@ -85,8 +90,9 @@ jobs:
       - name: Upload matching sources
         uses: actions/upload-artifact@v7
         with:
-          name: usherb-sources
+          name: usherb-sources-${{ steps.release.outputs.version }}
           path: |
+            VERSION
             sources/
             notices/
           compression-level: 0
@@ -95,8 +101,9 @@ jobs:
       - name: Upload the ISO and a clean, unused data disk
         uses: actions/upload-artifact@v7
         with:
-          name: usherb-bash-x86_64
+          name: usherb-bash-x86_64-${{ steps.release.outputs.version }}
           path: |
+            VERSION
             build/usherb.iso
             build/empty.img
             build/fbtest.p*

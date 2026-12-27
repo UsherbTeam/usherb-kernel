@@ -12,6 +12,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+RELEASE = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+BANNER = f"Usherb Kernel {RELEASE} (x86_64)"
 ISO = ROOT / "build/usherb.iso"
 PROMPT = b"root@usherb:/# "
 
@@ -179,7 +181,9 @@ def check_disk():
 def test():
     subprocess.run(["sh", str(ROOT / "mkfs.sh"), "test.img"], check=True)
     with boot("test.img") as vm:
-        assert "Filesystem unavailable" not in vm.expect()
+        banner = vm.expect()
+        if BANNER not in banner or "Filesystem unavailable" in banner:
+            raise AssertionError(banner)
         vm.check_keyboard_and_vga()
         vm.check_graphics()
         # Recovery shell cannot pass these. Check Bash's own version and parser.
@@ -230,7 +234,9 @@ def test():
         vm.run('echo "${#guard} ${guard: -2}"', "8000 42")
         vm.run("pkg add apt bad/name 2>/dev/null || echo rejected", "rejected")
         vm.run("uname -m", "x86_64")
-        vm.run("uname -r", "0.6")
+        vm.run("uname -r", RELEASE)
+        vm.run("uname -a", f"Usherb usherb {RELEASE} x86_64")
+        vm.run("busybox uname -r", RELEASE)  # exercise the actual Linux uname syscall
         vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
         vm.run("cat < /tmp/log", "two")
         vm.run("cat - < /tmp/log", "one")
@@ -268,7 +274,7 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        if "Usherb Kernel 0.6" not in vm.run("reboot"):
+        if BANNER not in vm.run("reboot"):
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")

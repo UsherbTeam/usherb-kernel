@@ -14,11 +14,19 @@ OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
            build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
            build/ide.o build/rtl8139.o build/net.o build/online.o build/display.o
 
-.PHONY: all clean run run-serial test
+.PHONY: all clean run run-serial test bump-patch
 all: build/usherb.iso $(DISK)
 
 build:
 	mkdir -p $@
+
+bump-patch:
+	python3 host/version.py --bump-patch
+
+build/usherb_version.h: VERSION host/version.py | build
+	python3 host/version.py --header > $@
+
+build/kernel.o build/runtime.o: build/usherb_version.h
 
 build/%.o: %.c Makefile | build
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -27,7 +35,7 @@ build/boot.o: boot.S Makefile | build
 	$(CC) -m64 -c $< -o $@
 
 # Separate freestanding ring-3 utility image at a fixed user address.
-build/tools.o: user/tools.c Makefile | build
+build/tools.o: user/tools.c Makefile build/usherb_version.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/applets.o: build/tools.o user/tools.ld
@@ -54,7 +62,8 @@ build/packages.tar: host/packages.py host/python_runtime.py host/dependencies.py
 
 build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC) build/packages.tar
 	mkdir -p build/iso/boot/grub
-	cp boot/grub/grub.cfg build/iso/boot/grub/
+	version=$$(python3 host/version.py) && sed "s/@VERSION@/$$version/g" boot/grub/grub.cfg > build/iso/boot/grub/grub.cfg
+	cp VERSION build/iso/boot/
 	cp build/usherb.elf build/packages.tar build/iso/boot/
 	LC_ALL=C readelf -h "$(BASH_STATIC)" | grep -q 'X86-64'
 	! LC_ALL=C readelf -l "$(BASH_STATIC)" | grep -q INTERP
@@ -72,6 +81,7 @@ run-serial: all
 	QEMU="$(QEMU)" DISK="$(DISK)" sh run.sh
 
 test: build/usherb.iso
+	python3 tests/version.py
 	python3 tests/boot.py
 	python3 tests/abi.py
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* A small multi-call program. Runs in user mode with the same syscall ABI
  * that Bash uses, without a C library. */
+#include "build/usherb_version.h"
 #include <stddef.h>
 #include "online.h"
 #include <stdint.h>
@@ -138,8 +139,8 @@ static int utility(int argc, char **argv)
     if (equal(cmd, "uname")) {
         if (argc == 1 || (argc == 2 && equal(argv[1], "-s"))) return send(1, "Usherb\n");
         if (argc == 2 && equal(argv[1], "-m")) return send(1, "x86_64\n");
-        if (argc == 2 && equal(argv[1], "-r")) return send(1, "0.6\n");
-        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb 0.6 x86_64\n");
+        if (argc == 2 && equal(argv[1], "-r")) return send(1, USHERB_VERSION "\n");
+        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb " USHERB_VERSION " x86_64\n");
         send(2, "Usage: uname [-s|-m|-r|-a]\n");
         return 2;
     }

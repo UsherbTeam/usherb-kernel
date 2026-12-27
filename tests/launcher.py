@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-from boot import Console, ROOT
+from boot import BANNER, Console, ROOT
 
 
 def start(folder, expected=None, *flags):
@@ -16,7 +16,7 @@ def start(folder, expected=None, *flags):
         try:
             terminal = Console(vm, None)
             banner = terminal.expect(timeout=150)
-            if "Filesystem unavailable" in banner or "recovery console" in banner:
+            if BANNER not in banner or "Filesystem unavailable" in banner or "recovery console" in banner:
                 raise RuntimeError(banner)
             terminal.run('[[ -n "$BASH_VERSION" ]] && echo bash-ok', "bash-ok")
             terminal.run("apt install git", "Already installed: git")
