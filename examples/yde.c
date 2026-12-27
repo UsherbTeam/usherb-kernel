@@ -20,7 +20,7 @@
 #include "linuxapps.h"
 
 enum { TERM, FILES, EDIT, ABOUT, LOCAL_APPS, APPS = LOCAL_APPS + LINUX_APPS };
-enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT };
+enum { ACT_NONE, ACT_WINDOWS, ACT_PLOT, ACT_QT, ACT_EXIT, ACT_NATIVE };
 enum { MENU_CLOSED, MENU_MAIN, MENU_QT, MENU_LINUX };
 
 struct win { int open, x, y, w, h; };
@@ -47,7 +47,10 @@ static void raise_win(int id);
 static void release_input(void);
 static void refresh_linux(void);
 static void linux_menu(void);
-static void open_linux(int i);
+static int open_linux(int i);
+#ifdef NATIVE_DESKTOP
+static char native_path[64];
+#endif
 
 /* ---------- UTF-8 ---------- */
 static int encode(wchar_t c, char *o)
@@ -344,7 +347,7 @@ static int term_submit(void)
         if (remote && len) {
             refresh_linux();
             int i = linux_find(name);
-            if (i >= 0 && (i < LINUX_BUILTINS || guest[i].installed)) open_linux(i);
+            if (i >= 0 && (i < LINUX_BUILTINS || guest[i].installed)) action = open_linux(i);
             else launch_error("Неизвестное приложение. Нажмите F3 для выбора.");
         } else if (remote) linux_menu();
         else if (!len) qt_menu();
@@ -800,20 +803,30 @@ static void connection_lost(int i)
     linux_close(i);
 }
 
-static void open_linux(int i)
+static int open_linux(int i)
 {
+#ifdef NATIVE_DESKTOP
+    if (!linux_installed(i)) {
+        launch_error("Нет приложения на диске Desktop.");
+        return ACT_NONE;
+    }
+    snprintf(native_path, sizeof native_path, "/usr/bin/%s", linux_names[i]);
+    return ACT_NATIVE;
+#else
     int id = LOCAL_APPS + i;
     if (guest[i].state != YDE_CONNECTED) {
         if (!linux_installed(i)) {
             char hint[128];
             snprintf(hint, sizeof hint, "Для установки введите: pacman -S %.*s", LINUX_NAME, linux_names[i]);
             launch_error(hint);
-            return;
+            return ACT_NONE;
         }
         if (linux_open(i) < 0) connection_lost(i);
         else guest[i].state = YDE_CONNECTED;
     }
     raise_win(id);
+    return ACT_NONE;
+#endif
 }
 
 static void hide_window(int id, int close_session)
@@ -960,6 +973,10 @@ static void refresh_linux(void)
         }
     }
 
+#ifdef NATIVE_DESKTOP
+    linux_count = 4;
+    for (int i = 0; i < linux_count; ++i) linux_ids[i] = i;
+#else
     DIR *dir = opendir("/usr/bin");
     if (dir) {
         int slot = LINUX_BUILTINS;
@@ -979,6 +996,7 @@ static void refresh_linux(void)
     linux_count = 0;
     for (int i = 0; i < LINUX_APPS; ++i)
         if (i < LINUX_BUILTINS || guest[i].installed) linux_ids[linux_count++] = i;
+#endif
 }
 
 static void linux_menu(void)
@@ -1073,7 +1091,7 @@ static int choose(int i)
 {
     int qt = menu == MENU_QT, remote = menu == MENU_LINUX;
     menu = MENU_CLOSED;
-    if (remote) open_linux(linux_ids[i]);
+    if (remote) return open_linux(linux_ids[i]);
     else if (qt && !qt_count) app_open(TERM);
     else if (!qt && i < LOCAL_APPS) app_open(i);
     else if (!qt && i == LINUX_ITEM) linux_menu();
@@ -1376,22 +1394,30 @@ static int launch(char *const argv[])
     release();
     pid_t pid = fork();
     if (!pid) {
+#ifdef NATIVE_DESKTOP
+        if (argv[0] == native_path) {
+            char mode[32];
+            snprintf(mode, sizeof mode, "%dx%d", W, H);
+            setenv("USHERB_SCREEN", mode, 1);
+        }
+#endif
         execv(argv[0], argv);
         perror(argv[0]);
         _exit(127);
     }
+    const char *app = argv[1] ? argv[1] : argv[0];
     char problem[192] = "";
     if (pid < 0) {
-        snprintf(problem, sizeof problem, "Не удалось запустить %s: %s", argv[1], strerror(errno));
+        snprintf(problem, sizeof problem, "Не удалось запустить %s: %s", app, strerror(errno));
     } else {
         int status;
         pid_t rc;
         do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
         if (rc < 0)
-            snprintf(problem, sizeof problem, "Ошибка ожидания %s: %s", argv[1], strerror(errno));
+            snprintf(problem, sizeof problem, "Ошибка ожидания %s: %s", app, strerror(errno));
         else if (!WIFEXITED(status) || WEXITSTATUS(status)) {
             int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-            snprintf(problem, sizeof problem, "%s: ошибка запуска или работы (код %d)", argv[1], code);
+            snprintf(problem, sizeof problem, "%s: ошибка запуска или работы (код %d)", app, code);
         }
     }
     release_input();
@@ -1517,6 +1543,10 @@ int main(int argc, char **argv)
             if (action == ACT_EXIT) running = 0;
             else {
                 char *const *argv = action == ACT_WINDOWS ? windows : action == ACT_PLOT ? plot : qt;
+#ifdef NATIVE_DESKTOP
+                char *const local[] = {native_path, NULL};
+                if (action == ACT_NATIVE) argv = local;
+#endif
                 if (launch(argv)) running = 0, result = 1;
             }
             break;                      /* descriptors changed */

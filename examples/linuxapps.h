@@ -49,6 +49,12 @@ static int linux_find(const char *name)
 
 static int linux_installed(int i)
 {
+#ifdef NATIVE_DESKTOP
+    if (i < 0 || i >= 4) return 0;
+    char binary[80];
+    snprintf(binary, sizeof binary, "/usr/bin/%s", linux_names[i]);
+    return access(binary, X_OK) == 0;
+#else
     if (!linux_names[i][0]) return 0;
     char path[80], data[9];
     snprintf(path, sizeof path, "/usr/bin/%.*s" LX_SUFFIX, LINUX_NAME, linux_names[i]);
@@ -59,6 +65,7 @@ static int linux_installed(int i)
     int good = read(fd, data, sizeof data) == 8 && !memcmp(data, "linux-1\n", 8);
     close(fd);
     return good;
+#endif
 }
 
 static int lx_send(int i, const char *action, int count)

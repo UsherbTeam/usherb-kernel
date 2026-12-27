@@ -183,3 +183,8 @@ test-vmware: vmware
 	python3 tests/vmware.py
 
 -include build/setup-kernel.d build/setup-ide.d build/setup-installer.d
+
+build/qpa/libqusherb.so: examples/usherb.cpp examples/usherb.pro examples/usherb.json | build
+	mkdir -p build/qpa
+	cd build/qpa && /usr/lib/qt5/bin/qmake ../../examples/usherb.pro && $(MAKE)
+	test -s $@

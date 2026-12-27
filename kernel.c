@@ -292,6 +292,11 @@ void kernel_main(void) {
     if (vfs_init() < 0)
         console_write("Filesystem unavailable. Running without a data disk.\n");
     if (pkg_mount() < 0) console_write("Package disk invalid. Live installs disabled.\n");
+#ifdef NATIVE_DESKTOP
+    int desktop = pkg_native_mount();
+    console_write(desktop > 0 ? "Native desktop disk mounted.\n" :
+                  desktop ? "Invalid desktop disk.\n" : "No native desktop disk.\n");
+#endif
     if (net_init() == 0) {
         char status[128];
         net_status(status);

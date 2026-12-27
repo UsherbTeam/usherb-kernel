@@ -1,0 +1,185 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by packages.c for NATIVE_DESKTOP. See host/native_disk.py.
+   The index and lazy object cache share a supervisor-only identity map.
+   Never recycle storage: a loader can hold program and interpreter pointers
+   across further lookups, and multiple paths can refer to the same bytes. */
+enum { NATIVE_NODES = 200000, NATIVE_INDEX = 32u << 20,
+       NATIVE_OBJECT = 800u << 20, NATIVE_BYTES = (2880u - 2048u) << 20 };
+#define NATIVE_BASE ((unsigned char *)(2048UL << 20))
+
+struct native_header {
+    char magic[16];
+    uint32_t nodes, objects, bytes, sectors, index_crc;
+    unsigned char reserved[472];
+    uint32_t header_crc;
+};
+struct native_node { uint32_t name, id; };
+struct native_object {
+    uint32_t sector, size, crc, executable, cached;
+};
+_Static_assert(sizeof(struct native_header) == SECTOR &&
+               sizeof(struct native_node) == 8 && sizeof(struct native_object) == 20,
+               "native disk format");
+
+static const struct native_node *const native_nodes = (const void *)NATIVE_BASE;
+static struct native_object *native_objects;
+static unsigned native_count, native_used;
+static uint32_t crc_table[256];
+
+static uint32_t native_crc(const unsigned char *p, unsigned length)
+{
+    uint32_t c = ~0u;
+    while (length--) c = crc_table[(c ^ *p++) & 255] ^ (c >> 8);
+    return ~c;
+}
+
+static const char *native_name(unsigned i)
+{
+    return (const char *)NATIVE_BASE + native_nodes[i].name;
+}
+
+/* Return the first name >= path. At mount time the limit covers only
+   already validated strings, so parent checks cannot read outside the index. */
+static unsigned native_lower(const char *path, unsigned limit)
+{
+    unsigned lo = 0;
+    while (lo < limit) {
+        unsigned mid = lo + (limit - lo) / 2;
+        if (strcmp(native_name(mid), path) < 0) lo = mid + 1;
+        else limit = mid;
+    }
+    return lo;
+}
+
+static const struct native_node *native_find(const char *path)
+{
+    unsigned i = native_lower(path, native_count);
+    return i < native_count && !strcmp(path, native_name(i)) ? &native_nodes[i] : NULL;
+}
+
+static int native_index_valid(const struct native_header *h, unsigned padded)
+{
+    unsigned pos = h->nodes * sizeof(*native_nodes);
+    struct native_object *objects = (void *)(NATIVE_BASE + pos);
+    pos += h->objects * sizeof(*objects);
+    if (pos > h->bytes) return 0;
+    unsigned next = 1 + padded / SECTOR;
+    for (unsigned i = 0; i < h->objects; ++i) {
+        const struct native_object *f = &objects[i];
+        if (f->sector != next || f->size > NATIVE_OBJECT || f->executable > 1 ||
+            f->cached) return 0;
+        unsigned sectors = (f->size + SECTOR - 1) / SECTOR;
+        if (sectors > h->sectors - next) return 0;
+        next += sectors;
+    }
+    if (((next + 2047u) & ~2047u) != h->sectors) return 0;
+
+    unsigned files = 0;
+    for (unsigned i = 0; i < h->nodes; ++i) {
+        const struct native_node *e = &native_nodes[i];
+        if (e->name != pos || pos >= h->bytes || e->id > h->objects) return 0;
+        const char *path = native_name(i);
+        if (*path != '/') return 0;
+        unsigned start = 1, n = 1;
+        for (; n < 512 && pos + n < h->bytes; ++n) {
+            unsigned char c = path[n];
+            if (c == '/' || !c) {
+                unsigned len = n - start;
+                if (!len || len > 255 || (len == 1 && path[start] == '.') ||
+                    (len == 2 && !memcmp(path + start, "..", 2))) return 0;
+                if (!c) break;
+                start = n + 1;
+            } else if (c < 32 || c == 127) return 0;
+        }
+        if (n == 512 || pos + n >= h->bytes ||
+            (i && strcmp(native_name(i - 1), path) >= 0)) return 0;
+        if (start > 1) {
+            char parent[512];
+            memcpy(parent, path, start - 1);
+            parent[start - 1] = 0;
+            unsigned j = native_lower(parent, i);
+            if (j == i || native_nodes[j].id || strcmp(native_name(j), parent)) return 0;
+        }
+        /* Never replace the init stages or package database from this disk. */
+        if (!strcmp(path, INIT_PATH) || !strcmp(path, MANIFEST) ||
+            !strcmp(path, "/etc/runit") || !strncmp(path, "/etc/runit/", 11) ||
+            !strncmp(path, "/usr/lib/usherb-repo/", 21)) return 0;
+        if (e->id) ++files;
+        pos += n + 1;
+    }
+    if (!files || pos != h->bytes) return 0;
+    native_objects = objects;
+    native_count = h->nodes;
+    native_used = padded;
+    return files;
+}
+
+int pkg_native_mount(void)
+{
+    static const char magic[16] = "USHERB-NATIVE-1";
+    struct native_header h;
+    if (native_count) return -1; /* Existing object pointers remain valid. */
+    unsigned sectors = ide_native_sectors();
+    if (!sectors) return 0;
+    if (ide_native_read(0, 1, &h) || memcmp(h.magic, magic, sizeof magic)) return -1;
+    for (unsigned i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int bit = 0; bit < 8; ++bit)
+            c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
+        crc_table[i] = c;
+    }
+    if (h.header_crc != native_crc((const unsigned char *)&h, SECTOR - 4) ||
+        h.sectors != sectors || !h.nodes || h.nodes > NATIVE_NODES ||
+        !h.objects || h.objects > h.nodes || !h.bytes || h.bytes > NATIVE_INDEX)
+        return -1;
+    unsigned blocks = (h.bytes + SECTOR - 1) / SECTOR;
+    if (blocks >= sectors || ide_native_read(1, blocks, NATIVE_BASE) ||
+        native_crc(NATIVE_BASE, blocks * SECTOR) != h.index_crc) return -1;
+    int files = native_index_valid(&h, blocks * SECTOR);
+    return files ? files : -1;
+}
+
+static const unsigned char *native_load(const struct native_node *e, unsigned long *size)
+{
+    if (size) *size = 0;
+    if (!e->id) return NULL;
+    struct native_object *f = &native_objects[e->id - 1];
+    if (!f->cached) {
+        unsigned blocks = (f->size + SECTOR - 1) / SECTOR;
+        if (blocks > (NATIVE_BYTES - native_used) / SECTOR) return NULL;
+        unsigned char *dest = NATIVE_BASE + native_used;
+        if ((blocks && ide_native_read(f->sector, blocks, dest)) ||
+            native_crc(dest, f->size) != f->crc) {
+            f->cached = UINT32_MAX;
+            return NULL;
+        }
+        f->cached = native_used;
+        native_used += blocks * SECTOR;
+    }
+    if (f->cached == UINT32_MAX) return NULL;
+    if (size) *size = f->size;
+    return f->size ? NATIVE_BASE + f->cached : (const unsigned char *)"";
+}
+
+static void native_list(const char *dir, void (*emit)(const char *, int))
+{
+    if (!native_count) return;
+    char prefix[512];
+    size_t n = strlen(dir);
+    if (!n || n >= sizeof prefix - 1) return;
+    memcpy(prefix, dir, n);
+    if (n > 1) prefix[n++] = '/';
+    prefix[n] = 0;
+    unsigned i = native_lower(prefix, native_count);
+    if (i == native_count || strncmp(native_name(i), prefix, n)) return;
+    int on_disk = fs_is_dir(dir) == 0;
+    for (; i < native_count; ++i) {
+        const char *path = native_name(i);
+        if (strncmp(path, prefix, n)) break;
+        if (strchr(path + n, '/')) continue;
+        if (!strcmp(path, "/bin") || !strcmp(path, "/usr") ||
+            !strcmp(path, "/usr/bin") || !strcmp(path, "/dev") ||
+            !strcmp(path, "/proc") || (on_disk && fs_ino(path) > 0)) continue;
+        emit(path + n, !native_nodes[i].id);
+    }
+}

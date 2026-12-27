@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Create only new VMware disks. All runtime components live inside the VM."""
+from pathlib import Path
+import shutil
+import sys
+import vmware as vm
+
+BUILD = Path(__file__).resolve().parents[1] / "build"
+DEST = BUILD / "native"
+MIB = 1024 * 1024
+
+
+def descriptor(name, cid):
+    path = DEST / (name + "-flat.vmdk")
+    size = path.stat().st_size
+    if not size or size % (512 * 16 * 32):
+        raise ValueError(f"{path}: invalid IDE geometry")
+    desc = (vm.DESCRIPTOR.decode().replace("55534842", cid)
+            .replace("RW 327680 ", f"RW {size // 512} ")
+            .replace('cylinders = "640"', f'cylinders = "{size // 262144}"')
+            .replace("Usherb-flat", name + "-flat"))
+    (DEST / (name + ".vmdk")).write_text(desc, encoding="ascii")
+
+
+def build(memory):
+    if memory not in (3072, 6144):
+        raise ValueError(memory)
+    DEST.mkdir()
+    with (DEST / "Usherb-flat.vmdk").open("xb") as disk:
+        with (BUILD / "usherb.iso").open("rb") as boot:
+            shutil.copyfileobj(boot, disk)
+        marker = vm.SIZE - 4 * MIB - 512
+        if disk.tell() > marker:
+            raise ValueError("Boot image too large")
+        disk.seek(marker)
+        disk.write(b"USHERB-VM-INSTALLED-1".ljust(512, b"\0"))
+        with (BUILD / "empty.img").open("rb") as data:
+            shutil.copyfileobj(data, disk)
+        if disk.tell() != vm.SIZE:
+            raise ValueError("Invalid system disk length")
+    descriptor("Usherb", "55534842")
+    with (DEST / "Packages-flat.vmdk").open("xb") as disk:
+        disk.write(vm.PKG_LABEL)
+        disk.truncate(vm.PKG_SECTORS * 512)
+    descriptor("Packages", "55504b47")
+    settings = vm.VMX.decode().split("ide1:0.present")[0]
+    settings = (settings.replace('memsize = "2048"', f'memsize = "{memory}"')
+                .replace('svga.vramSize = "33554432"', 'svga.vramSize = "134217728"')
+                .replace('displayName = "Usherb"', 'displayName = "Usherb Native"'))
+    settings += 'bios.bootOrder = "hdd"\n'
+    for port, name, cid in [(0, "Home", "5553484d"), (1, "Desktop", "55534454")]:
+        image = BUILD / (name.lower() + ".img")
+        if name == "Home" and not image.exists():
+            continue
+        image.rename(DEST / (name + "-flat.vmdk"))
+        descriptor(name, cid)
+        settings += (f'ide1:{port}.present = "TRUE"\n'
+                     f'ide1:{port}.fileName = "{name}.vmdk"\n'
+                     f'ide1:{port}.deviceType = "disk"\n')
+    (DEST / "Usherb.vmx").write_text(settings, encoding="utf-8")
+    (DEST / "RAM").write_text(str(memory))
+    for file in ("LICENSE", "VERSION", "NATIVE.md", "examples/YDE-FONTS.txt", "SHA256-LICENSE.txt"):
+        if Path(file).is_file():
+            shutil.copyfile(file, DEST / Path(file).name)
+    shutil.copyfile(BUILD / "native-versions", DEST / "native-versions.txt")
+
+
+if __name__ == "__main__":
+    build(int(sys.argv[1]))

@@ -278,15 +278,39 @@ static const struct entry *lookup(const char *path)
     return NULL;
 }
 
+#ifdef NATIVE_DESKTOP
+#include "native_disk.inc"
+#endif
+
 const unsigned char *pkg_lookup(const char *path, unsigned long *size)
 {
+#ifdef NATIVE_DESKTOP
+    const struct native_node *node = native_find(path);
+    if (node) return native_load(node, size);
+#endif
     const struct entry *e = lookup(path);
     if (size) *size = !e ? 0 : e->data == manifest ? manifest_size : e->size;
     return e ? e->data : NULL;
 }
 
+int pkg_stat(const char *path, unsigned long *size)
+{
+#ifdef NATIVE_DESKTOP
+    const struct native_node *node = native_find(path);
+    if (node) {
+        if (size) *size = node->id ? native_objects[node->id - 1].size : 0;
+        return node->id != 0;
+    }
+#endif
+    return pkg_lookup(path, size) != NULL;
+}
+
 int pkg_exec(const char *path)
 {
+#ifdef NATIVE_DESKTOP
+    const struct native_node *node = native_find(path);
+    if (node) return node->id && native_objects[node->id - 1].executable;
+#endif
     const struct entry *e = lookup(path);
     return e && e->executable;
 }
@@ -300,6 +324,10 @@ static const char *relative(const char *dir, size_t n, const char *p)
 
 int pkg_is_dir(const char *path)
 {
+#ifdef NATIVE_DESKTOP
+    const struct native_node *node = native_find(path);
+    if (node) return !node->id;
+#endif
     size_t n = strlen(path);
     for (unsigned i = 0; i < count; ++i)
         if (relative(path, n, items[i].path)) return 1;
@@ -324,6 +352,9 @@ void pkg_list(const char *dir, void (*emit)(const char *, int))
         size_t total = (p - items[i].path) + len;
         memcpy(full, items[i].path, total);
         full[total] = 0;
+#ifdef NATIVE_DESKTOP
+        if (native_find(full)) continue;
+#endif
         if (fs_ino(full) > 0) continue;
         if (slash && (!strcmp(full,"/bin") || !strcmp(full,"/usr") ||
                       !strcmp(full,"/usr/bin") || !strcmp(full,"/dev") ||
@@ -332,10 +363,17 @@ void pkg_list(const char *dir, void (*emit)(const char *, int))
         name[len] = 0;
         emit(name, slash != NULL);
     }
+#ifdef NATIVE_DESKTOP
+    native_list(dir, emit);
+#endif
     if (!busybox || strcmp(dir, "/usr/bin")) return;
-    for (unsigned i = 0; i < APPLET_COUNT; ++i)
+    for (unsigned i = 0; i < APPLET_COUNT; ++i) {
+#ifdef NATIVE_DESKTOP
+        if (native_find(applets[i])) continue;
+#endif
         if (lookup(applets[i]) == busybox)
             emit(applets[i] + 9, 0);
+    }
 }
 
 int pkg_init(void)

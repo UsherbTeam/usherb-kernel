@@ -4,6 +4,11 @@
 int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write);
 int ide_flush(int slave);
 int ide_bridge_key(unsigned char key[32]);
+#ifdef NATIVE_DESKTOP
+/* Separate read-only channel, never usable by ide_transfer/ide_flush. */
+unsigned ide_native_sectors(void);
+int ide_native_read(unsigned lba, unsigned count, void *data);
+#endif
 #ifdef USHERB_INSTALLER
 _Noreturn void installer_main(void);
 /* 0 verified, -1 refused without writing, -2 failed during installation. */

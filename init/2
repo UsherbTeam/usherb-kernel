@@ -4,4 +4,16 @@
 exec 0<>/dev/console 1>&0 2>&0
 # Non-interactive Bash drops PS1 when it reads this script.
 export PS1='root@usherb:\w# ' PS2='> ' TERM_PROGRAM='Usherb console'
+if [[ -f /usr/share/usherb/native-versions ]]; then
+    if [[ -d /home/desktop ]]; then export HOME=/home/desktop; fi
+    export XDG_RUNTIME_DIR=/tmp/usherb-session XDG_DATA_DIRS=/usr/share
+    export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
+    export QT_QPA_PLATFORM=usherb QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/usherb-qt5/platforms
+    export QT_QPA_FONTDIR=/usr/lib/usherb-qt5/fonts QT_NO_GLIB=1 QT_STYLE_OVERRIDE=Fusion
+    export QT_QUICK_BACKEND=software QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins
+    export SHELL=/bin/bash USER=root LOGNAME=root LANG=C.UTF-8
+    for d in "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; do
+        [[ -d "$d" ]] || mkdir "$d"
+    done
+fi
 exec /bin/bash --noprofile --norc --noediting -i

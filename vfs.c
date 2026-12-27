@@ -23,7 +23,12 @@ enum {
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
 };
 enum {
-    NFD = 256, NOPEN = 96, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
+#ifdef NATIVE_DESKTOP
+    NFD = 512, NOPEN = 384,
+#else
+    NFD = 256, NOPEN = 96,
+#endif
+    PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
@@ -72,10 +77,22 @@ struct file {
 struct descriptor { struct file *file; int cloexec; };
 struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; };
 static uint64_t generation[VFS_SLOTS], next_generation;
+#ifdef NATIVE_DESKTOP
+/* This supervisor-only gap is reserved by the native memory manager. */
+struct desktop_files {
+    struct context tasks[VFS_SLOTS];
+    struct file open[NOPEN];
+};
+_Static_assert(sizeof(struct desktop_files) <= 2UL << 20, "desktop file tables");
+static struct desktop_files *const table = (void *)(308UL << 20);
+#define contexts (table->tasks)
+static struct file *const files = ((struct desktop_files *)(308UL << 20))->open;
+#else
 static struct context contexts[VFS_SLOTS];
+static struct file files[NOPEN];
+#endif
 static unsigned active_slot;
 #define current (contexts[active_slot])
-static struct file files[NOPEN];
 /* Missing optional data disk: the boot archive remains a complete namespace.
    An actual I/O failure after a successful mount must still propagate EIO. */
 static int archive_only;
@@ -407,10 +424,10 @@ static int virtual_dir(const char *p)
     return base_dir(p) || (!special(p) && !command(p) && pkg_is_dir(p));
 }
 
-static const unsigned char *package_file(const char *p, unsigned long *size)
+static int package_file(const char *p, unsigned long *size)
 {
-    if (*p != '/' || special(p) || base_dir(p) || command(p)) return NULL;
-    return pkg_lookup(p, size);
+    if (*p != '/' || special(p) || base_dir(p) || command(p)) return 0;
+    return pkg_stat(p, size);
 }
 
 static int is_directory(const char *p)
@@ -581,7 +598,7 @@ int vfs_init(void)
     active_slot = 0;
     generation[0] = ++next_generation;
     memset(thread_names, 0, sizeof thread_names);
-    memset(files, 0, sizeof files);
+    memset(files, 0, NOPEN * sizeof *files);
     memset(ipc, 0, sizeof *ipc);
     memset(contexts, 0, sizeof contexts);
     strcpy(current.cwd, "/");

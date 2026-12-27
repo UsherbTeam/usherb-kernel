@@ -31,7 +31,8 @@ enum {
 };
 static const uint8_t installed[SECTOR] = "USHERB-VM-INSTALLED-1";
 
-/* ATA PIO on the legacy primary IDE channel. */
+/* Legacy ATA PIO. Only the primary channel has a write path. */
+enum { PRIMARY = 0x1f0, SECONDARY = 0x170 };
 static inline void out8(uint16_t port, uint8_t value)
 {
     __asm__ volatile ("outb %0,%1" :: "a"(value), "Nd"(port));
@@ -44,15 +45,15 @@ static inline uint8_t in8(uint16_t port)
     return value;
 }
 
-static int wait_ata(int need_data)
+static int wait_device(uint16_t base, int need_data)
 {
-    for (int i = 0; i < 4; ++i) (void)in8(0x3f6);
+    for (int i = 0; i < 4; ++i) (void)in8(base + 0x206);
     /* A VM can be descheduled while the drive is completing its cache flush.
        Never replay a possibly completed write on timeout. */
     unsigned long deadline = 0;
     uint8_t status;
     for (unsigned i = 1; ; ++i) {
-        status = in8(0x1f7);
+        status = in8(base + 7);
         if (!status || status == 0xff) break;
         if (!(status & 0x80)) {
             if (status & 0x21) break;   /* DF or ERR */
@@ -72,40 +73,96 @@ static int wait_ata(int need_data)
     number(status);
     if ((status & 0x81) == 1) {
         console_write(", error ");
-        number(in8(0x1f1));
+        number(in8(base + 1));
     }
     console_write(".\n");
 #endif
     return -1;
 }
 
-static void select_drive(int slave)
+static void select_device(uint16_t base, int slave)
 {
-    out8(0x1f6, slave ? 0xf0 : 0xe0);
-    for (int i = 0; i < 4; ++i) (void)in8(0x3f6);
-    out8(0x3f6, 2);
+    out8(base + 6, slave ? 0xf0 : 0xe0);
+    for (int i = 0; i < 4; ++i) (void)in8(base + 0x206);
+    out8(base + 0x206, 2);
 }
 
 /* Only 512-byte logical sectors and unambiguous ATA LBA capacities. */
-static unsigned drive_sectors(int slave)
+static unsigned identify(uint16_t base, int slave, uint16_t id[256])
 {
-    select_drive(slave);
-    if (wait_ata(0) < 0) return 0;
-    for (unsigned port = 0x1f2; port <= 0x1f5; ++port) out8(port, 0);
-    out8(0x1f7, 0xec); /* IDENTIFY DEVICE */
-    if (wait_ata(1) < 0) return 0;
+    select_device(base, slave);
+    if (wait_device(base, 0) < 0) return 0;
+    for (unsigned i = 2; i <= 5; ++i) out8(base + i, 0);
+    out8(base + 7, 0xec); /* IDENTIFY DEVICE */
+    if (wait_device(base, 1) < 0) return 0;
 
-    uint16_t id[256], *p = id;
+    uint16_t *p = id;
     size_t words = 256;
     __asm__ volatile ("cld; rep insw" : "+D"(p), "+c"(words)
-                      : "d"((uint16_t)0x1f0) : "memory");
-    if (wait_ata(0) < 0 || (id[0] & 0x8000) || !(id[49] & 0x200)) return 0;
+                      : "d"(base) : "memory");
+    if (wait_device(base, 0) < 0 || (id[0] & 0x8000) || !(id[49] & 0x200)) return 0;
     if ((id[106] & 0xd000) == 0x5000) return 0; /* larger logical sector */
     if ((id[83] & 0xc400) == 0x4400 &&
         (id[100] != id[60] || id[101] != id[61] || id[102] || id[103]))
         return 0;
     return id[60] | ((unsigned)id[61] << 16);
 }
+
+static int wait_ata(int need_data) { return wait_device(PRIMARY, need_data); }
+static void select_drive(int slave) { select_device(PRIMARY, slave); }
+
+static unsigned drive_sectors(int slave)
+{
+    uint16_t id[256];
+    return identify(PRIMARY, slave, id);
+}
+
+#ifdef NATIVE_DESKTOP
+/* Optional IDE 1:1. The ATAPI CD on 1:0 stays untouched. Use the existing
+   READ MULTIPLE block size when enabled, otherwise plain READ SECTORS. */
+static unsigned native_limit, native_block;
+
+unsigned ide_native_sectors(void)
+{
+    uint16_t id[256];
+    native_limit = identify(SECONDARY, 1, id);
+    if (!native_limit || native_limit > (1u << 24)) return native_limit = 0;
+    unsigned n = id[59] & 255;
+    native_block = (id[59] & 0x100) && n && n <= 128 &&
+                   n <= (id[47] & 255) && !(n & (n - 1)) ? n : 1;
+    return native_limit;
+}
+
+int ide_native_read(unsigned lba, unsigned count, void *data)
+{
+    if (!data || !count || lba >= native_limit || count > native_limit - lba)
+        return -1;
+    uint8_t *p = data;
+    while (count) {
+        unsigned batch = count < 128 ? count : 128;
+        select_device(SECONDARY, 1);
+        if (wait_device(SECONDARY, 0)) return -1;
+        out8(SECONDARY + 2, batch);
+        out8(SECONDARY + 3, lba);
+        out8(SECONDARY + 4, lba >> 8);
+        out8(SECONDARY + 5, lba >> 16);
+        out8(SECONDARY + 7, native_block > 1 ? 0xc4 : 0x20);
+        for (unsigned left = batch; left;) {
+            if (wait_device(SECONDARY, 1)) return -1;
+            unsigned n = left < native_block ? left : native_block;
+            size_t words = n * (SECTOR / 4);
+            /* The emulated PCI IDE data port supports 32-bit PIO. */
+            __asm__ volatile ("cld; rep insl" : "+D"(p), "+c"(words)
+                              : "d"((uint16_t)SECONDARY) : "memory");
+            left -= n;
+        }
+        if (wait_device(SECONDARY, 0)) return -1;
+        count -= batch;
+        lba += batch;
+    }
+    return 0;
+}
+#endif
 
 static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 {
