@@ -762,8 +762,39 @@ static long thread_signal(int pid, int tid, unsigned sig)
     return -3;
 }
 
+#ifdef NATIVE_DESKTOP
+/* The int 0x80 table has different numbers, register order and pointer
+   widths. Only translate calls with an identical data layout. No fallback
+   into the native syscall table for an unimplemented i386 ABI. */
+static long invoke32(struct regs *r)
+{
+    unsigned nr = (unsigned)r->rax;
+    unsigned arg = (unsigned)r->rbx;
+    switch (nr) {
+    case 1: exit_thread((arg & 255) << 8); return 0;
+    case 252: finish((arg & 255) << 8); return 0;
+    case 20: return process_id();
+    case 64: return process_parent_id();
+    case 224: return process_tid();
+    case 158: return 0; /* sched_yield */
+    case 6: return vfs_call(3, arg, 0, 0, 0, 0, 0);
+    case 3: case 4: { /* read / write */
+        unsigned bytes = (unsigned)r->rdx;
+        if (bytes > 0x7ffff000u) bytes = 0x7ffff000u;
+        long rc = vfs_call(nr == 4, arg, (unsigned)r->rcx, bytes, 0, 0, 0);
+        if (rc == BLOCKED) current.wait_file = vfs_fd_token((int)arg);
+        return rc;
+    }
+    default: return -38;
+    }
+}
+#endif
+
 static long invoke(struct regs *r)
 {
+#ifdef NATIVE_DESKTOP
+    if (r->cs == USER32_CS) return invoke32(r); /* also on a blocked retry */
+#endif
     long nr = r->rax;
     word a = r->rdi, b = r->rsi, c = r->rdx;
     word d = r->r10, e = r->r8, f = r->r9;
@@ -914,7 +945,11 @@ static int ready(unsigned slot)
     if (t->state == RETRY) {
         /* A sibling may have closed and reused this fd while we slept.
            Never redirect the pending transfer to a different file. */
-        long rc = t->wait_file && vfs_fd_token((int)t->frame.rdi) != t->wait_file ?
+        int fd = (int)t->frame.rdi;
+#ifdef NATIVE_DESKTOP
+        if (t->frame.cs == USER32_CS) fd = (int)t->frame.rbx;
+#endif
+        long rc = t->wait_file && vfs_fd_token(fd) != t->wait_file ?
                   -9 : invoke(&t->frame);
         if (rc == BLOCKED) {
 #ifdef NATIVE_DESKTOP
@@ -980,6 +1015,24 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 }
 #endif
 
+#ifdef NATIVE_DESKTOP
+void int80_dispatch(struct regs *r)
+{
+    if (r->cs != USER32_CS) {
+        r->rax = (word)-38;
+        return;
+    }
+    current.timed = 0;
+    current.wait_file = 0;
+    unsigned nr = (unsigned)r->rax;
+    long rc = invoke32(r);
+    if (rc == BLOCKED) current.state = RETRY;
+    else r->rax = (unsigned)rc;
+    if (current.state != RUN || owner.stopped || owner.fatal || nr == 158)
+        schedule(r);
+}
+#endif
+
 void syscall_dispatch(struct regs *r)
 {
     long nr = r->rax;
@@ -1024,6 +1077,12 @@ void process_fault(unsigned vector)
     unsigned signal;
     switch (vector) {
     case 0: case 16: case 19: signal = 8; break;
+#ifdef NATIVE_DESKTOP
+    /* User traps and segment faults in compatibility mode must terminate
+       only the faulting program. Kernel faults never enter this path. */
+    case 1: case 3: signal = 5; break;
+    case 4: case 5: case 11: case 21: signal = 11; break;
+#endif
     case 6: signal = 4; break;
     case 12: case 13: case 14: signal = 11; break;
     case 17: signal = 7; break;

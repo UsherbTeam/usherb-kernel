@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Software compositor for one connected Wayland client on Usherb fbdev.
+/* Software compositor for private Wayland clients on Usherb fbdev.
  * Basic xdg_toplevel windows stack in mapping order. Optional --gtk mode
  * adds a local seat and maximized software windows. */
 #define _GNU_SOURCE
@@ -13,13 +13,15 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include "xdg-shell-server-protocol.h"
 
-enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE, MAX_SURFACES = 32 };
+enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE, MAX_SURFACES = 32,
+       MAX_CLIENTS = 12 };
 static int gtk_mode;
 
 struct surface {
@@ -29,20 +31,34 @@ struct surface {
     int relative_x, relative_y, cursor, popup, popup_width, popup_height;
     struct wl_listener buffer_gone;
     struct wl_list frames, link;
-    int attached, role, configured, waiting, reconfigure;
+    int attached, role, configured, waiting, reconfigure, dying;
     uint32_t serial;
     int x, y, dx, dy, width, height, alpha;
     uint32_t *pixels;
 };
 
+struct peer {
+    struct wl_listener gone;
+    struct compositor *server;
+    struct wl_client *client;
+    struct clipboard *selection;
+};
+
 struct compositor {
     struct wl_display *display;
-    struct wl_listener client_gone;
+    struct peer peers[MAX_CLIENTS];
+    pid_t session;
     struct wl_list stack, outputs;
     struct surface surfaces[MAX_SURFACES];
     int disconnected, failed, presented;
     uint32_t *front;
 };
+
+/* Wayland object ids are private to one connection. */
+static int owns(struct wl_resource *r, struct surface *s)
+{
+    return s && !s->dying && wl_resource_get_client(r) == wl_resource_get_client(s->resource);
+}
 
 static void cursor(uint32_t *image);
 static void input_focus(struct surface *s, int showing);
@@ -106,7 +122,7 @@ static void unmap(struct surface *s)
     if (!s->server->disconnected) {
         struct wl_resource *output;
         wl_resource_for_each(output, &s->server->outputs)
-            wl_surface_send_leave(s->resource, output);
+            if (owns(output, s)) wl_surface_send_leave(s->resource, output);
         repaint(s->server);
     }
 }
@@ -166,7 +182,7 @@ static int present(struct surface *s)
         wl_list_insert(server->stack.prev, &s->link);
         struct wl_resource *output;
         wl_resource_for_each(output, &server->outputs)
-            wl_surface_send_enter(s->resource, output);
+            if (owns(output, s)) wl_surface_send_enter(s->resource, output);
     }
     if (first) input_focus(s, 1);
     repaint(server);
@@ -307,9 +323,10 @@ static void drop_surface(struct wl_resource *surface)
         if (child->parent == s) child->parent = NULL;
     }
     s->resource = NULL;
+    s->wm = s->xdg = s->top = s->sub = NULL;
     /* The slot and its frame list stay alive during arbitrary-order
      * destruction by libwayland on disconnect. */
-    if (!s->server->disconnected)
+    if (!s->dying && !s->server->disconnected)
         while (!wl_list_empty(&s->frames))
             wl_resource_destroy(wl_resource_from_link(s->frames.next));
 }
@@ -424,7 +441,8 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         wl_output_send_done(r);
     }
     struct surface *s;
-    wl_list_for_each(s, &server->stack, link) wl_surface_send_enter(s->resource, r);
+    wl_list_for_each(s, &server->stack, link)
+        if (owns(r, s)) wl_surface_send_enter(s->resource, r);
 }
 
 /* xdg-shell v1. This compositor keeps windows in their ordinary state.
@@ -608,15 +626,77 @@ static void bind_wm(struct wl_client *client, void *data, uint32_t version, uint
 
 static void client_gone(struct wl_listener *listener, void *data)
 {
-    (void)data;
-    struct compositor *s = wl_container_of(listener, s, client_gone);
-    s->disconnected = 1;
+    struct peer *p = wl_container_of(listener, p, gone);
+    struct compositor *s = p->server;
+    /* This notification precedes libwayland's arbitrary-order destruction
+     * of every resource. Never send new events to this connection or destroy
+     * a second resource in its object map while that traversal is active. */
+    for (unsigned i = 0; i < MAX_SURFACES; ++i) {
+        struct surface *w = &s->surfaces[i];
+        if (w->resource && wl_resource_get_client(w->resource) == data)
+            w->dying = 1;
+    }
+    p->client = NULL;
+    p->selection = NULL;
+    if (!s->session) s->disconnected = 1;
 }
 
-static int serve(struct wl_display *display, int fd)
+static int add_client(struct compositor *s, int fd)
+{
+    for (unsigned i = 0; i < MAX_CLIENTS; ++i) {
+        struct peer *p = &s->peers[i];
+        if (p->client) continue;
+        p->client = wl_client_create(s->display, fd);
+        if (!p->client) return -1;
+        p->server = s;
+        p->gone.notify = client_gone;
+        wl_client_add_destroy_listener(p->client, &p->gone);
+        return 0;
+    }
+    errno = ENOSPC;
+    return -1;
+}
+
+/* Level-triggered, one connection per dispatch. Probing a display and
+ * hanging up without any requests is normal for the Firefox Wayland proxy. */
+static int accept_peer(int fd, uint32_t mask, void *data)
+{
+    (void)mask;
+    struct compositor *s = data;
+    int conn = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (conn < 0) {
+        if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) {
+            perror("wlserver: accept");
+            s->failed = s->disconnected = 1;
+        }
+        return 0;
+    }
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
+        len != sizeof peer || peer.uid != geteuid() || peer.pid <= 0 ||
+        getsid(peer.pid) != s->session) {
+        close(conn);
+        return 0;
+    }
+    if (add_client(s, conn)) {
+        perror("wlserver: cannot add client");
+        close(conn);
+    }
+    return 0;
+}
+
+static int launcher_done(int fd, uint32_t mask, void *data)
+{
+    (void)fd; (void)mask;
+    struct compositor *s = data;
+    s->disconnected = 1;
+    return 0;
+}
+
+static int serve(struct wl_display *display, int fd, int listener)
 {
     struct compositor s = { .display = display, .front = MAP_FAILED };
-    s.client_gone.notify = client_gone;
     wl_list_init(&s.stack);
     wl_list_init(&s.outputs);
     if (!wl_global_create(display, &wl_compositor_interface, 4, &s, bind_compositor) ||
@@ -627,13 +707,25 @@ static int serve(struct wl_display *display, int fd)
         return 1;
     }
     if (gtk_mode && gtk_init_seat(&s) < 0) return 1;
-    struct wl_client *client = wl_client_create(display, fd);
-    if (!client) {
+    struct wl_event_loop *loop = wl_display_get_event_loop(display);
+    struct wl_event_source *control = NULL, *incoming = NULL;
+    if (listener >= 0) {
+        /* Only the launcher has the other endpoint. It sends its child's
+         * session id once, then closes the stream when the program exits. */
+        ssize_t n;
+        do n = recv(fd, &s.session, sizeof s.session, MSG_WAITALL);
+        while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof s.session || s.session <= 1) return 1;
+        control = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, launcher_done, &s);
+        incoming = wl_event_loop_add_fd(loop, listener, WL_EVENT_READABLE, accept_peer, &s);
+        if (!control || !incoming) {
+            perror("wlserver: cannot watch listener");
+            s.failed = s.disconnected = 1;
+        }
+    } else if (add_client(&s, fd)) {
         perror("wlserver: cannot add client");
         return 1;
     }
-    wl_client_add_destroy_listener(client, &s.client_gone);
-    struct wl_event_loop *loop = wl_display_get_event_loop(display);
     while (!s.disconnected) {
         wl_display_flush_clients(display);
         if (s.disconnected) break;
@@ -643,18 +735,29 @@ static int serve(struct wl_display *display, int fd)
             break;
         }
     }
+    if (incoming) wl_event_source_remove(incoming);
+    if (control) wl_event_source_remove(control);
+    s.disconnected = 1;
     wl_display_destroy_clients(display);
     if (s.front != MAP_FAILED && munmap(s.front, BYTES)) s.failed = 1;
     return s.failed || !s.presented;
 }
 
+static int parse_fd(const char *arg)
+{
+    char *end;
+    long fd = strtol(arg, &end, 10);
+    if (fd < 3 || fd > INT_MAX || *end || fcntl(fd, F_GETFD) < 0) return -1;
+    return (int)fd;
+}
+
 int main(int argc, char **argv)
 {
-    char *end = NULL;
-    gtk_mode = argc == 3 && !strcmp(argv[2], "--gtk");
-    long fd = argc == 2 || gtk_mode ? strtol(argv[1], &end, 10) : -1;
-    if (fd < 3 || fd > INT_MAX || *end || fcntl(fd, F_GETFD) < 0) {
-        fprintf(stderr, "Usage: wlserver CONNECTED_FD [--gtk]\n");
+    gtk_mode = (argc == 3 || argc == 4) && !strcmp(argv[2], "--gtk");
+    int fd = argc == 2 || gtk_mode ? parse_fd(argv[1]) : -1;
+    int listener = gtk_mode && argc == 4 ? parse_fd(argv[3]) : -1;
+    if (fd < 0 || (argc == 4 && (listener < 0 || listener == fd))) {
+        fprintf(stderr, "Usage: wlserver CONNECTED_FD [--gtk] | CONTROL_FD --gtk LISTEN_FD\n");
         return 2;
     }
     struct wl_display *display = wl_display_create();
@@ -663,7 +766,7 @@ int main(int argc, char **argv)
         return 1;
     }
     seat.fd[0] = seat.fd[1] = seat.keymap = -1;
-    int result = serve(display, fd);
+    int result = serve(display, fd, listener);
     if (gtk_mode) gtk_shutdown();
     wl_display_destroy(display);
     return result;

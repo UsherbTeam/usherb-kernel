@@ -61,10 +61,11 @@ static int home_stats(const char *path, unsigned long dst)
     if (!home_path(path)) return -EOPNOTSUPP;
     unsigned long bytes;
     TRY(home_stat(path, &bytes));
-    unsigned long avail = home_free() / 32768;
+    unsigned long block_size = home_block_size();
+    unsigned long avail = home_free() / block_size;
     /* x86-64 statfs. File slots remaining are not maintained as a counter. */
-    unsigned long result[15] = {0x55534842, 32768, 2016*32, avail, avail,
-                                9216, ~0UL, 8, 255, 32768, 0x26};
+    unsigned long result[15] = {0x55534842, block_size, 64512, avail, avail,
+                                9216, ~0UL, 8, 255, block_size, 0x26};
     if (!user_writable(dst, sizeof result)) return -EFAULT;
     memcpy((void *)dst, result, sizeof result);
     return 0;

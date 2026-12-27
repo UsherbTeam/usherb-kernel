@@ -42,7 +42,7 @@ build/kernel.o build/runtime.o: build/usherb_version.h
 build/%.o: %.c Makefile | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/boot.o: boot.S Makefile | build
+build/boot.o: boot.S arch.h Makefile | build
 	$(CC) $(CPPFLAGS) -m64 -c $< -o $@
 
 # Separate freestanding ring-3 utility image at a fixed user address.

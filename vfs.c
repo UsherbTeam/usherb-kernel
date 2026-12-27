@@ -1038,8 +1038,8 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     s.blocks = (type == PACKAGE_NODE || type == SHM_NODE) ? (s.size + 511) / 512 : (s.size ? 2 : 0);
 #ifdef NATIVE_DESKTOP
     if (s.dev == 8) {
-        s.blksize = 32768;
-        s.blocks = (s.size + 511) / 512;
+        s.blksize = home_block_size();
+        if (type == FILE_NODE) s.blocks = home_sectors(s.ino);
         s.mode = (s.mode & ~07777u) | home_mode(s.ino);
     }
 #endif

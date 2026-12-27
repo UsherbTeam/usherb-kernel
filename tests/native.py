@@ -16,7 +16,7 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session(home=None, video="vmware"):
+def session(home=None, video="vmware", expect_home=True):
     args = ["-nic", "none", "-debugcon", "file:trace.bin"]
     for i, name in enumerate(("Usherb", "Packages", "Home", "Desktop")):
         path = MACHINE / (name + "-flat.vmdk")
@@ -33,6 +33,9 @@ def session(home=None, video="vmware"):
             raise AssertionError("Guest could not start runit and Bash")
         if "Native desktop disk mounted." not in banner:
             raise AssertionError("Native application volume unavailable")
+        mounted = "Home disk mounted" in banner
+        if mounted != expect_home:
+            raise AssertionError(f"Unexpected Home disk mount status {mounted}")
         try:
             yield vm
         finally:
@@ -43,6 +46,8 @@ def session(home=None, video="vmware"):
                 from collections import Counter
                 print("Syscall counts", Counter(events).most_common(10))
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
+                print("Mapping and IPC", [e for e in events if e[1] in (25,42,49,50,53,54,55,77,288,319) and e[2] != -4096][-35:])
+                print("mremap", [e for e in events if e[1] == 25][-30:])
                 print("File changes", [e for e in events if e[1] in (74,75,76,77,82,83,84,86,87,258,263,264,316) and e[0] > 4][-40:])
                 print("Process setup", [e for e in events if e[1] in (56,57,59,80,293,290) and e[2] != -4096][-60:])
                 print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
@@ -52,10 +57,28 @@ def session(home=None, video="vmware"):
 def resources():
     disk = Path.cwd() / "data.raw"
     subprocess.run(["cp", "--sparse=always", MACHINE / "Home-flat.vmdk", disk], check=True)
-    for task in ("write", "read"):
-        with session(disk) as vm:
-            vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
+    legacy = Path.cwd() / "legacy.raw"
+    subprocess.run([sys.executable, ROOT / "host/home_disk.py", "--gib", "2", legacy], check=True)
+    for path, gib in ((disk, 8), (legacy, 2)):
+        if path.stat().st_size != gib << 30:
+            raise AssertionError(f"Incorrect size for {path.name}")
+        for task in ("write", "read"):
+            with session(path) as vm:
+                vm.run("hometest " + task, "hometest " + task + " OK", timeout=70)
+    # Never accept a V1 disk merely padded to V2 capacity.
+    with legacy.open("r+b") as image:
+        before = image.read(8 << 20)
+        image.truncate(8 << 30)
+    with session(legacy, expect_home=False):
+        pass
+    with legacy.open("rb") as image:
+        if image.read(len(before)) != before:
+            raise AssertionError("Mismatched volume was modified")
     with session() as vm:
+        vm.run("elf32test", "elf32test OK", timeout=35)
+        vm.run("elf32check", "elf32check OK", timeout=45)
+        vm.run("echo bash64-restored", "bash64-restored")
+        vm.run("wlsession", "wlsession OK", timeout=60)
         vm.run("memopstest", "memopstest OK", timeout=50)
         vm.run("spawntest", "spawntest OK", timeout=50)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
@@ -131,6 +154,8 @@ def application(name):
                     '<div style="background:#aa3d6c;height:50vh"></div>')
             vm.run(f"echo '{html}' > /home/desktop/colour.html && echo seeded", "seeded")
             vm.run("export MOZ_LOG=timestamp,sync,Widget:4,WidgetWayland:4,nsAppRunner:4")
+            if os.environ.get("WAYLAND_TEST_TRACE"):
+                vm.run("export WAYLAND_DEBUG=server")
         vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 800x600\n")
         vm.process.stdin.flush()
         vm.expect(READY, timeout=40)

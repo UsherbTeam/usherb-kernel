@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include "arch.h"
 .set MB_MAGIC, 0x1badb002
 .set MB_FLAGS, 3                  /* align modules and supply memory sizes */
 .set MODULE_COPY, 196*1024*1024
@@ -262,14 +263,53 @@ long_mode:
     movl $syscall_entry, %eax
     xorl %edx, %edx
     wrmsr
+#ifdef NATIVE_DESKTOP
+    /* AMD also implements SYSCALL from compatibility mode. It is not
+       the int 0x80 ABI: point CSTAR at a safe ENOSYS return. Intel has
+       no such entry and does not need an access to this MSR. */
+    xorl %eax, %eax
+    cpuid
+    cmpl $0x756e6547, %ebx       /* GenuineIntel */
+    jne .Lcstar
+    cmpl $0x49656e69, %edx
+    jne .Lcstar
+    cmpl $0x6c65746e, %ecx
+    je .Lno_cstar
+.Lcstar:
+    movl $0xc0000083, %ecx
+    movl $compat_no_syscall, %eax
+    xorl %edx, %edx
+    wrmsr
+.Lno_cstar:
+    /* No i386 vDSO or SYSENTER thunk. Disable any inherited SYSENTER
+       target on processors which implement the SEP MSRs. */
+    movl $1, %eax
+    cpuid
+    testl $(1 << 11), %edx
+    jz .Lno_sep
+    movl $0x174, %ecx
+    xorl %eax, %eax
+    xorl %edx, %edx
+    wrmsr
+.Lno_sep:
+    xorl %edx, %edx
+#endif
     movl $0xc0000084, %ecx       /* FMASK: discard DF, TF, IF, AC, ... */
     movl $0x77700, %eax
     wrmsr
     call kernel_main
     jmp machine_halt
 
+#ifdef NATIVE_DESKTOP
+.global enter_user32
+enter_user32:
+    movl $(USER32_CS), %edx
+    jmp .Luser
+#endif
 .global enter_user
 enter_user:
+    movl $0x23, %edx
+.Luser:
     movw $0x1b, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -278,7 +318,7 @@ enter_user:
     pushq $0x1b
     pushq %rsi                   /* rsp */
     pushq $0x202                 /* user mode is preemptible, IOPL=0 */
-    pushq $0x23
+    pushq %rdx                   /* CPL 3 code segment */
     pushq %rdi                   /* rip */
     xorl %eax, %eax
     xorl %ebx, %ebx
@@ -348,6 +388,32 @@ syscall_entry:
     call syscall_dispatch
     jmp user_return
 
+#ifdef NATIVE_DESKTOP
+/* A DPL-3 interrupt gate switches to long mode on TSS.RSP0 and pushes
+   SS, ESP, EFLAGS, CS, EIP in five 64-bit slots. No PIC EOI is needed. */
+.global int80_entry
+int80_entry:
+    cld
+    save_gprs
+    movq %rsp, %rdi
+    call int80_dispatch
+    jmp user_return
+
+compat_no_syscall:
+    movl %esp, user_rsp(%rip)
+    leaq stack_top(%rip), %rsp
+    pushq $0x1b
+    movl user_rsp(%rip), %eax
+    pushq %rax
+    pushq %r11
+    pushq $(USER32_CS)
+    movl %ecx, %ecx
+    pushq %rcx
+    movl $-38, %eax
+    save_gprs
+    jmp user_return
+#endif
+
 .global irq_timer
 irq_timer:
     testb $3, 8(%rsp)
@@ -370,6 +436,16 @@ resume_task:
     cld
     rep movsq
 user_return:
+#ifdef NATIVE_DESKTOP
+    /* Unlike 64-bit code, i386 data accesses use the DS/ES descriptors.
+       Another process may have left these selectors null. */
+    cmpq $(USER32_CS), 128(%rsp)
+    jne .Lsegments_ready
+    movw $0x1b, %ax
+    movw %ax, %ds
+    movw %ax, %es
+.Lsegments_ready:
+#endif
     andq $0x240dd5, 136(%rsp)
     orq $0x202, 136(%rsp)
     restore_gprs
@@ -453,6 +529,12 @@ tss_desc:
     .word 103, 0
     .byte 0, 0x89, 0, 0
     .quad 0
+#ifdef NATIVE_DESKTOP
+    .if (. - gdt + 3) != USER32_CS
+        .error "wrong i386 userspace selector"
+    .endif
+    .quad 0x00cffa000000ffff     /* 0x3b user code, D=1 L=0, flat 4 GiB */
+#endif
 gdt_pointer:
     .word gdt_pointer - gdt - 1
     .long gdt

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
@@ -28,6 +29,9 @@ int main(void)
     CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
     /* One file read can span many getrandom calls, including a short tail. */
     unsigned char a[4099], b[4099];
+    CHECK(getrandom(a, 16, GRND_INSECURE | GRND_NONBLOCK) == 16);
+    CHECK(getrandom(a, 16, GRND_INSECURE | GRND_RANDOM) == -1 && errno == EINVAL);
+    CHECK(getrandom(a, 16, 8) == -1 && errno == EINVAL);
     CHECK(read(fd, a, 0) == 0);
     CHECK(read(fd, a, sizeof a) == (ssize_t)sizeof a);
     CHECK(read(fd, b, sizeof b) == (ssize_t)sizeof b);

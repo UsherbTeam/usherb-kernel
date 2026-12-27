@@ -21,6 +21,8 @@ int runtime_sigreturn(struct regs *frame);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);
 int runtime_exec_room(unsigned long bytes);
+#define ELF32_STACK_BOTTOM (180UL << 20)
+void runtime_init32(void);
 #else
 #define RUNTIME_SLOTS 8
 #endif

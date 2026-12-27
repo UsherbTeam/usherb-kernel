@@ -1,6 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef USHERB_ARCH_H
 #define USHERB_ARCH_H
+#ifdef NATIVE_DESKTOP
+/* GDT entry 7, following the 16-byte TSS descriptor. */
+#define USER32_CS 0x3b
+#endif
+
+#ifndef __ASSEMBLER__
 #include <stdint.h>
 
 /* Same layout for SYSCALL, preemption and return from a fault. */
@@ -18,6 +24,9 @@ void syscall_dispatch(struct regs *r);
 int start_init(void);
 #ifdef NATIVE_DESKTOP
 void process_init(void);
+void int80_entry(void);
+void int80_dispatch(struct regs *r);
+_Noreturn void enter_user32(uintptr_t ip, uintptr_t sp);
 #endif
 int process_wants_reboot(void);
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]);
@@ -31,4 +40,5 @@ extern void (*const fault_handlers[32])(void);
 void irq_wake(void);
 void irq_timer(void);
 
+#endif /* !__ASSEMBLER__ */
 #endif

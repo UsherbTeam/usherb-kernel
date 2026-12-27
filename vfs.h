@@ -47,6 +47,9 @@ int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
  * and is independent of the object-wide seals checked below. */
 int vfs_shm_readonly(int fd);
 int vfs_shm_writable(int id);
+/* Test a proposed mapping against the pinned object's current file size,
+ * even after the creating descriptor has been closed or reused. */
+int vfs_shm_range(int id, unsigned long physical, unsigned long length);
 void vfs_shm_ref(int id);
 void vfs_shm_put(int id);
 /* Poll without consuming input events. Return 1 for data or EOF, 0 for idle,

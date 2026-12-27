@@ -99,9 +99,13 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "spawntest", "memopstest", "kptytest"):
+    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+                   "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
+                   "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
+                   "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     volume.dependencies(BUILD / "kptytest")
+    volume.dependencies(BUILD / "wlsession")
     # KPtyProcess registers Konsole sessions before exec'ing Bash.
     utempter = LIB / "utempter/utempter"
     volume.add(utempter)

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Connect one ordinary Wayland client to one private wlserver. The launcher
- * retains neither endpoint, so either program can detect peer shutdown. */
+/* A private connected endpoint by default. GTK gets a separate runtime
+ * directory and a named listener for the application and its helpers. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -47,6 +48,137 @@ static int reap(pid_t pid)
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
 }
 
+/* Closed stdio must stay closed across exec. */
+static int above_stdio(int fd)
+{
+    if (fd < 0 || fd >= 3) return fd;
+    int copy = fcntl(fd, F_DUPFD, 3);
+    close(fd);
+    return copy;
+}
+
+struct session {
+    struct sockaddr_un address;
+    char directory[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    struct stat identity;
+    int listener;
+};
+
+static int private_dir(const char *p, struct stat *st)
+{
+    if (lstat(p, st)) return -1;
+    if (!S_ISDIR(st->st_mode) || (st->st_mode & 0777) != 0700 || st->st_uid != geteuid()) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+/* Never reuse or remove a name at startup. Bind before forking so even an
+ * early probe can connect. Only the server inherits the listening socket. */
+static int start_session(struct session *s)
+{
+    const char *base = getenv("XDG_RUNTIME_DIR");
+    if (!base || base[0] != '/') { errno = EINVAL; return -1; }
+    if (private_dir(base, &s->identity)) return -1;
+    int n = snprintf(s->directory, sizeof s->directory, "%s/wl-XXXXXX", base);
+    /* Leave room for Firefox's own wayland-proxy-PID path too. */
+    if (n < 0 || (size_t)n + 26 > sizeof s->address.sun_path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (!mkdtemp(s->directory)) return -1;
+    s->address.sun_family = AF_UNIX;
+    memcpy(s->address.sun_path, s->directory, n);
+    strcpy(s->address.sun_path + n, "/wayland-0");
+
+    if (private_dir(s->directory, &s->identity) ||
+        setenv("XDG_RUNTIME_DIR", s->directory, 1) ||
+        setenv("WAYLAND_DISPLAY", "wayland-0", 1) ||
+        unsetenv("WAYLAND_SOCKET") || unsetenv("WAYLAND_DISPLAY_COMPOSITOR"))
+        goto fail;
+    s->listener = above_stdio(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0));
+    if (s->listener < 0 ||
+        bind(s->listener, (struct sockaddr *)&s->address, sizeof s->address))
+        goto fail;
+    if (!listen(s->listener, 8)) return 0;
+    unlink(s->address.sun_path);
+fail: {
+        int error = errno;
+        if (s->listener >= 0) close(s->listener);
+        rmdir(s->directory);
+        errno = error;
+        return -1;
+    }
+}
+
+/* Usherb socket inode numbers are pathname-based. Verify the actual listener
+ * PID while we still hold the socket. Never recursively remove client files. */
+static void end_session(struct session *s)
+{
+    struct stat st;
+    if (!private_dir(s->directory, &st) &&
+        st.st_dev == s->identity.st_dev && st.st_ino == s->identity.st_ino) {
+        /* Clear pending probes before verifying the name. The listener is
+         * nonblocking and the backlog is eight. */
+        for (int i = 0; i < 8; ++i) {
+            int pending = accept4(s->listener, NULL, NULL, SOCK_CLOEXEC);
+            if (pending < 0) break;
+            close(pending);
+        }
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            struct ucred owner;
+            socklen_t len = sizeof owner;
+            if (!connect(fd, (struct sockaddr *)&s->address, sizeof s->address) &&
+                !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &owner, &len) &&
+                len == sizeof owner && owner.pid == getpid() && owner.uid == geteuid())
+                unlink(s->address.sun_path);
+            close(fd);
+        }
+        if (rmdir(s->directory) && errno != ENOENT)
+            perror("wlrun: cannot remove private Wayland directory");
+    }
+    close(s->listener);
+}
+
+/* The control connection is held only by launcher and compositor. The
+ * browser may create many short-lived connections, including empty probes.
+ * A compositor error must not strand an app waiting for a first roundtrip. */
+static int wait_session(pid_t server, pid_t app, int control)
+{
+    int result = 1, status;
+    if (app > 0) {
+        if (send(control, &app, sizeof app, MSG_NOSIGNAL) != (ssize_t)sizeof app) {
+            perror("wlrun: compositor startup");
+            kill(app, SIGKILL);
+            reap(app);
+        } else {
+            pid_t done;
+            do done = waitpid(-1, &status, 0); while (done < 0 && errno == EINTR);
+            if (done == server) {
+                close(control);
+                kill(app, SIGKILL);
+                reap(app);
+                return 1;
+            }
+            if (done == app)
+                result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
+    }
+    close(control);
+    for (int i = 0; i < 100; ++i) {
+        pid_t done = waitpid(server, &status, WNOHANG);
+        if (done == server)
+            return result ? result : (!WIFEXITED(status) || WEXITSTATUS(status));
+        if (done < 0 && errno != EINTR) return 1;
+        usleep(10000);
+    }
+    kill(server, SIGKILL);
+    reap(server);
+    return result ? result : 1;
+}
+
 int main(int argc, char **argv)
 {
     int gtk = argc > 1 && !strcmp(argv[1], "--gtk");
@@ -78,16 +210,15 @@ int main(int argc, char **argv)
         return 1;
     }
     for (int i = 0; i < 2; ++i) {
-        if (pair[i] >= 3) continue;
-        int fd = fcntl(pair[i], F_DUPFD, 3);
-        if (fd < 0) {
+        if ((pair[i] = above_stdio(pair[i])) < 0) {
             perror("wlrun: duplicate socket");
-            close(pair[0]);
-            close(pair[1]);
             return 1;
         }
-        close(pair[i]);
-        pair[i] = fd;
+    }
+    struct session session = { .listener = -1 };
+    if (gtk && start_session(&session)) {
+        perror("wlrun: private Wayland session");
+        return 1;
     }
 
     pid_t server = fork();
@@ -95,57 +226,57 @@ int main(int argc, char **argv)
         close(pair[0]);
         char fd[16];
         snprintf(fd, sizeof fd, "%d", pair[1]);
-        if (gtk) unsetenv("LD_LIBRARY_PATH");
-        execl("/usr/bin/wlserver", "wlserver", fd, gtk ? "--gtk" : NULL, (char *)NULL);
+        if (gtk) {
+            char listener[16];
+            snprintf(listener, sizeof listener, "%d", session.listener);
+            unsetenv("LD_LIBRARY_PATH");
+            execl("/usr/bin/wlserver", "wlserver", fd, "--gtk", listener, (char *)NULL);
+        } else execl("/usr/bin/wlserver", "wlserver", fd, (char *)NULL);
         perror("wlrun: /usr/bin/wlserver");
         _exit(126);
     }
     if (server < 0) perror("wlrun: fork server");
     close(pair[1]);
     if (server < 0) {
+        if (gtk) end_session(&session);
         close(pair[0]);
         return 1;
     }
 
     pid_t app = fork();
     if (!app) {
-        char fd[16];
-        snprintf(fd, sizeof fd, "%d", pair[0]);
-        if (setenv("WAYLAND_SOCKET", fd, 1)) {
-            perror("wlrun: WAYLAND_SOCKET");
-            _exit(1);
-        }
-        if (gtk && (setenv("GDK_BACKEND", "wayland", 1) ||
-                    setenv("MOZ_ENABLE_WAYLAND", "1", 1) ||
-                    setenv("XDG_SESSION_TYPE", "wayland", 1) ||
-                    setenv("WAYLAND_DISPLAY", "wayland-0", 1) ||
-                    setenv("XDG_RUNTIME_DIR", "/tmp", 0) ||
-                    setenv("GSETTINGS_BACKEND", "memory", 0))) {
-            perror("wlrun: Wayland environment");
-            _exit(1);
+        if (gtk) {
+            close(pair[0]);
+            close(session.listener);
+            /* SO_PEERCRED plus this new session separates same-uid launches. */
+            if (setsid() < 0 ||
+                setenv("GDK_BACKEND", "wayland", 1) ||
+                setenv("MOZ_ENABLE_WAYLAND", "1", 1) ||
+                setenv("XDG_SESSION_TYPE", "wayland", 1) ||
+                setenv("GSETTINGS_BACKEND", "memory", 0)) {
+                perror("wlrun: Wayland environment");
+                _exit(1);
+            }
+        } else {
+            char fd[16];
+            snprintf(fd, sizeof fd, "%d", pair[0]);
+            if (setenv("WAYLAND_SOCKET", fd, 1)) {
+                perror("wlrun: WAYLAND_SOCKET");
+                _exit(1);
+            }
         }
         execv(program, argv + 1);
         perror("wlrun: cannot execute application");
         _exit(126);
     }
     if (app < 0) perror("wlrun: fork application");
+    if (gtk) {
+        int result = wait_session(server, app, pair[0]);
+        end_session(&session);
+        return result;
+    }
     close(pair[0]);
     int result = app < 0 ? 1 : reap(app);
-    /* A browser helper can inherit the connected endpoint before the
-       toolkit sets close-on-exec. Retire our private compositor on exit. */
-    if (gtk) {
-        int status;
-        for (int i = 0; i < 50; ++i) {
-            pid_t done = waitpid(server, &status, WNOHANG);
-            if (done == server)
-                return result ? result : (!WIFEXITED(status) || WEXITSTATUS(status));
-            if (done < 0 && errno != EINTR) return 1;
-            usleep(10000);
-        }
-        kill(server, SIGKILL);
-        reap(server);
-        return result ? result : 1;
-    }
     int server_result = reap(server);
     return result ? result : server_result;
 }

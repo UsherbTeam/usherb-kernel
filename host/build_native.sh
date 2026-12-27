@@ -10,6 +10,12 @@ for test in pty home resources lock memfd pair wake urandom fdcookie sigchld spa
 done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \
     tests/memops.c -o build/memopstest
+as --32 tests/elf32.S -o build/elf32.o
+ld -m elf_i386 -nostdlib -static -z noexecstack --build-id=none -o build/elf32test build/elf32.o
+python3 tests/elf32.py build/elf32test
+gcc -O2 -Wall -Wextra -no-pie -fno-pie tests/elf32check.c -o build/elf32check
+gcc -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Ibuild -Wl,--build-id=none \
+    tests/wlsession.c build/xdg-shell-protocol.o -lwayland-client -o build/wlsession
 g++ -std=c++17 -fPIC -no-pie -O2 tests/kpty.cpp -o build/kptytest \
     -I/usr/include/KF5/KPty -I/usr/include/KF5/KCoreAddons -I/usr/include/KF5 \
     -lKF5Pty -lKF5CoreAddons $(pkg-config --cflags --libs Qt5Core)

@@ -669,13 +669,40 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     return -ENOMEM;
 }
 
+static int full_shm_length(const struct mapping *m, word length)
+{
+    return m->length && (length == m->length ||
+           length == ((m->length + PAGE - 1) & ~(word)(PAGE - 1)));
+}
+
+/* Each memfd mapping already owns a whole WINDOW of virtual space, so even
+ * with MREMAP_MAYMOVE we can grow in place. The physical extent is pinned
+ * by this mapping and may have grown since the original fd was closed. */
+static long remap_shm(word addr, word old_length, word length, word flags)
+{
+    if (addr < SHM_USER || addr - SHM_USER >= SHM_SLOTS * WINDOW)
+        return -ENOSYS; /* private, anonymous and framebuffer mappings */
+    if ((addr - SHM_USER) % WINDOW || (flags & ~1UL) || !length || !old_length)
+        return -EINVAL;
+    unsigned i = (addr - SHM_USER) / WINDOW;
+    struct mapping *m = &maps.shared[i];
+    if (!full_shm_length(m, old_length)) return -EFAULT;
+    if (length > WINDOW) return -ENOMEM;
+    /* No SIGBUS handling past EOF. Check the original file offset as well
+       as the requested size before changing either the metadata or PTEs. */
+    if (!vfs_shm_range(m->id, m->physical, length)) return -EFAULT;
+    if ((m->prot & WRITE) && (m->readonly || !vfs_shm_writable(m->id))) return -EPERM;
+    m->length = length;
+    install_shm_pages(i);
+    return addr;
+}
+
 static long change_shm(word addr, word length, word prot, int unmap)
 {
     word i = (addr - SHM_USER) / WINDOW;
     if (i >= SHM_SLOTS || (addr - SHM_USER) % WINDOW) return -EINVAL;
     struct mapping *m = &maps.shared[i];
-    if (!m->length || (length != m->length &&
-        length != ((m->length + PAGE - 1) & ~(word)(PAGE - 1)))) return -EINVAL;
+    if (!full_shm_length(m, length)) return -EINVAL;
     if (unmap) unmap_shm(i);
     else {
         if (prot & ~(word)(READ | WRITE)) return -13;
@@ -1608,7 +1635,9 @@ static long sys_info(word addr)
 
 static long random_bytes(word addr, word count, word flags)
 {
-    if (flags & ~3UL) return -EINVAL;
+    /* GRND_INSECURE permits an early result, but never changes our source.
+       Linux disallows combining this hint with GRND_RANDOM. */
+    if ((flags & ~7UL) || (flags & 6) == 6) return -EINVAL;
     if (!count) return 0;
     unsigned a, b, c, d;
     __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
@@ -1721,6 +1750,19 @@ void runtime_init(void)
 }
 
 #ifdef NATIVE_DESKTOP
+/* Static i386 ET_EXECs commonly start at 0x08048000 in the low mmap
+   arena. Reserve low pages lazily as RW for loading, including the 16 MiB
+   non-executable stack. The loader seals all image pages and denies the
+   gaps before iretq. No old mapping survives runtime_init. */
+void runtime_init32(void)
+{
+    _Static_assert(ELF32_STACK_BOTTOM == MAP_END, "i386 user stack");
+    runtime_init();
+    for (word i = 0; i < PAGES; ++i)
+        ptes[i] = META(ALLOCATED | READ | WRITE);
+    flush();
+}
+
 /* The first touch of each anonymous page supplies clean memory. */
 void runtime_user_zeroed(void) {}
 void runtime_clear_user(void) {}
@@ -1894,6 +1936,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);
         return map_private(a, b, c, d, (int)e, f);
+    case 25: return remap_shm(a, b, c, d);
 #ifdef NATIVE_DESKTOP
     case 28: return advise(a, b, c);
 #endif

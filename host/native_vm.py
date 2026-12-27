@@ -19,6 +19,11 @@ def descriptor(name, cid):
             .replace("RW 327680 ", f"RW {size // 512} ")
             .replace('cylinders = "640"', f'cylinders = "{size // 262144}"')
             .replace("Usherb-flat", name + "-flat"))
+    # Legacy IDE geometry is only a BIOS hint. The flat extent and LBA
+    # capacity above still describe every sector of a larger data disk.
+    if size // 262144 > 16383:
+        desc = (desc.replace(f'cylinders = "{size // 262144}"', 'cylinders = "16383"')
+                .replace('sectors = "32"', 'sectors = "63"'))
     (DEST / (name + ".vmdk")).write_text(desc, encoding="ascii")
 
 

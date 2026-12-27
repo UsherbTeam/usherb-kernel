@@ -164,9 +164,12 @@ int ide_native_read(unsigned lba, unsigned count, void *data)
 }
 
 /* IDE 1:0 may hold a CD or another disk. Require both the exact ATA
-   geometry and our entire marker sector before enabling any writes. */
-enum { HOME_SECTORS = 4194304 };
-static int home_device;
+   geometry and our entire marker sector before enabling any writes.
+   LBA 0xffffff is the final sector of v2. Bits 27:24 in the low nibble
+   of the drive/head register stay zero even for the last transfer. */
+_Static_assert(HOME_V2_SECTORS <= (1u << 24), "IDE 1:0 LBA range");
+static unsigned home_limit;
+static int home_writable;
 
 static int home_select(void)
 {
@@ -176,8 +179,8 @@ static int home_select(void)
 
 int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
 {
-    if (!home_device || !data || !count || lba >= HOME_SECTORS ||
-        count > HOME_SECTORS - lba || (write && (!lba || home_device != 2)))
+    if (!data || !count || lba >= home_limit || count > home_limit - lba ||
+        (write && (!lba || !home_writable)))
         return -1;
     uint8_t *p = data;
     while (count) {
@@ -207,23 +210,28 @@ int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
 
 int ide_home_probe(void)
 {
-    static const uint8_t expected[SECTOR] = "USHERB-HOME-1";
+    static const uint8_t v1[SECTOR] = "USHERB-HOME-1";
+    static const uint8_t v2[SECTOR] = "USHERB-HOME-2";
     uint16_t id[256];
     uint8_t tag[SECTOR];
-    home_device = 0;
-    if (identify(SECONDARY, 0, id) != HOME_SECTORS) return 0;
-    home_device = 1;
+    home_writable = 0;
+    home_limit = identify(SECONDARY, 0, id);
+    if (home_limit != HOME_V1_SECTORS && home_limit != HOME_V2_SECTORS) {
+        home_limit = 0;
+        return 0;
+    }
+    const uint8_t *expected = home_limit == HOME_V2_SECTORS ? v2 : v1;
     if (ide_home_transfer(0, 1, tag, 0) || memcmp(tag, expected, SECTOR)) {
-        home_device = 0;
+        home_limit = 0;
         return -1;
     }
-    home_device = 2;
-    return 1;
+    home_writable = 1;
+    return home_limit;
 }
 
 int ide_home_flush(void)
 {
-    if (home_device != 2 || home_select()) return -1;
+    if (!home_writable || home_select()) return -1;
     out8(SECONDARY + 7, 0xe7);
     return wait_device(SECONDARY, 0);
 }

@@ -205,6 +205,15 @@ int vfs_shm_writable(int id)
     return (m->open || m->maps) && !(m->seals & 8);
 }
 
+int vfs_shm_range(int id, unsigned long physical, unsigned long length)
+{
+    if ((unsigned)id >= SHM_COUNT) return 0;
+    const struct shared_file *m = &ipc->shared[id];
+    if (!m->maps || !length || length > m->length) return 0;
+    unsigned long base = shm_address(id);
+    return physical >= base && physical - base <= m->length - length;
+}
+
 void vfs_shm_ref(int id)
 {
     if ((unsigned)id < SHM_COUNT) ++ipc->shared[id].maps;

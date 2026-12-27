@@ -23,8 +23,9 @@
 #define SAVED HOME "/.hometest-saved"
 #define NAME "/sparse.bin"
 
-enum { BLOCK = 32768, START = BLOCK - 63, KEEP = 52 };
-static const off_t limit = (off_t)2 << 30;
+enum { KEEP = 52 };
+static off_t limit, start;
+static long block_size;
 static const unsigned char tail[] = {0xff, 0, 'E', 0x80, 'N', 0, 'D', 0x7f};
 static unsigned char pattern[128];
 
@@ -32,8 +33,15 @@ static unsigned long available(void)
 {
     struct statfs s;
     CHECK(statfs(HOME, &s) == 0);
-    CHECK(s.f_bsize == BLOCK && s.f_blocks == 64512);
-    CHECK(s.f_bavail <= s.f_bfree && s.f_bfree <= s.f_blocks);
+    CHECK((s.f_bsize == 32768 || s.f_bsize == 131072) && s.f_blocks == 64512);
+    CHECK(s.f_frsize == s.f_bsize);
+    if (!block_size) {
+        block_size = s.f_bsize;
+        start = block_size - 63;
+        limit = (off_t)block_size * 65536;
+    }
+    CHECK(s.f_bsize == block_size);
+    CHECK(s.f_bavail <= s.f_bfree && s.f_bfree < s.f_blocks);
     return s.f_bfree;
 }
 
@@ -48,10 +56,11 @@ static void verify(int fd)
     struct stat s;
     CHECK(fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size == limit);
     CHECK(lseek(fd, 0, SEEK_END) == limit);
+    CHECK(s.st_blksize == block_size && s.st_blocks == 2 * block_size / 512);
 
     unsigned char buf[128], expected[128] = {0};
     memcpy(expected, pattern, KEEP);
-    CHECK(pread(fd, buf, sizeof buf, START) == (ssize_t)sizeof buf);
+    CHECK(pread(fd, buf, sizeof buf, start) == (ssize_t)sizeof buf);
     CHECK(memcmp(buf, expected, sizeof buf) == 0);
 
     /* A hole at an offset beyond 1 GiB must read as zeros. */
@@ -68,7 +77,7 @@ static void verify(int fd)
 static void prepare(void)
 {
     unsigned long before = available();
-    CHECK(before >= 3);
+    CHECK(before >= 4);
     missing(SAVED);
     struct stat attr;
     mode_t old_mask = umask(0077);
@@ -79,11 +88,25 @@ static void prepare(void)
     int fd = open(STAGE "/new", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0);
     CHECK(fchmod(fd, 0640) == 0);
-    CHECK(pwrite(fd, pattern, sizeof pattern, START) == (ssize_t)sizeof pattern);
+    CHECK(pwrite(fd, pattern, sizeof pattern, start) == (ssize_t)sizeof pattern);
     CHECK(available() == before - 2);
 
+    /* A v2 pwrite across 4 GiB must neither wrap the inode size nor alias
+       a low logical block. Discard these blocks in the following truncate. */
+    if (limit > ((off_t)4 << 30)) {
+        off_t crossing = ((off_t)4 << 30) - 63;
+        unsigned char buf[sizeof pattern];
+        CHECK(pwrite(fd, pattern, sizeof pattern, crossing) == (ssize_t)sizeof pattern);
+        CHECK(lseek(fd, 0, SEEK_END) == crossing + (off_t)sizeof pattern);
+        CHECK(available() == before - 4);
+        CHECK(pread(fd, buf, sizeof buf, crossing) == (ssize_t)sizeof buf);
+        CHECK(!memcmp(buf, pattern, sizeof buf));
+        CHECK(pread(fd, buf, sizeof buf, 0) == (ssize_t)sizeof buf);
+        for (size_t i = 0; i < sizeof buf; ++i) CHECK(buf[i] == 0);
+    }
+
     /* Discard the second block and part of the first, then regrow. */
-    CHECK(ftruncate(fd, START + KEEP) == 0);
+    CHECK(ftruncate(fd, start + KEEP) == 0);
     CHECK(ftruncate(fd, limit) == 0);
     CHECK(available() == before - 1);
     CHECK(lseek(fd, -(off_t)sizeof tail, SEEK_END) == limit - (off_t)sizeof tail);
@@ -130,6 +153,7 @@ int main(int argc, char **argv)
     CHECK(fd >= 0);
     verify(fd);
     CHECK(close(fd) == 0);
+    printf("Home capacity %ld GiB, block %ld KiB\n", (long)(limit >> 30), block_size >> 10);
     puts(writing ? "hometest write OK" : "hometest read OK");
     return 0;
 }

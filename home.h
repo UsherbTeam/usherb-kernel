@@ -4,6 +4,9 @@
 
 /* 1 mounted, 0 absent, -1 bad volume. Paths are absolute and normalized. */
 int home_mount(void);
+unsigned home_block_size(void);
+/* Linux st_blocks counts allocated 512-byte sectors, excluding sparse holes. */
+unsigned home_sectors(unsigned id);
 int home_path(const char *p);
 /* All other operations return negative Linux errno on failure.
    stat returns 1 for directories, 0 for regular files. */

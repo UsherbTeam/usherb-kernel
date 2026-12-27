@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Load Linux/amd64 executables and their optional ELF interpreter.
-   Relocations run in userspace, either in ld.so or the static PIE itself. */
+   Native builds also support fixed, static Linux/i386 executables. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -108,7 +108,7 @@ int start_init(void) {
 
 static uintptr_t initial_stack(const char *path, const struct elf *program,
                                uintptr_t base, unsigned argc, const char *const argv[],
-                               unsigned envc, const char *const env[]) {
+                               unsigned envc, const char *const env[], bool compat) {
     uintptr_t sp = USER_END;
     uintptr_t execfn = stack_string(&sp, path);
     uintptr_t pointers[MAX_POINTERS];
@@ -119,7 +119,7 @@ static uintptr_t initial_stack(const char *path, const struct elf *program,
     pointers[argc] = 0;
     for (unsigned i = argc; i-- > 0;)
         pointers[i] = stack_string(&sp, argv[i]);
-    uintptr_t platform = stack_string(&sp, "x86_64");
+    uintptr_t platform = stack_string(&sp, compat ? "i686" : "x86_64");
 
     uint32_t eax = 1, ecx, edx;
     __asm__ volatile ("cpuid" : "+a"(eax), "=c"(ecx), "=d"(edx) :: "rbx");
@@ -129,13 +129,25 @@ static uintptr_t initial_stack(const char *path, const struct elf *program,
     random[1] = startup_word(ecx);
 
     const uintptr_t auxv[] = {
-        3, program->phdr, 4, sizeof(struct program_header), 5, program->count,
+        3, program->phdr, 4, compat ? 32 : sizeof(struct program_header), 5, program->count,
         6, PAGE, 7, base, 8, 0, 9, program->entry,         /* PAGESZ, BASE, FLAGS, ENTRY */
         11, 0, 12, 0, 13, 0, 14, 0,                       /* UID, EUID, GID, EGID */
         15, platform, 16, edx, 17, 100,                    /* PLATFORM, HWCAP, CLKTCK */
         23, 0, 25, sp, 26, 0, 31, execfn,                  /* SECURE, RANDOM, HWCAP2, EXECFN */
         0, 0
     };
+#ifdef NATIVE_DESKTOP
+    if (compat) {
+        /* All strings and ELF addresses lie below 4 GiB. Narrow each
+           element, including both words of every auxv pair. */
+        sp = (sp - (1 + count + COUNT(auxv)) * sizeof(uint32_t)) & ~15UL;
+        uint32_t *out = (uint32_t *)sp;
+        *out++ = argc;
+        for (unsigned i = 0; i < count; ++i) *out++ = pointers[i];
+        for (unsigned i = 0; i < COUNT(auxv); ++i) *out++ = auxv[i];
+        return sp;
+    }
+#endif
     sp = (sp - sizeof(uintptr_t) - count * sizeof(uintptr_t) - sizeof(auxv)) & ~15UL;
     uintptr_t *out = (uintptr_t *)sp;
     *out++ = argc;
@@ -219,12 +231,12 @@ static void copy_segments(const struct elf *elf, uint8_t modes[]) {
     }
 }
 
-static void protect_segments(const uint8_t modes[]) {
-    for (size_t i = 0; i < IMAGE_PAGES;) {
+static void protect_segments(const uint8_t modes[], size_t pages, bool deny_gaps) {
+    for (size_t i = 0; i < pages;) {
         size_t first = i;
         uint8_t mode = modes[i++];
-        while (i < IMAGE_PAGES && modes[i] == mode) ++i;
-        if (!(mode & MAPPED)) continue;
+        while (i < pages && modes[i] == mode) ++i;
+        if (!deny_gaps && !(mode & MAPPED)) continue;
         if (runtime_call(10, USER_LOW + first * PAGE, (i - first) * PAGE,
                          mode & 7, 0, 0, 0) < 0) {
             /* runtime_init preallocates this range. The previous address
@@ -235,10 +247,84 @@ static void protect_segments(const uint8_t modes[]) {
     }
 }
 
+#ifdef NATIVE_DESKTOP
+struct __attribute__((packed)) header32 {
+    uint8_t ident[16];
+    uint16_t type, machine;
+    uint32_t version, entry, phoff, shoff, flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+struct __attribute__((packed)) segment32 {
+    uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+};
+_Static_assert(sizeof(struct header32) == 52 && sizeof(struct segment32) == 32,
+               "i386 ELF headers");
+
+/* Translate only the static i386 subset. Do all offset and address
+   arithmetic after widening to 64 bits, before replacing the old image. */
+static bool inspect32(struct elf *out, const uint8_t *image, size_t size,
+                      struct program_header converted[128])
+{
+    enum { EM_386 = 3, PT_DYNAMIC = 2, PT_TLS = 7, PT_GNU_STACK = 0x6474e551 };
+    const struct header32 *h = (const void *)image;
+    if (size < sizeof *h || memcmp(h->ident, "\177ELF\001\001\001", 7) ||
+        (h->ident[7] != 0 && h->ident[7] != 3) ||
+        h->machine != EM_386 || h->type != ET_EXEC || h->version != 1 || h->flags ||
+        h->ehsize != sizeof *h || h->phentsize != sizeof(struct segment32) ||
+        !h->phnum || h->phnum > 128 || h->phoff < sizeof *h || h->phoff % 4 ||
+        h->phoff > size || h->phnum * sizeof(struct segment32) > size - h->phoff)
+        return false;
+
+    const struct segment32 *p = (const void *)(image + h->phoff);
+    uintptr_t end = h->phoff + h->phnum * sizeof *p;
+    uintptr_t phdr = 0;
+    bool entry_valid = false;
+    for (unsigned i = 0; i < h->phnum; ++i) {
+        const struct segment32 *in = &p[i];
+        struct program_header *s = &converted[i];
+        *s = (struct program_header){in->type, in->flags, in->offset, in->vaddr,
+                                    in->paddr, in->filesz, in->memsz, in->align};
+        if (s->type == PT_INTERP || s->type == PT_DYNAMIC || s->type == PT_TLS ||
+            (s->type == PT_GNU_STACK && (s->flags & PF_X))) return false;
+        if (s->type != PT_LOAD) continue;
+        if (s->offset > size || s->filesz > size - s->offset || s->filesz > s->memsz ||
+            s->vaddr < USER_LOW || s->vaddr >= ELF32_STACK_BOTTOM ||
+            s->memsz > ELF32_STACK_BOTTOM - s->vaddr ||
+            !(s->flags & PF_R) || (s->flags & ~7u) ||
+            ((s->flags & PF_W) && (s->flags & PF_X)) ||
+            ((s->vaddr ^ s->offset) & (PAGE - 1))) return false;
+        if (s->align > 1 && ((s->align & (s->align - 1)) ||
+            ((s->vaddr ^ s->offset) & (s->align - 1)))) return false;
+        if (!s->memsz) continue;
+        /* Require disjoint pages so permissions never combine into W+X. */
+        for (unsigned j = 0; j < i; ++j) {
+            const struct program_header *q = &converted[j];
+            if (q->type == PT_LOAD && q->memsz &&
+                q->vaddr / PAGE <= (s->vaddr + s->memsz - 1) / PAGE &&
+                s->vaddr / PAGE <= (q->vaddr + q->memsz - 1) / PAGE)
+                return false;
+        }
+        if (s->offset <= h->phoff && end <= s->offset + s->filesz)
+            phdr = s->vaddr + h->phoff - s->offset;
+        if ((s->flags & PF_X) && h->entry >= s->vaddr && h->entry - s->vaddr < s->filesz)
+            entry_valid = true;
+    }
+    if (!phdr || !entry_valid) return false;
+    *out = (struct elf){ image, converted, h->phnum, 0, phdr, h->entry, NULL };
+    return true;
+}
+#endif
+
 static int launch(const char *path, const uint8_t *image, size_t size,
                   unsigned argc, const char *const argv[], const char *const env[]) {
     struct elf program, linker = {0};
-    if (!inspect_elf(&program, image, size, false)) return -ENOEXEC;
+    bool compat = false;
+#ifdef NATIVE_DESKTOP
+    struct program_header converted[128];
+    compat = size >= 5 && !memcmp(image, "\177ELF\001", 5);
+    if (compat && !inspect32(&program, image, size, converted)) return -ENOEXEC;
+#endif
+    if (!compat && !inspect_elf(&program, image, size, false)) return -ENOEXEC;
     const char *adjusted[MAX_POINTERS + 1];
     if (program.interp) {
         unsigned long bytes;
@@ -290,21 +376,32 @@ static int launch(const char *path, const uint8_t *image, size_t size,
         }
     }
     if (!runtime_exec_room(need)) return -12;
+    if (compat) runtime_init32();
+    else
 #endif
-    runtime_init();
+        runtime_init();
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
-    if (!strcmp(path, "/usr/lib/firefox/firefox-bin")) {
+    if (!compat && !strcmp(path, "/usr/lib/firefox/firefox-bin")) {
         extern void runtime_moz_image(uintptr_t, const uint8_t *, uintptr_t);
         runtime_moz_image(program.bias, image, size);
     }
 #endif
     vfs_exec();
     runtime_clear_user();
-    uint8_t modes[IMAGE_PAGES] = {0};
+#ifdef NATIVE_DESKTOP
+    uint8_t modes[(ELF32_STACK_BOTTOM - USER_LOW) / PAGE];
+#else
+    uint8_t modes[IMAGE_PAGES];
+#endif
+    size_t pages = compat ? COUNT(modes) : IMAGE_PAGES;
+    memset(modes, 0, pages);
     copy_segments(&program, modes);
     if (program.interp) copy_segments(&linker, modes);
-    protect_segments(modes);
-    uintptr_t sp = initial_stack(path, &program, linker.bias, argc, argv, envc, env);
+    protect_segments(modes, pages, compat);
+    uintptr_t sp = initial_stack(path, &program, linker.bias, argc, argv, envc, env, compat);
+#ifdef NATIVE_DESKTOP
+    if (compat) enter_user32(program.entry, sp);
+#endif
     enter_user(program.interp ? linker.entry : program.entry, sp);
 }
 

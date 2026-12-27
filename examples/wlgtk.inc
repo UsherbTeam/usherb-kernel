@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Optional one-client 800x600 seat. Used only by wlrun --gtk. */
+/* Optional 800x600 seat shared by the private application's clients. Used only by wlrun --gtk. */
 #include <linux/input.h>
 #include <sys/stat.h>
 
@@ -36,7 +36,7 @@ static void send_modifiers(struct wl_resource *k)
 
 static void keyboard_enter(struct wl_resource *k)
 {
-    if (!seat.focus) return;
+    if (!owns(k, seat.focus)) return;
     struct wl_array keys = {0};
     wl_keyboard_send_enter(k, serial(), seat.focus->resource, &keys);
     send_modifiers(k);
@@ -48,7 +48,7 @@ static void set_focus(struct surface *s)
     struct wl_resource *k;
     if (seat.focus)
         wl_resource_for_each(k, &seat.keyboards)
-            wl_keyboard_send_leave(k, serial(), seat.focus->resource);
+            if (owns(k, seat.focus)) wl_keyboard_send_leave(k, serial(), seat.focus->resource);
     seat.focus = s;
     wl_resource_for_each(k, &seat.keyboards) keyboard_enter(k);
 }
@@ -61,7 +61,7 @@ static void pointer_frame(struct wl_resource *p)
 static void pointer_enter(struct wl_resource *p)
 {
     struct surface *s = seat.pointer;
-    if (!s) return;
+    if (!owns(p, s)) return;
     wl_pointer_send_enter(p, serial(), s->resource,
                           wl_fixed_from_int(seat.x - s->x), wl_fixed_from_int(seat.y - s->y));
     pointer_frame(p);
@@ -71,7 +71,7 @@ static void pointer_focus(void)
 {
     struct surface *s, *target = NULL;
     wl_list_for_each_reverse(s, &seat.server->stack, link) {
-        if (seat.x >= s->x && seat.x < s->x + s->width &&
+        if (!s->dying && seat.x >= s->x && seat.x < s->x + s->width &&
             seat.y >= s->y && seat.y < s->y + s->height) {
             target = s;
             break;
@@ -81,6 +81,7 @@ static void pointer_focus(void)
     struct wl_resource *p;
     if (seat.pointer) {
         wl_resource_for_each(p, &seat.pointers) {
+            if (!owns(p, seat.pointer)) continue;
             wl_pointer_send_leave(p, serial(), seat.pointer->resource);
             pointer_frame(p);
         }
@@ -96,7 +97,7 @@ static void input_focus(struct surface *s, int showing)
     if (!showing && seat.focus == s) {
         struct surface *next, *target = NULL;
         wl_list_for_each_reverse(next, &seat.server->stack, link)
-            if (next->top && !next->popup) { target = next; break; }
+            if (!next->dying && next->top && !next->popup) { target = next; break; }
         set_focus(target);
     }
     pointer_focus();
@@ -130,6 +131,7 @@ static void key_event(const struct input_event *e, uint32_t ms)
     }
     struct wl_resource *k;
     wl_resource_for_each(k, &seat.keyboards) {
+        if (!owns(k, seat.focus)) continue;
         wl_keyboard_send_key(k, serial(), ms, e->code, !!e->value);
         if (bit || e->code == KEY_CAPSLOCK) send_modifiers(k);
     }
@@ -161,6 +163,7 @@ static int input_ready(int fd, uint32_t mask, void *data)
         } else if (e->type == EV_SYN && moved) {
             pointer_focus();
             if (seat.pointer) wl_resource_for_each(p, &seat.pointers) {
+                if (!owns(p, seat.pointer)) continue;
                 wl_pointer_send_motion(p, ms, wl_fixed_from_int(seat.x - seat.pointer->x),
                                       wl_fixed_from_int(seat.y - seat.pointer->y));
                 pointer_frame(p);
@@ -170,11 +173,13 @@ static int input_ready(int fd, uint32_t mask, void *data)
             if (!seat.pointer) continue;
             if (e->value && seat.pointer->top && !seat.pointer->popup) set_focus(seat.pointer);
             wl_resource_for_each(p, &seat.pointers) {
+                if (!owns(p, seat.pointer)) continue;
                 wl_pointer_send_button(p, serial(), ms, e->code, !!e->value);
                 pointer_frame(p);
             }
         } else if (e->type == EV_REL && e->code == REL_WHEEL && seat.pointer) {
             wl_resource_for_each(p, &seat.pointers) {
+                if (!owns(p, seat.pointer)) continue;
                 wl_pointer_send_axis(p, ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
                                      wl_fixed_from_int(-10 * e->value));
                 pointer_frame(p);
@@ -302,14 +307,13 @@ static void bind_subcompositor(struct wl_client *c, void *data, uint32_t version
     else wl_client_post_no_memory(c);
 }
 
-/* One client and one local clipboard. Pass the receiving fd back to the
-   original source. No data leaves this private Wayland connection. */
+/* Keep each connection's private clipboard local to its source client. */
 struct clipboard {
+    struct peer *owner;
     struct wl_resource *source, *offer;
     char *types[32];
     unsigned count;
 };
-static struct clipboard *selection;
 
 static void offer_accept(struct wl_client *c, struct wl_resource *r, uint32_t n,
                          const char *type)
@@ -350,7 +354,7 @@ static void source_offer(struct wl_client *c, struct wl_resource *r, const char 
 static void source_destroyed(struct wl_resource *r)
 {
     struct clipboard *d = wl_resource_get_user_data(r);
-    if (selection == d) selection = NULL;
+    if (d->owner && d->owner->selection == d) d->owner->selection = NULL;
     if (d->offer) wl_resource_set_user_data(d->offer, NULL);
     for (unsigned i = 0; i < d->count; ++i) free(d->types[i]);
     free(d);
@@ -376,18 +380,25 @@ static void set_selection(struct wl_client *c, struct wl_resource *device,
     static const struct wl_data_offer_interface impl = {
         .accept = offer_accept, .receive = offer_receive, .destroy = destroy
     };
+    struct peer *owner = NULL;
+    for (unsigned i = 0; i < MAX_CLIENTS; ++i)
+        if (seat.server->peers[i].client == c) { owner = &seat.server->peers[i]; break; }
+    if (!owner) return;
+    struct clipboard *selection = owner->selection;
     if (selection) {
         if (selection->source == source) return;
         if (selection->offer) wl_resource_set_user_data(selection->offer, NULL);
         selection->offer = NULL;
         wl_data_source_send_cancelled(selection->source);
-        selection = NULL;
+        owner->selection = NULL;
     }
     if (!source) {
         wl_data_device_send_selection(device, NULL);
         return;
     }
     selection = wl_resource_get_user_data(source);
+    selection->owner = owner;
+    owner->selection = selection;
     struct wl_resource *offer = wl_resource_create(c, &wl_data_offer_interface, 1, 0);
     if (!offer) { wl_client_post_no_memory(c); return; }
     selection->offer = offer;
@@ -491,7 +502,7 @@ static void gtk_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
     struct surface *s = wl_resource_get_user_data(r);
     struct position *p = wl_resource_get_user_data(positioner);
     struct surface *root = parent ? wl_resource_get_user_data(parent) : seat.focus;
-    if (s->top || !root || root == s || !root->top || !p->width || !p->height) {
+    if (s->top || !owns(r, root) || root == s || !root->top || !p->width || !p->height) {
         wl_resource_post_error(r, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "invalid popup");
         return;
     }

@@ -92,6 +92,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  steam-installer-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch the compatibility check at this revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/host/steam_audit.py?ref=$GITHUB_SHA" > steam_audit.py
+          test -s steam_audit.py
+      - name: Check Valve's signed package and read bootstrap ABI requirements
+        run: python3 steam_audit.py
+
   firefox-diagnostics:
     # A disposable instrumented kernel runs independently of the VM archive.
     runs-on: ubuntu-24.04
@@ -107,7 +121,9 @@ jobs:
         run: bash host/native_deps.sh
       - name: Assemble a diagnostic VM without publishing any disks
         run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
-      - name: Capture the Firefox startup checkpoint with guest diagnostics
+      - name: Capture application startup and input with guest diagnostics
+        env:
+          WAYLAND_TEST_TRACE: "1"
         run: |
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true

@@ -40,7 +40,11 @@ struct gate {
     uint32_t high, reserved;
 } __attribute__((packed));
 
+#ifdef NATIVE_DESKTOP
+static struct gate idt[0x81];
+#else
 static struct gate idt[48];
+#endif
 extern void irq_wake(void), irq_slave_wake(void);
 
 /* Always allow IRQ0 (PIT), IRQ1 (keyboard) and IRQ4 (UART). Open the
@@ -56,6 +60,12 @@ static void init_interrupts(void) {
                                    i == 32 ? irq_timer : i < 40 ? irq_wake : irq_slave_wake);
         idt[i] = (struct gate){fn, 8, 0, 0x8e, fn >> 16, fn >> 32, 0};
     }
+#ifdef NATIVE_DESKTOP
+    /* Only the i386 entry is callable with INT from ring 3. The intervening
+       gates remain not present. Processor faults and IRQs retain DPL 0. */
+    uintptr_t entry = (uintptr_t)int80_entry;
+    idt[0x80] = (struct gate){entry, 8, 0, 0xee, entry >> 16, entry >> 32, 0};
+#endif
     const struct {
         uint16_t limit;
         uintptr_t base;
@@ -296,8 +306,10 @@ void kernel_main(void) {
         console_write("Filesystem unavailable. Running without a data disk.\n");
     if (pkg_mount() < 0) console_write("Package disk invalid. Live installs disabled.\n");
 #ifdef NATIVE_DESKTOP
-    console_write(home_mount() > 0 ? "Home disk mounted (2 GiB).\n" :
-                  "Home disk not mounted. Limited storage.\n");
+    if (home_mount() > 0) {
+        console_write(home_block_size() == 131072 ? "Home disk mounted (8 GiB).\n" :
+                      "Home disk mounted (2 GiB).\n");
+    } else console_write("Home disk not mounted. Limited storage.\n");
     int desktop = pkg_native_mount();
     if (desktop > 0) pkg_desktop_list();
     console_write(desktop > 0 ? "Native desktop disk mounted.\n" :
