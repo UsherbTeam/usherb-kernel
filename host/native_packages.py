@@ -104,8 +104,13 @@ def collect():
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
                    "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "inet32", "valve32", "signals32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "pthreadcancel", "sockscale",
+                   "sockopts", "sockopts32",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
+    loc = BUILD / "en_US.utf8"
+    for entry in loc.rglob("*"):
+        if entry.is_file():
+            volume.add(entry, "/usr/lib/locale/en_US.utf8/" + str(entry.relative_to(loc)))
     # pthread_cancel loads the unwinder dynamically, outside of DT_NEEDED.
     volume.add(LIB / "libgcc_s.so.1", "/lib/x86_64-linux-gnu/libgcc_s.so.1")
     # Keep the signed Ubuntu multilib libc and unwinder

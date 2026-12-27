@@ -22,6 +22,8 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
 gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/desktopuser.c -o build/desktopuser
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/webcheck.c -o build/webcheck -lssl -lcrypto
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/sockscale.c -o build/sockscale
+gcc -Os -Wall -Wextra -fno-pie -no-pie tests/sockopts.c -o build/sockopts
+gcc -m32 -Os -Wall -Wextra -fPIE -pie tests/sockopts.c -o build/sockopts32
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/pthreadcancel.c -o build/pthreadcancel
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/threadscale.c -o build/threadscale
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/sigstack.c -o build/sigstack
@@ -44,6 +46,10 @@ gcc -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Ibuild -Wl,--build-id=none \
 g++ -std=c++17 -fPIC -no-pie -O2 tests/kpty.cpp -o build/kptytest \
     -I/usr/include/KF5/KPty -I/usr/include/KF5/KCoreAddons -I/usr/include/KF5 \
     -lKF5Pty -lKF5CoreAddons $(pkg-config --cflags --libs Qt5Core)
+# The i386 updater selects en_US.UTF-8 even in a C session. Build a
+# matching glibc locale, without copying the runner's shared locale archive.
+mkdir -p build/en_US.utf8
+localedef --no-archive -i en_US -f UTF-8 build/en_US.utf8
 python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img
 python3 host/native_vm.py 6144

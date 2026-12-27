@@ -34,6 +34,9 @@ struct inet_report {
 };
 int inet_recverr(int id, int value);
 int inet_report(int id, struct inet_report *report);
+/* Milliseconds for blocking I/O, -1 reads the current value. */
+long inet_timeout_ms(int id, int writing, long ms);
+int inet_tcp_option(int id, int level, int name, int set, int value);
 int inet_shutdown(int id, unsigned how);
 int inet_events(int id);
 int inet_available(int id);

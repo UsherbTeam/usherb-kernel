@@ -9,6 +9,9 @@ static struct {
     struct wl_event_source *source[2];
     int fd[2], keymap, x, y;
     unsigned map_size, down, locked;
+    uint32_t keys[KEY_CNT];
+    unsigned nkeys, buttons;
+    int moved, lost[2];
     struct surface *focus, *pointer;
 } seat;
 
@@ -26,31 +29,37 @@ static void cursor(uint32_t *image)
                 i && i < j/2 && j < 16 ? 0xfafafa : 0x101010;
 }
 
-static void send_modifiers(struct wl_resource *k)
+static void send_modifiers(struct wl_resource *k, uint32_t number)
 {
     unsigned m = seat.down;
     unsigned bits = (m & 3 ? 1 : 0) | (m & 12 ? 4 : 0) |
                     (m & 48 ? 8 : 0) | (m & 192 ? 64 : 0);
-    wl_keyboard_send_modifiers(k, serial(), bits, seat.locked, 0, 0);
+    wl_keyboard_send_modifiers(k, number, bits, seat.locked, 0, 0);
 }
 
-static void keyboard_enter(struct wl_resource *k)
+static void keyboard_enter(struct wl_resource *k, uint32_t number)
 {
     if (!owns(k, seat.focus)) return;
-    struct wl_array keys = {0};
-    wl_keyboard_send_enter(k, serial(), seat.focus->resource, &keys);
-    send_modifiers(k);
+    /* A new binding or focus change need not happen between keystrokes. */
+    struct wl_array keys = { .size = seat.nkeys * sizeof seat.keys[0], .data = seat.keys };
+    wl_keyboard_send_enter(k, number, seat.focus->resource, &keys);
+    send_modifiers(k, number);
 }
 
 static void set_focus(struct surface *s)
 {
     if (s == seat.focus) return;
     struct wl_resource *k;
-    if (seat.focus)
+    if (seat.focus) {
+        uint32_t number = serial();
         wl_resource_for_each(k, &seat.keyboards)
-            if (owns(k, seat.focus)) wl_keyboard_send_leave(k, serial(), seat.focus->resource);
+            if (owns(k, seat.focus)) wl_keyboard_send_leave(k, number, seat.focus->resource);
+    }
     seat.focus = s;
-    wl_resource_for_each(k, &seat.keyboards) keyboard_enter(k);
+    if (s) {
+        uint32_t number = serial();
+        wl_resource_for_each(k, &seat.keyboards) keyboard_enter(k, number);
+    }
 }
 
 static void pointer_frame(struct wl_resource *p)
@@ -118,22 +127,73 @@ static unsigned modifier(unsigned code)
     }
 }
 
-static void key_event(const struct input_event *e, uint32_t ms)
+static void key_event(unsigned code, int pressed, uint32_t ms)
 {
-    unsigned bit = modifier(e->code);
-    if (e->value) seat.down |= bit;
-    else seat.down &= ~bit;
-    if (e->code == KEY_CAPSLOCK && e->value) seat.locked ^= 2;
-    if (!seat.focus) return;
-    if (e->code == KEY_F4 && (seat.down & 48)) {
-        if (e->value && seat.focus->top) xdg_toplevel_send_close(seat.focus->top);
-        return;
+    if (code >= KEY_CNT) return;
+    unsigned i = 0;
+    while (i < seat.nkeys && seat.keys[i] != code) ++i;
+    if (pressed) {
+        if (i != seat.nkeys) return;
+        if (code == KEY_F4 && (seat.down & 48) && seat.focus && seat.focus->top) {
+            xdg_toplevel_send_close(seat.focus->top);
+            return;
+        }
+        seat.keys[seat.nkeys++] = code;
+        if (code == KEY_CAPSLOCK) seat.locked ^= 2;
+    } else {
+        if (i == seat.nkeys) return;
+        seat.keys[i] = seat.keys[--seat.nkeys];
     }
+    unsigned bit = modifier(code);
+    if (pressed) seat.down |= bit;
+    else seat.down &= ~bit;
+    if (!seat.focus) return;
+
+    /* GDK and the application may each own a wl_keyboard on this seat.
+     * Each physical transition has a single serial across all bindings. */
+    uint32_t number = serial();
     struct wl_resource *k;
     wl_resource_for_each(k, &seat.keyboards) {
         if (!owns(k, seat.focus)) continue;
-        wl_keyboard_send_key(k, serial(), ms, e->code, !!e->value);
-        if (bit || e->code == KEY_CAPSLOCK) send_modifiers(k);
+        wl_keyboard_send_key(k, number, ms, code, pressed);
+        if (bit || code == KEY_CAPSLOCK) send_modifiers(k, number);
+    }
+}
+
+static void pointer_button(unsigned code, int pressed, uint32_t ms)
+{
+    unsigned bit = 1u << (code - BTN_LEFT);
+    if (!!(seat.buttons & bit) == pressed) return;
+    if (pressed) seat.buttons |= bit;
+    else seat.buttons &= ~bit;
+    pointer_focus();
+    if (!seat.pointer) return;
+    if (pressed && seat.pointer->top && !seat.pointer->popup) set_focus(seat.pointer);
+    uint32_t number = serial();
+    struct wl_resource *p;
+    wl_resource_for_each(p, &seat.pointers) {
+        if (!owns(p, seat.pointer)) continue;
+        wl_pointer_send_button(p, number, ms, code, pressed);
+        pointer_frame(p);
+    }
+}
+
+/* The desktop pipe cannot be queried with EVIOCGKEY. Release outstanding
+ * input on loss so a modifier, key repeat or drag cannot stay latched.
+ * Physical devices each invalidate only their own state. */
+static void reset_input(int mouse, uint32_t ms)
+{
+    if (!ms) {
+        struct timespec now = {0};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    }
+    if (!mouse)
+        while (seat.nkeys) key_event(seat.keys[seat.nkeys - 1], 0, ms);
+    if (mouse || desktop) {
+        seat.moved = 0;
+        for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code)
+            if (seat.buttons & (1u << (code - BTN_LEFT))) pointer_button(code, 0, ms);
     }
 }
 
@@ -142,20 +202,30 @@ static int input_ready(int fd, uint32_t mask, void *data)
     (void)mask; (void)data;
     struct input_event events[32];
     ssize_t n = read(fd, events, sizeof events);
-    int moved = 0;
+    int redraw = 0;
+    int mouse = fd != seat.fd[0];
     if (desktop && (!n || (n < 0 && errno != EAGAIN && errno != EINTR)))
         seat.server->disconnected = 1;
     if (n <= 0) return 0;
     for (unsigned i = 0; i < (unsigned)n / sizeof events[0]; ++i) {
         const struct input_event *e = &events[i];
         uint32_t ms = (uint32_t)(e->input_event_sec * 1000 + e->input_event_usec / 1000);
+        if (e->type == EV_SYN && e->code == SYN_DROPPED) {
+            seat.lost[mouse] = 1;
+            reset_input(mouse, ms);
+            continue;
+        }
+        if (seat.lost[mouse]) {
+            if (e->type == EV_SYN && e->code == SYN_REPORT) seat.lost[mouse] = 0;
+            continue;
+        }
         if (e->type == EV_KEY && e->value == 2) continue;
         if (desktop && e->type == EV_SYN && e->code == SYN_CONFIG) {
             if (seat.focus && seat.focus->top) xdg_toplevel_send_close(seat.focus->top);
             continue;
         }
         if (fd == seat.fd[0] && (!desktop || (e->type == EV_KEY && e->code < BTN_MISC))) {
-            if (e->type == EV_KEY) key_event(e, ms);
+            if (e->type == EV_KEY) key_event(e->code, !!e->value, ms);
             continue;
         }
         struct wl_resource *p;
@@ -163,17 +233,19 @@ static int input_ready(int fd, uint32_t mask, void *data)
             int edge = e->code == ABS_X ? W - 1 : H - 1;
             int *coord = e->code == ABS_X ? &seat.x : &seat.y;
             *coord = e->value < 0 ? 0 : e->value > edge ? edge : e->value;
-            moved = 1;
+            seat.moved = 1;
         } else if (e->type == EV_REL && (e->code == REL_X || e->code == REL_Y)) {
             int *coord = e->code == REL_X ? &seat.x : &seat.y;
             int edge = e->code == REL_X ? W - 1 : H - 1;
             *coord += e->value;
             if (*coord < 0) *coord = 0;
             if (*coord > edge) *coord = edge;
-            moved = 1;
-        } else if (e->type == EV_SYN && moved) {
+            seat.moved = 1;
+        } else if (e->type == EV_SYN && e->code == SYN_REPORT && seat.moved) {
+            /* The report can straddle the end of a read. */
+            seat.moved = 0;
+            redraw = 1;
             pointer_focus();
-            if (desktop) moved = 0;
             if (seat.pointer) wl_resource_for_each(p, &seat.pointers) {
                 if (!owns(p, seat.pointer)) continue;
                 wl_pointer_send_motion(p, ms, wl_fixed_from_int(seat.x - seat.pointer->x),
@@ -181,14 +253,7 @@ static int input_ready(int fd, uint32_t mask, void *data)
                 pointer_frame(p);
             }
         } else if (e->type == EV_KEY && e->code >= BTN_LEFT && e->code <= BTN_MIDDLE) {
-            pointer_focus();
-            if (!seat.pointer) continue;
-            if (e->value && seat.pointer->top && !seat.pointer->popup) set_focus(seat.pointer);
-            wl_resource_for_each(p, &seat.pointers) {
-                if (!owns(p, seat.pointer)) continue;
-                wl_pointer_send_button(p, serial(), ms, e->code, !!e->value);
-                pointer_frame(p);
-            }
+            pointer_button(e->code, !!e->value, ms);
         } else if (e->type == EV_REL && e->code == REL_WHEEL && seat.pointer) {
             wl_resource_for_each(p, &seat.pointers) {
                 if (!owns(p, seat.pointer)) continue;
@@ -198,7 +263,7 @@ static int input_ready(int fd, uint32_t mask, void *data)
             }
         }
     }
-    if (!desktop && moved && seat.server->front != MAP_FAILED) repaint(seat.server);
+    if (!desktop && redraw && seat.server->front != MAP_FAILED) repaint(seat.server);
     return 0;
 }
 
@@ -235,7 +300,7 @@ static void get_keyboard(struct wl_client *client, struct wl_resource *resource,
     wl_list_insert(&seat.keyboards, wl_resource_get_link(k));
     wl_keyboard_send_keymap(k, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, seat.keymap, seat.map_size);
     if (wl_resource_get_version(k) >= 4) wl_keyboard_send_repeat_info(k, 25, 400);
-    keyboard_enter(k);
+    if (seat.focus) keyboard_enter(k, serial());
 }
 
 static void get_touch(struct wl_client *client, struct wl_resource *resource, uint32_t id)

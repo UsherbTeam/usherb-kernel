@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Compile as an i386 PIE and run as desktopuser --lib32 /usr/bin/valve32. */
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -24,6 +25,48 @@ static void reaped(pid_t pid)
 {
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+static void cpuinfo(void)
+{
+    const char *path = "/proc/cpuinfo";
+    CHECK(!access(path, R_OK));
+    CHECK(open(path, O_WRONLY) == -1 && (errno == EACCES || errno == EROFS));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat64 st;
+    CHECK(fd >= 0 && !fstat64(fd, &st) && S_ISREG(st.st_mode) && !(st.st_mode & 0222));
+    char text[1536], prefix[23];
+    size_t used = 0;
+    for (;;) {
+        CHECK(used + 37 < sizeof text);
+        ssize_t n = read(fd, text + used, 37);
+        CHECK(n >= 0);
+        if (!n) break;
+        used += n;
+    }
+    text[used] = 0;
+    CHECK(!lseek(fd, 0, SEEK_SET));
+    CHECK(read(fd, prefix, sizeof prefix) == (ssize_t)sizeof prefix);
+    CHECK(!memcmp(text, prefix, sizeof prefix) && !close(fd));
+    unsigned a, b, c, d;
+    CHECK(__get_cpuid(0, &a, &b, &c, &d));
+    unsigned vendor[] = {b, d, c};
+    const char *line = strstr(text, "vendor_id\t: ");
+    CHECK(line && !memcmp(line + strlen("vendor_id\t: "), vendor, sizeof vendor));
+    CHECK(strstr(text, "processor\t: 0\n") && !strstr(text, "\nprocessor"));
+    const char *flags = strstr(text, "\nflags\t\t:");
+    CHECK(flags && strstr(flags, " sse2") && strstr(flags, " lm"));
+    /* QEMU and VMware provide a nominal rate or a working PIT channel. */
+    line = strstr(text, "\ncpu MHz\t\t: ");
+    CHECK(line);
+    char *end;
+    unsigned long mhz = strtoul(line + strlen("\ncpu MHz\t\t: "), &end, 10);
+    CHECK(mhz && *end == '.' && strspn(end + 1, "0123456789") == 3 && end[4] == '\n');
+    if (a >= 0x16) {
+        __cpuid_count(0x16, 0, a, b, c, d);
+        if (a & 0xffff) CHECK(mhz == (a & 0xffff));
+    }
+    printf("guest CPU %lu MHz\n", mhz);
 }
 
 static void semaphores(void)
@@ -178,6 +221,7 @@ static void links(void)
 int main(void)
 {
     CHECK(getuid() == 1000);
+    cpuinfo();
     semaphores();
     events();
     fifo();

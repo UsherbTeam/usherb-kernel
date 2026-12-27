@@ -205,7 +205,7 @@ static void install(struct bytes image)
 
 /* Valve uses the physical executable's parent to locate the installation.
    The kernel rechecks the digest of the bytes it actually executes. */
-static void start(size_t size, const char *digest)
+static void start(size_t size, const char *digest, int cached)
 {
     int fd = open(EXECUTABLE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
@@ -215,6 +215,7 @@ static void start(size_t size, const char *digest)
     CHECK(data.p && read(fd, data.p, size) == (ssize_t)size);
     CHECK(!close(fd));
     verify(data, size, digest);
+    if (cached) puts("Steam bootstrap reused from Home, SHA256 OK");
     free(data.p);
     CHECK(!chdir(ROOT));
     char *args[] = { EXECUTABLE, NULL };
@@ -253,7 +254,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "--run")) {
         layout();
         struct stat st;
-        if (!lstat(EXECUTABLE, &st)) start(elf_size, elf_digest);
+        if (!lstat(EXECUTABLE, &st)) start(elf_size, elf_digest, 1);
         CHECK(errno == ENOENT);
     }
     printf("Downloading %zu bytes from https://" HOST "%s\n", size, path);
@@ -285,7 +286,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "--run")) {
         install(elf);
         free(elf.p);
-        start(elf_size, elf_digest);
+        start(elf_size, elf_digest, 0);
     }
     free(elf.p);
     return 0;

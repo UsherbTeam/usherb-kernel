@@ -31,6 +31,7 @@ struct client {
     struct peer peer;
     int error, bound_ip, detached, rd, wr;
     unsigned long until;
+    long timeout[2]; /* receive, send */
     union {
         struct {
             struct packets in, out;
@@ -46,7 +47,8 @@ struct client {
             unsigned buffered, probes;
             unsigned flight, mss, window, congestion, advertised, tries, duplicates;
             int sent_fin, ack_fin, got_fin, pending_fin;
-            unsigned long retry;
+            unsigned long retry, progress, last_rx, last_probe;
+            unsigned keepalive, keepidle, keepintvl, keepcnt, unanswered, user_timeout;
         } tcp;
     };
 };
@@ -306,6 +308,24 @@ static void arm(struct client *s, unsigned long now)
     s->tcp.retry = now + (500UL << smaller(delay, 3));
 }
 
+/* Keepalive sends an empty ACK one byte before SND.UNA. An ordinary
+   ACK from the peer resets the probe count without consuming stream data.
+   TCP_USER_TIMEOUT overrides the probe count only after the first probe. */
+static void keepalive(struct client *s, unsigned long now)
+{
+    unsigned long idle = now - s->tcp.last_rx;
+    if (idle < s->tcp.keepidle * 1000UL) return;
+    if (s->tcp.unanswered && now - s->tcp.last_probe < s->tcp.keepintvl * 1000UL) return;
+    if (s->tcp.user_timeout ? (s->tcp.unanswered && idle >= s->tcp.user_timeout) :
+                              s->tcp.unanswered >= s->tcp.keepcnt) {
+        broken(s, 110);
+        return;
+    }
+    s->tcp.last_probe = now;
+    ++s->tcp.unanswered;
+    emit_tcp(s, s->tcp.una - 1, ACK, 0, 0);
+}
+
 /* One timer for the oldest unacknowledged sequence. Do not extend it
    just because the application appended more data or a duplicate ACK
    arrived. Limit the number of frames emitted for each scheduling turn. */
@@ -322,6 +342,18 @@ static void drive_tcp(struct client *s, unsigned long now)
     }
     if (s->phase != SYN_SENT && s->phase != ESTABLISHED) return;
     struct ring *q = &s->tcp.output;
+    if (s->phase == ESTABLISHED) {
+        /* Only forward ACK progress restarts the deadline, including
+           when data cannot be transmitted due to a closed peer window. */
+        if (q->size && s->tcp.user_timeout && now - s->tcp.progress >= s->tcp.user_timeout) {
+            broken(s, 110);
+            return;
+        }
+        if (!q->size && !s->wr && !s->tcp.got_fin && s->tcp.keepalive) {
+            keepalive(s, now);
+            return;
+        }
+    }
     if (s->phase == ESTABLISHED && !s->tcp.window) {
         /* A peer can legitimately stop reading for a long time. Probe
            with a byte at SND.UNA, remembering it in case the peer accepts
@@ -329,7 +361,10 @@ static void drive_tcp(struct client *s, unsigned long now)
         if (!q->size && (!s->wr || s->tcp.ack_fin)) return;
         if (!s->tcp.retry) arm(s, now);
         if (now < s->tcp.retry) return;
-        if (++s->tcp.tries > 6) { broken(s, 110); return; }
+        if (++s->tcp.tries > 6 && !(q->size && s->tcp.user_timeout)) {
+            broken(s, 110);
+            return;
+        }
         if (s->tcp.probes < 3) ++s->tcp.probes;
         arm(s, now);
         if (q->size) {
@@ -340,7 +375,10 @@ static void drive_tcp(struct client *s, unsigned long now)
         return;
     }
     if (s->tcp.retry && now >= s->tcp.retry) {
-        if (++s->tcp.tries > 6) { broken(s, 110); return; }
+        if (++s->tcp.tries > 6 && !(q->size && s->tcp.user_timeout)) {
+            broken(s, 110);
+            return;
+        }
         arm(s, now);
         if (s->phase == SYN_SENT) emit_tcp(s, s->tcp.una, SYN, 0, 0);
         else if (s->tcp.flight) {
@@ -412,6 +450,7 @@ static void advance_ack(struct client *s, uint32_t seq, uint32_t ack, unsigned w
     s->tcp.flight -= bytes;
     if (n > bytes) s->tcp.ack_fin = 1;
     s->tcp.una = ack;
+    s->tcp.progress = net_millis();
     s->tcp.duplicates = s->tcp.tries = 0;
     s->tcp.congestion = smaller(65535, s->tcp.congestion + smaller(bytes, s->tcp.mss));
     if (s->tcp.flight || (s->tcp.sent_fin && !s->tcp.ack_fin)) arm(s, net_millis());
@@ -486,6 +525,7 @@ static void tcp_input(struct client *s, const byte *p, unsigned len)
         s->tcp.tries = 0;
         s->tcp.retry = 0;
         s->phase = ESTABLISHED;
+        s->tcp.last_rx = net_millis();
         if (len > h) reassemble(s, 0, p + h, len - h, 0);
         acknowledge(s);
         return;
@@ -518,6 +558,10 @@ static void tcp_input(struct client *s, const byte *p, unsigned len)
     if (!n && !off && !(flags & FIN) && s->tcp.flight > s->tcp.mss &&
         ack == s->tcp.una && window && s->tcp.window == window &&
         ++s->tcp.duplicates == 3) s->tcp.retry = net_millis() + 1;
+    if ((int32_t)(ack - s->tcp.una) >= 0) {
+        s->tcp.last_rx = net_millis();
+        s->tcp.unanswered = 0;
+    }
     advance_ack(s, seq, ack, window);
     if (n || (flags & FIN)) {
         if (!s->tcp.got_fin) reassemble(s, off, p + h, n, flags & FIN);
@@ -709,10 +753,52 @@ int inet_open(int type)
         memset(s, 0, sizeof *s);
         s->type = type;
         s->phase = IDLE;
+        if (type == STREAM) {
+            s->tcp.keepidle = 7200;
+            s->tcp.keepintvl = 75;
+            s->tcp.keepcnt = 9;
+        }
         ++clients;
         return i;
     }
     return -105;
+}
+
+long inet_timeout_ms(int id, int writing, long ms)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (ms >= 0) s->timeout[!!writing] = ms;
+    return s->timeout[!!writing];
+}
+
+int inet_tcp_option(int id, int level, int name, int set, int value)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->type != STREAM) return -92;
+    if (level == 1 && name == 9) { /* SO_KEEPALIVE */
+        if (!set) return s->tcp.keepalive;
+        if (s->tcp.keepalive != (unsigned)!!value) {
+            s->tcp.keepalive = !!value;
+            s->tcp.unanswered = 0;
+        }
+        return 0;
+    }
+    if (level != 6) return -92;
+    unsigned *field;
+    int min = 1, max = 32767;
+    switch (name) {
+    case 4: field = &s->tcp.keepidle; break;
+    case 5: field = &s->tcp.keepintvl; break;
+    case 6: field = &s->tcp.keepcnt; max = 127; break;
+    case 18: field = &s->tcp.user_timeout; min = 0; max = INT32_MAX; break;
+    default: return -92;
+    }
+    if (!set) return (int)*field;
+    if (value < min || value > max) return -22;
+    *field = value;
+    return 0;
 }
 
 int inet_bind(int id, const byte ip[4], unsigned port)
@@ -838,9 +924,11 @@ int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned p
     struct ring *q = &s->tcp.output;
     unsigned n = smaller(len, BUFSIZE - q->size);
     if (!n) return -11;
+    unsigned long now = net_millis();
+    if (!q->size) s->tcp.progress = now;
     ring_copy(q, q->size, (void *)data, n, 1);
     q->size += n;
-    drive_tcp(s, net_millis());
+    drive_tcp(s, now);
     return s->error ? -inet_error(id) : (int)n;
 }
 

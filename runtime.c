@@ -1406,6 +1406,8 @@ void runtime_queue_child(unsigned parent, const struct child_info *info)
     p->pending = *info;
 }
 
+int runtime_is_compat(void) { return maps.compat; }
+
 /* x86-64 NPTL uses tgkill(TGID,TID,32) to interrupt a cancellation
    point. Only the registered user handler decides whether to unwind.
    Within a single TGID, requests by the same UID have identical siginfo.

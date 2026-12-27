@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Same guest test for Ubuntu amd64 and i386. No network service needed. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(x) do { if (!(x)) { \
+    fprintf(stderr, "sockopts failed line %d: %s errno=%d\n", __LINE__, #x, errno); \
+    exit(1); } } while (0)
+
+static int64_t millis(void)
+{
+    struct timespec t;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void scalar(int fd, int level, int name, int value)
+{
+    int got = -1;
+    socklen_t len = sizeof got;
+    CHECK(!setsockopt(fd, level, name, &value, sizeof value));
+    CHECK(!getsockopt(fd, level, name, &got, &len));
+    CHECK(len == sizeof got && got == value);
+}
+
+static void timeouts(int fd)
+{
+    int alias = dup(fd);
+    CHECK(alias >= 0);
+    struct timeval t = {.tv_usec = 50000}, out;
+    socklen_t n = sizeof out;
+    CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t));
+    CHECK(!getsockopt(alias, SOL_SOCKET, SO_RCVTIMEO, &out, &n));
+    CHECK(n == sizeof out && !out.tv_sec && out.tv_usec == 50000);
+    t.tv_usec = 1000000;
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t) < 0 && errno == EDOM);
+
+    /* SO_SNDTIMEO_NEW is always a pair of s64s, even via int 0x80. */
+    int64_t wide[2] = {2, 345000};
+    CHECK(syscall(SYS_setsockopt, fd, SOL_SOCKET, 67, wide, 8) == -1 && errno == EINVAL);
+    CHECK(!syscall(SYS_setsockopt, fd, SOL_SOCKET, 67, wide, sizeof wide));
+    CHECK(!getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &out, &n));
+    CHECK(n == sizeof out && out.tv_sec == 2 && out.tv_usec == 345000);
+#ifdef __i386__
+    int32_t old[2] = {0, 0};
+    uintptr_t args[] = {fd, SOL_SOCKET, 21, (uintptr_t)old, (uintptr_t)&n};
+    n = sizeof old;
+    CHECK(!syscall(SYS_socketcall, 15, args));
+    CHECK(n == sizeof old && old[0] == 2 && old[1] == 345000);
+#endif
+    char c;
+    CHECK(recv(fd, &c, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    /* Each retry keeps its own deadline. A second call starts afresh. */
+    for (int i = 0; i < 2; ++i) {
+        int64_t start = millis();
+        CHECK(recv(alias, &c, 1, 0) < 0 && errno == EAGAIN);
+        CHECK(millis() - start >= 49);
+    }
+    t = (struct timeval){0};
+    CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t));
+    n = sizeof wide;
+    CHECK(!syscall(SYS_getsockopt, alias, SOL_SOCKET, 66, wide, &n));
+    CHECK(n == sizeof wide && !wide[0] && !wide[1]);
+    CHECK(!close(alias));
+}
+
+int main(void)
+{
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(udp >= 0 && tcp >= 0);
+    timeouts(udp);
+    scalar(tcp, SOL_SOCKET, SO_KEEPALIVE, 1);
+    scalar(tcp, IPPROTO_TCP, TCP_KEEPIDLE, 13);
+    scalar(tcp, IPPROTO_TCP, TCP_KEEPINTVL, 3);
+    scalar(tcp, IPPROTO_TCP, TCP_KEEPCNT, 4);
+    scalar(tcp, IPPROTO_TCP, TCP_USER_TIMEOUT, 13000);
+    int bad = 0;
+    CHECK(setsockopt(tcp, IPPROTO_TCP, TCP_KEEPIDLE, &bad, sizeof bad) < 0 && errno == EINVAL);
+    bad = 128;
+    CHECK(setsockopt(tcp, IPPROTO_TCP, TCP_KEEPCNT, &bad, sizeof bad) < 0 && errno == EINVAL);
+    CHECK(setsockopt(udp, IPPROTO_TCP, TCP_KEEPIDLE, &bad, sizeof bad) < 0 && errno == ENOPROTOOPT);
+    scalar(tcp, SOL_SOCKET, SO_KEEPALIVE, 0);
+    CHECK(!close(udp) && !close(tcp));
+    puts("sockopts OK");
+    return 0;
+}

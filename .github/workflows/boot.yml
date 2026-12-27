@@ -21,6 +21,8 @@ jobs:
           "$RUNNER_TEMP/lease"
           gcc -std=c11 -Os -Wall -Wextra -Werror -DNATIVE_DESKTOP tests/dhcp.c -o "$RUNNER_TEMP/renew"
           "$RUNNER_TEMP/renew"
+          gcc -std=c11 -DNATIVE_DESKTOP -Os -Wall -Wextra -Werror tests/tcptimers.c -o "$RUNNER_TEMP/tcptimers"
+          "$RUNNER_TEMP/tcptimers"
       - name: Read kernel release
         id: release
         run: |

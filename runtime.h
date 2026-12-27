@@ -19,6 +19,8 @@ struct regs;
  * The desktop session has one primary group and no supplementary groups. */
 int process_uid_at(unsigned slot);
 int runtime_private_vm(void);
+int runtime_is_compat(void);
+int task_socket_expired(unsigned long ms);
 int vfs_enter_desktop(void);
 /* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {

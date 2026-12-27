@@ -29,7 +29,7 @@ for delay in 0 15 45 90; do
   fi
 done
 apt-cache policy firefox
-sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential gcc-multilib ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
+sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential gcc-multilib locales ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
   libutempter0 libkf5pty-dev libkf5coreaddons-dev qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols \
   xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
   libfreetype-dev fonts-dejavu-core xkb-data libxkbcommon0 adwaita-icon-theme dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2

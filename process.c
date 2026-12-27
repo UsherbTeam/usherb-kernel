@@ -546,6 +546,15 @@ static int expired(const struct task *t)
            (!t->timeout || net_millis() - t->start > t->timeout);
 }
 
+#ifdef NATIVE_DESKTOP
+int task_socket_expired(word ms)
+{
+    if (!ms) return 0;
+    timer(ms);
+    return expired(&current);
+}
+#endif
+
 long task_sleep(word ms)
 {
     if (!ms) return 0;
@@ -1112,8 +1121,19 @@ void int80_dispatch(struct regs *r)
     long rc = invoke32(r);
 #ifdef NATIVE_DIAGNOSTICS
     /* High bit distinguishes int 0x80 records from native syscall numbers. */
-    diagnostic(current.pid, 0x8000u | (nr & 0x7fffu), rc,
-               nr == 192 ? r->rsi : nr == 240 || nr == 422 ? r->rcx : 0);
+    unsigned option = nr == 192 ? r->rsi : nr == 240 || nr == 422 ? r->rcx : 0;
+    if (nr == 366 || nr == 365) option = ((r->rcx & 255) << 8) | (r->rdx & 255);
+    if (nr == 102 && ((unsigned)r->rbx == 14 || (unsigned)r->rbx == 15)) {
+        uint32_t opts[3];
+        word addr = (uint32_t)r->rcx;
+        if (user_ok(addr, sizeof opts)) {
+            memcpy(opts, (const void *)addr, sizeof opts);
+            option = ((opts[1] & 255) << 8) | (opts[2] & 255);
+        }
+    }
+    if (nr == 192 && rc == -12)
+        diagnostic(current.pid, 0x7ff8, rc, ((word)(uint32_t)r->rcx + (1UL << 20) - 1) >> 20);
+    diagnostic(current.pid, 0x8000u | (nr & 0x7fffu), rc, option);
 #endif
     if (rc == BLOCKED) {
         if (current.state == RUN) current.state = RETRY;

@@ -134,6 +134,8 @@ def multilib():
         vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 signals32", "signals32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/valve32", "valve32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/inet32 --offline", "inet32 offline OK", timeout=60)
+        vm.run("sockopts", "sockopts OK", timeout=45)
+        vm.run("desktopuser --lib32 /usr/bin/sockopts32", "sockopts OK", timeout=45)
         vm.run("pthreadcancel", "pthreadcancel OK", timeout=45)
         (MACHINE.parent / "pthreadcancel-ok").touch()
         (MACHINE.parent / "ipc32-ok").touch()
@@ -165,10 +167,20 @@ def observe_steam(vm, download=False, reuse=False):
         if log.endswith(PROMPT):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
+    if len(log) > 5000:
+        print("End of updater output", log[max(5000, len(log)-3400):].decode("ascii", "replace"))
+    if download:
+        print("Valve update manifest received:", b"Downloaded new manifest:" in log)
     suffix = "cached" if reuse else "download" if download else "probe"
     save_frame(vm, "native-steam-" + suffix)
-    if reuse and (b"Downloading " in log or b"Starting Valve bootstrap on Usherb" not in log):
+    # Only the probe fetches the installer. The updater itself always checks
+    # for updates, so 'Downloading manifest' is expected even with no NIC.
+    if reuse and (b"Valve package SHA256 OK" in log or
+                  b"Steam bootstrap reused from Home, SHA256 OK" not in log or
+                  b"Starting Valve bootstrap on Usherb" not in log):
         raise AssertionError("Offline restart did not reuse the verified Steam bootstrap")
+    if download and b"Downloaded new manifest:" not in log:
+        raise AssertionError("Valve's updater did not receive its release manifest")
     if download and b"Steam sealed i386 ELF SHA256 OK" not in log:
         raise AssertionError("Guest could not fetch and seal the Valve bootstrap")
     # Only this one executable in the fresh VM uses int 0x80 here.
@@ -179,9 +191,17 @@ def observe_steam(vm, download=False, reuse=False):
         raise AssertionError("No sustained i386 execution from the Valve package")
     print("Steam i386 bootstrap entered the kernel", len(seen), "times")
     print("Steam i386 last calls", seen[-20:])
+    print("Steam failed socket options (level, option, status)", sorted({
+        (opt >> 8, opt & 255, status) for _, nr, status, opt in
+        struct.iter_unpack("<HHhH", trace[:len(trace)//8*8])
+        if nr-32768 in (102, 365, 366) and opt and status < 0}))
+    print("i386 mmap allocation failure sizes (MiB)", [opt for _, nr, _, opt in
+          struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]) if nr == 0x7ff8][-16:])
     if not log.endswith(PROMPT):
         scheduler_snapshot(vm)
     print("Steam UI and login: UNCONFIRMED")
+    if b"User fault" in log:
+        raise AssertionError("A Valve process faulted in the test VM")
     if download or reuse:
         if b"Steam Client launched with:" not in log:
             raise AssertionError("Steam bootstrap did not reach its startup message")
@@ -248,6 +268,17 @@ def client_pixels(w, h, frame):
     return b"".join(frame[(y*w+240)*3:(y*w+1040)*3] for y in range(96, 696))
 
 
+def example_body(frame):
+    # Exclude browser chrome, the centered icon, progress text and cursor.
+    # Require ink on multiple lines, not simply the page's background colour.
+    lines = 0
+    for y in range(210, 490):
+        row = frame[(800*y+160)*3:(800*y+640)*3:3]
+        if sum(x < 120 for x in row) >= 24:
+            lines += 1
+    return lines > 16
+
+
 def check_website(vm, log, direct):
     """Use a fresh profile and a public HTTPS origin. No proxy or custom CA."""
     start = time.monotonic()
@@ -257,14 +288,14 @@ def check_website(vm, log, direct):
     try:
         while time.monotonic() < deadline:
             if b"Wayland saw the Example Domain title" in log:
-                # The title change can slightly precede the paint.
-                time.sleep(6)
+                # The title, status icon and empty background appear long
+                # before the body under TCG. Wait for several actual lines.
+                time.sleep(1)
                 w, h, rgb = vm.screenshot()
                 if not direct:
                     rgb = client_pixels(w, h, rgb)
                     w, h = 800, 600
-                content = rgb[w*150*3:w*500*3:15]
-                if (w, h) == (800, 600) and sum(x < 100 for x in content) > 40:
+                if (w, h) == (800, 600) and example_body(rgb):
                     print("Firefox public HTTPS title and page content detected after first frame, seconds",
                           round(time.monotonic() - start, 1))
                     (MACHINE.parent / ("firefox.web-ok" if direct else "firefox.browse-ok")).touch()
@@ -286,9 +317,53 @@ def check_website(vm, log, direct):
             scheduler_snapshot(vm)
 
 
+def enter_location(vm, scheme, path, label):
+    """Give PS/2 focus and the address text time to appear before sending Enter."""
+    from kde import type_text
+    def pump():
+        # The first address has a separate reader thread. During the second
+        # navigation drain startup messages while waiting for focus and paint.
+        if label == "second" and select.select([vm.process.stdout], [], [], 0)[0]:
+            data = os.read(vm.process.stdout.fileno(), 8192)
+            if not data or any(m in data for m in (b"native exit", b"User fault", b"Halted.")):
+                raise AssertionError("Browser stopped before second navigation")
+    key(vm, "l", "ctrl")
+    # The focus outline is blue in the fresh test profile. Never type
+    # into the page body while Firefox is still switching content processes.
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline:
+        pump()
+        frame = client_pixels(*vm.screenshot())
+        edge = frame[800*32*3:800*48*3]
+        if sum(b > 205 and b-r > 48 and g-r > 15
+               for r, g, b in zip(edge[::3], edge[1::3], edge[2::3])) > 150:
+            break
+        time.sleep(.5)
+    else:
+        save_frame(vm, "native-unfocused-" + label)
+        raise AssertionError("Firefox address bar did not receive focus")
+    time.sleep(1)
+    type_text(vm, scheme)
+    key(vm, "semicolon", "shift")
+    type_text(vm, path)
+    # Firefox scrolls its selected location horizontally. Wait for the text
+    # to be painted instead of assuming that a fixed sleep is enough.
+    deadline = time.monotonic() + 65
+    while time.monotonic() < deadline:
+        time.sleep(.8)
+        pump()
+        client = client_pixels(*vm.screenshot())
+        ink = sum(x < 120 for y in range(44, 64)
+                  for x in client[(800*y+222)*3:(800*y+580)*3:3])
+        if ink > 160:
+            break
+    print("Firefox location input", label, "painted text pixels", ink)
+    save_frame(vm, "native-firefox-address" if label == "local" else "native-address-" + label)
+    key(vm, "ret")
+
+
 def check_navigation(vm):
     """Reuse the same tab for a second, independent HTTPS origin and Back."""
-    from kde import type_text
     def transition(marker, name, reference, timeout):
         start = time.monotonic()
         tail = bytearray()
@@ -306,28 +381,26 @@ def check_navigation(vm):
                     continue
                 # A changed title alone could be a pending navigation. Require
                 # the body of the new page to differ substantially as well.
-                pixels = client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
-                if (sum(x < 100 for x in pixels) > 40 and
+                frame = client_pixels(*vm.screenshot())
+                pixels = frame[800*150*3:800*500*3:15]
+                if ((name != "firefox-back" or example_body(frame)) and
+                        sum(x < 100 for x in pixels) > 120 and
                         sum(abs(x-y) > 30 for x, y in zip(pixels, reference)) > 2500):
                     time.sleep(4)
                     print(name, "page transition after", round(time.monotonic()-start, 1), "seconds")
                     return client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
                 time.sleep(.5)
+            print("Cross-site change, expected title observed:", marker in tail)
+            scheduler_snapshot(vm)
             raise AssertionError("Browser did not finish " + name)
         finally:
             save_frame(vm, "native-" + name)
 
     initial = client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
-    key(vm, "l", "ctrl")
-    time.sleep(2)
-    type_text(vm, "https")
-    key(vm, "semicolon", "shift")
-    type_text(vm, "//www.kernel.org/")
-    time.sleep(4)
-    key(vm, "ret")
-    second = transition(b"Wayland saw the Kernel Archives title", "firefox-second", initial, 180)
+    enter_location(vm, "https", "//www.kernel.org/", "second")
+    second = transition(b"Wayland saw the Kernel Archives title", "firefox-second", initial, 310)
     key(vm, "left", "alt")
-    transition(b"Wayland saw the Example Domain title", "firefox-back", second, 100)
+    transition(b"Wayland saw the Example Domain title", "firefox-back", second, 190)
     print("Firefox cross-site navigation and history OK")
     (MACHINE.parent / "firefox.history-ok").touch()
 
@@ -335,7 +408,6 @@ def check_navigation(vm):
 def check_firefox_page(vm, direct, online=False):
     """Distinguish a URL passed on launch from navigation by keyboard."""
     import threading
-    from kde import type_text
     name = "firefox-url" if direct else "firefox-input"
     # QEMU writes to a bounded serial pipe. After first frame continue to
     # consume the guest's Wayland diagnostics even while sending keys.
@@ -372,21 +444,15 @@ def check_firefox_page(vm, direct, online=False):
             time.sleep(30)
             if not online:
                 save_frame(vm, "native-firefox-before")
-            key(vm, "l", "ctrl")
-            time.sleep(2)
-            type_text(vm, "https" if online else "file")
-            key(vm, "semicolon", "shift")
-            type_text(vm, "//example.com/" if online else "///usr/share/usherb/check.html")
-            time.sleep(7)
-            if not online:
-                save_frame(vm, "native-firefox-address")
-            key(vm, "ret")
+            enter_location(vm, "https" if online else "file",
+                           "//example.com/" if online else "///usr/share/usherb/check.html",
+                           "first" if online else "local")
             if online:
                 done.set()
                 worker.join()
                 check_website(vm, tail, False)
                 return check_navigation(vm)
-        deadline = time.monotonic() + (150 if direct else 240)
+        deadline = time.monotonic() + (210 if direct else 330)
         while time.monotonic() < deadline:
             time.sleep(.5)
             if any(mark in tail for mark in (b"Halted.", b"native exit")):
@@ -417,6 +483,12 @@ def check_firefox_page(vm, direct, online=False):
             events = [msg for msg in lines if any(x in msg for x in
                       ("wl_surface@", "wl_callback@", "wl_buffer@"))]
             print("Post-frame attaches:", sum(".attach(" in msg for msg in events))
+            last = max((i for i, msg in enumerate(lines) if "wl_keyboard@" in msg and
+                        ".key(" in msg and ", 28, 1)" in msg), default=None)
+            if last is not None:
+                after = lines[last:]
+                print("After Enter", {event: sum(event in msg for msg in after)
+                                      for event in (".attach(", ".done(", ".enter(", ".leave(")})
             for line in events[:10] + events[-10:]:
                 print(line[:200])
         for line in [line for line in lines if any(word in line.lower() for word in

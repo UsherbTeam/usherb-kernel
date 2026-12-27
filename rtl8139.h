@@ -14,5 +14,9 @@ int nic_recv(void *frame, unsigned capacity);
 
 /* Milliseconds since first use, including while interrupts are masked. */
 unsigned long net_millis(void);
+#ifdef NATIVE_DESKTOP
+/* PIT-calibrated guest TSC frequency, or zero when no sample was valid. */
+unsigned measured_tsc_khz(void);
+#endif
 
 #endif

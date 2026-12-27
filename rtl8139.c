@@ -61,6 +61,15 @@ static uint64_t ticks(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
+#ifdef NATIVE_DESKTOP
+static unsigned pit_khz;
+
+unsigned measured_tsc_khz(void) {
+    (void)net_millis(); /* initialize the shared timer once */
+    return pit_khz;
+}
+#endif
+
 /* PIT channel 2, mode 0, 11932 counts at 1193182 Hz ~= 10 ms. Leave
    channel 0 (console timer) alone. Prefer the least delayed sample. */
 static uint64_t calibrate(void) {
@@ -83,6 +92,10 @@ static uint64_t calibrate(void) {
         }
     }
     out8(0x61, control);
+#ifdef NATIVE_DESKTOP
+    /* Ticks per millisecond are kHz. Keep timer fallback values private. */
+    pit_khz = (unsigned)best;
+#endif
     return best ? best : 1000000;   /* approximate 1 GHz if the PIT is absent */
 }
 

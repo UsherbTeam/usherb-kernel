@@ -105,6 +105,9 @@ static int proc_own_maps(const struct proc_view *v)
 
 static int proc_kind(const char *p)
 {
+#ifdef NATIVE_DESKTOP
+    if (EQ(p, "/proc/cpuinfo")) return PROC_NODE;
+#endif
     struct proc_view v;
     if (!proc_lookup(p, &v)) return -ENOENT;
     if (proc_is_dir(&v)) return DIR_NODE;
@@ -193,7 +196,16 @@ static void proc_open_name(struct file *f, const char *path)
 static unsigned proc_cookie;
 static void proc_list(int tgid, void (*emit)(const char *, int))
 {
-    if (!tgid) { emit("self", 1); emit("thread-self", 1); }
+    unsigned first = 2; /* after "." and ".." */
+    if (!tgid) {
+        emit("self", 1);
+        emit("thread-self", 1);
+        first += 2;
+#ifdef NATIVE_DESKTOP
+        emit("cpuinfo", 0);
+        ++first;
+#endif
+    }
     for (unsigned slot = 0; slot < VFS_SLOTS; ++slot) {
         int id, owner;
         char state;
@@ -208,7 +220,7 @@ static void proc_list(int tgid, void (*emit)(const char *, int))
         if (process_uid() && process_uid_at(slot) != process_uid()) continue;
         char name[11];
         proc_number(name, id);
-        proc_cookie = (tgid ? 2 : 4) + slot;
+        proc_cookie = first + slot;
         emit(name, 1);
     }
     proc_cookie = 0;
@@ -300,6 +312,8 @@ static int proc_can_name(const char *p)
 }
 
 #ifdef NATIVE_DESKTOP
+#include "cpuinfo.inc"
+
 /* For its initial thread glibc's pthread_getattr_np searches /proc/self/maps
  * for the range containing __libc_stack_end. Only the main stack is exported.
  * The runtime walks the current VM in ascending order, including lazy pages. */
@@ -355,6 +369,9 @@ static long proc_maps(struct file *f, char *buf, size_t count)
 
 static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
+#ifdef NATIVE_DESKTOP
+    if (EQ(f->path, "/proc/cpuinfo")) return writing ? -EROFS : proc_cpuinfo(f, buf, count);
+#endif
     struct proc_view v;
     if (!proc_lookup(f->path, &v) || generation[v.slot] != f->proc_tag) return -ENOENT;
 #ifdef NATIVE_DESKTOP

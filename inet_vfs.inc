@@ -85,6 +85,16 @@ static int ip_output_size(unsigned long addr, unsigned long len, unsigned *n)
     return *n && !user_writable(addr, *n) ? -EFAULT : 0;
 }
 
+/* Timer state belongs to the blocked thread, even if several threads
+   wait on the same socket. Nonblocking calls never arm a deadline. */
+static int ip_retry(struct file *f, int writing, unsigned flags, int error)
+{
+    if (would_block(f, flags) != VFS_RETRY) return error;
+    long ms = inet_timeout_ms(f->inet.id, writing, -1);
+    if (ms < 0) return (int)ms;
+    return ms && task_socket_expired(ms) ? error : VFS_RETRY;
+}
+
 /* Vectors are already checked by the VFS; keep the contiguous path free of
  * extra copies. UDP preserves record boundaries even with many iovecs. */
 static long ip_vectors(struct file *f, const struct vector *v, size_t count,
@@ -123,7 +133,7 @@ static long ip_vectors(struct file *f, const struct vector *v, size_t count,
     int rc = writing ? inet_send(f->inet.id, data, bytes, ip, ip_port(&address)) :
                        inet_recv(f->inet.id, data, bytes, address.ip, &port,
                                  (flags & (MSG_PEEK | MSG_TRUNC)) | (udp ? MSG_TRUNC : 0));
-    if (rc == -EAGAIN) return would_block(f, flags);
+    if (rc == -EAGAIN) return ip_retry(f, writing, flags, rc);
     if (rc < 0 || writing) return rc;
     size_t take = bytes < (unsigned)rc ? bytes : (unsigned)rc;
     if (count > 1 && (udp || !(flags & MSG_TRUNC))) {
@@ -185,10 +195,53 @@ static long ip_receive_error(struct file *f, struct message_io *io)
     return 0; /* The ICMP quote may contain only the original UDP header. */
 }
 
+/* Linux SO_{RCV,SND}TIMEO_OLD (20/21) uses a pair of longs from the
+   caller's ABI. _NEW (66/67) always uses two signed 64-bit fields. */
+static int ip_timeout(struct file *f, int set, int opt, unsigned long value,
+                      unsigned long len)
+{
+    int narrow = opt < 66 && runtime_is_compat();
+    int writing = opt & 1;
+    int32_t small[2];
+    int64_t tv[2];
+    unsigned width = narrow ? sizeof small : sizeof tv;
+    if (set) {
+        if ((int)len < (int)width) return -EINVAL;
+        if (!user_ok(value, width)) return -EFAULT;
+        if (narrow) {
+            memcpy(small, (const void *)value, width);
+            tv[0] = small[0]; tv[1] = small[1];
+        } else memcpy(tv, (const void *)value, width);
+        if (tv[1] < 0 || tv[1] >= 1000000) return -33; /* EDOM */
+        if (tv[0] < 0) return -EINVAL;
+        long ms = (tv[1] + 999) / 1000;
+        if (tv[0] > (INT64_MAX - ms) / 1000) return -75; /* EOVERFLOW */
+        long result = inet_timeout_ms(f->inet.id, writing, tv[0] * 1000 + ms);
+        return result < 0 ? (int)result : 0;
+    }
+    unsigned cap;
+    if (!user_writable(len, sizeof cap)) return -EFAULT;
+    memcpy(&cap, (const void *)len, sizeof cap);
+    if ((int)cap < 0) return -EINVAL;
+    if (cap > width) cap = width;
+    if (cap && !user_writable(value, cap)) return -EFAULT;
+    long ms = inet_timeout_ms(f->inet.id, writing, -1);
+    if (ms < 0) return (int)ms;
+    tv[0] = ms / 1000; tv[1] = ms % 1000 * 1000;
+    if (narrow) {
+        if (tv[0] > INT32_MAX) return -75;
+        small[0] = tv[0]; small[1] = tv[1];
+    }
+    if (cap) memcpy((void *)value, narrow ? (void *)small : (void *)tv, cap);
+    memcpy((void *)len, &cap, sizeof cap);
+    return 0;
+}
+
 static int ip_option(struct file *f, int set, int level, int opt, unsigned long value,
                      unsigned long len)
 {
-    /* Only scalar options are shared by the x86-64 and i386 ABIs. */
+    if (level == 1 && (opt == 20 || opt == 21 || opt == 66 || opt == 67))
+        return ip_timeout(f, set, opt, value, len);
     unsigned cap;
     int result = 0;
     if (set) {
@@ -202,6 +255,8 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
             return 0;
         }
         if (level == 6 && opt == 1 && result && f->inet.type == SOCK_STREAM) return 0;
+        if (level == 6 || (level == 1 && opt == 9))
+            return inet_tcp_option(f->inet.id, level, opt, 1, result);
         if (level == 1 && (opt == 7 || opt == 8) && result > 0 && result <= 65536) return 0;
         return -ENOPROTOOPT;
     }
@@ -214,7 +269,10 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
         result = inet_recverr(f->inet.id, -1);
         if (result < 0) return result;
     } else if (level == 6 && opt == 1 && f->inet.type == SOCK_STREAM) result = 1;
-    else if (level == 1) {
+    else if (level == 6 || (level == 1 && opt == 9 && f->inet.type == SOCK_STREAM)) {
+        result = inet_tcp_option(f->inet.id, level, opt, 0, 0);
+        if (result < 0) return result;
+    } else if (level == 1) {
         switch (opt) {
         case 3: result = f->inet.type; break;
         case 4: result = inet_error(f->inet.id); break;
@@ -268,7 +326,7 @@ static long ip_call(long nr, struct file *f, unsigned long b, unsigned long c,
         TRY(ip_in(b, c, &a));
         if (nr == 49) return inet_bind(id, a.ip, ip_port(&a));
         int rc = inet_connect(id, a.ip, ip_port(&a));
-        return (rc == -115 || rc == -114) && !(f->flags & NONBLOCK) ? VFS_RETRY : rc;
+        return rc == -115 || rc == -114 ? ip_retry(f, 1, 0, rc) : rc;
     }
     case 44: case 45: {
         int writing = nr == 44;
