@@ -150,6 +150,8 @@ def test():
             raise AssertionError("Ubuntu Git did not start")
         if "/git-core\n" not in vm.run("git --exec-path"):
             raise AssertionError("Git cannot determine its exec path")
+        vm.run("printf '[user]\\nname = Usherb\\n' > /tmp/test.gitconfig")
+        vm.run("git config --file /tmp/test.gitconfig --get user.name", "Usherb")
         vm.run("net status", "Network offline")
         vm.run("type -P hello", "/usr/bin/hello")
         vm.run("busybox echo static-ok", "static-ok")
