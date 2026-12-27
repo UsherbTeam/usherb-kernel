@@ -38,6 +38,8 @@ jobs:
           export USHERB_PACMAN_CONFIG="$arch/pacman.conf"
           mirror=https://geo.mirror.pkgbuild.com/core/os/x86_64
           curl --retry 3 --max-time 60 -fsSL "$mirror/core.db" -o "$arch/db/sync/core.db"
+          extra=https://geo.mirror.pkgbuild.com/extra/os/x86_64
+          curl --retry 3 --max-time 90 -fsSL "$extra/extra.db" -o "$arch/db/sync/extra.db"
           cat > "$USHERB_PACMAN_CONFIG" <<EOF
           [options]
           Architecture = x86_64
@@ -46,7 +48,10 @@ jobs:
           GPGDir = $arch/keys
           [core]
           Server = $mirror
+          [extra]
+          Server = $extra
           EOF
+          python3 tests/arch_python.py
           python3 tests/launcher.py
       - name: Collect matching source packages and notices
         run: |
