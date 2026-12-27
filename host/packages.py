@@ -90,7 +90,7 @@ def project_package(name, work):
     repo = ROOT / "qt-repo"
     if not repo.is_dir():
         repo = BUILD / "qt-repo"
-    reserved = name in ("qtclock", "qtcalc", "qtpaint")
+    reserved = name in ("qtclock", "qtcalc", "qtpaint", "qt6pad")
     if not (repo / "index").is_file():
         require(not reserved, "Missing Usherb Qt package index")
         return None
@@ -499,17 +499,19 @@ def arch_libc(files, manifest, work, programs):
 
 
 def register_qt_clients(files, programs):
-    """Only direct Qt 5 raster Wayland clients can use the current compositor."""
+    """Only direct Qt raster Wayland clients can use the current compositor."""
     for path in programs:
         name = path.removeprefix("usr/bin/")
         if path == name or not NAME.fullmatch(name) or len(name) > 24:
             continue
         deps = set(needed(files[path][1]))
-        if {"libQt5Gui.so.5", "libwayland-client.so.0"} <= deps and not (
-                {"libQt5Widgets.so.5", "libQt5Quick.so.5"} & deps):
+        qt6 = {"libQt6Widgets.so.6", "libQt6Gui.so.6", "libwayland-client.so.0"} <= deps
+        qt5 = {"libQt5Gui.so.5", "libwayland-client.so.0"} <= deps and not (
+            {"libQt5Widgets.so.5", "libQt5Quick.so.5"} & deps)
+        if qt5 or qt6:
             marker = path + ".qtapp"
             require(marker not in files, "Conflicting package file")
-            files[marker] = (False, b"qt5-wl\n")
+            files[marker] = (False, b"qt6-wl\n" if qt6 else b"qt5-wl\n")
 
 
 def add_request(files, manifest, manager, name, work):

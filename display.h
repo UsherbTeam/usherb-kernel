@@ -5,8 +5,17 @@
 /* QEMU standard VGA or VMware SVGA II, four bytes per pixel in B, G, R, unused order. */
 #define FB_WIDTH  800
 #define FB_HEIGHT 600
-#define FB_STRIDE 3200
+#define FB_STRIDE (FB_WIDTH * 4)
 #define FB_BYTES  (FB_HEIGHT * FB_STRIDE)
+#define FB_MAX_BYTES (1280u * 720u * 4u)
+
+/* The first open selects 800x600. A mode change requires a single open
+   file description with no live mappings. A probe never switches modes. */
+int display_mode(unsigned width, unsigned height, int test);
+int display_width(void);
+int display_height(void);
+static inline unsigned display_stride(void) { return 4u * display_width(); }
+static inline unsigned display_bytes(void) { return display_stride() * display_height(); }
 
 int display_init(void);
 int display_ready(void);

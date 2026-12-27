@@ -13,9 +13,9 @@ PKG_LABEL = b"USHERB-PKG-2".ljust(16, b"\0")
 PAIR_OFFSET = (1 + 64 * 2048) * 512
 PAIR_LABEL = b"USHERB-PAIR-1".ljust(16, b"\0")
 
-# Limit the display to the guest's fixed mode. The driver checks the PCI
-# ID (15ad:0405) and sets 32 bpp on the adapter. Leave USB controllers
-# off so input uses the BIOS keyboard and relative PS/2 mouse.
+# Ship an input template, never a VMX with a relative CD-ROM image.
+# The host scripts resolve the ISO after extraction. The guest still
+# starts the SVGA II at 800x600, within the larger display limits.
 VMX = b'''.encoding = "UTF-8"
 config.version = "8"
 virtualHW.version = "17"
@@ -31,8 +31,8 @@ ethernet0.virtualDev = "e1000"
 ethernet0.addressType = "generated"
 svga.present = "TRUE"
 svga.autodetect = "FALSE"
-svga.maxWidth = "800"
-svga.maxHeight = "600"
+svga.maxWidth = "1280"
+svga.maxHeight = "768"
 svga.vramSize = "16777216"
 mks.enable3d = "FALSE"
 usb.present = "FALSE"
@@ -46,7 +46,7 @@ ide0:1.present = "TRUE"
 ide0:1.fileName = "Packages.vmdk"
 ide0:1.deviceType = "disk"
 ide1:0.present = "TRUE"
-ide1:0.fileName = "install.iso"
+ide1:0.fileName = "@INSTALL_ISO@"
 ide1:0.deviceType = "cdrom-image"
 ide1:0.startConnected = "TRUE"
 bios.bootOrder = "cdrom,hdd"
@@ -103,6 +103,9 @@ def main():
     if OUTPUT.is_symlink():
         raise SystemExit(f"Refusing a symlinked VM directory: {OUTPUT}")
     OUTPUT.mkdir(parents=True, exist_ok=True)
+    if any(p.name.lower().endswith((".vmx", ".lck", ".vmss")) or
+           p.name == "Usherb.iso-path" for p in OUTPUT.iterdir()):
+        raise SystemExit("Refusing to overwrite a prepared VM. Move it out of build/vmware first.")
     # Check every existing file before creating any. A second make may
     # reuse a pristine template, but never reset a used virtual disk.
     missing = []
@@ -110,7 +113,7 @@ def main():
                                ("Usherb.vmdk", DESCRIPTOR, len(DESCRIPTOR)),
                                ("Packages-flat.vmdk", PKG_LABEL, PKG_SECTORS * 512),
                                ("Packages.vmdk", PKG_DESCRIPTOR, len(PKG_DESCRIPTOR)),
-                               ("Usherb.vmx", VMX, len(VMX))):
+                               ("Usherb.vmx.in", VMX, len(VMX))):
         path = OUTPUT / name
         if not path.exists() and not path.is_symlink():
             missing.append((path, prefix, size))

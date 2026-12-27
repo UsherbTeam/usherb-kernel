@@ -20,7 +20,7 @@ enum {
     PAGE = 4096, FIRST = 4 << 20, LAST = 196 << 20,
     HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
-    FB_USER = 322 << 20, SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
+    FB_USER = 320 << 20, SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
 };
@@ -47,12 +47,12 @@ struct runtime {
 struct space {
     struct runtime state;
     _Alignas(PAGE) volatile word user[PAGES];
-    word pixels[512];
+    word pixels[WINDOW / PAGE];
     word shared[SHM_SLOTS][WINDOW / PAGE];
 };
 #define spaces ((struct space *)(304UL << 20))
 _Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (12UL << 20), "page table reserve");
-_Static_assert(FB_BYTES <= (2UL << 20), "one L2 slot for the display");
+_Static_assert(FB_MAX_BYTES <= WINDOW && FB_USER + WINDOW == SHM_USER, "framebuffer window");
 _Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
 _Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= (2016UL << 20),
                "supervisor identity map");
@@ -127,7 +127,9 @@ static void install_space(void)
     struct space *s = &spaces[active];
     for (word i = 0; i < PAGES; i += 512)
         l2[(FIRST >> 21) + i / 512] = (word)&s->user[i] | 7;
-    l2[FB_USER >> 21] = current.fb_length ? ((word)s->pixels | 7) : 0;
+    for (word i = 0; i < WINDOW / PAGE; i += 512)
+        l2[(FB_USER >> 21) + i / 512] = i * PAGE < current.fb_length ?
+            ((word)&s->pixels[i] | 7) : 0;
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         word index = (SHM_USER + i * WINDOW) >> 21;
         for (unsigned j = 0; j < WINDOW / PAGE / 512; ++j)
@@ -143,7 +145,7 @@ static void install_fb_pages(void)
     word flags = 0x1d | nx; /* present, user, uncached, never executable */
     if (current.fb_prot & WRITE) flags |= 2;
     word base = display_physical();
-    for (unsigned i = 0; i < 512; ++i)
+    for (unsigned i = 0; i < WINDOW / PAGE; ++i)
         spaces[active].pixels[i] = i < pages ? ((base + i * PAGE) | flags) : 0;
     install_space();
 }
@@ -176,7 +178,7 @@ static long map_fb(word length, word prot, word flags, int fd, word offset)
 {
     int access = vfs_framebuffer(fd);
     if (!access) return -ENOSYS;
-    if (flags != 1 || offset || !length || length > FB_BYTES) return -EINVAL;
+    if (flags != 1 || offset || !length || length > display_bytes()) return -EINVAL;
     if (!(access & 1) || !prot || (prot & ~(word)(READ | WRITE)) ||
         ((prot & WRITE) && !(access & 2))) return -13; /* EACCES */
     if (current.fb_length) return -16; /* EBUSY */

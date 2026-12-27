@@ -15,11 +15,12 @@ enum {
     ID = 0, XRES = 1, YRES = 2, BPP = 3, ENABLE = 4,
     PITCH = 6, VHEIGHT = 7, XOFF = 8, YOFF = 9, MEM_64K = 10,
     ON = 1, GET_CAPS = 2, LFB = 0x40, NO_CLEAR = 0x80,
-    WINDOW = 320 << 20, FIFO_WINDOW = 348 << 20, LARGE_PAGE = 2 << 20,
-    MAPPED_BYTES = (FB_BYTES + 4095) & ~4095
+    /* Supervisor alias above boot.S's identity map. The original 320..324
+       MiB range is now the per-process framebuffer window. */
+    WINDOW = 2016 << 20, FIFO_WINDOW = 348 << 20, LARGE_PAGE = 2 << 20
 };
 
-_Static_assert(FB_STRIDE == FB_WIDTH * 4 && MAPPED_BYTES <= LARGE_PAGE,
+_Static_assert(FB_BYTES <= LARGE_PAGE && FB_MAX_BYTES <= 2 * LARGE_PAGE,
                "framebuffer layout exceeds the reserved VRAM window");
 
 static volatile uint32_t *const vram = (volatile uint32_t *)WINDOW;
@@ -28,7 +29,9 @@ static _Alignas(4096) uint64_t fifo_pt[512];
 static int vmware;
 static unsigned long last_update;
 static uintptr_t physical;
-static unsigned references;
+static unsigned references, mapped_bytes;
+static int mode_width = FB_WIDTH, mode_height = FB_HEIGHT;
+static int lost;
 static struct {
     uint16_t dispi_index, mode[MEM_64K];
     uint8_t crt_index, seq_index, gfx_index, attr;
@@ -94,7 +97,7 @@ static uint32_t pci_read(unsigned fn, unsigned offset) {
     return in32(PCI_DATA);
 }
 
-static uintptr_t find_vram(void) {
+static uintptr_t find_vram(unsigned *video_bytes) {
     uint32_t previous = in32(PCI_ADDR), bar = 0;
     for (unsigned fn = 0; fn < 32 * 8; ++fn) {
         if (pci_read(fn, 0) != 0x11111234 || (pci_read(fn, 8) >> 16) != 0x0300)
@@ -117,6 +120,7 @@ static uintptr_t find_vram(void) {
     if (id < 0xb0c0 || id > 0xb0c5 || (enable & (ON | GET_CAPS))) return 0;
     if (size < LARGE_PAGE || (size & (size - 1)) || (base & (size - 1)) ||
         base + size > 0xfec00000UL) return 0;
+    *video_bytes = size;
     return base;
 }
 
@@ -129,8 +133,8 @@ static uint64_t *table(uint64_t entry) {
 
 int display_init(void) {
     if (physical) return 0;
-    uintptr_t base = find_vram();
     struct svga_info info = {0};
+    uintptr_t base = find_vram(&info.vram_bytes);
     if (!base) {
         if (svga_probe(&info) < 0 || !(in8(MISC) & 1)) return -1;
         base = info.vram;
@@ -141,10 +145,15 @@ int display_init(void) {
     uint64_t *pml4 = table(cr3);
     if (!pml4 || !(pml4[0] & 1)) return -1;
     uint64_t *pdpt = table(pml4[0]);
-    if (!pdpt || (pdpt[0] & 0x81) != 1) return -1;
-    uint64_t *dir = table(pdpt[0]);
-    unsigned slot = WINDOW / LARGE_PAGE;
-    if (!dir || dir[slot] || dir[FIFO_WINDOW / LARGE_PAGE]) return -1;
+    if (!pdpt || (pdpt[0] & 0x81) != 1 || (pdpt[WINDOW >> 30] & 0x81) != 1)
+        return -1;
+    uint64_t *dir = table(pdpt[0]), *video = table(pdpt[WINDOW >> 30]);
+    unsigned slot = (WINDOW / LARGE_PAGE) & 511;
+    unsigned pages = info.vram_bytes >= 2 * LARGE_PAGE ? 2 : 1;
+    if (!dir || !video || dir[FIFO_WINDOW / LARGE_PAGE] || slot + pages > 512)
+        return -1;
+    for (unsigned i = 0; i < pages; ++i)
+        if (video[slot + i]) return -1;
 
     uint32_t efer;
     __asm__ volatile ("rdmsr" : "=a"(efer) : "c"(0xc0000080u) : "edx");
@@ -160,8 +169,12 @@ int display_init(void) {
         vmware = 1;
     }
     /* Present, writable, PWT+PCD (uncached), 2 MiB page. U/S stays clear. */
-    dir[slot] = base | nx | 0x9b;
-    __asm__ volatile ("invlpg (%0)" :: "r"((uintptr_t)WINDOW) : "memory");
+    for (unsigned i = 0; i < pages; ++i) {
+        uintptr_t offset = i * LARGE_PAGE;
+        video[slot + i] = (base + offset) | nx | 0x9b;
+        __asm__ volatile ("invlpg (%0)" :: "r"(WINDOW + offset) : "memory");
+    }
+    mapped_bytes = pages * LARGE_PAGE;
     physical = base;
     return 0;
 }
@@ -226,58 +239,92 @@ static void restore_text(void) {
     attribute_index(text.attr);
 }
 
-int display_acquire(void) {
-    if (!physical || references == ~0u) return -1;
-    if (references) {
-        ++references;
-        return 0;
-    }
-    save_text();
+/* Only pass validated dimensions here. A failed switch leaves the saved
+   VGA text snapshot untouched so we can restore the previous scanout. */
+static int program_mode(unsigned width, unsigned height, int clear) {
     if (vmware) {
-        if (svga_enter(fifo) < 0) {
-            restore_text();
-            return -1;
-        }
+        svga_leave();
+        if (svga_enter(fifo, width, height) < 0) return -1;
     } else {
         attribute_index(text.attr & ~VIDEO_ON);
         set_mode(ENABLE, 0);
-        set_mode(XRES, FB_WIDTH);
-        set_mode(YRES, FB_HEIGHT);
+        set_mode(XRES, width);
+        set_mode(YRES, height);
         set_mode(BPP, 32);
         set_mode(ENABLE, ON | LFB | NO_CLEAR);
         /* QEMU clamps unsupported settings and may silently adjust the pitch. */
         if ((get_mode(ENABLE) & (ON | LFB)) != (ON | LFB) ||
-            get_mode(XRES) != FB_WIDTH || get_mode(YRES) != FB_HEIGHT ||
-            get_mode(BPP) != 32 || get_mode(PITCH) != FB_WIDTH ||
-            get_mode(XOFF) || get_mode(YOFF)) {
-            restore_text();
-            return -1;
-        }
+            get_mode(XRES) != width || get_mode(YRES) != height ||
+            get_mode(BPP) != 32 || get_mode(PITCH) != width ||
+            get_mode(XOFF) || get_mode(YOFF)) return -1;
     }
-    /* Zero the last partial page too, before a user mapping can expose it. */
-    for (unsigned i = 0; i < MAPPED_BYTES / 4; ++i) vram[i] = 0;
+    mode_width = width;
+    mode_height = height;
+    if (clear) {
+        /* Zero the last partial page before a user mapping can expose it. */
+        unsigned bytes = (display_bytes() + 4095u) & ~4095u;
+        for (unsigned i = 0; i < bytes / 4; ++i) vram[i] = 0;
+    }
     if (vmware) {
         svga_update();
         last_update = net_millis();
     } else {
         attribute_index(text.attr | VIDEO_ON);
     }
-    references = 1;
+    return 0;
+}
+
+int display_width(void) { return mode_width; }
+int display_height(void) { return mode_height; }
+
+int display_mode(unsigned width, unsigned height, int test) {
+    if (!display_active()) return -5; /* EIO */
+    if (!((width == FB_WIDTH && height == FB_HEIGHT) ||
+          (width == 1024 && height == 768) ||
+          (width == 1280 && height == 720))) return -22; /* EINVAL */
+    if (width * height * 4 > mapped_bytes ||
+        (vmware && !svga_supports(width, height))) return -22;
+    if (test || (width == (unsigned)mode_width && height == (unsigned)mode_height))
+        return 0;
+    /* Each separate open, mmap (including inherited maps), and active
+       drawing operation holds a reference until its final release. */
+    if (references != 1) return -16; /* EBUSY */
+    if (program_mode(width, height, 1) == 0) return 0;
+    if (program_mode(mode_width, mode_height, 0) < 0) {
+        restore_text();
+        lost = 1;
+    }
+    return -5;
+}
+
+int display_acquire(void) {
+    if (!physical || lost || references == ~0u) return -1;
+    if (!references) {
+        save_text();
+        if (program_mode(FB_WIDTH, FB_HEIGHT, 1) < 0) {
+            restore_text();
+            return -1;
+        }
+    }
+    ++references;
     return 0;
 }
 
 void display_release(void) {
-    if (!references) return;
-    if (--references == 0) {
+    if (!references || --references) return;
+    if (!lost) {
         if (vmware) svga_leave();
         restore_text();
     }
+    lost = 0;
+    mode_width = FB_WIDTH;
+    mode_height = FB_HEIGHT;
 }
 
 /* Direct writes through /dev/fb0 and mmap need no userspace flush ioctl.
    Throttle full-screen notifications, including across rapid task switches. */
 void display_refresh(void) {
-    if (!vmware || !references) return;
+    if (!vmware || !display_active()) return;
     unsigned long now = net_millis();
     if (now - last_update < 20) return;
     last_update = now;
@@ -286,9 +333,9 @@ void display_refresh(void) {
 
 int display_vmware(void) { return vmware; }
 int display_ready(void) { return physical != 0; }
-int display_active(void) { return references != 0; }
+int display_active(void) { return references != 0 && !lost; }
 unsigned long display_physical(void) { return physical; }
 
 volatile unsigned char *display_pixels(void) {
-    return references ? (volatile unsigned char *)vram : NULL;
+    return display_active() ? (volatile unsigned char *)vram : NULL;
 }

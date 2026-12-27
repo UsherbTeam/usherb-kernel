@@ -30,7 +30,8 @@ void framebuffer_clear(uint32_t color) {
     if (!pixels)
         return;
 
-    for (int i = 0; i < FB_WIDTH * FB_HEIGHT; i++)
+    int count = display_width() * display_height();
+    for (int i = 0; i < count; i++)
         pixels[i] = color;
 }
 
@@ -38,10 +39,11 @@ void framebuffer_pixel(int x, int y, uint32_t color) {
     if (!pixels)
         return;
 
-    if (x < 0 || x >= FB_WIDTH || y < 0 || y >= FB_HEIGHT)
+    int stride = display_width();
+    if (x < 0 || x >= stride || y < 0 || y >= display_height())
         return;
 
-    pixels[y * FB_WIDTH + x] = color;
+    pixels[y * stride + x] = color;
 }
 
 void framebuffer_rect(int x, int y, int width, int height, uint32_t color) {
@@ -51,11 +53,12 @@ void framebuffer_rect(int x, int y, int width, int height, uint32_t color) {
     /* Clip before iterating. A guest may pass INT_MAX as either extent. */
     int64_t right = (int64_t)x + width;
     int64_t bottom = (int64_t)y + height;
-    if (right > FB_WIDTH) right = FB_WIDTH;
-    if (bottom > FB_HEIGHT) bottom = FB_HEIGHT;
+    int stride = display_width(), rows = display_height();
+    if (right > stride) right = stride;
+    if (bottom > rows) bottom = rows;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     for (int py = y; py < bottom; ++py)
         for (int px = x; px < right; ++px)
-            pixels[py * FB_WIDTH + px] = color;
+            pixels[py * stride + px] = color;
 }

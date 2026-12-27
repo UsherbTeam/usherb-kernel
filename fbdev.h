@@ -3,7 +3,7 @@
 #define USHERB_FBDEV_H
 
 /* Linux x86-64 fbdev ABI subset for freestanding clients. Applications with
- * Linux headers can use <linux/fb.h> instead. The display has a fixed mode. */
+ * Linux headers can use <linux/fb.h> instead. Select the mode before mmap. */
 #include <stdint.h>
 
 #define FBIOGET_VSCREENINFO 0x4600

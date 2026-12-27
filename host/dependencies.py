@@ -8,6 +8,7 @@ BASE = frozenset({
     "libresolv.so.2", "libdl.so.2", "librt.so.1", "libutil.so.1",
     "libpcre2-8.so.0", "libz.so.1", "libexpat.so.1",
     # Supplied by the boot image for the Qt raster Wayland clients.
+    "libQt6Widgets.so.6", "libQt6Gui.so.6", "libQt6Core.so.6",
     "libQt5Core.so.5", "libQt5Gui.so.5", "libwayland-client.so.0",
     "libstdc++.so.6", "libgcc_s.so.1",
 })

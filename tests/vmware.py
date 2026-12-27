@@ -40,8 +40,13 @@ def digest(path):
 def check_bundle():
     if digest(INSTALLER) != digest(BUILD / "install.iso"):
         raise AssertionError("Installer CD differs from the build")
+    if (BUNDLE / "Usherb.vmx").exists() or (BUNDLE / "Usherb.iso-path").exists():
+        raise AssertionError("Release bundle must contain only an unprepared VMX template")
+    for script in ("prepare-vmware.sh", "prepare-vmware.cmd"):
+        if (BUNDLE / script).read_bytes() != (ROOT / script).read_bytes():
+            raise AssertionError(f"Missing or outdated {script}")
     vmx = {}
-    for line in (BUNDLE / "Usherb.vmx").read_text(encoding="ascii").splitlines():
+    for line in (BUNDLE / "Usherb.vmx.in").read_text(encoding="ascii").splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
             vmx[key.strip()] = value.strip().strip('"')
@@ -52,11 +57,11 @@ def check_bundle():
         "ethernet0.virtualDev": "e1000", "ethernet0.startConnected": "TRUE",
         "ide0:1.present": "TRUE", "ide0:1.fileName": "Packages.vmdk",
         "svga.present": "TRUE", "mks.enable3d": "FALSE",
-        "svga.autodetect": "FALSE", "svga.maxWidth": "800", "svga.maxHeight": "600",
+        "svga.autodetect": "FALSE", "svga.maxWidth": "1280", "svga.maxHeight": "768",
         "svga.vramSize": "16777216", "usb.present": "FALSE",
         "ehci.present": "FALSE", "usb_xhci.present": "FALSE",
         "ide0:0.present": "TRUE", "ide0:0.fileName": "Usherb.vmdk",
-        "ide1:0.present": "TRUE", "ide1:0.fileName": "install.iso",
+        "ide1:0.present": "TRUE", "ide1:0.fileName": "@INSTALL_ISO@",
         "ide1:0.deviceType": "cdrom-image", "ide1:0.startConnected": "TRUE",
     }
     for key, value in settings.items():
@@ -178,7 +183,7 @@ def test():
     # Exercise regeneration on a private copy of the builder and bundle.
     template = Path("build/vmware")
     template.mkdir(parents=True)
-    for name in ("Usherb.vmx", "Usherb.vmdk", "Usherb-flat.vmdk",
+    for name in ("Usherb.vmx.in", "Usherb.vmdk", "Usherb-flat.vmdk",
                  "Packages.vmdk", "Packages-flat.vmdk"):
         shutil.copyfile(BUNDLE / name, template / name)
     disk = template / "Usherb-flat.vmdk"

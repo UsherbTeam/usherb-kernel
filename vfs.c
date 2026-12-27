@@ -630,8 +630,9 @@ static long fb_transfer(struct file *f, unsigned char *buf, size_t count, int wr
 {
     volatile unsigned char *pixels = display_pixels();
     if (!pixels) return -ENODEV;
-    if (f->pos >= FB_BYTES) return writing ? -ENOSPC : 0;
-    if (count > FB_BYTES - f->pos) count = FB_BYTES - f->pos;
+    size_t bytes = display_bytes();
+    if (f->pos >= bytes) return writing ? -ENOSPC : 0;
+    if (count > bytes - f->pos) count = bytes - f->pos;
     pixels += f->pos;
     if (writing) {
         for (size_t i = 0; i < count; ++i) pixels[i] = buf[i];
@@ -753,14 +754,14 @@ static long seek(int fd, long offset, int whence)
     size_t base = 0;
     if (whence == 1) base = f->pos;
     else if (whence == 2) {
-        if (f->kind == FB_NODE) base = FB_BYTES;
+        if (f->kind == FB_NODE) base = display_bytes();
         else TRY(inspect(f->path, &base));
     }
     else if (whence) return -EINVAL;
     long next;
     if (__builtin_add_overflow((long)base, offset, &next) || next < 0)
         return -EINVAL;
-    if (f->kind == FB_NODE && (size_t)next > FB_BYTES) return -EINVAL;
+    if (f->kind == FB_NODE && (size_t)next > display_bytes()) return -EINVAL;
     f->pos = next;
     return next;
 }
@@ -991,9 +992,9 @@ static long entries(int fd, unsigned long buf, size_t count)
     return listing.used;
 }
 
-/* The QEMU scanout is fixed BGRX. A probe or reapplication of this mode
- * must not clear VRAM, reset the file offset or switch the console. */
-static int fb_mode(unsigned request, unsigned long arg,
+/* A probe or reapplication of the active mode must not clear VRAM,
+ * reset the file offset or switch the console. */
+static int fb_mode(struct file *f, unsigned request, unsigned long arg,
                    const struct fb_var_screeninfo *current_mode)
 {
     struct fb_var_screeninfo want, reply = *current_mode;
@@ -1004,8 +1005,10 @@ static int fb_mode(unsigned request, unsigned long arg,
     if (want.xoffset || want.yoffset || want.vmode) return -EINVAL;
     reply.activate = want.activate;
     if (request == FBIOPUT_VSCREENINFO) {
-        /* Normalize omitted geometry and channel layout. All actual timing,
-         * rotation, format and resolution changes remain unsupported. */
+        /* One unpanned BGRX image. Normalize omitted virtual dimensions
+         * and channel layout, rejecting changes to timing and format. */
+        reply.xres = reply.xres_virtual = want.xres;
+        reply.yres = reply.yres_virtual = want.yres;
         if (!want.xres_virtual) want.xres_virtual = reply.xres_virtual;
         if (!want.yres_virtual) want.yres_virtual = reply.yres_virtual;
         if (!want.width) want.width = reply.width;
@@ -1017,6 +1020,12 @@ static int fb_mode(unsigned request, unsigned long arg,
         }
         if (!want.transp.length) want.transp = reply.transp;
         if (memcmp(&want, &reply, sizeof reply)) return -EINVAL;
+        int test = want.activate == FB_ACTIVATE_TEST;
+        int change = !test && (want.xres != current_mode->xres ||
+                               want.yres != current_mode->yres);
+        if (change && !(f->flags & 3)) return -EBADF;
+        TRY(display_mode(want.xres, want.yres, test));
+        if (change) f->pos = 0;
     }
     /* PAN uses only offsets, activation and vmode. Report the actual mode. */
     memcpy((void *)arg, &reply, sizeof reply);
@@ -1061,16 +1070,19 @@ static int draw_request(struct file *f, unsigned long arg)
     return 0;
 }
 
-static int fb_ioctl(unsigned request, unsigned long arg)
+static int fb_ioctl(struct file *f, unsigned request, unsigned long arg)
 {
-    /* Zero-initialized physical address fields deliberately stay private. */
-    static const struct fb_fix_screeninfo fixed = {
-        .id = "Usherb", .smem_len = FB_BYTES, .type = FB_TYPE_PACKED_PIXELS,
-        .visual = FB_VISUAL_TRUECOLOR, .line_length = FB_STRIDE
+    if (!display_active()) return -EIO;
+    /* Never expose physical addresses or uninitialized ABI padding. */
+    static struct fb_fix_screeninfo fixed = {
+        .id = "Usherb", .type = FB_TYPE_PACKED_PIXELS, .visual = FB_VISUAL_TRUECOLOR
     };
-    static const struct fb_var_screeninfo mode = {
-        .xres = FB_WIDTH, .yres = FB_HEIGHT,
-        .xres_virtual = FB_WIDTH, .yres_virtual = FB_HEIGHT,
+    fixed.smem_len = display_bytes();
+    fixed.line_length = display_stride();
+    unsigned width = display_width(), height = display_height();
+    const struct fb_var_screeninfo mode = {
+        .xres = width, .yres = height,
+        .xres_virtual = width, .yres_virtual = height,
         .bits_per_pixel = 32, .red = {16, 8, 0}, .green = {8, 8, 0},
         .blue = {0, 8, 0}, .height = UINT32_MAX, .width = UINT32_MAX
     };
@@ -1089,7 +1101,7 @@ static int fb_ioctl(unsigned request, unsigned long arg)
     case FBIOGET_FSCREENINFO: value = &fixed; size = sizeof fixed; break;
     case FBIOGET_VSCREENINFO: value = &mode; size = sizeof mode; break;
     case FBIOPUT_VSCREENINFO: case FBIOPAN_DISPLAY:
-        return fb_mode(request, arg, &mode);
+        return fb_mode(f, request, arg, &mode);
     case FBIOGETCMAP: return fb_get_cmap(arg);
     case FBIOPUTCMAP: return user_ok(arg, sizeof(struct fb_cmap)) ? -EINVAL : -EFAULT;
     default: return -ENOTTY;
@@ -1112,7 +1124,7 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     }
     if (f->kind == INPUT_NODE) return input_ioctl(f->device, request, arg);
     if (f->kind == FB_NODE)
-        return request == USHERB_FB_DRAW ? draw_request(f, arg) : fb_ioctl(request, arg);
+        return request == USHERB_FB_DRAW ? draw_request(f, arg) : fb_ioctl(f, request, arg);
     if ((f->kind == PIPE_NODE || f->kind == SOCKET_NODE) && request == 0x541b) { /* FIONREAD */
         int available = f->kind == PIPE_NODE ? f->pipe->length : f->socket->rx.length;
         if (!user_writable(arg, sizeof available)) return -EFAULT;

@@ -2,6 +2,10 @@
 // Raster Qt client for Usherb's private Wayland connection.
 #include "qtwindow.h"
 #include <QCoreApplication>
+#ifdef USHERB_WIDGETS
+#include <QApplication>
+#include <QWidget>
+#endif
 #include <QSocketNotifier>
 #include <cerrno>
 #include <fcntl.h>
@@ -72,7 +76,20 @@ int run_window(int argc, char **argv, const char *title,
         return 2;
     }
     qputenv("QT_NO_GLIB", "1");
+#ifdef USHERB_WIDGETS
+    // Qt's minimal QPA provides widget layout and events. Our existing
+    // Wayland client below transports the resulting raster to the guest.
+    qputenv("QT_QPA_PLATFORM", "minimal");
+    qputenv("QT_QPA_PLATFORM_PLUGIN_PATH", "/usr/lib/usherb-qt6/platforms");
+    qputenv("QT_STYLE_OVERRIDE", "Fusion");
+    QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
+    std::printf("Usherb Qt Widgets %s, QPA %s\n", qVersion(),
+                qPrintable(app.platformName()));
+    std::fflush(stdout);
+#else
     QCoreApplication app(argc, argv);
+#endif
     Window win;
     wl_display *d = wl_display_connect(nullptr);
     if (!d) return 3;
@@ -150,6 +167,9 @@ int run_window(int argc, char **argv, const char *title,
     std::fflush(stdout);
     int status = app.exec();
     keys.setEnabled(false);
+#ifdef USHERB_WIDGETS
+    for (auto *w : QApplication::topLevelWidgets()) delete w;
+#endif
     if (key) close(input);
     wl_buffer_destroy(buffer);
     xdg_toplevel_destroy(top);

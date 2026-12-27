@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build a small x86-64 pacman repository. Install two packages offline too."""
+"""Build a small x86-64 pacman repository. Also include offline packages."""
 import hashlib
 import io
 from pathlib import Path
@@ -11,21 +11,22 @@ from dependencies import resolve
 from packages import ROOT, DELTA_LIMIT, read_package, register_qt_clients, require, save
 
 # A new client built with qtwindow.cpp can opt into either delivery path.
-APPS = {"qtcalc": "Calculator", "qtclock": "UTC clock", "qtpaint": "Pixel editor"}
-OFFLINE = {"qtcalc", "qtclock"}
+APPS = {"qtcalc": "Calculator", "qtclock": "UTC clock", "qtpaint": "Pixel editor",
+        "qt6pad": "Qt 6 Widgets counter"}
+OFFLINE = {"qtcalc", "qtclock", "qt6pad"}
 
 
 def pack(name, version, description, binary, target):
     metadata = f"""pkgname = {name}
 pkgbase = {name}
 pkgver = {version}
-pkgdesc = Usherb Qt 5 {description}
+pkgdesc = Usherb {description}
 arch = x86_64
 builddate = 0
 packager = Usherb Team
 license = GPL-2.0-only
 size = {len(binary)}
-depend = qt5-base
+depend = {"qt6-base" if name == "qt6pad" else "qt5-base"}
 depend = wayland
 """.encode("ascii")
     payload = io.BytesIO()

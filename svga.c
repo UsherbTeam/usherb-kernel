@@ -22,7 +22,7 @@ _Static_assert(FB_STRIDE == FB_WIDTH * 4 && FB_BYTES <= WINDOW, "SVGA layout");
 
 static struct svga_info device;
 static uint16_t port;
-static unsigned first, next;
+static unsigned first, next, mode_width, mode_height;
 static int extended, reserve, running, pending;
 static volatile uint32_t *queue;
 
@@ -95,7 +95,7 @@ static int discover(unsigned address) {
     if (words > (bytes - MIN_RING) / 4) goto fail;
     first = words * 4;
     if (first < PAGE) first = PAGE;
-    device = (struct svga_info){ vram, fifo, bytes };
+    device = (struct svga_info){ vram, fifo, bytes, video };
     return 0;
 
 fail:
@@ -150,17 +150,23 @@ void svga_leave(void) {
     queue = NULL;
 }
 
-static int valid_mode(void) {
-    uint32_t bytes = reg(FB_SIZE);
-    return (reg(ENABLE) & 1) && reg(CONFIG_DONE) == 1 &&
-           reg(WIDTH) == FB_WIDTH && reg(HEIGHT) == FB_HEIGHT &&
-           reg(BPP) == 32 && !reg(PSEUDOCOLOR) && reg(PITCH) == FB_STRIDE &&
-           reg(RED) == 0xff0000 && reg(GREEN) == 0xff00 && reg(BLUE) == 0xff &&
-           !reg(FB_OFFSET) && bytes >= FB_BYTES && bytes <= reg(VRAM_SIZE);
+int svga_supports(unsigned width, unsigned height) {
+    return port && width && height && width <= reg(MAX_WIDTH) &&
+           height <= reg(MAX_HEIGHT) && height <= device.vram_bytes / 4 / width;
 }
 
-int svga_enter(volatile uint32_t *fifo) {
-    if (!port || queue || !fifo || ((uintptr_t)fifo & (PAGE - 1)) ||
+static int valid_mode(unsigned width, unsigned height) {
+    uint32_t bytes = reg(FB_SIZE);
+    return (reg(ENABLE) & 1) && reg(CONFIG_DONE) == 1 &&
+           reg(WIDTH) == width && reg(HEIGHT) == height &&
+           reg(BPP) == 32 && !reg(PSEUDOCOLOR) && reg(PITCH) == width * 4 &&
+           reg(RED) == 0xff0000 && reg(GREEN) == 0xff00 && reg(BLUE) == 0xff &&
+           !reg(FB_OFFSET) && bytes >= width * height * 4 && bytes <= reg(VRAM_SIZE);
+}
+
+int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height) {
+    if (!svga_supports(width, height) || queue || !fifo ||
+        ((uintptr_t)fifo & (PAGE - 1)) ||
         (uintptr_t)fifo > UINTPTR_MAX - device.fifo_bytes ||
         reg(ID) != ID_2 || (reg(ENABLE) & 1)) return -1;
     set(CONFIG_DONE, 0);
@@ -175,22 +181,24 @@ int svga_enter(volatile uint32_t *fifo) {
         queue[Q_BUSY] = 0;
     }
     __asm__ volatile ("mfence" ::: "memory");
-    set(WIDTH, FB_WIDTH);
-    set(HEIGHT, FB_HEIGHT);
+    set(WIDTH, width);
+    set(HEIGHT, height);
     set(BPP, 32);
     set(ENABLE, 1);
     set(CONFIG_DONE, 1);
-    if (!valid_mode() || !empty() || !sync_fifo()) {
+    if (!valid_mode(width, height) || !empty() || !sync_fifo()) {
         svga_leave();
         return -1;
     }
     reserve = extended && (queue[Q_CAPS] & CAP_RESERVE);
+    mode_width = width;
+    mode_height = height;
     running = 1;
     return 0;
 }
 
 void svga_update(void) {
-    static const uint32_t update[] = { CMD_UPDATE, 0, 0, FB_WIDTH, FB_HEIGHT };
+    const uint32_t update[] = { CMD_UPDATE, 0, 0, mode_width, mode_height };
     if (!running) return;
     /* The VMware renderer can consume commands asynchronously. Never wait
        in the scheduler or submit twice when a frame is still in flight. */

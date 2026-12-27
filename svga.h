@@ -6,16 +6,17 @@
 
 struct svga_info {
     uintptr_t vram, fifo;
-    unsigned fifo_bytes;
+    unsigned fifo_bytes, vram_bytes;
 };
 
-/* Physical addresses. Map 2 MiB of VRAM and fifo_bytes of FIFO memory
+/* Physical addresses. Map up to 4 MiB of VRAM and fifo_bytes of FIFO memory
    uncached. Only the pixel pages may be exposed to a user process. */
 int svga_probe(struct svga_info *out);
 
 /* One CPU, serialized by the caller. Save VGA text before entering,
    publish a frame after clearing the pixels and restore text on exit. */
-int svga_enter(volatile uint32_t *fifo);
+int svga_supports(unsigned width, unsigned height);
+int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height);
 void svga_update(void);
 void svga_leave(void);
 

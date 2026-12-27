@@ -20,7 +20,7 @@ def owner(path):
 
 
 def linked_libraries(program):
-    # Only use ldd on our own executable just built from examples/qtplot.cpp.
+    # Only run ldd on our built executables and the Ubuntu platform plugin.
     # User-supplied packages are always read as data by packages.py.
     dependencies = command("ldd", program).splitlines()
     for line in dependencies:
@@ -34,18 +34,27 @@ def linked_libraries(program):
         yield name, path
 
 
+MINIMAL = Path("/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqminimal.so")
+
+
+def libraries():
+    for obj in (ROOT / "build/qtplot", ROOT / "build/qt6pad", MINIMAL):
+        yield from linked_libraries(obj)
+
+
 def include_qt(files, manifest):
     program = ROOT / "build/qtplot"
     files["usr/bin/qtplot"] = (True, program.read_bytes())
-    packages = set()
-    for name, path in linked_libraries(program):
+    files["usr/lib/usherb-qt6/platforms/libqminimal.so"] = (False, MINIMAL.read_bytes())
+    packages = {owner(MINIMAL)}
+    for name, path in libraries():
         key = library_path(name)
         if key in files:
             continue
         package = owner(path.resolve())
         packages.add(package)
         files[key] = (False, path.read_bytes())
-    for name in ("libQt5Core.so.5", "libQt5Gui.so.5", "libwayland-client.so.0"):
+    for name in ("libQt6Widgets.so.6", "libQt6Core.so.6", "libQt6Gui.so.6", "libQt5Core.so.5", "libQt5Gui.so.5", "libwayland-client.so.0"):
         require(library_path(name) in files, f"Missing Qt dependency {name}")
     sources = set()
     docs = ROOT / "build/qt-notices"
@@ -63,5 +72,5 @@ def include_qt(files, manifest):
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--list-packages"]:
-    for package in sorted({owner(path.resolve()) for _, path in linked_libraries(ROOT / "build/qtplot")}):
+    for package in sorted({owner(MINIMAL)} | {owner(path.resolve()) for _, path in libraries()}):
         print(package)
