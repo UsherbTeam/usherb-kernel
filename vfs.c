@@ -41,7 +41,11 @@ enum kind {
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
        RDHUP = 0x2000 };
+#ifdef NATIVE_DESKTOP
+enum { NPIPE = 64, PIPE_SIZE = 65536 };
+#else
 enum { NPIPE = 16, PIPE_SIZE = 65536 };
+#endif
 struct channel {
     unsigned readers, writers;
     size_t head, length;

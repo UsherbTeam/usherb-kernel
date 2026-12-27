@@ -5,6 +5,19 @@
 #ifdef NATIVE_DESKTOP
 #define RUNTIME_SLOTS 88
 unsigned runtime_umask(void);
+
+struct regs;
+/* Linux x86-64 siginfo_t, SIGCHLD variant. Only root processes exist here. */
+struct child_info {
+    int signo, error, code, padding;
+    int pid, uid, status, reserved;
+    unsigned long user_time, system_time, unused[10];
+};
+_Static_assert(sizeof(struct child_info) == 128, "x86-64 siginfo");
+void runtime_queue_child(unsigned parent, const struct child_info *info);
+int runtime_child_ready(unsigned slot);
+int runtime_deliver_child(struct regs *frame);
+int runtime_sigreturn(struct regs *frame);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);
 int runtime_exec_room(unsigned long bytes);

@@ -55,6 +55,7 @@ def resources():
         with session(disk) as vm:
             vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
     with session() as vm:
+        vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
         vm.run("pairtest", "pairtest OK", timeout=40)

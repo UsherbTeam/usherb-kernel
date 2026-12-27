@@ -99,9 +99,13 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest", "urandomtest", "fdcookietest", "kptytest"):
+    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "kptytest"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     volume.dependencies(BUILD / "kptytest")
+    # KPtyProcess registers Konsole sessions before exec'ing Bash.
+    utempter = LIB / "utempter/utempter"
+    volume.add(utempter)
+    volume.dependencies(utempter)
     # KService can regenerate its local catalogue. KIO also ships helpers
     # outside the standard plugin directory on Ubuntu.
     helpers = [Path("/usr/bin/kbuildsycoca5")]

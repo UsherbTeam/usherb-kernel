@@ -4,6 +4,8 @@
 #include <pthread.h>
 #include <poll.h>
 #include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -74,6 +76,16 @@ static void fork_bash(int tag)
 static void *worker(void *unused)
 {
     (void)unused;
+    struct sched_param p = {0};
+    CHECK(sched_getscheduler(0) == SCHED_OTHER && sched_setparam(0, &p) == 0);
+    p.sched_priority = 1;
+    CHECK(sched_setscheduler(0, SCHED_OTHER, &p) == -1 && errno == EINVAL);
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    CPU_SET(0, &cpus);
+    CHECK(sched_setaffinity(0, sizeof cpus, &cpus) == 0);
+    CPU_CLR(0, &cpus);
+    CHECK(sched_setaffinity(0, sizeof cpus, &cpus) == -1 && errno == EINVAL);
     char c;
     CHECK(read(control[0], &c, 1) == 1 && c == '!');
     fork_bash(75);
@@ -84,7 +96,12 @@ static void fork_threads(void)
 {
     pthread_t thread;
     CHECK(pipe(control) == 0);
-    CHECK(pthread_create(&thread, NULL, worker, NULL) == 0);
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    CHECK(pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0);
+    CHECK(pthread_create(&thread, &attr, worker, NULL) == 0);
+    CHECK(pthread_attr_destroy(&attr) == 0);
     fork_bash(54);
     CHECK(write(control[1], "!", 1) == 1);
     CHECK(pthread_join(thread, NULL) == 0);
@@ -93,8 +110,30 @@ static void fork_threads(void)
     puts("Bash exec from group leader and worker passed.");
 }
 
+static void desktop_channels(void)
+{
+    /* Multiple Qt helpers plus their startup and exit notification pipes. */
+    int pipes[48][2], sockets[24][2], polls[16];
+    for (int i = 0; i < 16; ++i) CHECK((polls[i] = epoll_create1(EPOLL_CLOEXEC)) >= 0);
+    for (int i = 0; i < 48; ++i) CHECK(pipe(pipes[i]) == 0);
+    for (int i = 0; i < 24; ++i) CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets[i]) == 0);
+    for (int i = 0; i < 72; ++i) {
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = i };
+        CHECK(epoll_ctl(polls[15], EPOLL_CTL_ADD, i < 48 ? pipes[i][0] : sockets[i-48][0], &ev) == 0);
+    }
+    CHECK(write(sockets[23][1], "x", 1) == 1);
+    struct epoll_event ev;
+    CHECK(epoll_wait(polls[15], &ev, 1, 200) == 1 && ev.data.u64 == 71);
+    for (int i = 0; i < 48; ++i) { close(pipes[i][0]); close(pipes[i][1]); }
+    for (int i = 0; i < 24; ++i) { close(sockets[i][0]); close(sockets[i][1]); }
+    CHECK(epoll_wait(polls[15], &ev, 1, 0) == 0);
+    for (int i = 0; i < 16; ++i) close(polls[i]);
+    puts("Desktop pipe, socket and epoll capacity passed.");
+}
+
 int main(void)
 {
+    desktop_channels();
     shared();
     fork_threads();
     int pfd[2];

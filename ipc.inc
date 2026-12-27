@@ -6,7 +6,12 @@
 enum {
     SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
     SHM_PAGE = 4096, SHM_PAGES = (16 << 20) / SHM_PAGE,
-    NSOCK = 24, BACKLOG = 8, MAX_RIGHTS = 28, MAX_BATCH = 32,
+#ifdef NATIVE_DESKTOP
+    NSOCK = 64,
+#else
+    NSOCK = 24,
+#endif
+    BACKLOG = 8, MAX_RIGHTS = 28, MAX_BATCH = 32,
     IOV_MAX = 1024, UNIX_PATH = 108
 };
 enum {
@@ -39,6 +44,7 @@ _Static_assert(sizeof(struct message) == 56 && sizeof(struct control_header) == 
 struct rights {
     union { size_t skip, packet_length; };
     unsigned count;
+    int sender; /* sending TGID, independent of the connection's SO_PEERCRED */
     struct file *files[MAX_RIGHTS];
 };
 /* Blocking sendmsg holds one immutable ancillary batch per thread,
@@ -51,6 +57,7 @@ struct endpoint {
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
     int no_read, no_write, peer_pid, listener_pid;
+    int passcred;
     char name[UNIX_PATH], peer_name[UNIX_PATH];
     struct rights rights[MAX_BATCH];
     struct channel rx;
@@ -60,7 +67,11 @@ struct binding { char path[UNIX_PATH]; struct endpoint *owner; };
    retain the description via file.refs. Mappings pin the object separately. */
 struct shared_file { unsigned open, maps, seals, first; size_t length; };
 
+#ifdef NATIVE_DESKTOP
+enum { NSETS = 32, NWATCH = VFS_FD_LIMIT };
+#else
 enum { NSETS = 8, NWATCH = 64 };
+#endif
 struct poll_event { unsigned events; uint64_t data; } __attribute__((packed));
 _Static_assert(sizeof(struct poll_event) == 12, "x86-64 epoll_event");
 struct watch { struct file *file; int fd; struct poll_event event; };
@@ -77,8 +88,13 @@ struct ipc_pool {
     struct shared_file shared[SHM_COUNT];
     struct vector vectors[IOV_MAX];
 };
+#ifdef NATIVE_DESKTOP
+_Static_assert(sizeof(struct ipc_pool) <= VFS_IPC_END - VFS_IPC_START, "desktop IPC reserve");
+static struct ipc_pool *const ipc = (void *)VFS_IPC_START;
+#else
 _Static_assert(sizeof(struct ipc_pool) <= (3UL << 20), "reserved IPC space");
 static struct ipc_pool *const ipc = (void *)(316UL << 20);
+#endif
 
 static int free_fd(int start);
 static struct file *free_file(void);
@@ -557,6 +573,7 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     if (listener->waiting >= listener->backlog) return would_block(f, 0);
     struct endpoint *accepted = new_endpoint();
     if (!accepted) return -ENOSPC;
+    accepted->passcred = listener->passcred;
     strcpy(accepted->name, listener->name);
     link_endpoints(s, accepted, listener->listener_pid);
     listener->pending[listener->waiting++] = accepted;
@@ -649,11 +666,15 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
 {
     if (level != 1) return -ENOPROTOOPT;
     if (set) {
-        if (opt != 7 && opt != 8) return -ENOPROTOOPT;
+        if (opt != 7 && opt != 8 && opt != 16) return -ENOPROTOOPT;
         unsigned request;
         if (length < sizeof request) return -EINVAL;
         if (!user_ok(val, sizeof request)) return -EFAULT;
         memcpy(&request, (const void *)val, sizeof request);
+        if (opt == 16) { /* SO_PASSCRED */
+            s->passcred = !!request;
+            return 0;
+        }
         return request <= PIPE_SIZE ? 0 : -ENOSPC;
     }
     int out[3] = {0};
@@ -662,6 +683,7 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     case 3: out[0] = s->type; break; /* SO_TYPE */
     case 4: case 38: break; /* SO_ERROR, SO_PROTOCOL */
     case 7: case 8: out[0] = PIPE_SIZE; break;
+    case 16: out[0] = s->passcred; break; /* SO_PASSCRED */
     case 17: /* SO_PEERCRED */
         if (s->state != CONNECTED) return -ENOTCONN;
         out[0] = s->peer_pid; bytes = sizeof out; break; /* uid/gid 0 */
@@ -692,20 +714,27 @@ static int collect_rights(const struct message *m, struct rights *r)
         if (left < sizeof h) return -EINVAL;
         memcpy(&h, p, sizeof h);
         if (h.length < sizeof h || h.length > left) return -EINVAL;
-        if (h.level != 1 || h.type != 1) return -EOPNOTSUPP;
+        if (h.level != 1) return -EOPNOTSUPP;
         size_t bytes = h.length - sizeof h;
-        if (bytes % sizeof(int)) return -EINVAL;
-        if (bytes / sizeof(int) > MAX_RIGHTS - r->count) return -EMSGSIZE;
-        for (size_t i = 0; i < bytes; i += sizeof(int)) {
-            int fd;
-            memcpy(&fd, p + sizeof h + i, sizeof fd);
-            struct file *f = get(fd);
-            if (!f) return -EBADF;
-            if (f->kind == EPOLL_NODE ||
-                (f->kind == SOCKET_NODE && f->socket->state != CONNECTED))
-                return -EOPNOTSUPP;
-            r->files[r->count++] = f;
-        }
+        if (h.type == 2) { /* SCM_CREDENTIALS. Only the current identity is valid. */
+            int creds[3];
+            if (bytes != sizeof creds) return -EINVAL;
+            memcpy(creds, p + sizeof h, bytes);
+            if (creds[0] != process_id() || creds[1] || creds[2]) return -EPERM;
+        } else if (h.type == 1) { /* SCM_RIGHTS */
+            if (bytes % sizeof(int)) return -EINVAL;
+            if (bytes / sizeof(int) > MAX_RIGHTS - r->count) return -EMSGSIZE;
+            for (size_t i = 0; i < bytes; i += sizeof(int)) {
+                int fd;
+                memcpy(&fd, p + sizeof h + i, sizeof fd);
+                struct file *f = get(fd);
+                if (!f) return -EBADF;
+                if (f->kind == EPOLL_NODE ||
+                    (f->kind == SOCKET_NODE && f->socket->state != CONNECTED))
+                    return -EOPNOTSUPP;
+                r->files[r->count++] = f;
+            }
+        } else return -EOPNOTSUPP;
         size_t space = (h.length + 7) & ~7UL;
         if (space >= left) break;
         left -= space;
@@ -736,9 +765,26 @@ static int reaches_socket(const struct rights *r, const struct endpoint *target,
 
 /* Return as many descriptors as fit, flag truncation, and never leak
  * undelivered references. Peeking installs fresh fds but keeps the batch. */
-static size_t deliver_rights(struct rights *r, struct message *m, unsigned flags)
+static size_t deliver_control(struct endpoint *s, struct message *m, unsigned flags)
 {
-    size_t space = m ? m->controllen : 0;
+    const struct rights *r = s->rights;
+    size_t space = m->controllen, prefix = 0;
+    char *dst = (char *)m->control;
+    if (s->passcred) {
+        /* x86-64 struct ucred. All guest processes run as uid/gid zero. */
+        int creds[3] = {r->sender, 0, 0};
+        struct control_header h = {sizeof h + sizeof creds, 1, 2};
+        if (space < h.length) m->flags |= MSG_CTRUNC;
+        if (space < sizeof h) return 0;
+        prefix = (h.length + 7) & ~7UL;
+        if (prefix > space) prefix = space;
+        if (h.length > space) h.length = space;
+        memset(dst, 0, prefix);
+        memcpy(dst, &h, sizeof h);
+        memcpy(dst + sizeof h, creds, h.length - sizeof h);
+        dst += prefix;
+        space -= prefix;
+    }
     int ids[MAX_RIGHTS];
     unsigned count = 0;
     while (count < r->count &&
@@ -750,17 +796,16 @@ static size_t deliver_rights(struct rights *r, struct message *m, unsigned flags
         current.fd[fd] = (struct descriptor){ file, !!(flags & MSG_CMSG_CLOEXEC) };
         ids[count++] = fd;
     }
-    if (m && count < r->count) m->flags |= MSG_CTRUNC;
-    if (!count) return 0;
+    if (count < r->count) m->flags |= MSG_CTRUNC;
+    if (!count) return prefix;
     size_t bytes = count * sizeof(int);
     struct control_header h = { sizeof h + bytes, 1, 1 };
     size_t used = (h.length + 7) & ~7UL;
     if (used > space) used = space;
-    char *dst = (char *)m->control;
     memset(dst, 0, used);
     memcpy(dst, &h, sizeof h);
     memcpy(dst + sizeof h, ids, bytes);
-    return used;
+    return prefix + used;
 }
 
 static void consume_socket(struct endpoint *s, size_t n, int delivered)
@@ -768,11 +813,17 @@ static void consume_socket(struct endpoint *s, size_t n, int delivered)
     if (delivered) {
         struct rights *r = s->rights;
         release_rights(r);
-        --s->batches;
-        memmove(r, r + 1, s->batches * sizeof *r);
+        /* A short stream read consumes descriptors just once. The sender
+           still applies to every remaining byte up to the next boundary. */
+        if (s->type != SOCK_STREAM || n == s->rx.length ||
+            (s->batches > 1 && n == r[1].skip)) {
+            --s->batches;
+            memmove(r, r + 1, s->batches * sizeof *r);
+        } else r->count = 0;
     }
     if (s->type == SOCK_STREAM)
-        for (unsigned i = 0; i < s->batches; ++i) s->rights[i].skip -= n;
+        for (unsigned i = 0; i < s->batches; ++i)
+            if (s->rights[i].skip) s->rights[i].skip -= n;
     queue_consume(&s->rx, n);
 }
 
@@ -844,7 +895,9 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
     struct channel *q = &dest->rx;
     queue_vectors(q, iov, iovlen, total, writing);
     if (writing) {
-        if (packet || outgoing.count) {
+        outgoing.sender = process_id();
+        if (packet || outgoing.count || !dest->batches ||
+            dest->rights[dest->batches - 1].sender != outgoing.sender) {
             if (packet) outgoing.packet_length = total;
             else outgoing.skip = q->length;
             /* The queue owns its own references. The scheduler releases
@@ -854,7 +907,7 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         }
         q->length += total;
     } else {
-        if (m) m->controllen = deliver ? deliver_rights(s->rights, m, flags) : 0;
+        if (m) m->controllen = deliver ? deliver_control(s, m, flags) : 0;
         if (!(flags & MSG_PEEK)) consume_socket(s, consumed, deliver);
         if (flags & MSG_TRUNC) return consumed;
     }

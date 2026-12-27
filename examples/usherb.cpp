@@ -5,6 +5,7 @@
 #include <QFont>
 #include <QGuiApplication>
 #include <QImage>
+#include <QMimeData>
 #include <QSocketNotifier>
 #include <QWindow>
 #include <QtEventDispatcherSupport/private/qunixeventdispatcher_qpa_p.h>
@@ -15,6 +16,7 @@
 #include <QtFontDatabaseSupport/private/qfreetypefontdatabase_p.h>
 #include <QtGui/private/qguiapplication_p.h>
 #include <QtGui/private/qinputdevicemanager_p_p.h>
+#include <qpa/qplatformclipboard.h>
 #include <qpa/qplatformintegration.h>
 #include <qpa/qplatformintegrationplugin.h>
 #include <qpa/qplatformnativeinterface.h>
@@ -38,13 +40,17 @@ using Events = QWindowSystemInterface;
 
 // Optional startup markers distinguish a blocking application constructor
 // from a stalled event loop or empty backing store. Never log window data.
-enum class Stage { Fonts, FontsReady, Window, Show, Loop, Redraw, Flush, Count };
+enum class Stage {
+    Fonts, FontsReady, Window, Show, Loop, Redraw, Flush,
+    FirstKey, DialogShow, DialogInput, DialogHide, Count
+};
 
 void stage(Stage id)
 {
     static const char *const labels[] = {
         "reading fonts", "font scan done", "platform window created",
-        "window visible", "event loop entered", "compositor running", "backing store flushed"
+        "window visible", "event loop entered", "compositor running", "backing store flushed",
+        "first key", "dialog shown", "dialog input", "dialog hidden"
     };
     static_assert(sizeof labels / sizeof *labels == int(Stage::Count), "QPA stage labels");
     static bool seen[int(Stage::Count)] = {};
@@ -114,6 +120,18 @@ int keyCode(unsigned code, bool shift, bool caps, QString &text)
     }
 }
 
+// Respect window-modal as well as application-modal dialogs. Qt determines
+// which parent windows are blocked and which transients can still take focus.
+QWindow *activationTarget(QWindow *w)
+{
+    if (w && !w->isVisible()) w = nullptr;
+    QWindow *modal = QGuiApplication::modalWindow();
+    if (modal && modal->isVisible() &&
+        (!w || QGuiApplicationPrivate::instance()->isWindowBlocked(w)))
+        w = modal;
+    return w && !w->flags().testFlag(Qt::WindowDoesNotAcceptFocus) ? w : nullptr;
+}
+
 class RasterWindow final : public QFbWindow
 {
 public:
@@ -122,8 +140,27 @@ public:
 
     void setVisible(bool visible) override
     {
+        bool dialog = window()->type() == Qt::Dialog || window()->isModal();
         QFbWindow::setVisible(visible);
         if (visible) stage(Stage::Show);
+        if (dialog) {
+            stage(visible ? Stage::DialogShow : Stage::DialogHide);
+            // The nested event loop can return before QFbScreen's queued
+            // activation. Restore the editor before the caller resumes.
+            if (!visible) {
+                QWindow *next = activationTarget(platformScreen()->topWindow());
+                if (next && next != QGuiApplication::focusWindow())
+                    Events::handleWindowActivated<Events::SynchronousDelivery>(next);
+            }
+        }
+    }
+
+    void requestActivateWindow() override
+    {
+        if (QWindow *w = activationTarget(window())) {
+            if (w != platformScreen()->topWindow()) w->raise();
+            Events::handleWindowActivated(w);
+        }
     }
 
     void repaint(const QRegion &region) override
@@ -204,24 +241,46 @@ class UsherbScreen final : public QFbScreen
         return flags;
     }
 
+    QWindow *popup() const
+    {
+        for (auto *layer : mWindowStack) {
+            QWindow *w = layer->window();
+            if (w->isVisible() && w->type() == Qt::Popup) return w;
+        }
+        return nullptr;
+    }
+
     void key(unsigned code, int value)
     {
         if (code >= KEY_CNT || (!down[code] && value != 1)) return;
-        // Deliver a genuine Qt close request so applications can offer to save.
+        QWindow *focus = QGuiApplication::focusWindow();
+        QWindow *target = activationTarget(focus);
+        if (!target) target = activationTarget(topWindow());
         if (code == KEY_F4 && value == 1 && modifiers().testFlag(Qt::AltModifier)) {
-            if (QWindow *w = topWindow()) Events::handleCloseEvent(w);
+            // Close a menu before its dialog, and a dialog before its owner.
+            if (QWindow *menu = popup()) Events::handleCloseEvent(menu);
+            else if (target) Events::handleCloseEvent(target);
             return;
         }
         auto before = modifiers();
         down[code] = value != 0;
+        QGuiApplicationPrivate::inputDeviceManager()->setKeyboardModifiers(modifiers());
         if (code == KEY_CAPSLOCK && value == 1) caps = !caps;
         QString text;
         int k = keyCode(code, before.testFlag(Qt::ShiftModifier), caps, text);
         if (k == Qt::Key_unknown) return;
         if (before.testFlag(Qt::ControlModifier) && k >= Qt::Key_A && k <= Qt::Key_Z)
             text = QString(QChar(ushort(1 + k - Qt::Key_A)));
+        if (value == 1) {
+            stage(Stage::FirstKey);
+            if (target && (target->type() == Qt::Dialog || target->isModal()))
+                stage(Stage::DialogInput);
+        }
+        if (target && target != focus) Events::handleWindowActivated(target);
+        // Keep the receiver dynamic. A preceding shortcut from this same
+        // evdev batch can open a dialog before Qt dispatches the next key.
         Events::handleExtendedKeyEvent(nullptr, value ? QEvent::KeyPress : QEvent::KeyRelease,
-                                       k, before, code + 8, 0, 0, text, value == 2);
+                                       k, before, code + 8, 0, int(before), text, value == 2);
     }
 
     void motion()
@@ -237,9 +296,11 @@ class UsherbScreen final : public QFbScreen
     {
         if (buttons.testFlag(which) == press) return;
         buttons.setFlag(which, press);
-        if (press && !QGuiApplication::modalWindow()) {
-            QWindow *w = topLevelAt(pointer);
-            if (w && w != topWindow() && w->type() == Qt::Window) w->raise();
+        if (press && !popup()) {
+            QWindow *w = activationTarget(topLevelAt(pointer));
+            if (w && (w->type() == Qt::Window || w->type() == Qt::Dialog) &&
+                (w != topWindow() || w != QGuiApplication::focusWindow()))
+                w->requestActivate();
         }
         Events::handleMouseEvent(nullptr, pointer, pointer, buttons, which,
                                  press ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease,
@@ -381,10 +442,36 @@ public:
     QFont defaultFont() const override { return QFont(QStringLiteral("DejaVu Sans"), 10); }
 };
 
+// KIO queries the MIME formats even before the first copy and after clear.
+// The clipboard belongs to this application on the guest display.
+class LocalClipboard final : public QPlatformClipboard
+{
+    std::unique_ptr<QMimeData> contents;
+public:
+    QMimeData *mimeData(QClipboard::Mode mode) override
+    {
+        if (!supportsMode(mode)) return nullptr;
+        if (!contents) contents = std::make_unique<QMimeData>();
+        return contents.get();
+    }
+
+    void setMimeData(QMimeData *data, QClipboard::Mode mode) override
+    {
+        if (data == contents.get()) return;
+        if (!supportsMode(mode)) {
+            delete data;
+            return;
+        }
+        contents.reset(data);
+        emitChanged(mode);
+    }
+};
+
 class UsherbIntegration final : public QPlatformIntegration
 {
     UsherbScreen *screen;
     mutable Fonts fonts;
+    mutable LocalClipboard localClipboard;
     mutable QPlatformNativeInterface native;
     mutable QPlatformServices desktop;
 public:
@@ -412,6 +499,10 @@ public:
     QAbstractEventDispatcher *createEventDispatcher() const override
     { return new Dispatcher; }
 
+    Qt::KeyboardModifiers queryKeyboardModifiers() const override
+    { return QGuiApplicationPrivate::inputDeviceManager()->keyboardModifiers(); }
+
+    QPlatformClipboard *clipboard() const override { return &localClipboard; }
     QPlatformFontDatabase *fontDatabase() const override { return &fonts; }
     QPlatformNativeInterface *nativeInterface() const override { return &native; }
     QPlatformServices *services() const override { return &desktop; }

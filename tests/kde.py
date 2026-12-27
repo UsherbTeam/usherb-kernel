@@ -92,6 +92,7 @@ def exercise(vm, name, frame):
     banner = vm.expect(timeout=85)
     if BANNER not in banner or "Home disk mounted" not in banner:
         raise AssertionError("Could not remount the disposable home disk")
+    vm.run("ls /home/desktop")
     if name == "dolphin":
         vm.run(f"[[ -d {path}/blue ]] && echo folder-found", "folder-found")
         result = "Ctrl+L navigation and F10 created " + path + "/blue"

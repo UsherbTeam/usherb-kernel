@@ -165,7 +165,8 @@ _start:
 
 #ifdef NATIVE_DESKTOP
     /* Page tables [480,500), .bss [500,504), scheduler and exec [504,510).
-       The frame pool starting at 512 MiB is scrubbed on allocation. */
+       VFS clears its IPC tables at 512 MiB in vfs_init. The frame pool
+       after those tables is scrubbed on allocation. */
     movl $(480*1024*1024), %edi
     movl $(30*1024*1024/4), %ecx
     rep stosl

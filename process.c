@@ -45,7 +45,8 @@ _Static_assert(SLOTS == VFS_SLOTS, "one file table per address space");
 #ifdef NATIVE_DESKTOP
 /* The desktop build reserves 504..506 MiB outside the kernel ELF. */
 #define tasks ((struct task *)(504UL * MIB))
-_Static_assert(sizeof(struct task) * SLOTS <= MIB, "task reserve");
+/* The upper half is the per-thread signal return reserve in runtime.c. */
+_Static_assert(sizeof(struct task) * SLOTS <= MIB / 2, "task reserve");
 void process_init(void)
 {
     tasks[0].pid = 1;
@@ -236,6 +237,35 @@ static void activate(unsigned slot)
     active = slot;
 }
 
+#ifdef NATIVE_DESKTOP
+/* Both waitid and the handler see the same Linux siginfo child status.
+   The kernel's wait4 record uses the conventional encoded wait status. */
+static struct child_info child_info(int pid, int status)
+{
+    struct child_info info = { .signo = 17, .pid = pid };
+    if (status == 0xffff) {
+        info.code = 6; /* CLD_CONTINUED */
+        info.status = 18;
+    } else if ((status & 255) == 127) {
+        info.code = 5; /* CLD_STOPPED */
+        info.status = status >> 8;
+    } else if (status & 127) {
+        info.code = (status & 128) ? 3 : 2; /* CLD_DUMPED / CLD_KILLED */
+        info.status = status & 127;
+    } else {
+        info.code = 1; /* CLD_EXITED */
+        info.status = status >> 8;
+    }
+    return info;
+}
+
+static void notify_parent(const struct task *t)
+{
+    struct child_info info = child_info(t->pid, t->status);
+    runtime_queue_child(t->parent, &info);
+}
+#endif
+
 /* Tear down the group once, regardless of which thread called exit_group
    or faulted. Only the leader becomes waitable by the parent process. */
 static void finish(int status)
@@ -261,6 +291,9 @@ static void finish(int status)
     owner.status = status;
     owner.stopped = owner.fatal = 0;
     owner.changed = 1;
+#ifdef NATIVE_DESKTOP
+    notify_parent(&owner);
+#endif
     vfs_close_all();
     runtime_drop(owner.parent);
     owner.state = runtime_no_zombie(owner.parent) ? FREE : ZOMBIE;
@@ -295,36 +328,79 @@ static int child_event(void)
     return 0;
 }
 
-static long wait_child(int target, word status, unsigned options, word usage)
+enum {
+    ANY_CHILD = 0, BY_PID = 1, BY_GROUP = 2,
+    NOHANG = 1, STOPPED = 2, EXITED = 4, CONTINUED = 8, NOWAIT = 0x01000000
+};
+
+/* Only leaders are waitable. A repeated WNOWAIT query must neither clear
+   a stop/continue report nor release the zombie's task slot. */
+static long wait_event(unsigned which, int id, unsigned options, int *status)
 {
-    if (options & ~(1u | 2u | 8u)) return -22;
-    if ((status && !user_writable(status, 4)) ||
-        (usage && !user_writable(usage, 144))) return -14;
     int found = 0;
     for (unsigned i = 1; i < SLOTS; ++i) {
         struct task *t = &tasks[i];
         if (t->state == FREE || t->leader != i || t->parent != current.leader) continue;
-        if (target > 0 && target != t->pid) continue;
-        if (target <= 0 && target != -1) {
+        if (which == BY_PID && t->pid != id) continue;
+        if (which == BY_GROUP) {
             long pgid = t->state == ZOMBIE ? t->group :
                 runtime_call(121, t->pid, 0, 0, 0, 0, 0);
-            if (pgid != (target ? -(long)target : runtime_pgid())) continue;
+            if (pgid != id) continue;
         }
-        found = 1;
-        int code;
         if (t->state == ZOMBIE) {
-            code = t->status;
-            t->state = FREE;
-        } else if (t->changed && (options & (t->stopped ? 2 : 8))) {
-            code = t->stopped ? (19 << 8) | 127 : 0xffff;
-            t->changed = 0;
-        } else continue;
-        if (status) *(int *)status = code;
-        if (usage) memset((void *)usage, 0, 144);
+            if (!(options & EXITED)) continue;
+            *status = t->status;
+            if (!(options & NOWAIT)) t->state = FREE;
+        } else {
+            found = 1;
+            if (!t->changed || !(options & (t->stopped ? STOPPED : CONTINUED))) continue;
+            *status = t->stopped ? (t->stopped << 8) | 127 : 0xffff;
+            if (!(options & NOWAIT)) t->changed = 0;
+        }
         return t->pid;
     }
-    return !found ? -10 : (options & 1) ? 0 : BLOCKED;
+    return !found ? -10 : (options & NOHANG) ? 0 : BLOCKED;
 }
+
+static long wait_child(int target, word status, unsigned options, word usage)
+{
+    if (options & ~(NOHANG | STOPPED | CONTINUED)) return -22;
+    if ((status && !user_writable(status, 4)) ||
+        (usage && !user_writable(usage, 144))) return -14;
+    if (target == (-2147483647 - 1)) return -3;
+    unsigned which = target == -1 ? ANY_CHILD : target > 0 ? BY_PID : BY_GROUP;
+    int id = !target ? runtime_pgid() : target > 0 ? target : -target;
+    int code;
+    long pid = wait_event(which, id, options | EXITED, &code);
+    if (pid > 0) {
+        if (status) memcpy((void *)status, &code, sizeof code);
+        if (usage) memset((void *)usage, 0, 144);
+    }
+    return pid;
+}
+
+#ifdef NATIVE_DESKTOP
+static long wait_id(unsigned which, int id, word dst, unsigned options, word usage)
+{
+    if (which > BY_GROUP || (which == BY_PID && id <= 0) ||
+        (which == BY_GROUP && id < 0)) return -22;
+    if (!(options & (EXITED | STOPPED | CONTINUED)) ||
+        (options & ~(EXITED | STOPPED | CONTINUED | NOHANG | NOWAIT))) return -22;
+    if ((dst && !user_writable(dst, sizeof(struct child_info))) ||
+        (usage && !user_writable(usage, 144))) return -14;
+    if (which == BY_GROUP && !id) id = runtime_pgid();
+    int code;
+    long pid = wait_event(which, id, options, &code);
+    if (pid < 0) return pid;
+    struct child_info info = {0};
+    if (pid) {
+        info = child_info((int)pid, code);
+        if (usage) memset((void *)usage, 0, 144);
+    }
+    if (dst) memcpy((void *)dst, &info, sizeof info);
+    return 0;
+}
+#endif
 
 #ifdef NATIVE_DESKTOP
 /* The PTY may signal only its own foreground process group. A caught or
@@ -347,7 +423,12 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
         seen = 1;
         if (action || sig == 28) continue;
         if (sig == 20) {
-            if (!t->stopped) t->stopped = t->changed = 1;
+            if (!t->stopped) {
+                t->stopped = sig;
+                t->changed = 1;
+                struct child_info info = child_info(t->pid, (sig << 8) | 127);
+                runtime_queue_child(t->parent, &info);
+            }
         } else if (!t->fatal) t->fatal = sig;
     }
     return seen > 0 ? 0 : (seen ? seen : -3);
@@ -374,9 +455,13 @@ static long send_signal(int target, unsigned sig)
             if (disposition < 0) { failure = disposition; continue; }
             if (!disposition) t->fatal = sig;
         } else if (sig == 9) t->fatal = sig;
-        else if (t->stopped != (sig == 19)) {
-            t->stopped = sig == 19;
+        else if (!!t->stopped != (sig == 19)) {
+            t->stopped = sig == 19 ? 19 : 0;
             t->changed = 1;
+#ifdef NATIVE_DESKTOP
+            struct child_info info = child_info(t->pid, t->stopped ? (19 << 8) | 127 : 0xffff);
+            runtime_queue_child(t->parent, &info);
+#endif
         }
         ++hits;
     }
@@ -713,6 +798,9 @@ static long invoke(struct regs *r)
     case 60: exit_thread((a & 255) << 8); return 0;
     case 231: finish((a & 255) << 8); return 0;
     case 61: return wait_child((int)a, b, (unsigned)c, d);
+#ifdef NATIVE_DESKTOP
+    case 247: return wait_id((unsigned)a, (int)b, c, (unsigned)d, e);
+#endif
     case 62: return send_signal((int)a, (unsigned)b);
     case 200: return thread_signal(0, (int)a, (unsigned)b);
     case 234: return (int)a > 0 ? thread_signal((int)a, (int)b, (unsigned)c) : -22;
@@ -745,6 +833,35 @@ static long invoke(struct regs *r)
     }
 }
 
+#ifdef NATIVE_DESKTOP
+/* Interrupt a syscall only if it still has no result. Linux always returns
+   EINTR for poll/select; an SA_RESTART handler may instead retry blocking
+   stream I/O and waits by re-entering the original two-byte SYSCALL. */
+static void interrupt_call(struct task *t, int restart)
+{
+    word nr = t->frame.rax;
+    if (restart == 2 && t->frame.rip >= 2 &&
+        (nr <= 1 || nr == 19 || nr == 20 || nr == 61 || nr == 247 ||
+         (nr == 202 && t->timeout == FOREVER))) {
+        t->frame.rip -= 2;
+    } else {
+        t->frame.rax = (word)-4;
+        if (t->state == SLEEP) {
+            word rem = nr == 35 ? t->frame.rsi : nr == 230 && !t->frame.rsi ? t->frame.r10 : 0;
+            if (rem) {
+                word elapsed = net_millis() - t->start;
+                word ms = t->timeout > elapsed ? t->timeout - elapsed : 0;
+                word remaining[] = {ms / 1000, (ms % 1000) * 1000000};
+                if (user_writable(rem, sizeof remaining))
+                    memcpy((void *)rem, remaining, sizeof remaining);
+                else t->frame.rax = (word)-14;
+            }
+        }
+    }
+    t->state = RUN;
+}
+#endif
+
 /* Only side-effect-free would-block results are retried. A short transfer
  * or delivered descriptor completes a syscall even if more data is due.
  * The saved frame belongs to the task, not to the scheduler's C stack. */
@@ -764,9 +881,17 @@ static int ready(unsigned slot)
         t->state = RUN;
     }
     if (t->state == SLEEP || t->state == FUTEX) {
-        if (!expired(t)) return 0;
-        t->frame.rax = t->state == SLEEP ? 0 : (word)-110;
-        t->state = RUN;
+        if (expired(t)) {
+            t->frame.rax = t->state == SLEEP ? 0 : (word)-110;
+            t->state = RUN;
+        }
+#ifdef NATIVE_DESKTOP
+        else if (runtime_child_ready(slot)) {
+            activate(slot);
+            interrupt_call(t, runtime_child_ready(slot));
+        }
+#endif
+        else return 0;
     }
     activate(slot);
     if (t->state == RETRY) {
@@ -774,11 +899,20 @@ static int ready(unsigned slot)
            Never redirect the pending transfer to a different file. */
         long rc = t->wait_file && vfs_fd_token((int)t->frame.rdi) != t->wait_file ?
                   -9 : invoke(&t->frame);
-        if (rc == BLOCKED) return 0;
+        if (rc == BLOCKED) {
+#ifdef NATIVE_DESKTOP
+            int restart = runtime_child_ready(slot);
+            if (!restart) return 0;
+            interrupt_call(t, restart);
+#else
+            return 0;
+#endif
+        } else {
+            t->frame.rax = rc;
+            t->state = RUN;
+        }
         vfs_release_send(slot); /* includes EBADF if the socket itself changed */
         t->wait_file = 0;
-        t->frame.rax = rc;
-        t->state = RUN;
     }
     t->timed = 0;
     return 1;
@@ -799,6 +933,12 @@ static void schedule(struct regs *r)
             if (!ready(next)) continue;
             *r = current.frame;
             __asm__ volatile ("fxrstor64 %0" :: "m"(current.fx) : "memory");
+#ifdef NATIVE_DESKTOP
+            if (runtime_deliver_child(r) < 0) {
+                finish(11); /* no valid handler, restorer or writable user stack */
+                continue;
+            }
+#endif
             return;
         }
         /* Every process is blocked. An IRQ only wakes this loop in ring 0. */
@@ -828,9 +968,22 @@ void syscall_dispatch(struct regs *r)
     long nr = r->rax;
     current.timed = 0;
     current.wait_file = 0;
+#ifdef NATIVE_DESKTOP
+    /* rt_sigreturn restores RAX itself. Its original value might even equal
+       the internal BLOCKED sentinel, so bypass the normal syscall epilogue. */
+    if (nr == 15) {
+        if (runtime_sigreturn(r) < 0) r->rax = (word)-22;
+        if (runtime_deliver_child(r) < 0) {
+            finish(11);
+            schedule(r);
+        }
+        return;
+    }
+#endif
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
-    diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202) ? r->rsi : 0);
+    diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202 || nr == 144) ?
+               r->rsi : (nr == 54 || nr == 55) ? r->rdx : 0);
 #endif
     if (rc == BLOCKED) {
         if (current.state == RUN) current.state = RETRY;
@@ -840,6 +993,12 @@ void syscall_dispatch(struct regs *r)
     }
     if (current.state != RUN || owner.stopped || owner.fatal || nr == 24 || nr == 62)
         schedule(r);
+#ifdef NATIVE_DESKTOP
+    else if (runtime_deliver_child(r) < 0) {
+        finish(11);
+        schedule(r);
+    }
+#endif
 }
 
 void process_fault(unsigned vector)

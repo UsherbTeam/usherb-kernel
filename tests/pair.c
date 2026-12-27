@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(test) do { \
@@ -137,8 +138,104 @@ static void records(int type)
     close(b);
 }
 
+static ssize_t send_identity(int fd, struct ucred identity)
+{
+    char byte = 'P';
+    struct iovec vec = { &byte, 1 };
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof identity)]; } buf = {0};
+    struct msghdr m = { .msg_iov = &vec, .msg_iovlen = 1,
+                        .msg_control = buf.data, .msg_controllen = sizeof buf.data };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_CREDENTIALS;
+    c->cmsg_len = CMSG_LEN(sizeof identity);
+    memcpy(CMSG_DATA(c), &identity, sizeof identity);
+    return sendmsg(fd, &m, MSG_NOSIGNAL);
+}
+
+static int receive_identity(int fd, pid_t pid, const char *expected, int flags)
+{
+    char bytes[8];
+    struct iovec vec = {bytes, sizeof bytes};
+    union { struct cmsghdr align;
+            char data[CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int))]; } buf;
+    struct msghdr m = { .msg_iov = &vec, .msg_iovlen = 1,
+                        .msg_control = buf.data, .msg_controllen = sizeof buf.data };
+    if (!strcmp(expected, "AB")) vec.iov_len = 2;
+    CHECK(recvmsg(fd, &m, flags | MSG_CMSG_CLOEXEC) == (ssize_t)strlen(expected));
+    CHECK(!(m.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) && !memcmp(bytes, expected, strlen(expected)));
+    int right = -1, found = 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        CHECK(c->cmsg_level == SOL_SOCKET);
+        if (c->cmsg_type == SCM_CREDENTIALS) {
+            struct ucred cred;
+            CHECK(!found && c->cmsg_len == CMSG_LEN(sizeof cred));
+            memcpy(&cred, CMSG_DATA(c), sizeof cred);
+            CHECK(cred.pid == pid && cred.uid == getuid() && cred.gid == getgid());
+            found = 1;
+        } else {
+            CHECK(right == -1 && c->cmsg_type == SCM_RIGHTS &&
+                  c->cmsg_len == CMSG_LEN(sizeof right));
+            memcpy(&right, CMSG_DATA(c), sizeof right);
+            CHECK(fcntl(right, F_GETFD) == FD_CLOEXEC);
+        }
+    }
+    CHECK(found);
+    return right;
+}
+
+/* Same channel as Firefox's crash reporter. The sender exits before the
+   receiver reads, so SO_PEERCRED alone cannot identify the message writer. */
+static void credentials(int type)
+{
+    int p[2], data[2], on = 1, value = 0;
+    socklen_t len = sizeof value;
+    CHECK(socketpair(AF_UNIX, type, 0, p) == 0);
+    CHECK(setsockopt(p[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof on) == 0);
+    CHECK(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
+    CHECK(!getsockopt(p[1], SOL_SOCKET, SO_PASSCRED, &value, &len) && value == 1);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, data) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) _exit(pass(p[0], data[1]) == 5 ? 0 : 1);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!close(data[1]));
+    struct ucred peer;
+    len = sizeof peer;
+    CHECK(!getsockopt(p[1], SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.pid == getpid());
+    struct ucred me = {getpid(), getuid(), getgid()};
+    CHECK(send_identity(p[0], me) == 1);
+    const char *part = type == SOCK_STREAM ? "AB" : "ABCDE";
+    int peek = receive_identity(p[1], pid, part, MSG_PEEK);
+    CHECK(peek >= 0 && !close(peek));
+    int copy = receive_identity(p[1], pid, part, 0);
+    CHECK(copy >= 0 && write(copy, "!", 1) == 1 && !close(copy));
+    char byte;
+    CHECK(read(data[0], &byte, 1) == 1 && byte == '!');
+    CHECK(!close(data[0]));
+    if (type == SOCK_STREAM) CHECK(receive_identity(p[1], pid, "CDE", 0) == -1);
+    CHECK(receive_identity(p[1], getpid(), "P", 0) == -1);
+
+    me.pid = pid;
+    CHECK(send_identity(p[0], me) == -1 && errno == EPERM && !readable(p[1]));
+    struct iovec vec = {&byte, 1};
+    struct msghdr m = { .msg_iov = &vec, .msg_iovlen = 1 };
+    CHECK(write(p[0], "T", 1) == 1);
+    CHECK(recvmsg(p[1], &m, 0) == 1 && (m.msg_flags & MSG_CTRUNC));
+    on = 0;
+    CHECK(!setsockopt(p[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof on));
+    CHECK(write(p[0], "N", 1) == 1);
+    CHECK(recvmsg(p[1], &m, 0) == 1 && !(m.msg_flags & MSG_CTRUNC));
+    close(p[0]);
+    close(p[1]);
+}
+
 int main(void)
 {
+    credentials(SOCK_SEQPACKET);
+    credentials(SOCK_DGRAM);
+    credentials(SOCK_STREAM);
     records(SOCK_DGRAM);
     records(SOCK_SEQPACKET);
     int stream[2];

@@ -7,6 +7,7 @@
 #include "display.h"
 #ifdef NATIVE_DESKTOP
 #include "kernel.h"
+#include "arch.h"
 #ifdef NATIVE_DIAGNOSTICS
 #include "packages.h"
 #include <elf.h>
@@ -53,6 +54,7 @@ struct runtime {
     struct action actions[64];
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
+    struct child_info pending;
 #ifdef NATIVE_DIAGNOSTICS
     struct moz_image moz[3];
 #endif
@@ -178,7 +180,7 @@ static void update(word i, word dirty)
    Large allocations use sparse x86-64 tables above 4 GiB. Keep the low
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
-#define FRAME_FIRST (512UL << 20)
+#define FRAME_FIRST VFS_IPC_END
 #define FRAME_END   LOW_PTES_START
 _Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame pool");
 #define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
@@ -1136,6 +1138,119 @@ static long change_pages(word addr, word length, word prot, int unmap)
 
 #endif
 
+#ifdef NATIVE_DESKTOP
+/* One non-nesting SIGCHLD frame per thread. The user copy gives libc its
+   usual handler ABI. Never use writable user memory as an iret or fxrstor
+   source. In particular a forged rt_sigreturn cannot set CS or RFLAGS. */
+#define CHLD_BIT (1UL << 16)
+struct saved_signal {
+    struct regs frame;
+    _Alignas(16) unsigned char fx[512];
+    word stack, mask;
+};
+/* The task array occupies the lower half of the 504 MiB reserve. */
+#define saved_signals ((struct saved_signal *)((504UL << 20) + (1UL << 19)))
+_Static_assert(sizeof(struct saved_signal) * RUNTIME_SLOTS <= (1UL << 19), "signal reserve");
+
+struct signal_context {
+    word flags, link, stack_pointer, stack_flags, stack_size;
+    word r8, r9, r10, r11, r12, r13, r14, r15;
+    word rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags;
+    word selectors, error, trap, oldmask, cr2, fpstate, reserved[8];
+    word mask;
+};
+struct signal_frame {
+    word restorer;
+    struct signal_context context;
+    struct child_info info;
+    unsigned char fpstate[512];
+};
+_Static_assert(sizeof(struct signal_context) == 304 &&
+               offsetof(struct signal_frame, fpstate) == 440, "x86-64 signal frame");
+
+void runtime_queue_child(unsigned parent, const struct child_info *info)
+{
+    /* PID 1 already uses the stage supervisor's wait/poll path. Like other
+       standard signals one pending bit represents all unreaped children. */
+    if (!parent || parent >= RUNTIME_SLOTS) return;
+    struct runtime *p = &spaces[parent].state;
+    const struct action *a = &p->actions[16];
+    if (!p->pid || a->handler <= 1 || p->pending.signo) return;
+    if (info->code >= 5 && (a->flags & 1)) return; /* SA_NOCLDSTOP */
+    p->pending = *info;
+}
+
+/* Return 2 if interrupted blocking I/O should restart after the handler. */
+int runtime_child_ready(unsigned slot)
+{
+    const struct thread_state *t = &threads[slot];
+    if (!t->tid || (t->mask & CHLD_BIT) || saved_signals[slot].stack) return 0;
+    const struct runtime *p = &spaces[t->owner].state;
+    if (!p->pending.signo || p->actions[16].handler <= 1) return 0;
+    return (p->actions[16].flags & 0x10000000UL) ? 2 : 1;
+}
+
+int runtime_deliver_child(struct regs *r)
+{
+    if (!runtime_child_ready(running)) return 0;
+    const struct action a = current.actions[16];
+    /* Use the libc restorer and the normal user stack. Reserve the SysV
+       red zone and give the handler a 16n+8 stack and aligned FP state. */
+    if (!(a.flags & 0x04000000UL) || !native_access(a.handler, 1, EXEC) ||
+        !native_access(a.restorer, 1, EXEC) || r->rsp < sizeof(struct signal_frame) + 192 ||
+        r->rsp > TOP || r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b)
+        return -1;
+    word fp = (r->rsp - 128 - 512) & ~63UL;
+    word sp = fp - offsetof(struct signal_frame, fpstate);
+    if (!native_access(sp, sizeof(struct signal_frame), WRITE)) return -1;
+
+    struct saved_signal *save = &saved_signals[running];
+    save->stack = sp;
+    save->mask = local.mask;
+    save->frame = *r;
+    __asm__ volatile ("fxsave64 %0" : "=m"(save->fx));
+    struct signal_frame *sf = (struct signal_frame *)sp;
+    memset(sf, 0, sizeof *sf);
+    sf->restorer = a.restorer;
+    sf->info = current.pending;
+    sf->context = (struct signal_context){
+        .flags = 2, .stack_flags = 2, /* UC_SIGCONTEXT_SS, SS_DISABLE */
+        .r8 = r->r8, .r9 = r->r9, .r10 = r->r10, .r11 = r->r11,
+        .r12 = r->r12, .r13 = r->r13, .r14 = r->r14, .r15 = r->r15,
+        .rdi = r->rdi, .rsi = r->rsi, .rbp = r->rbp, .rbx = r->rbx,
+        .rdx = r->rdx, .rax = r->rax, .rcx = r->rcx,
+        .rsp = r->rsp, .rip = r->rip, .eflags = r->flags,
+        .selectors = r->cs | (r->ss << 48), .fpstate = fp,
+        .oldmask = local.mask, .mask = local.mask
+    };
+    /* FXSAVE64 bytes 416..511 are reserved, not processor state. */
+    memcpy(sf->fpstate, save->fx, 416);
+    current.pending.signo = 0;
+    local.mask |= a.mask;
+    if (!(a.flags & 0x40000000UL)) local.mask |= CHLD_BIT;
+    if (a.flags & 0x80000000UL) current.actions[16].handler = 0;
+    r->rsp = sp;
+    r->rip = a.handler;
+    r->rdi = 17;
+    r->rsi = (word)&sf->info;
+    r->rdx = (word)&sf->context;
+    r->rax = 0;
+    r->flags = 0x202;
+    return 1;
+}
+
+int runtime_sigreturn(struct regs *r)
+{
+    struct saved_signal *save = &saved_signals[running];
+    if (!save->stack || r->rsp != save->stack + sizeof(word)) return -EINVAL;
+    *r = save->frame;
+    local.mask = save->mask;
+    __asm__ volatile ("fxrstor64 %0" :: "m"(save->fx) : "memory");
+    save->stack = 0;
+    return 0;
+}
+#endif
+
 static long signal_action(word sig, word action, word old, word size)
 {
     if (size != 8 || sig < 1 || sig > 64 ||
@@ -1147,7 +1262,12 @@ static long signal_action(word sig, word action, word old, word size)
         next.mask &= ~CANT_MASK;
     }
     if (old && put(old, slot, sizeof *slot)) return -EFAULT;
-    if (action) *slot = next;
+    if (action) {
+        *slot = next;
+#ifdef NATIVE_DESKTOP
+        if (sig == 17 && next.handler <= 1) current.pending.signo = 0;
+#endif
+    }
     return 0;
 }
 
@@ -1532,6 +1652,8 @@ void runtime_init(void)
     }
 #ifdef NATIVE_DESKTOP
     release_private();
+    current.pending.signo = 0;
+    saved_signals[running].stack = 0;
 #ifdef NATIVE_DIAGNOSTICS
     memset(current.moz, 0, sizeof current.moz);
 #endif
@@ -1598,6 +1720,12 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid)
     const struct space *parent = &spaces[active];
     child->state = current;
     child->state.pid = child_pid;
+#ifdef NATIVE_DESKTOP
+    child->state.pending.signo = 0;
+    /* A fork issued inside a handler can return through the same restorer
+       in each independent copy. A new pthread has no such frame. */
+    saved_signals[slot] = saved_signals[running];
+#endif
     threads[slot] = (struct thread_state){
         .fs = msr(FS_BASE), .gs = msr(GS_BASE), .mask = local.mask,
         .owner = slot, .tid = child_pid, .clear_tid = clear_tid
@@ -1639,6 +1767,9 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid)
 void runtime_clone_thread(unsigned slot, int tid, word tls, word clear_tid)
 {
     /* clone() has already validated the TLS pointer, TID and stack. */
+#ifdef NATIVE_DESKTOP
+    saved_signals[slot].stack = 0;
+#endif
     threads[slot] = (struct thread_state){
         .fs = tls == ~0UL ? msr(FS_BASE) : tls, .gs = msr(GS_BASE),
         .mask = local.mask, .owner = active, .tid = tid, .clear_tid = clear_tid
@@ -1797,11 +1928,35 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (!p) return -ESRCH;
         return nr == 124 ? p->sid : p->pgid;
     }
-    case 127: return b == 8 ? put(a, &zero, 8) : -EINVAL; /* rt_sigpending */
+    case 127: { /* rt_sigpending */
+        word pending = 0;
+#ifdef NATIVE_DESKTOP
+        if (current.pending.signo) pending = local.mask & CHLD_BIT;
+#endif
+        return b == 8 ? put(a, &pending, 8) : -EINVAL;
+    }
+    case 142: case 144: { /* sched_setparam / sched_setscheduler */
+        /* Qt workers start with PTHREAD_EXPLICIT_SCHED. The only policy
+         * available on this scheduler is SCHED_OTHER at priority zero. */
+        int policy = nr == 144 ? (int)b : 0, priority;
+        word addr = nr == 144 ? c : b;
+        if ((int)a < 0 || !addr || policy < 0) return -EINVAL;
+        if (!user_ok(addr, sizeof priority)) return -EFAULT;
+        memcpy(&priority, (const void *)addr, sizeof priority);
+        if (!process_state((int)a)) return -ESRCH;
+        if (policy == 1 || policy == 2)
+            return priority >= 1 && priority <= 99 ? -EPERM : -EINVAL;
+        if (priority != 0) return -EINVAL;
+        if (policy == 3 || policy == 5) return -EPERM;
+        return policy == 0 ? 0 : -EINVAL;
+    }
     case 143: case 145: /* sched_getparam / sched_getscheduler */
+        if ((int)a < 0) return -EINVAL;
         if (!process_state((int)a)) return -ESRCH;
         return nr == 145 ? 0 : put(b, &id_zero, sizeof id_zero); /* SCHED_OTHER */
-    case 146: case 147: return a ? -EINVAL : 0;
+    case 146: case 147:
+        if (a == 1 || a == 2) return nr == 146 ? 99 : 1;
+        return !a || a == 3 || a == 5 ? 0 : -EINVAL;
     case 158: /* arch_prctl */
         if (a == 0x1001 || a == 0x1002) {
             if (b && !user_ok(b, 1)) return -EPERM;
@@ -1822,6 +1977,11 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return now;
     }
     case 202: return futex(a, (unsigned)b, (unsigned)c, d, e, (unsigned)f);
+    case 203: /* sched_setaffinity: CPU 0 is the only online CPU */
+        if ((int)a < 0 || !b) return -EINVAL;
+        if (!process_state((int)a)) return -ESRCH;
+        if (!user_ok(c, b < sizeof(word) ? b : sizeof(word))) return -EFAULT;
+        return (*(const unsigned char *)c & 1) ? 0 : -EINVAL;
     case 204: { /* sched_getaffinity: raw syscall returns mask byte count */
         if (b < sizeof(word) || b % sizeof(word)) return -EINVAL;
         if (!process_state((int)a)) return -ESRCH;
