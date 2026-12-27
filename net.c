@@ -419,7 +419,7 @@ static int configure_dhcp(void)
 {
     unsigned long started = net_millis();
     uint32_t xid = transaction_id(started);
-    struct lease offer, lease;
+    struct lease offer = {0}, lease = {0};
     memset(local, 0, 4); /* DISCOVER and REQUEST use 0.0.0.0 */
     if (dhcp_step(xid, started, NULL, &offer) ||
         dhcp_step(xid, started, &offer, &lease)) return -1;
@@ -647,7 +647,7 @@ static int connect_tcp(struct connection *c)
         if (segment(c, SYN, NULL, 0)) return -1;
         unsigned long start = net_millis();
         while (net_millis() - start < 1500) {
-            struct incoming s;
+            struct incoming s = {0};
             int rc = incoming(c, &s);
             if (rc < 0) return -1;
             if (!rc || !(s.flags & ACK) || s.ack != c->seq + 1) continue;
@@ -749,7 +749,7 @@ static void close_tcp(struct connection *c, int got_fin)
     c->seq++;
     unsigned long start = net_millis();
     while (net_millis() - start < 300) {
-        struct incoming s;
+        struct incoming s = {0};
         int rc = incoming(c, &s);
         if (rc < 0 || (rc && (s.flags & RST))) return;
         if (!rc) continue;
@@ -789,7 +789,7 @@ static int exchange(struct connection *c, const byte *request, unsigned size,
             c->seq += size;
             sent = now;
         }
-        struct incoming s;
+        struct incoming s = {0};
         int rc = incoming(c, &s);
         if (rc < 0) return -1;
         if (!rc) continue;
