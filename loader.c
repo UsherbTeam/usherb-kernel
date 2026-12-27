@@ -377,11 +377,13 @@ static bool inspect32(struct elf *out, const uint8_t *image, size_t size,
 }
 #endif
 
-static int launch(const char *path, const uint8_t *image, size_t size,
+static int launch(const char *path, const uint8_t *image, size_t size, int shm_id,
                   unsigned argc, const char *const argv[], const char *const env[]) {
     struct elf program, linker = {0};
     bool compat = false;
-#ifdef NATIVE_DESKTOP
+#ifndef NATIVE_DESKTOP
+    (void)shm_id;
+#else
     struct program_header converted[128], ld32[128];
     bool direct_loader = false;
     compat = size >= 5 && !memcmp(image, "\177ELF\001", 5);
@@ -401,6 +403,9 @@ static int launch(const char *path, const uint8_t *image, size_t size,
 #endif
     if (compat && !inspect32(&program, image, size, converted, direct_loader))
         return -ENOEXEC;
+    /* No scripts, ELF64, static executables or alternate interpreters on
+       the descriptor path. inspect32 matched the packaged i386 linker. */
+    if (shm_id >= 0 && (!compat || !program.interp)) return -ENOEXEC;
 #endif
     if (!compat && !inspect_elf(&program, image, size, false)) return -ENOEXEC;
     const char *adjusted[MAX_POINTERS + 1];
@@ -457,6 +462,10 @@ static int launch(const char *path, const uint8_t *image, size_t size,
         }
     }
     if (!runtime_exec_room(need)) return -12;
+    /* All fallible checks are complete. No scheduling inside exec: the fd
+       held the source through validation. Pin it across unmapping and the
+       close-on-exec sweep until its last segment has been copied. */
+    if (shm_id >= 0) vfs_shm_ref(shm_id);
     if (compat) runtime_init32();
     else
 #endif
@@ -477,6 +486,9 @@ static int launch(const char *path, const uint8_t *image, size_t size,
     size_t pages = compat ? COUNT(modes) : IMAGE_PAGES;
     memset(modes, 0, pages);
     copy_segments(&program, modes);
+#ifdef NATIVE_DESKTOP
+    if (shm_id >= 0) vfs_shm_put(shm_id);
+#endif
     if (program.interp) copy_segments(&linker, modes);
     protect_segments(modes, pages, compat);
     uintptr_t sp = initial_stack(path, &program, linker.bias, argc, argv, envc, env, compat);
@@ -508,17 +520,36 @@ int launch_bash(unsigned argc, const char *const argv[], const char *const env[]
                       "archive <= 128 MiB\n");
         return -1;
     }
-    launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, argc, argv, env);
+    launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, -1, argc, argv, env);
     console_write("Bash ELF: could not start /bin/bash\n");
     return -1;
 }
+
+#ifdef NATIVE_DESKTOP
+int launch_memfd(int fd, unsigned argc, const char *const argv[], const char *const env[])
+{
+    unsigned long bytes;
+    const uint8_t *image;
+    int id = vfs_exec_memfd(fd, &image, &bytes);
+    if (id < 0) return id;
+    /* AT_EXECFN for execveat(fd, "", ..., AT_EMPTY_PATH). */
+    char path[24] = "/dev/fd/";
+    char digits[10];
+    unsigned n = 0, value = (unsigned)fd;
+    do { digits[n++] = '0' + value % 10; value /= 10; } while (value);
+    char *p = path + 8;
+    while (n) *p++ = digits[--n];
+    *p = 0;
+    return launch(path, image, bytes, id, argc, argv, env);
+}
+#endif
 
 int launch_program(const char *path, unsigned argc, const char *const argv[],
                    const char *const env[]) {
     unsigned long bytes;
     const uint8_t *image = pkg_lookup(path, &bytes);
     if (!image) return -ENOENT;
-    return launch(path, image, bytes, argc, argv, env);
+    return launch(path, image, bytes, -1, argc, argv, env);
 }
 
 static void hex(uintptr_t value) {

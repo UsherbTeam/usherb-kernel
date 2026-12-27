@@ -7,6 +7,7 @@ copy the redistributable into a VM archive. Only inspect the file headers.
 import hashlib
 import argparse
 from pathlib import Path
+import re
 import subprocess as sp
 import tarfile
 import tempfile
@@ -16,7 +17,7 @@ REPO = "https://repo.steampowered.com/steam/"
 KEY = "DB23C56BF0F377FD02970A2A84706F31879D59CB"
 
 
-def acquire(work):
+def acquire(work, manifest):
     home = work / "gpg"
     home.mkdir(mode=0o700)
     gpg = ["gpg", "--homedir", home, "--batch"]
@@ -47,14 +48,21 @@ def acquire(work):
     index = sp.check_output(["apt-cache", *opts, "show", "steam-launcher"], text=True)
     if f"SHA256: {digest}" not in index.splitlines():
         raise RuntimeError("Valve installer hash does not match the signed index")
+    if manifest is not None:
+        record, = (r for r in index.split("\n\n") if f"SHA256: {digest}" in r.splitlines())
+        relative, = (line[10:] for line in record.splitlines() if line.startswith("Filename: "))
+        if not re.fullmatch(r"pool/[A-Za-z0-9._+%/~:-]+[.]deb", relative) or ".." in relative:
+            raise RuntimeError("Unexpected Valve pool path")
+        manifest.extend(["/steam/" + relative, str(package.stat().st_size), digest])
     print("Validated stable package", package.name, digest, flush=True)
     sp.run(["dpkg-deb", "-f", package, "Depends", "Recommends"], check=True)
     sp.run(["dpkg-deb", "-x", package, work/"package"], check=True)
     return work/"package"
 
 
-def inspect(work, bootstrap=None):
-    directory = acquire(work)
+def inspect(work, bootstrap=None, manifest_path=None):
+    manifest = [] if manifest_path else None
+    directory = acquire(work, manifest)
     programs = 0
     for archive in sorted(directory.rglob("*.tar*")):
         if archive.is_symlink() or not archive.is_file() or not tarfile.is_tarfile(archive):
@@ -74,12 +82,20 @@ def inspect(work, bootstrap=None):
                 target.write_bytes(data)
                 info = sp.check_output(["readelf", "-Whld", target], text=True)
                 print("Valve bootstrap", entry.name, len(data))
-                if bootstrap and entry.name.removeprefix("./") == "ubuntu12_32/steam":
+                if (bootstrap or manifest_path) and entry.name.removeprefix("./") == "ubuntu12_32/steam":
                     if (not data.startswith(b"\x7fELF\x01\x01") or data[18:20] != b"\x03\x00"
                             or "Requesting program interpreter: /lib/ld-linux.so.2]" not in info):
                         raise RuntimeError("Valve bootstrap ABI changed. Review the new binary first.")
-                    with bootstrap.open("xb") as out:
-                        out.write(data)
+                    if bootstrap:
+                        with bootstrap.open("xb") as out:
+                            out.write(data)
+                    if manifest_path:
+                        inner = str(archive.relative_to(directory))
+                        if inner != "usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz":
+                            raise RuntimeError("Unexpected bootstrap location")
+                        if len(data) > 16 << 20 or len(manifest) != 3:
+                            raise RuntimeError("Oversized or ambiguous bootstrap")
+                        manifest.extend([str(len(data)), hashlib.sha256(data).hexdigest()])
                     print("Isolated diagnostic object", hashlib.sha256(data).hexdigest())
                 for line in info.splitlines():
                     if any(s in line for s in ("Class:", "Machine:", "Requesting program interpreter", "NEEDED")):
@@ -89,12 +105,19 @@ def inspect(work, bootstrap=None):
         raise RuntimeError("No bootstrap ELF found in this installer. Check the package layout.")
     if bootstrap and not bootstrap.is_file():
         raise RuntimeError("No compatible client object for the diagnostic VM")
+    if manifest_path:
+        if len(manifest) != 5:
+            raise RuntimeError("Cannot pin the official bootstrap")
+        # Only the HTTPS path, lengths and digests enter the downloadable VM.
+        manifest_path.write_text("\n".join(manifest) + "\n", encoding="ascii")
+        print("Pinned Valve package", manifest[0], manifest[1])
     print("Installer inspection only. No Steam process has been started.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--diagnostic-object", type=Path)
+    parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        inspect(Path(temp), args.diagnostic_object)
+        inspect(Path(temp), args.diagnostic_object, args.manifest)

@@ -5,6 +5,8 @@ set -euo pipefail
 make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
     test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
 readelf -Wl build/usherb.elf
+python3 host/steam_audit.py --manifest build/steam.manifest
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 for test in pty home resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done

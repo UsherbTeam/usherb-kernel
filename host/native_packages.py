@@ -103,7 +103,7 @@ def collect():
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
-                   "desktopuser", "webcheck", "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
+                   "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it
@@ -118,6 +118,8 @@ def collect():
         if name == "ld-linux.so.2":
             volume.add(source, "/lib/" + name)
     volume.dependencies(BUILD / "webcheck")
+    volume.dependencies(BUILD / "steam-probe")
+    volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
     # Use only the Mozilla root certificates from the distribution package.
     # Do not import the runner's locally installed trust anchors.
     roots = sorted(Path("/usr/share/ca-certificates/mozilla").glob("*.crt"))

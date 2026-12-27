@@ -97,7 +97,7 @@ enum { NSETS = 8, NWATCH = 64 };
 struct poll_event { unsigned events; uint64_t data; } __attribute__((packed));
 _Static_assert(sizeof(struct poll_event) == 12, "x86-64 epoll_event");
 struct watch { struct file *file; int fd; struct poll_event event; };
-struct pollset { unsigned used, cursor; struct watch watch[NWATCH]; };
+struct pollset { unsigned used, cursor, count; struct watch watch[NWATCH]; };
 
 /* Identity mapped, supervisor-only. No scheduler switch occurs during a
  * VFS call. Copy iovec metadata out of userspace before writing any data. */
@@ -273,6 +273,24 @@ static int memfd_noexec(const struct file *f)
 int vfs_memfd_noexec(int fd)
 {
     return memfd_noexec(get(fd));
+}
+
+/* Only a descriptor can designate an executable object. No filesystem
+ * pathname or printable /proc alias is resolved here. F_SEAL_WRITE, unlike
+ * F_SEAL_FUTURE_WRITE, cannot coexist with an older writable mapping. */
+int vfs_exec_memfd(int fd, const unsigned char **image, unsigned long *bytes)
+{
+    if (process_uid() != DESKTOP_UID) return -EPERM;
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != SHM_NODE || !current.fd[fd].cloexec || (f->flags & 3) == 1 ||
+        memfd_noexec(f) || !runtime_has_nx()) return -EACCES;
+    const struct shared_file *m = &ipc->shared[f->shm];
+    enum { REQUIRED = 1 | 2 | 4 | 8 }; /* seal, shrink, grow, write */
+    if ((m->seals & REQUIRED) != REQUIRED) return -EACCES;
+    *image = (const unsigned char *)shm_address(f->shm);
+    *bytes = m->length;
+    return (int)f->shm;
 }
 #endif
 
@@ -1217,13 +1235,25 @@ static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsig
  * subscriptions. Watches neither own references nor allow nesting. */
 static short file_poll(struct file *f, short events);
 
+/* Store a dense prefix. Browser workers typically watch only a handful of
+ * fds. Preserve the next ready position when a watch disappears. */
+static void remove_watch(struct pollset *set, unsigned slot)
+{
+    --set->count;
+    if (slot < set->count)
+        memmove(&set->watch[slot], &set->watch[slot + 1],
+                (set->count - slot) * sizeof *set->watch);
+    if (set->cursor > slot) --set->cursor;
+    if (set->cursor >= set->count) set->cursor = 0;
+}
+
 static void unwatch(struct file *f)
 {
     for (unsigned i = 0; i < NSETS; ++i) {
         struct pollset *set = &ipc->sets[i];
         if (!set->used) continue;
-        for (unsigned j = 0; j < NWATCH; ++j)
-            if (set->watch[j].file == f) set->watch[j].file = NULL;
+        for (unsigned j = set->count; j; --j)
+            if (set->watch[j - 1].file == f) remove_watch(set, j - 1);
     }
 }
 
@@ -1236,7 +1266,7 @@ static int epoll_open(int flags)
     for (unsigned i = 0; i < NSETS; ++i) {
         struct pollset *set = &ipc->sets[i];
         if (set->used) continue;
-        memset(set, 0, sizeof *set);
+        set->count = set->cursor = 0;
         set->used = 1;
         *f = (struct file){ .kind = EPOLL_NODE, .refs = 1, .flags = 2, .set = set };
         strcpy(f->path, "anon_inode:[eventpoll]");
@@ -1261,37 +1291,35 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
         if (event.events & ~(IN | OUT | ERR | HUP | RDNORM | WRNORM | RDHUP | 2u))
             return -EOPNOTSUPP;
     }
-    struct watch *empty = NULL;
-    for (unsigned i = 0; i < NWATCH; ++i) {
-        struct watch *w = &e->set->watch[i];
-        if (!w->file) empty = w;
+    struct pollset *set = e->set;
+    for (unsigned i = 0; i < set->count; ++i) {
+        struct watch *w = &set->watch[i];
         if (w->file != f || w->fd != fd) continue;
         if (op == 1) return -EEXIST;
-        if (op == 2) w->file = NULL;
+        if (op == 2) remove_watch(set, i);
         else w->event = event;
         return 0;
     }
     if (op != 1) return -ENOENT;
-    if (!empty) return -ENOSPC;
-    *empty = (struct watch){ f, fd, event };
+    if (set->count == NWATCH) return -ENOSPC;
+    set->watch[set->count++] = (struct watch){ f, fd, event };
     return 0;
 }
 
 static int epoll_scan(struct pollset *set, unsigned long dst, int limit)
 {
-    unsigned start = set->cursor;
+    unsigned index = set->cursor;
     int count = 0;
-    for (unsigned i = 0; i < NWATCH; ++i) {
-        unsigned index = (start + i) % NWATCH;
+    for (unsigned i = 0; i < set->count; ++i) {
         struct watch *w = &set->watch[index];
-        if (!w->file) continue;
+        if (++index == set->count) index = 0;
         struct poll_event out = w->event;
         out.events = file_poll(w->file, out.events);
         if (!out.events) continue;
         if (!limit) return 1; /* polling the epoll descriptor itself */
         memcpy((void *)dst, &out, sizeof out);
         dst += sizeof out;
-        set->cursor = (index + 1) % NWATCH;
+        set->cursor = index;
         if (++count == limit) break;
     }
     return count;

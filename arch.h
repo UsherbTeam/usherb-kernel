@@ -38,6 +38,7 @@ void int80_dispatch(struct regs *r);
 void compat_reset(void);
 void compat_save(void);
 void compat_restore(void);
+int launch_memfd(int fd, unsigned argc, const char *const argv[], const char *const env[]);
 _Noreturn void enter_user32(uintptr_t ip, uintptr_t sp);
 #endif
 int process_wants_reboot(void);

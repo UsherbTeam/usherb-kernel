@@ -29,7 +29,11 @@ def report():
               + ("PASS" if (BUILD / "https-ok").is_file() else "UNCONFIRMED"),
               "Firefox public HTTPS                    "
               + ("PASS" if (BUILD / "firefox.web-ok").is_file() else "UNCONFIRMED"),
-              "Steam is not bundled. The isolated loader probe does not test login or gameplay.",
+              "Two native windows, drag and activation "
+              + ("PASS" if (BUILD / "windows-ok").is_file() else "UNCONFIRMED"),
+              "Steam package download and sealed ELF   "
+              + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
+              "Steam is not bundled. The optional steam-probe does not test login or gameplay.",
               "", "PASS only covers the tested operation. It does not certify full application functionality.",
               "UNCONFIRMED means the operation failed or did not complete during the probe.",
               "Input tests use the guest keyboard and mouse. Kate saves a file, Dolphin creates a directory,",

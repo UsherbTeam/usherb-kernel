@@ -92,6 +92,7 @@ def resources():
         vm.run("threadscale", "threadscale OK", timeout=90)
         vm.run("sockscale", "sockscale OK", timeout=60)
         vm.run("desktopuser --test", "desktopuser OK", timeout=60)
+        vm.run("desktopuser --exec-test", "desktopuser exec OK", timeout=90)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -330,7 +331,7 @@ def application(name, direct=False, online=False):
                        "seeded")
             # Mozilla testing/profiles/common/user.js and Firefox 162's
             # remote/shared/RecommendedPreferences.sys.mjs (422-430).
-            # Only on temporary offline snapshots. No consent state is set.
+            # Only on temporary test snapshots. No consent state is set.
             # Do not change sandbox prefs or the distributed user profile.
             profile = "/home/desktop/" + ("test-profile" if direct else ".mozilla-usherb")
             vm.run(f"mkdir {profile} && echo created", "created")
@@ -462,6 +463,11 @@ if __name__ == "__main__":
             resources()
         elif sys.argv[1:] == ["multilib"]:
             multilib()
+        elif sys.argv[1:] == ["windows"]:
+            from windows import run_windows
+            with session() as vm:
+                run_windows(vm)
+            (MACHINE.parent / "windows-ok").touch()
         elif sys.argv[1:] == ["network"]:
             from internet import test_network
             test_network(session, MACHINE.parent)
@@ -469,6 +475,10 @@ if __name__ == "__main__":
             application("firefox", direct=True, online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
+        elif sys.argv[1:] == ["steam-fetch"]:
+            with session(nat=True) as vm:
+                vm.run("steam-probe --check", "Steam sealed i386 ELF SHA256 OK", timeout=270)
+            (MACHINE.parent / "steam-fetch-ok").touch()
         elif sys.argv[1:] == ["valve"]:
             check_valve_libraries()
         elif sys.argv[1:] == ["kpty"]:

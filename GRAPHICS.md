@@ -14,6 +14,7 @@
 | --- | --- |
 | Прямой доступ к экрану, фокус, мышь, клавиатура и RU/EN | [wmtest.c](examples/wmtest.c), [wmfont.h](examples/wmfont.h) |
 | Оболочка Никиты и её графика | [yde.c](examples/yde.c), [yde_gfx.h](examples/yde_gfx.h), [yde_font.h](examples/yde_font.h) |
+| Нативные окна, буферы memfd и маршрутизация ввода | [native_windows.h](examples/native_windows.h), [desktop_surface.h](examples/desktop_surface.h), [тест двух окон](tests/windows.py) |
 | VMware SVGA II | [svga.c](svga.c), [svga.h](svga.h), [шаблон](host/vmware.py) |
 | Рисование и видеорежим | [framebuffer.c](framebuffer.c), [framebuffer.h](framebuffer.h), [display.c](display.c), [display.h](display.h), [fbdev.h](fbdev.h), [fb_draw.h](fb_draw.h) |
 | PS/2, события и файловые устройства | [input.c](input.c), [input.h](input.h), [vfs.c](vfs.c), [kernel.c](kernel.c) |

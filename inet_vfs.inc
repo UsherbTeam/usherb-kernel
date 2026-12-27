@@ -122,11 +122,11 @@ static long ip_vectors(struct file *f, const struct vector *v, size_t count,
     inet_pump();
     int rc = writing ? inet_send(f->inet.id, data, bytes, ip, ip_port(&address)) :
                        inet_recv(f->inet.id, data, bytes, address.ip, &port,
-                                 (flags & MSG_PEEK) | (udp ? MSG_TRUNC : 0));
+                                 (flags & (MSG_PEEK | MSG_TRUNC)) | (udp ? MSG_TRUNC : 0));
     if (rc == -EAGAIN) return would_block(f, flags);
     if (rc < 0 || writing) return rc;
     size_t take = bytes < (unsigned)rc ? bytes : (unsigned)rc;
-    if (count > 1) {
+    if (count > 1 && (udp || !(flags & MSG_TRUNC))) {
         size_t used = 0;
         for (size_t i = 0; i < count && used < take; ++i) {
             size_t n = v[i].len < take - used ? v[i].len : take - used;

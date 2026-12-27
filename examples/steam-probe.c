@@ -1,0 +1,220 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Optional diagnostic, not a Steam client. No runner-provided binaries,
+ * account or persistent installation. The VM only contains release hashes. */
+#define _GNU_SOURCE
+#include <archive.h>
+#include <archive_entry.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define HOST "repo.steampowered.com"
+#define LIMIT (64u << 20)
+#define CHECK(x) do { if (!(x)) { \
+    fprintf(stderr, "steam-probe: %s failed (line %d, errno %d)\n", #x, __LINE__, errno); \
+    ERR_print_errors_fp(stderr); exit(1); } } while (0)
+
+struct bytes { unsigned char *p; size_t n; };
+
+static void verify(struct bytes data, size_t size, const char *digest)
+{
+    unsigned char hash[32];
+    unsigned n;
+    char actual[65];
+    CHECK(data.n == size);
+    CHECK(EVP_Digest(data.p, size, hash, &n, EVP_sha256(), NULL) && n == 32);
+    for (unsigned i = 0; i < n; ++i) snprintf(actual + 2*i, 3, "%02x", hash[i]);
+    CHECK(!strcmp(digest, actual));
+}
+
+static int ready(int fd, short events)
+{
+    struct pollfd p = {.fd = fd, .events = events};
+    int rc;
+    do rc = poll(&p, 1, 30000); while (rc < 0 && errno == EINTR);
+    return rc == 1;
+}
+
+static int dial(void)
+{
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
+    CHECK(!getaddrinfo(HOST, "443", &hints, &list));
+    int fd = -1;
+    for (struct addrinfo *a = list; a; a = a->ai_next) {
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) continue;
+        if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
+        if (errno == EINPROGRESS && ready(fd, POLLOUT)) {
+            int error = 0;
+            socklen_t len = sizeof error;
+            if (!getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error) break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(list);
+    CHECK(fd >= 0);
+    return fd;
+}
+
+static void wait_tls(SSL *s, int result)
+{
+    int error = SSL_get_error(s, result);
+    CHECK(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE);
+    CHECK(ready(SSL_get_fd(s), error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT));
+}
+
+static struct bytes fetch(const char *path, size_t size)
+{
+    int fd = dial(), rc;
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    CHECK(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION));
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    CHECK(SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt", NULL));
+    SSL *s = SSL_new(ctx);
+    CHECK(s && SSL_set_fd(s, fd) && SSL_set1_host(s, HOST) && SSL_set_tlsext_host_name(s, HOST));
+    while ((rc = SSL_connect(s)) != 1) wait_tls(s, rc);
+    CHECK(SSL_get_verify_result(s) == X509_V_OK && SSL_get0_peer_certificate(s));
+    char request[2048];
+    int n = snprintf(request, sizeof request,
+                     "GET %s HTTP/1.0\r\nHost: " HOST "\r\nConnection: close\r\n\r\n", path);
+    CHECK(n > 0 && (size_t)n < sizeof request);
+    while ((rc = SSL_write(s, request, n)) <= 0) wait_tls(s, rc);
+    CHECK(rc == n);
+    /* Fixed-size package, no redirect, transformation or chunked transfer.
+       Read exactly the signed length and verify it before any parsing. */
+    struct bytes data = { malloc(size), 0 };
+    CHECK(data.p);
+    char header[16385] = {0};
+    size_t used = 0;
+    for (;;) {
+        CHECK(used + 1 < sizeof header);
+        rc = SSL_read(s, header + used, sizeof header - 1 - used);
+        if (rc <= 0) { wait_tls(s, rc); continue; }
+        used += rc;
+        char *end = strstr(header, "\r\n\r\n");
+        if (!end) continue;
+        CHECK(!strncmp(header, "HTTP/1.1 200 ", 13) || !strncmp(header, "HTTP/1.0 200 ", 13));
+        *end = 0;
+        CHECK(!strcasestr(header, "\r\nTransfer-Encoding:"));
+        data.n = used - (end + 4 - header);
+        CHECK(data.n <= size);
+        memcpy(data.p, end + 4, data.n);
+        break;
+    }
+    while (data.n < size) {
+        rc = SSL_read(s, data.p + data.n, size - data.n);
+        if (rc <= 0) { wait_tls(s, rc); continue; }
+        if (data.n / 4194304 != (data.n + rc) / 4194304)
+            printf("Steam download %zu MiB\n", (data.n + rc) >> 20);
+        data.n += rc;
+    }
+    SSL_shutdown(s);
+    SSL_free(s);
+    SSL_CTX_free(ctx);
+    close(fd);
+    return data;
+}
+
+/* Extract only regular members to bounded memory. No package scripts,
+ * filesystem paths, symlinks, external filters or owner metadata. */
+static struct bytes member(struct bytes input, const char *name)
+{
+    struct archive *a = archive_read_new();
+    CHECK(a);
+    archive_read_support_format_ar(a);
+    archive_read_support_format_tar(a);
+    CHECK(archive_read_support_filter_xz(a) == ARCHIVE_OK);
+    CHECK(archive_read_support_filter_zstd(a) == ARCHIVE_OK);
+    CHECK(archive_read_support_filter_gzip(a) == ARCHIVE_OK);
+    CHECK(archive_read_open_memory(a, input.p, input.n) == ARCHIVE_OK);
+    struct bytes out = {0};
+    struct archive_entry *e;
+    while (archive_read_next_header(a, &e) == ARCHIVE_OK) {
+        const char *path = archive_entry_pathname(e);
+        if (!path) continue;
+        if (!strncmp(path, "./", 2)) path += 2;
+        if (name ? strcmp(path, name) : (strcmp(path, "data.tar.xz") &&
+            strcmp(path, "data.tar.zst") && strcmp(path, "data.tar.gz"))) continue;
+        CHECK(archive_entry_filetype(e) == AE_IFREG && !archive_entry_hardlink(e));
+        CHECK(archive_entry_size(e) > 0 && archive_entry_size(e) <= LIMIT);
+        out.n = archive_entry_size(e);
+        out.p = malloc(out.n);
+        CHECK(out.p);
+        CHECK(archive_read_data(a, out.p, out.n) == (ssize_t)out.n);
+        break;
+    }
+    archive_read_free(a);
+    free(input.p);
+    CHECK(out.p);
+    return out;
+}
+
+int main(int argc, char **argv)
+{
+    setbuf(stdout, NULL);
+    if (argc != 2 || (strcmp(argv[1], "--check") && strcmp(argv[1], "--run"))) {
+        puts("steam-probe --check | --run   (downloads the official bootstrap only)");
+        puts("Experimental. No desktop, login or games. Do not enter credentials.");
+        return 2;
+    }
+    if (!getuid()) {
+        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/steam-probe", argv[1], NULL);
+        perror("desktopuser");
+        return 1;
+    }
+    CHECK(getuid() == 1000 && geteuid() == 1000 && getgid() == 1000 && getegid() == 1000);
+    char path[1024], digest[65], elf_digest[65];
+    size_t size, elf_size;
+    FILE *f = fopen("/usr/share/usherb/steam.manifest", "r");
+    CHECK(f && fscanf(f, "%1023s %zu %64s %zu %64s", path, &size, digest,
+                      &elf_size, elf_digest) == 5);
+    fclose(f);
+    CHECK(!strncmp(path, "/steam/pool/", 12) && size && size <= LIMIT &&
+          elf_size && elf_size <= (16u << 20));
+    puts("Steam bootstrap diagnostic (UID 1000). No login or game support.");
+    printf("Downloading %zu bytes from https://" HOST "%s\n", size, path);
+    struct bytes deb = fetch(path, size);
+    verify(deb, size, digest);
+    puts("Valve package SHA256 OK");
+    struct bytes tar = member(deb, NULL);
+    struct bytes boot = member(tar, "usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz");
+    struct bytes elf = member(boot, "ubuntu12_32/steam");
+    verify(elf, elf_size, elf_digest);
+    int fd = memfd_create("steam", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    CHECK(fd >= 0 && !ftruncate(fd, elf.n));
+    for (size_t pos = 0; pos < elf.n;) {
+        ssize_t n = write(fd, elf.p + pos, elf.n - pos);
+        CHECK(n > 0);
+        pos += n;
+    }
+    CHECK(!fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK));
+    memset(elf.p, 0, elf.n);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    for (size_t pos = 0; pos < elf.n;) {
+        ssize_t n = read(fd, elf.p + pos, elf.n - pos);
+        CHECK(n > 0);
+        pos += n;
+    }
+    verify(elf, elf_size, elf_digest);
+    free(elf.p);
+    puts("Steam sealed i386 ELF SHA256 OK");
+    if (!strcmp(argv[1], "--check")) return 0;
+    char *args[] = { "steam", NULL };
+    char *env[] = {"PATH=/usr/bin:/bin", "HOME=/home/guest", "TMPDIR=/tmp/guest",
+                   "USER=desktop", "LOGNAME=desktop", "LANG=C", "LD_LIBRARY_PATH=/lib32", NULL};
+    puts("Starting Valve bootstrap on Usherb (no X11 session)");
+    syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
+    perror("steam-probe: execveat");
+    return 126;
+}

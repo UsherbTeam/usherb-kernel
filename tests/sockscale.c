@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -106,8 +107,36 @@ static void batch(int drain)
     }
 }
 
+/* Deleting a watch or closing a dup must not starve the next ready fd. */
+static void rotate(void)
+{
+    int p[4], ep = epoll_create1(0);
+    CHECK(0, ep >= 0);
+    CHECK(0, !socketpair(AF_UNIX, SOCK_STREAM, 0, p));
+    p[2] = dup(p[0]);
+    p[3] = dup(p[1]);
+    for (int i = 0; i < 4; ++i) {
+        struct epoll_event e = {.events = EPOLLOUT, .data.u32 = i};
+        CHECK(i, !epoll_ctl(ep, EPOLL_CTL_ADD, p[i], &e));
+    }
+    struct epoll_event out[4];
+    unsigned seen = 0;
+    for (int i = 0; i < 4; ++i) {
+        CHECK(i, epoll_wait(ep, out, 1, 0) == 1 && out->data.u32 < 4);
+        seen |= 1u << out->data.u32;
+    }
+    CHECK(4, seen == 15);
+    CHECK(4, epoll_wait(ep, out, 1, 0) == 1);
+    CHECK(4, !epoll_ctl(ep, EPOLL_CTL_DEL, p[1], NULL));
+    CHECK(4, !close(p[0]) && !close(p[2]));
+    CHECK(4, epoll_wait(ep, out, 4, 0) == 1 && out->data.u32 == 3);
+    CHECK(4, !close(p[1]) && !close(p[3]) && epoll_wait(ep, out, 4, 0) == 0);
+    CHECK(4, !close(ep));
+}
+
 int main(void)
 {
+    rotate();
     batch(0);
     batch(1);
     return puts("sockscale OK") < 0;

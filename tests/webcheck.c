@@ -75,6 +75,7 @@ static void fixture(const char *arg)
         int bytes = 0;
         CHECK(!ioctl(s, FIONREAD, &bytes) && bytes > 0);
         char header[1024] = {0};
+        CHECK(recv(s, header, 1, MSG_TRUNC | MSG_PEEK) == 1 && !*header);
         CHECK(recv(s, header, 1, MSG_PEEK) == 1 && *header == 'H');
         int blocking = 0;
         CHECK(!ioctl(s, FIONBIO, &blocking));

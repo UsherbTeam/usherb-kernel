@@ -673,6 +673,66 @@ static int exec_arg(word base, unsigned index, size_t width, const char **arg)
     return 0;
 }
 
+/* Both exec entry points copy vectors before replacing the address space.
+ * A nonnegative fd is strictly a sealed image, never a package or script. */
+static long exec_image(const char *path, int shell, int fd, word argv, word envp, size_t width)
+{
+    /* An ELF program replaces the current image. Preserve both argument vectors
+       outside userspace until the new initial stack has been built. */
+    const char *vec[2][MAX_ARGS] = {{0}};
+#ifdef NATIVE_DESKTOP
+    /* exec is non-preemptible. Retain the strings across image reset
+       without consuming a second 128 KiB kernel stack. */
+    char (*storage)[128 * 1024] = (void *)(505UL * MIB);
+    char *values = *storage;
+    const size_t capacity = sizeof *storage;
+#else
+    char values[8192];
+    const size_t capacity = sizeof values;
+#endif
+    size_t used = 0;
+    unsigned argc = 0;
+    for (int v = 0; v < 2; v++) {
+        unsigned long base = v ? envp : argv;
+        if (!base) continue;
+        for (unsigned i = 0; ; ++i) {
+            const char *arg;
+            if (exec_arg(base, i, width, &arg)) return -14;
+            if (!arg) break;
+            if (i == MAX_ARGS - 1 || !user_str((unsigned long)arg, capacity - used))
+                return -7;
+            vec[v][i] = strcpy(values + used, arg);
+            used += strlen(arg) + 1;
+            if (!v) ++argc;
+        }
+    }
+    if (!argc || (fd >= 0 && !*vec[0][0])) return -22;
+    const char *interpreter = shell || fd >= 0 ? NULL : script_shell(path);
+    if (interpreter) {
+        if (argc + 1 >= MAX_ARGS) return -7;
+        for (unsigned i = argc; i > 1; --i) vec[0][i] = vec[0][i - 1];
+        vec[0][0] = interpreter;
+        vec[0][1] = path;
+        ++argc;
+        shell = 1;
+    } else if (shell && argc == 1) vec[0][argc++] = "--noediting";
+    char previous[512];
+    strcpy(previous, executable);
+    strcpy(executable, interpreter ? "/bin/bash" : path);
+    int was_execed = current.execed;
+    current.execed = 1;
+    int rc;
+#ifdef NATIVE_DESKTOP
+    if (fd >= 0) rc = launch_memfd(fd, argc, vec[0], vec[1]);
+    else
+#endif
+        rc = shell ? launch_bash(argc, vec[0], vec[1]) :
+                     launch_program(path, argc, vec[0], vec[1]);
+    current.execed = was_execed;
+    strcpy(executable, previous); /* exec only returns on failure */
+    return rc;
+}
+
 /* Dispatch small compiled user programs by their virtual filesystem paths.
  * Copy argv first so no pointers into the old image survive the replacement. */
 static long exec_tool(struct regs *r)
@@ -694,57 +754,8 @@ static long exec_tool(struct regs *r)
     else if (pkg_exec(path)) cmd = path; /* /etc/runit/[123], /sbin/runit */
     else return -2;
     int shell = !strcmp(cmd, "bash") || !strcmp(cmd, "sh");
-    if (shell || pkg_exec(path)) {
-        /* An ELF program replaces the current image. Preserve both argument vectors
-           outside userspace until the new initial stack has been built. */
-        const char *vec[2][MAX_ARGS] = {{0}};
-#ifdef NATIVE_DESKTOP
-        /* exec is non-preemptible. Retain the strings across image reset
-           without consuming a second 128 KiB kernel stack. */
-        char (*storage)[128 * 1024] = (void *)(505UL * MIB);
-        char *values = *storage;
-        const size_t capacity = sizeof *storage;
-#else
-        char values[8192];
-        const size_t capacity = sizeof values;
-#endif
-        size_t used = 0;
-        unsigned argc = 0;
-        for (int v = 0; v < 2; v++) {
-            unsigned long base = v ? r->rdx : r->rsi;
-            if (!base) continue;
-            for (unsigned i = 0; ; ++i) {
-                const char *arg;
-                if (exec_arg(base, i, width, &arg)) return -14;
-                if (!arg) break;
-                if (i == MAX_ARGS - 1 || !user_str((unsigned long)arg, capacity - used))
-                    return -7;
-                vec[v][i] = strcpy(values + used, arg);
-                used += strlen(arg) + 1;
-                if (!v) ++argc;
-            }
-        }
-        if (!argc) return -22;
-        const char *interpreter = shell ? NULL : script_shell(path);
-        if (interpreter) {
-            if (argc + 1 >= MAX_ARGS) return -7;
-            for (unsigned i = argc; i > 1; --i) vec[0][i] = vec[0][i - 1];
-            vec[0][0] = interpreter;
-            vec[0][1] = path;
-            ++argc;
-            shell = 1;
-        } else if (shell && argc == 1) vec[0][argc++] = "--noediting";
-        char previous[512];
-        strcpy(previous, executable);
-        strcpy(executable, interpreter ? "/bin/bash" : path);
-        int was_execed = current.execed;
-        current.execed = 1;
-        int rc = shell ? launch_bash(argc, vec[0], vec[1]) :
-                        launch_program(path, argc, vec[0], vec[1]);
-        current.execed = was_execed;
-        strcpy(executable, previous); /* exec only returns on failure */
-        return rc;
-    }
+    if (shell || pkg_exec(path))
+        return exec_image(path, shell, -1, r->rsi, r->rdx, width);
     unsigned match = 0;
     while (names[match] && strcmp(names[match], cmd)) ++match;
     if (!names[match]) return -2;
@@ -879,6 +890,17 @@ static long invoke(struct regs *r)
         return fork_child(r, (a & set) ? d : 0, (a & clear) ? d : 0, 0, 0);
     }
     case 57: case 58: return fork_child(r, 0, 0, nr == 58, 0);
+#ifdef NATIVE_DESKTOP
+    case 322: /* execveat: only a sealed memfd and the empty pathname */
+        if (process_uid() != DESKTOP_UID) return -1;
+        if (active != current.leader || has_siblings()) return -16;
+        if (e != 0x1000) return -22;
+        if (!user_ok(b, 1)) return -14;
+        if (*(const char *)b) return -22;
+        if ((unsigned)a >= VFS_FD_LIMIT) return -9;
+        /* /proc/PID/exe must not resolve to an unrelated reused fd. */
+        return exec_image("/memfd:sealed (deleted)", 0, (int)a, c, d, sizeof(word));
+#endif
     case 59:
         if (active != current.leader || has_siblings()) return -16; /* EBUSY */
         return exec_tool(r);

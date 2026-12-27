@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/utsname.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -123,16 +125,113 @@ static int verify(void)
     return 0;
 }
 
+/* This test uses the same Ubuntu i386 PIE as the normal multilib check.
+ * No proprietary client or account is required. */
+#define PROBE "/usr/bin/elf32pie"
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 8u
+#endif
+enum { IMAGE_SEALS = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL };
+
+static int probe_image(unsigned extra, int *out)
+{
+    int src = open(PROBE, O_RDONLY | O_CLOEXEC);
+    int fd = memfd_create("probe32", MFD_ALLOW_SEALING | MFD_CLOEXEC | extra);
+    CHECK(src >= 0 && fd >= 0);
+    char buf[8192];
+    ssize_t n;
+    while ((n = read(src, buf, sizeof buf)) > 0) CHECK(write(fd, buf, n) == n);
+    CHECK(!n && !close(src));
+    *out = fd;
+    return 0;
+}
+
+static long probe_exec(int fd, const char *path, int flags)
+{
+    char *args[] = {PROBE, NULL};
+    char *env[] = {"LD_LIBRARY_PATH=/lib32", "HOME=" DESKTOP_HOME,
+                   "TMPDIR=" DESKTOP_TMP, "LANG=C", NULL};
+    return syscall(SYS_execveat, fd, path, args, env, flags);
+}
+
+static int root_negative(void)
+{
+    struct utsname name;
+    CHECK(!uname(&name) && !strcmp(name.sysname, "Usherb") && getuid() == 0);
+    int fd;
+    CHECK(!probe_image(0, &fd));
+    CHECK(!fcntl(fd, F_ADD_SEALS, IMAGE_SEALS));
+    CHECK(DENIED(probe_exec(fd, "", AT_EMPTY_PATH)));
+    CHECK(!close(fd));
+    return 0;
+}
+
+static int exec_child(int signal_fd)
+{
+    CHECK(identity());
+    CHECK(probe_exec(-1, "", AT_EMPTY_PATH) == -1 && errno == EBADF);
+    int fd = open(PROBE, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);
+    CHECK(!close(fd));
+    fd = memfd_create("truncated", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    CHECK(fd >= 0 && write(fd, "\177ELF\001", 5) == 5);
+    CHECK(!fcntl(fd, F_ADD_SEALS, IMAGE_SEALS));
+    CHECK(probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == ENOEXEC);
+    CHECK(fcntl(fd, F_GET_SEALS) == IMAGE_SEALS && !close(fd));
+    CHECK(!probe_image(MFD_NOEXEC_SEAL, &fd));
+    CHECK(!fcntl(fd, F_ADD_SEALS, IMAGE_SEALS));
+    CHECK(probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);
+    CHECK(!close(fd));
+    CHECK(!probe_image(0, &fd));
+    CHECK(probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);
+    CHECK(!fcntl(fd, F_ADD_SEALS, IMAGE_SEALS & ~F_SEAL_SEAL));
+    CHECK(probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);
+    CHECK(!fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL));
+    CHECK(probe_exec(fd, PROBE, AT_EMPTY_PATH) == -1 && errno == EINVAL);
+    CHECK(probe_exec(fd, "", 0) == -1 && errno == EINVAL);
+    CHECK(!fcntl(fd, F_SETFD, 0));
+    CHECK(probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);
+    CHECK(!fcntl(fd, F_SETFD, FD_CLOEXEC));
+    CHECK(write(signal_fd, "Y", 1) == 1);
+    /* Only the child holds this fd, and the close-on-exec sweep drops it. */
+    probe_exec(fd, "", AT_EMPTY_PATH);
+    return failed(__LINE__);
+}
+
+static int exec_test(void)
+{
+    /* A negative case accidentally reaching main would itself exit zero.
+       Require a marker from beyond all rejections as well as a clean exit. */
+    int p[2];
+    CHECK(!pipe2(p, O_CLOEXEC));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(p[0]);
+        _exit(exec_child(p[1]));
+    }
+    close(p[1]);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    char mark;
+    CHECK(read(p[0], &mark, 1) == 1 && mark == 'Y');
+    close(p[0]);
+    puts("desktopuser exec OK");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--verify")) return verify();
     int test = argc == 2 && !strcmp(argv[1], "--test");
+    int exec = argc == 2 && !strcmp(argv[1], "--exec-test");
     int lib32 = argc > 1 && !strcmp(argv[1], "--lib32");
     int first = 1 + lib32;
-    if (!test && (argc <= first || argv[first][0] != '/')) {
-        fputs("usage: desktopuser --test | [--lib32] /path/to/program [args ...]\n", stderr);
+    if (!test && !exec && (argc <= first || argv[first][0] != '/')) {
+        fputs("usage: desktopuser --test | --exec-test | [--lib32] /path/to/program [args ...]\n", stderr);
         return 2;
     }
+    if (exec) CHECK(!root_negative());
     if (test) CHECK(dup2(2, 63) == 63);
     if (syscall(USHERB_ENTER_DESKTOP) != 0) {
         if (errno == EEXIST)
@@ -142,6 +241,7 @@ int main(int argc, char **argv)
         return 1;
     }
     CHECK(identity());
+    if (exec) return exec_test();
     /* Never forward root's environment, Wayland descriptors or X11 settings. */
     char *env[] = { "HOME=" DESKTOP_HOME, "USER=desktop", "LOGNAME=desktop",
                     "TMPDIR=" DESKTOP_TMP, "XDG_RUNTIME_DIR=" DESKTOP_TMP,
