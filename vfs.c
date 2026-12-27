@@ -56,6 +56,7 @@ static int status(int fs_result)
 struct file {
     unsigned refs, flags;
     uint64_t proc_tag;
+    unsigned long token;
     enum kind kind;
     union { unsigned shm; int semaphore; };
     union {
@@ -82,6 +83,17 @@ static int archive_only;
 static struct file *get(int fd)
 {
     return (unsigned)fd < NFD ? current.fd[fd].file : NULL;
+}
+
+/* A thread sleeping on a descriptor must never repeat an I/O operation
+ * on a replacement file after a sibling does close/open or dup2. Tokens
+ * identify open descriptions, so ordinary dup does not invalidate one. */
+unsigned long vfs_fd_token(int fd)
+{
+    struct file *f = get(fd);
+    if (!f) return 0;
+    if (!f->token) f->token = ++next_generation;
+    return f->token;
 }
 
 #include "ipc.inc"
@@ -135,6 +147,7 @@ static void release_file(struct file *f)
 {
     if (!f || --f->refs) return;
     f->proc_tag = 0;
+    f->token = 0;
     unwatch(f);
     if (f->kind == EPOLL_NODE) f->set->used = 0;
     if (f->kind == SOCKET_NODE) close_endpoint(f->socket);
@@ -153,22 +166,30 @@ static void drop(int fd)
     current.fd[fd] = (struct descriptor){0};
 }
 
-void vfs_fork(unsigned slot)
+void vfs_thread(unsigned slot)
 {
     if (slot >= VFS_SLOTS || slot == active_slot) return;
     generation[slot] = ++next_generation;
+    proc_inherit(slot);
+}
+
+void vfs_fork(unsigned slot)
+{
+    if (slot >= VFS_SLOTS || slot == active_slot) return;
+    vfs_thread(slot);
     contexts[slot] = current;
     for (int i = 0; i < NFD; ++i)
         if (get(i)) ++get(i)->refs;
 }
 
-void vfs_switch(unsigned slot)
+void vfs_switch(unsigned leader_slot)
 {
-    if (slot < VFS_SLOTS) active_slot = slot;
+    if (leader_slot < VFS_SLOTS) active_slot = leader_slot;
 }
 
 void vfs_exec(void)
 {
+    thread_names[active_slot] = (struct task_name){0};
     for (int i = 0; i < NFD; ++i)
         if (current.fd[i].cloexec) drop(i);
 }
@@ -452,8 +473,9 @@ int vfs_resolve(const char *arg, char *out) { return resolve(CWD, arg, out, 0); 
 
 static int user_path(int at, unsigned long addr, int flags, char *path, int creating_dir)
 {
-    if (!user_str(addr, PATH)) return -EFAULT;
-    const char *p = (const char *)addr;
+    if (!addr && !(flags & EMPTY_PATH)) return -EFAULT;
+    if (addr && !user_str(addr, PATH)) return -EFAULT;
+    const char *p = addr ? (const char *)addr : "";
     if (*p) return resolve(at, p, path, creating_dir);
     if (!(flags & EMPTY_PATH)) return -ENOENT;
     if (at != CWD && !get(at)) return -EBADF;
@@ -510,7 +532,8 @@ static int open_file(const char *p, unsigned flags)
     struct file *f = free_file();
     if (!f) return -EMFILE;
     const char *target = link_target(p);
-    if ((target || EQ(p, "/proc/self")) && (flags & NOFOLLOW)) return -ELOOP;
+    if ((flags & NOFOLLOW) && (target || EQ(p, "/proc/self") || EQ(p, "/proc/thread-self")))
+        return -ELOOP;
     if (target) p = target;
     size_t size;
     int type = inspect(p, &size);
@@ -529,7 +552,8 @@ static int open_file(const char *p, unsigned flags)
     if (type == COMMAND || type == SHM_NODE || type == SOCKET_NODE ||
         type == EPOLL_NODE || type == EVENT_NODE)
         return -EACCES;
-    if ((type == PACKAGE_NODE || type == PROC_NODE) && (flags & (3 | TRUNC))) return -EROFS;
+    if ((flags & (3 | TRUNC)) &&
+        (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_name(p)))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
     if (type == FB_NODE) {
@@ -556,6 +580,7 @@ int vfs_init(void)
 {
     active_slot = 0;
     generation[0] = ++next_generation;
+    memset(thread_names, 0, sizeof thread_names);
     memset(files, 0, sizeof files);
     memset(ipc, 0, sizeof *ipc);
     memset(contexts, 0, sizeof contexts);
@@ -567,15 +592,20 @@ int vfs_init(void)
     return rc;
 }
 
-/* Only immutable archive data may back file mappings. The mapping is
- * independent of the shared descriptor offset and survives close(). */
+/* The private mapping path copies bytes synchronously, including keymaps
+ * sent over Wayland as sealed memfds. MAP_SHARED uses vfs_shm_get instead.
+ * Never lend a pointer to a write-only file or a non-file descriptor. */
 const unsigned char *vfs_mapping(int fd, unsigned long *size)
 {
     struct file *f = get(fd);
     if (!size) return NULL;
     *size = 0;
-    if (!f || f->kind != PACKAGE_NODE) return NULL;
-    return pkg_lookup(f->path, size);
+    if (!f || (f->flags & 3) == 1) return NULL;
+    if (f->kind == SHM_NODE) {
+        *size = ipc->shared[f->shm].length;
+        return (const unsigned char *)shm_address(f->shm);
+    }
+    return f->kind == PACKAGE_NODE ? pkg_lookup(f->path, size) : NULL;
 }
 
 /* This console is monochrome. Discard SGR color controls even when
@@ -624,7 +654,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     }
     if (f->kind == EVENT_NODE) return event_io(f, buf, count, writing);
     if (f->kind == SHM_NODE) return shm_io(f, buf, count, writing);
-    if (f->kind == PROC_NODE) return writing ? -EROFS : proc_read(f, buf, count);
+    if (f->kind == PROC_NODE) return proc_io(f, buf, count, writing);
     if (f->kind == PIPE_NODE || f->kind == SOCKET_NODE) {
         struct vector v = { (unsigned long)buf, count };
         if (f->kind == PIPE_NODE) return pipe_io(f, &v, 1, count, writing);
@@ -750,15 +780,11 @@ static uint64_t file_id(const char *p)
     return id ? id : 1;
 }
 
-static int attributes(const char *p, unsigned long dst, int nofollow)
+static int file_info(const char *p, struct linux_stat *out, int nofollow)
 {
-    if (!user_writable(dst, sizeof(struct linux_stat))) return -EFAULT;
     const char *target = link_target(p);
-    char self[11];
-    if (nofollow && EQ(p, "/proc/self")) {
-        proc_number(self, process_id());
-        target = self;
-    }
+    char self[32];
+    if (nofollow && !target) target = proc_self_link(p, self);
     if (target && !nofollow) p = target;
     struct linux_stat s = { .dev = 1, .ino = file_id(p), .links = 1, .blksize = 1024 };
     int type;
@@ -781,7 +807,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     case DIR_NODE:
         s.mode = (EQ(p, INPUT_DIR) || proc_tree(p)) ? 0040555 : 0040755;
         s.links = 2; s.size = 1024; break;
-    case PROC_NODE: s.mode = 0100444; break;
+    case PROC_NODE: s.mode = proc_can_name(p) ? 0100644 : 0100444; break;
     case INPUT_NODE:
         s.mode = 0020444;
         s.rdev = (13u << 8) | (64u + input_device(p)); /* Linux evdev */
@@ -803,7 +829,49 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     default: s.mode = 0100644; break;
     }
     s.blocks = (type == PACKAGE_NODE || type == SHM_NODE) ? (s.size + 511) / 512 : (s.size ? 2 : 0);
+    *out = s;
+    return 0;
+}
+
+static int attributes(const char *p, unsigned long dst, int nofollow)
+{
+    struct linux_stat s;
+    if (!user_writable(dst, sizeof s)) return -EFAULT;
+    TRY(file_info(p, &s, nofollow));
     memcpy((void *)dst, &s, sizeof s);
+    return 0;
+}
+
+/* Linux statx for file and plugin discovery. Only advertise fields this
+ * filesystem can report. No timestamps or mount IDs are measured here. */
+struct linux_statx {
+    uint32_t mask, blksize;
+    uint64_t attributes;
+    uint32_t links, uid, gid;
+    uint16_t mode, pad;
+    uint64_t ino, size, blocks, attributes_mask, timestamps[8];
+    uint32_t rdev_major, rdev_minor, dev_major, dev_minor;
+    uint64_t unused[14];
+};
+_Static_assert(sizeof(struct linux_statx) == 256 &&
+               offsetof(struct linux_statx, ino) == 32 &&
+               offsetof(struct linux_statx, dev_minor) == 140, "x86-64 statx");
+
+static int stat_extended(const char *p, unsigned flags, unsigned mask, unsigned long dst)
+{
+    if ((flags & ~(EMPTY_PATH | 0x100u | 0x800u | 0x6000u)) ||
+        (flags & 0x6000) == 0x6000 || (mask & 0x80000000u)) return -EINVAL;
+    if (!user_writable(dst, sizeof(struct linux_statx))) return -EFAULT;
+    struct linux_stat s;
+    TRY(file_info(p, &s, flags & 0x100));
+    struct linux_statx x = {
+        .mask = 0x71f, .blksize = s.blksize, .links = s.links,
+        .uid = s.uid, .gid = s.gid, .mode = s.mode,
+        .ino = s.ino, .size = s.size, .blocks = s.blocks,
+        .rdev_major = s.rdev >> 8, .rdev_minor = s.rdev & 255,
+        .dev_major = s.dev >> 8, .dev_minor = s.dev & 255
+    };
+    memcpy((void *)dst, &x, sizeof x);
     return 0;
 }
 
@@ -815,12 +883,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         return 0;
     }
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
-    if (EQ(p, "/proc")) { proc_list(emit); return 0; }
-    if (proc_dir(p)) {
-        if (EQ(p, "/proc/self")) { emit("cwd", 0); emit("fd", 1); }
-        emit("exe", 0); emit("stat", 0); emit("status", 0);
-        return 0;
-    }
+    if (proc_dir_entries(p, emit)) return 0;
     if (fd_dir(p)) {
         for (int i = 0; i < NFD; ++i) if (get(i)) {
             char num[4] = {0};
@@ -898,7 +961,8 @@ static void emit_entry(const char *name, int is_dir)
     memcpy(p + 8, &listing.index, 8);
     memcpy(p + 16, &span, 2);
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
-    if (listing.proc_dir && (EQ(name, "self") || EQ(name, "exe") || EQ(name, "cwd")))
+    if (listing.proc_dir && (EQ(name, "self") || EQ(name, "thread-self") ||
+                             EQ(name, "exe") || EQ(name, "cwd")))
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
     memcpy(p + 19, name, n);
@@ -1126,6 +1190,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 33: return duplicate(fd, b, 0); /* dup2 */
     case 72: return control(fd, b, c); /* fcntl */
     case 77: return shm_resize(file, b); /* ftruncate */
+    case 157: return proc_prctl(a, b); /* per-thread name */
+    case 285: return shm_allocate(file, b, c, d); /* fallocate */
     case 213: return (int)a > 0 ? epoll_open(0) : -EINVAL;
     case 233: return epoll_control(fd, b, c, d);
     case 284: return event_open(a, 0);
@@ -1154,7 +1220,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return duplicate(fd, b, c & CLOEXEC);
     case 2: case 4: case 6: case 21: case 80: case 83: case 85: case 87: case 89:
         break;
-    case 257: case 258: case 262: case 263: case 267: case 269: case 439:
+    case 257: case 258: case 262: case 263: case 267: case 269: case 332: case 439:
         break;
     default: return -ENOSYS;
     }
@@ -1166,7 +1232,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         at = fd;
         a = b; b = c; c = d;
     }
-    TRY(user_path(at, a, nr == 262 || nr == 439 ? c : 0, path, nr == 83 || nr == 258));
+    unsigned flags = nr == 332 ? b : (nr == 262 || nr == 439 ? c : 0);
+    TRY(user_path(at, a, flags, path, nr == 83 || nr == 258));
+    if (nr == 332) return stat_extended(path, b, c, e);
     const char *target = link_target(path);
     switch (nr) {
     case 2: case 257: return open_file(path, b); /* open / openat */
@@ -1181,14 +1249,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
             !(kind == PACKAGE_NODE && pkg_exec(p))) return -EACCES;
         if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE)) return -EACCES;
-        if ((b & 2) && (EQ(p, INPUT_DIR) || proc_tree(p))) return -EROFS;
+        if ((b & 2) && (EQ(p, INPUT_DIR) || (proc_tree(p) && !proc_can_name(p)))) return -EROFS;
         if ((b & 2) && (kind == PACKAGE_NODE ||
             (kind == DIR_NODE && virtual_dir(p) && fs_is_dir(p)))) return -EROFS;
         return 0;
     }
     case 80: /* chdir */
         TRY(is_directory(path));
-        strcpy(current.cwd, target ? target : path);
+        proc_canonical(current.cwd, target ? target : path);
         current.cwd_tag = proc_tag(current.cwd);
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
@@ -1218,11 +1286,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return status(fs_remove(path));
     }
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
-        char self[11];
-        if (EQ(path, "/proc/self")) {
-            proc_number(self, process_id());
-            target = self;
-        }
+        char self[32];
+        if (!target) target = proc_self_link(path, self);
         if (!target) {
             size_t unused;
             TRY(inspect(path, &unused));

@@ -4,8 +4,9 @@
  * VFS_RETRY before changing any descriptor, queue, or user buffer. */
 
 enum {
-    SHM_COUNT = 4, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
-    NSOCK = 24, BACKLOG = 8, MAX_RIGHTS = 16, MAX_BATCH = 16,
+    SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
+    SHM_PAGE = 4096, SHM_PAGES = (16 << 20) / SHM_PAGE,
+    NSOCK = 24, BACKLOG = 8, MAX_RIGHTS = 28, MAX_BATCH = 32,
     IOV_MAX = 1024, UNIX_PATH = 108
 };
 enum {
@@ -47,7 +48,7 @@ struct endpoint {
     struct channel rx;
 };
 struct binding { char path[UNIX_PATH]; struct endpoint *owner; };
-struct shared_file { unsigned open, maps, seals; size_t length; };
+struct shared_file { unsigned open, maps, seals, first; size_t length; };
 
 enum { NSETS = 8, NWATCH = 64 };
 struct poll_event { unsigned events; uint64_t data; } __attribute__((packed));
@@ -132,7 +133,7 @@ static long event_vectors(struct file *f, size_t count, size_t bytes, int writin
 
 static unsigned long shm_address(unsigned id)
 {
-    return SHM_BASE + (unsigned long)id * SHM_MAX;
+    return SHM_BASE + (unsigned long)ipc->shared[id].first * SHM_PAGE;
 }
 
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
@@ -142,6 +143,13 @@ int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
     if (physical) *physical = shm_address(f->shm);
     if (length) *length = ipc->shared[f->shm].length;
     return f->shm;
+}
+
+int vfs_shm_writable(int id)
+{
+    if ((unsigned)id >= SHM_COUNT) return 0;
+    struct shared_file *m = &ipc->shared[id];
+    return (m->open || m->maps) && !(m->seals & 8);
 }
 
 void vfs_shm_ref(int id)
@@ -164,15 +172,34 @@ static int memfd_create(unsigned long name, unsigned flags)
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->open || m->maps) continue;
-        memset((void *)shm_address(id), 0, SHM_MAX);
         *m = (struct shared_file){ .open = 1, .seals = (flags & 2) ? 0u : 1u };
         *f = (struct file){ .kind = SHM_NODE, .refs = 1, .flags = 2, .shm = id };
-        strcpy(f->path, "memfd:[0]");
-        f->path[7] += id;
+        strcpy(f->path, "memfd:[00]");
+        f->path[7] += id / 10;
+        f->path[8] += id % 10;
         current.fd[fd] = (struct descriptor){ f, flags & 1 };
         return fd;
     }
     return -ENOSPC;
+}
+
+/* One contiguous extent per memfd. Allocate only the pages needed for
+ * this buffer, leaving the rest for other windows and small keymaps. */
+static unsigned shm_pages(size_t n)
+{
+    return (n + SHM_PAGE - 1) / SHM_PAGE;
+}
+
+static int shm_available(const struct shared_file *m, unsigned first, unsigned pages)
+{
+    if (first > SHM_PAGES - pages) return 0;
+    for (unsigned i = 0; i < SHM_COUNT; ++i) {
+        const struct shared_file *other = &ipc->shared[i];
+        if (other == m || (!other->open && !other->maps) || !other->length) continue;
+        if (other->first < first + pages && first < other->first + shm_pages(other->length))
+            return 0;
+    }
+    return 1;
 }
 
 static int shm_resize(struct file *f, size_t length)
@@ -182,31 +209,58 @@ static int shm_resize(struct file *f, size_t length)
     if (length > SHM_MAX) return -EFBIG;
     struct shared_file *m = &ipc->shared[f->shm];
     if (m->length == length) return 0;
-    /* A mapping pins the entire extent. Never expose a truncated range
-     * via an existing PTE, even in a different process. */
-    if (m->maps) return -EBUSY;
     if (m->seals & (length < m->length ? 2 : 4)) return -EPERM;
-    size_t lo = length < m->length ? length : m->length;
-    size_t hi = length > m->length ? length : m->length;
-    memset((void *)(shm_address(f->shm) + lo), 0, hi - lo);
+    if (length < m->length) {
+        /* No SIGBUS support. Never detach a page which is still mapped. */
+        if (m->maps) return -EBUSY;
+        memset((void *)(shm_address(f->shm) + length), 0, m->length - length);
+    } else {
+        unsigned pages = shm_pages(length);
+        unsigned first = m->first;
+        if (!shm_available(m, first, pages)) {
+            /* Growth in place preserves all existing page aliases. Only
+             * unmapped objects can move when the next pages are occupied. */
+            if (m->maps) return -EBUSY;
+            for (first = 0; first <= SHM_PAGES - pages; ++first)
+                if (shm_available(m, first, pages)) break;
+            if (first > SHM_PAGES - pages) return -ENOSPC;
+            unsigned long from = shm_address(f->shm);
+            m->first = first;
+            if (m->length) memmove((void *)shm_address(f->shm), (void *)from, m->length);
+        }
+        /* A guest PTE exposes the complete final page, even past EOF. */
+        memset((void *)(shm_address(f->shm) + m->length), 0, pages * SHM_PAGE - m->length);
+    }
     m->length = length;
     return 0;
+}
+
+static int shm_allocate(struct file *f, unsigned mode, long offset, long length)
+{
+    if (!f) return -EBADF;
+    if (f->kind != SHM_NODE || mode) return -EOPNOTSUPP;
+    if (offset < 0 || length <= 0) return -EINVAL;
+    if (offset > SHM_MAX || length > SHM_MAX - offset) return -EFBIG;
+    size_t end = offset + length;
+    if (end <= ipc->shared[f->shm].length) return 0;
+    return shm_resize(f, end);
 }
 
 static long shm_io(struct file *f, char *buf, size_t count, int writing)
 {
     struct shared_file *m = &ipc->shared[f->shm];
     size_t pos = writing && (f->flags & APPEND) ? m->length : f->pos;
-    char *data = (char *)shm_address(f->shm);
     if (writing) {
+        if (!vfs_shm_writable(f->shm)) return -EPERM;
         if (pos >= SHM_MAX) return -EFBIG;
         if (count > SHM_MAX - pos) count = SHM_MAX - pos;
         if (pos + count > m->length) TRY(shm_resize(f, pos + count));
-        memmove(data + pos, buf, count);
+        /* Growth may have moved the extent into a different gap. */
+        memmove((char *)shm_address(f->shm) + pos, buf, count);
     } else {
         if (pos >= m->length) return 0;
         if (count > m->length - pos) count = m->length - pos;
-        memmove(buf, data + pos, count);
+        memmove(buf, (char *)shm_address(f->shm) + pos, count);
     }
     f->pos = pos + count;
     return count;
@@ -218,9 +272,10 @@ static int shm_control(struct file *f, int cmd, unsigned bits)
     struct shared_file *m = &ipc->shared[f->shm];
     if (cmd == 1034) return m->seals; /* F_GET_SEALS */
     if (m->seals & 1) return -EPERM;
-    /* F_SEAL_SEAL, F_SEAL_SHRINK and F_SEAL_GROW. No write sealing
-     * until mmap can distinguish read-only and writable aliases. */
-    if (bits & ~7u) return -EINVAL;
+    /* F_SEAL_SEAL, SHRINK, GROW and WRITE. Existing shared mappings may
+     * permit writes. Refuse sealing until they have all been unmapped. */
+    if (bits & ~15u) return -EINVAL;
+    if ((bits & 8) && !(m->seals & 8) && m->maps) return -EBUSY;
     m->seals |= bits;
     return 0;
 }
@@ -505,7 +560,8 @@ static short socket_poll(const struct endpoint *s, short events)
     if (s->state == FRESH) return HUP | (events & (OUT | WRNORM));
     if (socket_eof(s)) result |= events & RDHUP;
     if (!s->peer || (s->no_read && s->no_write)) result |= HUP;
-    if (s->no_write || !s->peer || s->peer->no_read || s->peer->rx.length < PIPE_SIZE)
+    if (s->no_write || !s->peer || s->peer->no_read ||
+        (s->peer->rx.length < PIPE_SIZE && s->peer->batches < MAX_BATCH))
         result |= events & (OUT | WRNORM);
     return result;
 }
@@ -649,7 +705,9 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         if (!dest || s->no_write || dest->no_read) return -EPIPE;
         if (m) TRY(collect_rights(m, &outgoing));
         size_t room = PIPE_SIZE - dest->rx.length;
-        if (!room || (outgoing.count && dest->batches == MAX_BATCH))
+        /* Backpressure matches poll/epoll even when the descriptor queue
+         * fills before the byte ring. A retry never acquires extra refs. */
+        if (!room || dest->batches == MAX_BATCH)
             return would_block(f, flags);
         if (total > room) total = room;
     } else {

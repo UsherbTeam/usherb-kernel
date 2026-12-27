@@ -327,7 +327,7 @@ int pkg_init(void)
 {
     if (!package_bytes) return 0;
     if (package_bytes > (24UL << 20)) return -1;
-    int rc = index_tar((const unsigned char *)(104UL << 20), package_bytes, 1);
+    int rc = index_tar((const unsigned char *)(352UL << 20), package_bytes, 1);
     if (rc < 0) return rc;
 
     /* Only the immutable boot module can supply the fallback binary. */

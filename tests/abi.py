@@ -19,12 +19,15 @@ def make_disk(path, extras=()):
                         "-ffreestanding", "-no-pie", "-mgeneral-regs-only", "-mno-red-zone",
                         "-Wl,--build-id=none", str(ROOT / f"tests/{probe}.c"), "-o", probe],
                        check=True)
+    subprocess.run(["gcc", "-Os", "-Wall", "-Wextra", "-no-pie", "-pthread",
+                    str(ROOT / "tests/threads.c"), "-o", "threads"], check=True)
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, body, mode in (("etc/usherb.packages", b"test abi 1\n", 0o444),
                                  ("usr/bin/abi", Path("abi").read_bytes(), 0o555),
                                  ("usr/bin/fbabi", Path("fbabi").read_bytes(), 0o555),
                                  ("usr/bin/inputabi", Path("inputabi").read_bytes(), 0o555),
+                                 ("usr/bin/threads", Path("threads").read_bytes(), 0o555),
                                  ("usr/bin/taskabi", Path("taskabi").read_bytes(), 0o555),
                                  ("usr/bin/ipcabi", Path("ipcabi").read_bytes(), 0o555), *extras):
             item = tarfile.TarInfo(name)
@@ -57,6 +60,8 @@ with tempfile.TemporaryDirectory() as work:
             vm.run("inputabi; echo input-status=$?", "input-status=0")
         vm.run("taskabi; echo task-status=$?", "task-status=0", timeout=40)
         vm.run("ipcabi; echo ipc-status=$?", "ipc-status=0", timeout=40)
+        vm.run("threads", "pthread: 24 joins, 6000 increments, TLS, fd and TIDs OK", timeout=45)
+        vm.run("echo pthread-status=$?", "pthread-status=0")
         vm.run("fbabi; echo status=$?", "status=132")
         vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("abi; echo status=$?", "status=132")

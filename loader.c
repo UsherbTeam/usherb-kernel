@@ -15,7 +15,7 @@
 #define USER_LOW (4 * MIB)
 #define INTERP_LOW (14 * MIB)
 #define IMAGE_END (16 * MIB)
-#define USER_END (96 * MIB)
+#define USER_END (196 * MIB)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 extern uint32_t bash_bytes;
@@ -275,7 +275,7 @@ static int launch(const char *path, const uint8_t *image, size_t size,
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
     if (!bash_bytes) {
         console_write("Bash ELF: expected a Bash module <= 8 MiB, optional archive "
-                      "<= 24 MiB and a 1024 MiB VM\n");
+                      "<= 128 MiB and a 2048 MiB VM\n");
         return -1;
     }
     launch("/bin/bash", (const uint8_t *)USER_END, bash_bytes, argc, argv, env);

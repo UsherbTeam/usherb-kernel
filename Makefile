@@ -57,14 +57,32 @@ build/wmtest: examples/wmtest.c examples/wmfont.h Makefile | build
 build/wltest: examples/wltest.c examples/wmfont.h Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@ -lwayland-client
 
-build/wlserver: examples/wlserver.c Makefile | build
-	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@ -lwayland-server
+XDG_XML := /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+WLFLAGS := -Os -Wall -Wextra -no-pie -Ibuild -Wl,--build-id=none
+
+build/xdg-shell-%-protocol.h: $(XDG_XML) | build
+	wayland-scanner $*-header $< $@
+
+build/xdg-shell-protocol.c: $(XDG_XML) | build
+	wayland-scanner private-code $< $@
+
+build/xdg-shell-protocol.o: build/xdg-shell-protocol.c
+	$(CC) -Os -fPIC -c $< -o $@
+
+build/wlserver: examples/wlserver.c build/xdg-shell-server-protocol.h build/xdg-shell-protocol.o Makefile
+	$(CC) -std=gnu11 $(WLFLAGS) -fno-pie $< build/xdg-shell-protocol.o -o $@ -lwayland-server
+
+build/xdgtest: examples/xdgtest.c examples/wmfont.h build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
+	$(CC) -std=gnu11 $(WLFLAGS) -fno-pie $< build/xdg-shell-protocol.o -o $@ -lwayland-client
+
+build/qtplot: examples/qtplot.cpp build/xdg-shell-client-protocol.h build/xdg-shell-protocol.o Makefile
+	$(CXX) -std=c++17 $(WLFLAGS) -fPIC $< build/xdg-shell-protocol.o -o $@ -lwayland-client $(shell pkg-config --cflags --libs Qt5Gui)
 
 build/wlrun: examples/wlrun.c Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
+build/packages.tar: build/qtplot build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
@@ -95,7 +113,7 @@ run: all
 run-serial: all
 	QEMU="$(QEMU)" DISK="$(DISK)" sh run.sh
 
-CHECKS := test-version test-boot test-abi test-wayland
+CHECKS := test-version test-boot test-abi test-wayland test-qt
 .PHONY: $(CHECKS)
 test: $(CHECKS)
 $(CHECKS): test-%: build/usherb.iso

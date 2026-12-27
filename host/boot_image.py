@@ -9,6 +9,7 @@ import tarfile
 
 from packages import ROOT, append, command, read_package, require, save
 from python_runtime import PythonRuntime
+from qt_runtime import include_qt
 
 
 def import_init(path, files, manifest):
@@ -82,6 +83,8 @@ def build(target, archives):
     files["usr/bin/wlserver"] = (True, (ROOT / "build/wlserver").read_bytes())
     for name in ("libwayland-client.so.0", "libwayland-server.so.0", "libffi.so.8"):
         require("lib/x86_64-linux-gnu/" + name in files, "Missing " + name)
+    include_qt(files, manifest)
+    files["usr/bin/xdgtest"] = (True, (ROOT / "build/xdgtest").read_bytes())
     save(target, files, manifest)
 
 

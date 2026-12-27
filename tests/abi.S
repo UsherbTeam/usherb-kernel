@@ -57,7 +57,7 @@ _start:
     jne fail
     cmpq $0, 32(%rsp)            /* at least the child's stack is dirty */
     jle fail
-    cmpq $94208, 32(%rsp)        /* 92 MiB in KiB */
+    cmpq $196608, 32(%rsp)       /* 192 MiB in KiB */
     ja fail
     cmpq $-1, 144(%rsp)
     jne fail

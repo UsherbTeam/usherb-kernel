@@ -16,6 +16,10 @@ def check_python_ipc(terminal):
                  "p=os.fork(); (a.send(bytes([42])),os._exit(0)) if p==0 else None; "
                  "r=select.select([b],[],[],5)[0]; assert r == [b]; print(b.recv(1)[0],os.waitpid(p,0)[1])'",
                  "42 0", timeout=60)
+    terminal.run("python3 -c 'import threading as t; a=[]; "
+                 "w=t.Thread(target=lambda: a.append(t.get_native_id())); w.start(); w.join(); "
+                 "assert a and a[0]!=t.get_native_id(); print(6*7, len(a))'",
+                 "42 1", timeout=60)
 
 
 def check_neofetch(terminal):

@@ -1,12 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 .set MB_MAGIC, 0x1badb002
 .set MB_FLAGS, 3                  /* align modules and supply memory sizes */
-.set MODULE_COPY, 96*1024*1024
+.set MODULE_COPY, 196*1024*1024
 .set MAX_MODULE, 8*1024*1024
-.set PACKAGE_COPY, 104*1024*1024
-.set MAX_PACKAGE, 24*1024*1024
-.set SCRATCH, 128*1024*1024       /* temporary staging before user mappings */
-.set MEM_MIB, 1000                /* eight private address spaces + shared arena */
+.set PACKAGE_COPY, 352*1024*1024
+.set MAX_PACKAGE, 128*1024*1024
+.set MEM_MIB, 2016                /* eight private address spaces + shared arena */
 
 .section .multiboot,"a",@progbits
 .balign 4
@@ -58,10 +57,10 @@ _start:
     hlt
     jmp .Lram_halt
 .Lram_msg:
-    .asciz "Usherb needs 1 GiB RAM. Start the new run.sh or set QEMU -m 1024M."
+    .asciz "Usherb needs 2 GiB RAM. Use run.sh or set the VM memory to 2048 MiB."
 .Lram_ok:
     addl $1024, %eax
-    shll $10, %eax                /* end of contiguous RAM on our 1 GiB PC */
+    shll $10, %eax                /* end of contiguous RAM on our 2 GiB PC */
     cmpl $1, 20(%ebx)
     jb .Lbad
     cmpl $2, 20(%ebx)
@@ -99,23 +98,8 @@ _start:
     subl %edx, %ebx
     cmpl $MAX_PACKAGE, %ebx
     ja .Lbad
-    /* ESI/EBP: Bash base and length. EDX/EBX: archive base and length.
-       If Bash would overwrite unread package bytes, stage it at 128 MiB.
-       A <=24 MiB archive starting below 104 MiB cannot reach this area. */
-    cmpl $PACKAGE_COPY, %edx
-    jae .Lbash
-    leal (%edx,%ebx), %eax
-    cmpl $MODULE_COPY, %eax
-    jbe .Lbash
-    movl $SCRATCH, %edi
-    movl %ebp, %ecx
-    move_module
-    movl %edx, %esi
-    movl $PACKAGE_COPY, %edi
-    movl %ebx, %ecx
-    move_module
-    movl $SCRATCH, %esi
-    xorl %edx, %edx              /* archive is already in place */
+    /* Both input ranges end below 152 MiB, before either destination.
+       Bash stays immediately above the stack, the archive above shared RAM. */
 .Lbash:
     movl $MODULE_COPY, %edi
     movl %ebp, %ecx
@@ -139,11 +123,7 @@ _start:
     movl %ebp, bash_bytes
     movl %ebx, package_bytes
 
-    /* Slot 0 overlaps scratch. Clear it and all per-task/IPC metadata.
-       Physical RAM outside 4..96 MiB stays supervisor-only. */
-    movl $SCRATCH, %edi
-    movl $(24*1024*1024/4), %ecx
-    rep stosl
+    /* Clear per-task and IPC metadata, even on a warm reboot. */
     movl $(304*1024*1024), %edi
     movl $(16*1024*1024/4), %ecx
     rep stosl
@@ -151,11 +131,12 @@ _start:
     /* Identity map RAM except the VGA and shared mapping apertures. */
     movl $(pdpt+7), pml4
     movl $(pd+7), pdpt
+    movl $(pd+4096+3), pdpt+8
     xorl %ecx, %ecx
 .Lpage:
     cmpl $160, %ecx
     jb .Lidentity
-    cmpl $170, %ecx
+    cmpl $174, %ecx
     jb .Lnext
 .Lidentity:
     movl %ecx, %eax
@@ -163,7 +144,7 @@ _start:
     orl $0x83, %eax
     cmpl $2, %ecx
     jb .Lstore
-    cmpl $48, %ecx
+    cmpl $98, %ecx
     jae .Lstore
     orl $4, %eax
 .Lstore:
@@ -398,7 +379,7 @@ gdt_pointer:
 .balign 4096
 pml4: .skip 4096
 pdpt: .skip 4096
-pd:   .skip 4096
+pd:   .skip 8192
 tss:  .skip 104
 user_rsp: .skip 8
 .global bash_bytes

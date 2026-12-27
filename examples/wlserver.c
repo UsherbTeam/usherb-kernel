@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* A single-client, single-surface Wayland compositor for Usherb's fbdev.
- * Pass one connected AF_UNIX stream fd inherited through exec. No named
- * socket, XDG shell or input seat is required for this core protocol demo. */
+/* Software compositor for one connected Wayland client on Usherb fbdev.
+ * Basic xdg_toplevel windows stack in mapping order. No decorations,
+ * interactive window management, popups or seats. wltest may still submit
+ * a plain wl_surface, using the original origin at (0,0). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,15 +18,27 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
+#include "xdg-shell-server-protocol.h"
 
-enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE };
+enum { W = 800, H = 600, STRIDE = W * 4, BYTES = H * STRIDE, MAX_SURFACES = 8 };
+
+struct surface {
+    struct compositor *server;
+    struct wl_resource *resource, *pending, *wm, *xdg, *top;
+    struct wl_listener buffer_gone;
+    struct wl_list frames, link;
+    int attached, role, configured, waiting, reconfigure;
+    uint32_t serial;
+    int x, y, dx, dy, width, height, alpha;
+    uint32_t *pixels;
+};
 
 struct compositor {
-    struct wl_resource *surface, *pending;
-    struct wl_listener buffer_gone, client_gone;
-    struct wl_list frames;
-    int attached, disconnected, failed, presented;
-    int x, y, dx, dy;
+    struct wl_display *display;
+    struct wl_listener client_gone;
+    struct wl_list stack, outputs;
+    struct surface surfaces[MAX_SURFACES];
+    int disconnected, failed, presented;
     uint32_t *front;
 };
 
@@ -46,39 +59,105 @@ static void *framebuffer(void)
     return front;
 }
 
-/* libwayland validates the pool offset and the stride * height extent.
- * Enforce four bytes per pixel and check the destination bounds before
- * computing any address. Both formats copy as RGB over a black background. */
-static int present(struct compositor *s)
+/* Wayland ARGB8888 contains premultiplied components. */
+static uint32_t over(uint32_t src, uint32_t dst)
 {
+    unsigned inv = 255 - (src >> 24);
+    if (!inv) return src;
+    if (inv == 255) return dst;
+    uint32_t rgb = 0;
+    for (int i = 0; i < 24; i += 8) {
+        unsigned v = ((src >> i) & 255) + (((dst >> i) & 255) * inv + 127) / 255;
+        rgb |= (v > 255 ? 255 : v) << i;
+    }
+    return rgb;
+}
+
+static void repaint(struct compositor *server)
+{
+    static uint32_t image[W * H];
+    memset(image, 0, sizeof image);
+    struct surface *s;
+    wl_list_for_each(s, &server->stack, link) {
+        for (int j = 0; j < s->height; ++j) {
+            uint32_t *row = image + (s->y + j) * W + s->x;
+            const uint32_t *src = s->pixels + j * s->width;
+            if (!s->alpha) memcpy(row, src, s->width * 4);
+            else for (int x = 0; x < s->width; ++x) row[x] = over(src[x], row[x]);
+        }
+    }
+    memcpy(server->front, image, sizeof image);
+}
+
+static void unmap(struct surface *s)
+{
+    s->configured = s->waiting = s->reconfigure = 0;
+    if (!s->pixels) return;
+    free(s->pixels);
+    s->pixels = NULL;
+    wl_list_remove(&s->link);
+    if (!s->server->disconnected) {
+        struct wl_resource *output;
+        wl_resource_for_each(output, &s->server->outputs)
+            wl_surface_send_leave(s->resource, output);
+        repaint(s->server);
+    }
+}
+
+/* libwayland checks the pool extent. Check each RGB row, and retain our own
+ * copy before releasing the client's buffer. Closing a window may uncover
+ * pixels that the client has long since overwritten in its shm pool. */
+static int present(struct surface *s)
+{
+    struct compositor *server = s->server;
     struct wl_shm_buffer *b = wl_shm_buffer_get(s->pending);
     if (!b) return -1;
     int w = wl_shm_buffer_get_width(b), h = wl_shm_buffer_get_height(b);
     int stride = wl_shm_buffer_get_stride(b);
     uint32_t format = wl_shm_buffer_get_format(b);
-    long x = (long)s->x + s->dx, y = (long)s->y + s->dy;
     if (w <= 0 || w > W || h <= 0 || h > H || stride < w*4 || stride > INT_MAX/h ||
-        x < 0 || x > W-w || y < 0 || y > H-h ||
         (format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ARGB8888))
         return -1;
 
-    if (s->front == MAP_FAILED) s->front = framebuffer();
-    if (s->front == MAP_FAILED) return -1;
-    if (w < W || h < H) memset(s->front, 0, BYTES);
+    long x = s->x, y = s->y;
+    if (!s->pixels && s->top) {
+        int n = wl_list_length(&server->stack);
+        x = 72 + 220 * (n % 3);
+        y = 84 + 144 * (n % 4);
+    }
+    x += s->dx;
+    y += s->dy;
+    if (server->front == MAP_FAILED) server->front = framebuffer();
+    if (server->front == MAP_FAILED) return -1;
+
+    int first = !s->pixels;
+    uint32_t *copy = realloc(s->pixels, w*h*4);
+    if (!copy) return -1;
+    s->pixels = copy;
     wl_shm_buffer_begin_access(b);
     const unsigned char *src = wl_shm_buffer_get_data(b);
     for (int j = 0; j < h; ++j)
-        memcpy(s->front + (y+j)*W+x, src + (size_t)j*stride, w*4);
+        memcpy(copy + j*w, src + (size_t)j*stride, w*4);
     wl_shm_buffer_end_access(b);
-    s->x = x;
-    s->y = y;
-    s->presented = 1;
+    s->alpha = format == WL_SHM_FORMAT_ARGB8888;
+    s->x = x < 0 ? 0 : x > W-w ? W-w : x;
+    s->y = y < 0 ? 0 : y > H-h ? H-h : y;
+    s->width = w;
+    s->height = h;
+    if (first) {
+        wl_list_insert(server->stack.prev, &s->link);
+        struct wl_resource *output;
+        wl_resource_for_each(output, &server->outputs)
+            wl_surface_send_enter(s->resource, output);
+    }
+    repaint(server);
+    server->presented = 1;
     return 0;
 }
 
 /* A pending attachment can be replaced, destroyed or explicitly detached
  * before commit. No release is sent for a buffer that was never consumed. */
-static void forget_buffer(struct compositor *s)
+static void forget_buffer(struct surface *s)
 {
     if (s->pending) wl_list_remove(&s->buffer_gone.link);
     s->pending = NULL;
@@ -88,7 +167,7 @@ static void forget_buffer(struct compositor *s)
 static void buffer_gone(struct wl_listener *listener, void *data)
 {
     (void)data;
-    struct compositor *s = wl_container_of(listener, s, buffer_gone);
+    struct surface *s = wl_container_of(listener, s, buffer_gone);
     forget_buffer(s);
 }
 
@@ -96,7 +175,12 @@ static void attach(struct wl_client *client, struct wl_resource *surface,
                    struct wl_resource *buffer, int32_t x, int32_t y)
 {
     (void)client;
-    struct compositor *s = wl_resource_get_user_data(surface);
+    struct surface *s = wl_resource_get_user_data(surface);
+    if (buffer && s->xdg && !s->configured && !s->waiting) {
+        wl_resource_post_error(s->xdg, XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,
+                               "buffer attached before initial configure");
+        return;
+    }
     forget_buffer(s);
     s->pending = buffer;
     s->attached = 1;
@@ -105,37 +189,73 @@ static void attach(struct wl_client *client, struct wl_resource *surface,
     if (buffer) wl_resource_add_destroy_listener(buffer, &s->buffer_gone);
 }
 
-static void remove_frame(struct wl_resource *frame)
+static void unlink_resource(struct wl_resource *frame)
 {
     wl_list_remove(wl_resource_get_link(frame));
 }
 
 static void frame(struct wl_client *client, struct wl_resource *surface, uint32_t id)
 {
-    struct compositor *s = wl_resource_get_user_data(surface);
+    struct surface *s = wl_resource_get_user_data(surface);
     struct wl_resource *cb = wl_resource_create(client, &wl_callback_interface, 1, id);
     if (!cb) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(cb, NULL, NULL, remove_frame);
+    wl_resource_set_implementation(cb, NULL, NULL, unlink_resource);
     wl_list_insert(s->frames.prev, wl_resource_get_link(cb));
+}
+
+/* Let the client choose its initial size. Keep only one configure serial
+ * outstanding per surface, coalescing any further state requests. */
+static void configure(struct surface *s)
+{
+    if (s->waiting) {
+        s->reconfigure = 1;
+        return;
+    }
+    struct wl_array states = {0};
+    s->serial = wl_display_next_serial(s->server->display);
+    s->waiting = 1;
+    xdg_toplevel_send_configure(s->top, 0, 0, &states);
+    xdg_surface_send_configure(s->xdg, s->serial);
 }
 
 static void commit(struct wl_client *client, struct wl_resource *surface)
 {
-    struct compositor *s = wl_resource_get_user_data(surface);
+    struct surface *s = wl_resource_get_user_data(surface);
+    if (s->xdg && !s->top) {
+        wl_resource_post_error(s->xdg, XDG_SURFACE_ERROR_NOT_CONSTRUCTED,
+                               "missing xdg_toplevel");
+        return;
+    }
+    if (s->role && !s->xdg && s->pending) {
+        wl_resource_post_error(surface, WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT,
+                               "destroyed xdg role");
+        return;
+    }
+    if (s->top && !s->configured) {
+        if (s->pending) {
+            wl_resource_post_error(s->xdg, XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,
+                                   "ack_configure required before first buffer commit");
+            return;
+        }
+        if (!s->waiting) configure(s);
+        forget_buffer(s);
+        return;
+    }
     if (s->pending) {
         if (present(s)) {
-            s->failed = 1;
+            s->server->failed = 1;
             wl_client_post_implementation_error(client, "expected a fitting RGB32 shm buffer and fb0");
             return;
         }
         wl_buffer_send_release(s->pending);
-    } else if (s->attached && s->front != MAP_FAILED) {
-        memset(s->front, 0, BYTES);
+    } else if (s->attached) {
+        unmap(s);
     }
     forget_buffer(s);
+    if (!s->pixels) return;
 
     struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -149,16 +269,28 @@ static void commit(struct wl_client *client, struct wl_resource *surface)
 
 static void drop_surface(struct wl_resource *surface)
 {
-    struct compositor *s = wl_resource_get_user_data(surface);
+    struct surface *s = wl_resource_get_user_data(surface);
     forget_buffer(s);
-    s->surface = NULL;
-    s->x = s->y = 0;
-    /* During disconnect libwayland is already destroying all resources. */
-    if (!s->disconnected) {
+    unmap(s);
+    s->resource = NULL;
+    /* The slot and its frame list stay alive during arbitrary-order
+     * destruction by libwayland on disconnect. */
+    if (!s->server->disconnected)
         while (!wl_list_empty(&s->frames))
             wl_resource_destroy(wl_resource_from_link(s->frames.next));
-        if (s->front != MAP_FAILED) memset(s->front, 0, BYTES);
+}
+
+static void destroy_surface(struct wl_client *client, struct wl_resource *surface)
+{
+    (void)client;
+    struct surface *s = wl_resource_get_user_data(surface);
+    if (s->xdg) {
+        wl_resource_post_error(surface, WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT,
+                               "destroy xdg_surface before wl_surface");
+        return;
     }
+    unmap(s);
+    wl_resource_destroy(surface);
 }
 
 static void destroy(struct wl_client *client, struct wl_resource *resource)
@@ -175,7 +307,7 @@ static void rectangle(struct wl_client *client, struct wl_resource *resource,
     (void)client; (void)resource; (void)x; (void)y; (void)width; (void)height;
 }
 
-static void region_hint(struct wl_client *client, struct wl_resource *surface,
+static void object_hint(struct wl_client *client, struct wl_resource *surface,
                         struct wl_resource *region)
 {
     (void)client; (void)surface; (void)region;
@@ -192,21 +324,42 @@ static void create_region(struct wl_client *client, struct wl_resource *resource
     else wl_client_post_no_memory(client);
 }
 
+static void transform(struct wl_client *client, struct wl_resource *surface, int32_t value)
+{
+    (void)surface;
+    if (value != WL_OUTPUT_TRANSFORM_NORMAL)
+        wl_client_post_implementation_error(client, "only normal buffer transform supported");
+}
+
+static void scale(struct wl_client *client, struct wl_resource *surface, int32_t value)
+{
+    (void)surface;
+    if (value != 1)
+        wl_client_post_implementation_error(client, "only unit buffer scale supported");
+}
+
 static void create_surface(struct wl_client *client, struct wl_resource *resource, uint32_t id)
 {
     static const struct wl_surface_interface impl = {
-        .destroy = destroy, .attach = attach, .damage = rectangle, .frame = frame,
-        .set_opaque_region = region_hint, .set_input_region = region_hint, .commit = commit
+        .destroy = destroy_surface, .attach = attach, .damage = rectangle, .frame = frame,
+        .set_opaque_region = object_hint, .set_input_region = object_hint, .commit = commit,
+        .set_buffer_transform = transform, .set_buffer_scale = scale, .damage_buffer = rectangle
     };
-    struct compositor *s = wl_resource_get_user_data(resource);
-    if (s->surface) {
-        s->failed = 1;
-        wl_client_post_implementation_error(client, "only one simultaneous surface supported");
+    struct compositor *server = wl_resource_get_user_data(resource);
+    for (int i = 0; i < MAX_SURFACES; ++i) {
+        struct surface *s = &server->surfaces[i];
+        if (s->resource) continue;
+        *s = (struct surface){ .server = server };
+        wl_list_init(&s->frames);
+        s->buffer_gone.notify = buffer_gone;
+        s->resource = wl_resource_create(client, &wl_surface_interface,
+                                         wl_resource_get_version(resource), id);
+        if (s->resource)
+            wl_resource_set_implementation(s->resource, &impl, s, drop_surface);
+        else wl_client_post_no_memory(client);
         return;
     }
-    s->surface = wl_resource_create(client, &wl_surface_interface, 1, id);
-    if (s->surface) wl_resource_set_implementation(s->surface, &impl, s, drop_surface);
-    else wl_client_post_no_memory(client);
+    wl_client_post_implementation_error(client, "surface limit exceeded");
 }
 
 static void bind_compositor(struct wl_client *client, void *data, uint32_t version, uint32_t id)
@@ -215,6 +368,202 @@ static void bind_compositor(struct wl_client *client, void *data, uint32_t versi
         .create_surface = create_surface, .create_region = create_region
     };
     struct wl_resource *r = wl_resource_create(client, &wl_compositor_interface, version, id);
+    if (r) wl_resource_set_implementation(r, &impl, data, NULL);
+    else wl_client_post_no_memory(client);
+}
+
+static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    static const struct wl_output_interface impl = { .release = destroy };
+    struct compositor *server = data;
+    struct wl_resource *r = wl_resource_create(client, &wl_output_interface, version, id);
+    if (!r) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &impl, server, unlink_resource);
+    wl_list_insert(&server->outputs, wl_resource_get_link(r));
+    wl_output_send_geometry(r, 0, 0, 212, 159, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                            "Usherb", "fb0", WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, W, H, 60000);
+    if (version >= 2) {
+        wl_output_send_scale(r, 1);
+        wl_output_send_done(r);
+    }
+    struct surface *s;
+    wl_list_for_each(s, &server->stack, link) wl_surface_send_enter(s->resource, r);
+}
+
+/* xdg-shell v1. This compositor keeps windows in their ordinary state.
+ * Metadata, interactive actions and size hints do not change the layout. */
+static void metadata(struct wl_client *c, struct wl_resource *r, const char *text)
+{
+    (void)c; (void)r; (void)text;
+}
+
+static void size_hint(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+    (void)c;
+    if (w < 0 || h < 0)
+        wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_SIZE, "negative size hint");
+}
+
+static void menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                 uint32_t serial, int32_t x, int32_t y)
+{
+    (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
+}
+
+static void move(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                 uint32_t serial)
+{
+    (void)c; (void)r; (void)seat; (void)serial;
+}
+
+static void resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                   uint32_t serial, uint32_t edges)
+{
+    (void)c; (void)r; (void)seat; (void)serial; (void)edges;
+}
+
+static void request_state(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s->configured || s->waiting) configure(s);
+}
+
+static void fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *output)
+{
+    (void)output;
+    request_state(c, r);
+}
+
+static void destroy_top(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    unmap(s);
+    forget_buffer(s);
+    s->top = NULL;
+    wl_resource_destroy(r);
+}
+
+static void get_toplevel(struct wl_client *client, struct wl_resource *r, uint32_t id)
+{
+    static const struct xdg_toplevel_interface impl = {
+        .destroy = destroy_top, .set_parent = object_hint,
+        .set_title = metadata, .set_app_id = metadata,
+        .show_window_menu = menu, .move = move, .resize = resize,
+        .set_max_size = size_hint, .set_min_size = size_hint,
+        .set_maximized = request_state, .unset_maximized = request_state,
+        .set_fullscreen = fullscreen, .unset_fullscreen = request_state,
+        .set_minimized = request_state
+    };
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s->top) {
+        wl_resource_post_error(r, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "duplicate role");
+        return;
+    }
+    s->role = 1;
+    s->top = wl_resource_create(client, &xdg_toplevel_interface, 1, id);
+    if (s->top) wl_resource_set_implementation(s->top, &impl, s, NULL);
+    else wl_client_post_no_memory(client);
+}
+
+static void get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                      struct wl_resource *parent, struct wl_resource *positioner)
+{
+    (void)r; (void)id; (void)parent; (void)positioner;
+    wl_client_post_implementation_error(c, "xdg_popup is not supported");
+}
+
+static void geometry(struct wl_client *c, struct wl_resource *r, int32_t x,
+                     int32_t y, int32_t width, int32_t height)
+{
+    (void)c; (void)x; (void)y;
+    if (width <= 0 || height <= 0)
+        wl_resource_post_error(r, XDG_SURFACE_ERROR_INVALID_SIZE, "invalid window geometry");
+}
+
+static void ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial)
+{
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    if (!s->waiting || serial != s->serial) {
+        wl_resource_post_error(r, XDG_SURFACE_ERROR_INVALID_SERIAL, "unexpected ack_configure");
+        return;
+    }
+    s->configured = 1;
+    s->waiting = 0;
+    if (s->reconfigure) {
+        s->reconfigure = 0;
+        configure(s);
+    }
+}
+
+static void destroy_xdg(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s->top) {
+        wl_resource_post_error(r, XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT,
+                               "destroy xdg_toplevel before xdg_surface");
+        return;
+    }
+    s->xdg = s->wm = NULL;
+    wl_resource_destroy(r);
+}
+
+static void get_xdg_surface(struct wl_client *client, struct wl_resource *wm,
+                            uint32_t id, struct wl_resource *surface)
+{
+    static const struct xdg_surface_interface impl = {
+        .destroy = destroy_xdg, .get_toplevel = get_toplevel, .get_popup = get_popup,
+        .set_window_geometry = geometry, .ack_configure = ack_configure
+    };
+    struct surface *s = wl_resource_get_user_data(surface);
+    if (s->xdg || s->pending || s->pixels) {
+        wl_resource_post_error(wm, XDG_WM_BASE_ERROR_ROLE, "surface already in use");
+        return;
+    }
+    s->wm = wm;
+    s->xdg = wl_resource_create(client, &xdg_surface_interface, 1, id);
+    if (s->xdg) wl_resource_set_implementation(s->xdg, &impl, s, NULL);
+    else wl_client_post_no_memory(client);
+}
+
+static void positioner(struct wl_client *c, struct wl_resource *r, uint32_t id)
+{
+    (void)r; (void)id;
+    wl_client_post_implementation_error(c, "xdg_positioner is not supported");
+}
+
+static void pong(struct wl_client *c, struct wl_resource *r, uint32_t serial)
+{
+    (void)c; (void)r; (void)serial;
+}
+
+static void destroy_wm(struct wl_client *client, struct wl_resource *wm)
+{
+    struct compositor *server = wl_resource_get_user_data(wm);
+    for (int i = 0; i < MAX_SURFACES; ++i) {
+        if (server->surfaces[i].wm == wm) {
+            wl_resource_post_error(wm, XDG_WM_BASE_ERROR_DEFUNCT_SURFACES,
+                                   "xdg_surface still alive");
+            return;
+        }
+    }
+    destroy(client, wm);
+}
+
+static void bind_wm(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    static const struct xdg_wm_base_interface impl = {
+        .destroy = destroy_wm, .create_positioner = positioner,
+        .get_xdg_surface = get_xdg_surface, .pong = pong
+    };
+    struct wl_resource *r = wl_resource_create(client, &xdg_wm_base_interface, version, id);
     if (r) wl_resource_set_implementation(r, &impl, data, NULL);
     else wl_client_post_no_memory(client);
 }
@@ -228,13 +577,15 @@ static void client_gone(struct wl_listener *listener, void *data)
 
 static int serve(struct wl_display *display, int fd)
 {
-    struct compositor s = { .front = MAP_FAILED };
-    s.buffer_gone.notify = buffer_gone;
+    struct compositor s = { .display = display, .front = MAP_FAILED };
     s.client_gone.notify = client_gone;
-    wl_list_init(&s.frames);
-    if (!wl_global_create(display, &wl_compositor_interface, 1, &s, bind_compositor) ||
+    wl_list_init(&s.stack);
+    wl_list_init(&s.outputs);
+    if (!wl_global_create(display, &wl_compositor_interface, 4, &s, bind_compositor) ||
+        !wl_global_create(display, &wl_output_interface, 3, &s, bind_output) ||
+        !wl_global_create(display, &xdg_wm_base_interface, 1, &s, bind_wm) ||
         wl_display_init_shm(display) < 0) {
-        fprintf(stderr, "wlserver: cannot advertise compositor and shared memory\n");
+        fprintf(stderr, "wlserver: cannot advertise display globals\n");
         return 1;
     }
     struct wl_client *client = wl_client_create(display, fd);
@@ -275,3 +626,4 @@ int main(int argc, char **argv)
     wl_display_destroy(display);
     return result;
 }
+

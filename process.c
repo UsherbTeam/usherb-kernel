@@ -11,24 +11,26 @@
 #include "string.h"
 
 #define MIB (1024UL * 1024)
-#define TOOLS (82 * MIB)
+#define TOOLS (182 * MIB)
 #define TOOL_ARG (TOOLS + 0x10000)
-#define TOOL_TOP (83 * MIB)
+#define TOOL_TOP (183 * MIB)
 #define MAX_ARGS 64
 #define SLOTS RUNTIME_SLOTS
 #define BLOCKED VFS_RETRY
 #define FOREVER (~0UL)
 
 typedef unsigned long word;
-enum state { FREE, RUN, RETRY, SLEEP, FUTEX, VFORK, ZOMBIE };
+/* A leader that exits before its workers keeps ownership of the process
+   resources. It cannot run again, nor be reaped until the last thread exits. */
+enum state { FREE, RUN, RETRY, SLEEP, FUTEX, VFORK, LEADER_EXITED, ZOMBIE };
 struct task {
     struct regs frame;
     unsigned char fx[512] __attribute__((aligned(16)));
     char path[512];
     int pid, group, status, execed, stopped, changed, fatal;
-    unsigned parent, held;
+    unsigned parent, held, leader;
     enum state state;
-    word start, timeout, key;
+    word start, timeout, key, wait_file;
     unsigned mask;
     int timed;
 };
@@ -39,36 +41,68 @@ static struct task tasks[SLOTS] = {
 };
 static unsigned active;
 #define current (tasks[active])
-#define executable (current.path)
+#define owner (tasks[current.leader])
+#define executable (owner.path)
 static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
 
 static int live(unsigned s)
 {
-    return tasks[s].state != FREE && tasks[s].state != ZOMBIE;
+    return tasks[s].state != FREE && tasks[s].state != ZOMBIE &&
+           tasks[s].state != LEADER_EXITED;
 }
 
-int process_id(void) { return current.pid; }
-int process_parent_id(void) { return active ? tasks[current.parent].pid : 0; }
+static int group_live(unsigned slot)
+{
+    return tasks[slot].leader == slot &&
+           (live(slot) || tasks[slot].state == LEADER_EXITED);
+}
+
+static int has_siblings(void)
+{
+    for (unsigned i = 0; i < SLOTS; ++i)
+        if (i != active && live(i) && tasks[i].leader == current.leader) return 1;
+    return 0;
+}
+
+static char task_state(const struct task *t)
+{
+    if (t->state == ZOMBIE) return 'Z';
+    if (tasks[t->leader].stopped) return 'T';
+    return t->state == RUN ? 'R' : 'S';
+}
+
+int process_id(void) { return owner.pid; }
+int process_tid(void) { return current.pid; }
+int process_parent_id(void) { return current.leader ? tasks[owner.parent].pid : 0; }
 const char *process_path(void) { return executable; }
 const char *process_init_path(void) { return tasks[0].path; }
 int process_wants_reboot(void) { return restarting; }
-/* /proc enumerates a bounded table. The pointer is borrowed for this
- * syscall only. A zombie retains its PID and path until wait4 consumes it. */
+
+/* /proc lists each process once. /proc/PID/task enumerates live threads. */
 int process_query(unsigned slot, int *ppid, char *state, const char **path)
 {
-    if (slot >= SLOTS || tasks[slot].state == FREE) return 0;
+    if (slot >= SLOTS || tasks[slot].state == FREE || tasks[slot].leader != slot) return 0;
     const struct task *t = &tasks[slot];
     *ppid = slot ? tasks[t->parent].pid : 0;
-    *state = t->state == ZOMBIE ? 'Z' : t->stopped ? 'T' : t->state == RUN ? 'R' : 'S';
+    *state = task_state(t);
     *path = t->path;
+    return t->pid;
+}
+
+int process_thread(unsigned slot, int *tgid, char *state)
+{
+    if (slot >= SLOTS || !live(slot)) return 0;
+    const struct task *t = &tasks[slot];
+    *tgid = tasks[t->leader].pid;
+    *state = task_state(t);
     return t->pid;
 }
 
 int process_child(int pid)
 {
     for (unsigned i = 1; i < SLOTS; ++i)
-        if (live(i) && tasks[i].parent == active && tasks[i].pid == pid)
+        if (group_live(i) && tasks[i].parent == current.leader && tasks[i].pid == pid)
             return tasks[i].execed ? -13 : 1;
     return 0;
 }
@@ -90,25 +124,38 @@ static void save_fx(struct task *t)
     __asm__ volatile ("fxsave64 %0" : "=m"(t->fx));
 }
 
-static long fork_child(struct regs *r, word child_tid, int wait_exec)
+static unsigned free_slot(void)
 {
     unsigned slot;
     for (slot = 1; slot < SLOTS && tasks[slot].state != FREE; ++slot) {}
+    return slot;
+}
+
+static struct task *start_child(unsigned slot, unsigned leader, int id, const struct regs *r)
+{
+    struct task *t = &tasks[slot];
+    memset(t, 0, sizeof *t);
+    t->pid = id;
+    t->leader = leader;
+    t->state = RUN;
+    t->frame = *r;
+    t->frame.rax = 0;
+    save_fx(t);
+    return t;
+}
+
+static long fork_child(struct regs *r, word child_tid, int wait_exec)
+{
+    if (active != current.leader || has_siblings()) return -11;
+    unsigned slot = free_slot();
     if (slot == SLOTS) return -11;
     int id = new_pid();
     int rc = runtime_fork(slot, id);
     if (rc < 0) return rc;
     vfs_fork(slot);
-    struct task *t = &tasks[slot];
-    memset(t, 0, sizeof *t);
-    t->pid = id;
+    struct task *t = start_child(slot, slot, id, r);
     t->parent = active;
-    t->state = RUN;
-    t->frame = *r;
-    t->frame.rax = 0;
-    save_fx(t);
-    strcpy(t->path, current.path);
-    /* CLONE_CHILD_SETTID is a write to the child's private memory only. */
+    strcpy(t->path, executable);
     if (child_tid) {
         runtime_switch(slot);
         *(int *)child_tid = id;
@@ -121,39 +168,93 @@ static long fork_child(struct regs *r, word child_tid, int wait_exec)
     return id;
 }
 
+/* Linux x86-64 clone(flags, child_sp, parent_tid, child_tid, tls).
+   Only the coherent pthread sharing model is supported. A thread consumes
+   one scheduler slot but no private memory image or new file table. */
+static long clone_thread(const struct regs *r, word flags, word stack,
+                         word parent_tid, word child_tid, word tls)
+{
+    enum {
+        VM = 0x100, FS = 0x200, FILES = 0x400, SIGHAND = 0x800,
+        THREAD = 0x10000, SYSVSEM = 0x40000, SETTLS = 0x80000,
+        PARENT_SETTID = 0x100000, CHILD_CLEARTID = 0x200000, CHILD_SETTID = 0x1000000
+    };
+    const word required = VM | FS | FILES | SIGHAND | THREAD;
+    const word supported = required | SYSVSEM | SETTLS | PARENT_SETTID |
+                           CHILD_CLEARTID | CHILD_SETTID;
+    if ((flags & required) != required || (flags & ~supported) || !stack) return -22;
+    if (stack < 8 || !user_writable(stack - 8, 8)) return -14;
+    if ((flags & SETTLS) && tls && !user_ok(tls, 1)) return -14;
+    if ((flags & PARENT_SETTID) && !user_writable(parent_tid, sizeof(int))) return -14;
+    if ((flags & (CHILD_SETTID | CHILD_CLEARTID)) &&
+        !user_writable(child_tid, sizeof(int))) return -14;
+    unsigned slot = free_slot();
+    if (slot == SLOTS) return -11;
+
+    int tid = new_pid();
+    runtime_clone_thread(slot, tid, (flags & SETTLS) ? tls : ~0UL,
+                         (flags & CHILD_CLEARTID) ? child_tid : 0);
+    struct task *t = start_child(slot, current.leader, tid, r);
+    t->frame.rsp = stack;
+    vfs_thread(slot);
+    if (flags & PARENT_SETTID) memcpy((void *)parent_tid, &tid, sizeof tid);
+    if (flags & CHILD_SETTID) memcpy((void *)child_tid, &tid, sizeof tid);
+    return tid;
+}
+
 static void activate(unsigned slot)
 {
     if (slot == active) return;
     runtime_switch(slot);
-    vfs_switch(slot);
+    vfs_switch(tasks[slot].leader);
     active = slot;
 }
 
+/* Tear down the group once, regardless of which thread called exit_group
+   or faulted. Only the leader becomes waitable by the parent process. */
 static void finish(int status)
 {
-    if (!active) {
+    unsigned leader = current.leader;
+    if (!leader) {
         runtime_unmap_shared();
         vfs_close_all();
         console_write("\nPID 1 exited. Usherb recovery console.\n");
         shell_run();
         machine_halt();
     }
-    for (unsigned i = 1; i < SLOTS; ++i)
-        if (tasks[i].state != FREE && tasks[i].parent == active) tasks[i].parent = 0;
-    current.group = runtime_pgid();
-    current.status = status;
-    current.stopped = current.fatal = 0;
-    current.changed = 1;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        struct task *t = &tasks[i];
+        if (t->state == FREE) continue;
+        if (i != leader && t->leader == leader) t->state = FREE;
+        else if (t->leader == i && t->parent == leader) t->parent = 0;
+    }
+    owner.group = runtime_pgid();
+    owner.status = status;
+    owner.stopped = owner.fatal = 0;
+    owner.changed = 1;
     vfs_close_all();
-    runtime_drop(current.parent);
-    current.state = runtime_no_zombie(current.parent) ? FREE : ZOMBIE;
+    runtime_drop(owner.parent);
+    owner.state = runtime_no_zombie(owner.parent) ? FREE : ZOMBIE;
+}
+
+static void exit_thread(int status)
+{
+    if (!has_siblings()) {
+        finish(owner.state == LEADER_EXITED ? owner.status : status);
+        return;
+    }
+    runtime_thread_exit();
+    if (active == current.leader) {
+        current.status = status;
+        current.state = LEADER_EXITED;
+    } else current.state = FREE;
 }
 
 static int child_event(void)
 {
     /* PID 1 uses a self-pipe for SIGCHLD. Interrupt it at most once per
      * child. An unreaped zombie must not turn every poll into EINTR. */
-    if (active) return 0;
+    if (current.leader) return 0;
     for (unsigned i = 1; i < SLOTS; ++i) {
         struct task *t = &tasks[i];
         if (!t->parent && t->state == ZOMBIE && t->changed) {
@@ -172,7 +273,7 @@ static long wait_child(int target, word status, unsigned options, word usage)
     int found = 0;
     for (unsigned i = 1; i < SLOTS; ++i) {
         struct task *t = &tasks[i];
-        if (t->state == FREE || t->parent != active) continue;
+        if (t->state == FREE || t->leader != i || t->parent != current.leader) continue;
         if (target > 0 && target != t->pid) continue;
         if (target <= 0 && target != -1) {
             long pgid = t->state == ZOMBIE ? t->group :
@@ -204,8 +305,8 @@ static long send_signal(int target, unsigned sig)
     int failure = -3;
     for (unsigned i = 1; i < SLOTS; ++i) {
         struct task *t = &tasks[i];
-        if (!live(i) || (target > 0 && t->pid != target)) continue;
-        if (target == -1 && active == i) continue;
+        if (!group_live(i) || (target > 0 && t->pid != target)) continue;
+        if (target == -1 && current.leader == i) continue;
         if (target <= 0 && target != -1) {
             long group = runtime_call(121, t->pid, 0, 0, 0, 0, 0);
             if (group != (target ? -(long)target : runtime_pgid())) continue;
@@ -466,18 +567,34 @@ static long exec_tool(struct regs *r)
 static void request_shutdown(int reboot)
 {
     restarting = reboot;
-    unsigned stage = active;
+    unsigned stage = current.leader;
     while (tasks[stage].parent) stage = tasks[stage].parent;
+    unsigned resume = stage;
     for (unsigned i = 1; i < SLOTS; ++i) {
-        if (i == stage) continue;
-        if (live(i)) {
+        if (!live(i)) continue;
+        if (tasks[i].leader == stage) {
+            resume = i;
+        } else {
             activate(i);
             finish(9);
         }
-        tasks[i].state = FREE;
     }
-    activate(stage);
+    for (unsigned i = 1; i < SLOTS; ++i)
+        if (tasks[i].state == ZOMBIE) tasks[i].state = FREE;
+    activate(resume);
     finish(0);
+}
+
+static long thread_signal(int pid, int tid, unsigned sig)
+{
+    if (tid <= 0 || pid < 0 || sig > 64) return -22;
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        if (!live(i) || tasks[i].pid != tid) continue;
+        int tgid = tasks[tasks[i].leader].pid;
+        if (pid && pid != tgid) return -3;
+        return sig ? send_signal(tgid, sig) : 0;
+    }
+    return -3;
 }
 
 static long invoke(struct regs *r)
@@ -505,17 +622,27 @@ static long invoke(struct regs *r)
         if (nr != 232 && e) return f != 8 ? -22 : !user_ok(e, 8) ? -14 : -38;
         word timeout = (int)d < 0 ? FOREVER : (unsigned)d;
         if (nr == 441 && (rc = read_timeout(d, 1000000000, &timeout))) return rc;
-        return poll_result(vfs_epoll((int)a, b, (int)c), timeout);
+        rc = poll_result(vfs_epoll((int)a, b, (int)c), timeout);
+        if (rc == BLOCKED) current.wait_file = vfs_fd_token((int)a);
+        return rc;
     }
-    case 56: /* glibc fork uses clone with SIGCHLD and child TID flags */
+    case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
+    case 56:
+        if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
+        /* glibc fork uses clone with SIGCHLD and child TID flags */
         if ((a & ~0x01200000UL) != 17 || b) return -22;
         if ((a & 0x01000000) && !user_writable(d, 4)) return -14;
         return fork_child(r, (a & 0x01000000) ? d : 0, 0);
     case 57: case 58: return fork_child(r, 0, nr == 58);
-    case 59: return exec_tool(r);
-    case 60: case 231: finish((a & 255) << 8); return 0;
+    case 59:
+        if (active != current.leader || has_siblings()) return -16; /* EBUSY */
+        return exec_tool(r);
+    case 60: exit_thread((a & 255) << 8); return 0;
+    case 231: finish((a & 255) << 8); return 0;
     case 61: return wait_child((int)a, b, (unsigned)c, d);
     case 62: return send_signal((int)a, (unsigned)b);
+    case 200: return thread_signal(0, (int)a, (unsigned)b);
+    case 234: return (int)a > 0 ? thread_signal((int)a, (int)b, (unsigned)c) : -22;
     case 162: return 0; /* sync: block writes already flushed */
     case 169: { /* Linux reboot, including runit's startup CAD_OFF */
         if ((unsigned)a != 0xfee1dead || ((unsigned)b != 672274793 &&
@@ -528,9 +655,9 @@ static long invoke(struct regs *r)
         /* Upstream runit forks once more after stage 3 to issue reboot.
          * Its child inherits the PID 1 image and has not execed a stage.
          * Only other callers need to notify init and leave stage 2. */
-        int init_helper = active && !current.parent && !current.execed &&
+        int init_helper = current.leader && !owner.parent && !owner.execed &&
                           !strcmp(executable, INIT_PATH);
-        if (active && !init_helper) {
+        if (current.leader && !init_helper) {
             request_shutdown(op == 0x01234567);
             return 0;
         }
@@ -540,6 +667,7 @@ static long invoke(struct regs *r)
     }
     default:
         rc = vfs_call(nr, a, b, c, d, e, f);
+        if (rc == BLOCKED) current.wait_file = vfs_fd_token((int)a);
         return rc == -38 ? runtime_call(nr, a, b, c, d, e, f) : rc;
     }
 }
@@ -551,14 +679,15 @@ static int ready(unsigned slot)
 {
     struct task *t = &tasks[slot];
     if (!live(slot)) return 0;
-    if (t->fatal) {
+    struct task *group = &tasks[t->leader];
+    if (group->fatal) {
         activate(slot);
-        finish(t->fatal);
+        finish(group->fatal);
         return 0;
     }
-    if (t->stopped) return 0;
+    if (group->stopped) return 0;
     if (t->state == VFORK) {
-        if (live(t->held) && !tasks[t->held].execed) return 0;
+        if (group_live(t->held) && !tasks[t->held].execed) return 0;
         t->state = RUN;
     }
     if (t->state == SLEEP || t->state == FUTEX) {
@@ -568,8 +697,12 @@ static int ready(unsigned slot)
     }
     activate(slot);
     if (t->state == RETRY) {
-        long rc = invoke(&t->frame);
+        /* A sibling may have closed and reused this fd while we slept.
+           Never redirect the pending transfer to a different file. */
+        long rc = t->wait_file && vfs_fd_token((int)t->frame.rdi) != t->wait_file ?
+                  -9 : invoke(&t->frame);
         if (rc == BLOCKED) return 0;
+        t->wait_file = 0;
         t->frame.rax = rc;
         t->state = RUN;
     }
@@ -606,6 +739,7 @@ void syscall_dispatch(struct regs *r)
 {
     long nr = r->rax;
     current.timed = 0;
+    current.wait_file = 0;
     long rc = invoke(r);
     if (rc == BLOCKED) {
         if (current.state == RUN) current.state = RETRY;
@@ -613,13 +747,13 @@ void syscall_dispatch(struct regs *r)
         r->rax = rc;
         current.timed = 0;
     }
-    if (current.state != RUN || current.stopped || current.fatal || nr == 24 || nr == 62)
+    if (current.state != RUN || owner.stopped || owner.fatal || nr == 24 || nr == 62)
         schedule(r);
 }
 
 void process_fault(unsigned vector)
 {
-    if (!active) return;
+    if (!current.leader) return;
     unsigned signal;
     switch (vector) {
     case 0: case 16: case 19: signal = 8; break;

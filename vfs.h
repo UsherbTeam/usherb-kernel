@@ -9,19 +9,26 @@
 int vfs_init(void);
 /* Clone into an unused slot without switching away from the caller. */
 void vfs_fork(unsigned slot);
-void vfs_switch(unsigned slot);
+/* Threads share their leader's descriptor and cwd context. Initialize
+ * only the new TID's proc metadata, then switch using the leader slot. */
+void vfs_thread(unsigned slot);
+void vfs_switch(unsigned leader_slot);
+/* A blocking retry must still refer to the same open description. */
+unsigned long vfs_fd_token(int fd);
 void vfs_exec(void);
 void vfs_close_all(void);
 const char *vfs_cwd(void);
 int vfs_resolve(const char *arg, char *out); /* out must hold 512 bytes */
 int vfs_list(const char *path, void (*emit)(const char *name, int is_dir));
 void vfs_output(int fd, const char *text);
+/* Borrowed source for an immediate MAP_PRIVATE copy. */
 const unsigned char *vfs_mapping(int fd, unsigned long *size);
 /* Access bits for a framebuffer fd: read = 1, write = 2, other fd = 0. */
 int vfs_framebuffer(int fd);
 /* A borrowed ID is valid while fd is open. Pin each mapping separately
  * (including inherited mappings) until munmap, exec or exit. */
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
+int vfs_shm_writable(int id);
 void vfs_shm_ref(int id);
 void vfs_shm_put(int id);
 /* Poll without consuming input events. Return 1 for data or EOF, 0 for idle,

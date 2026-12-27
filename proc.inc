@@ -1,12 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Read-only process views. The scheduler owns PID allocation and process
+/* Process and thread views. The scheduler owns PID allocation and process
  * state, including zombies awaiting waitpid. Never retain a path pointer
  * supplied by process_query across a syscall boundary. */
 extern int process_query(unsigned slot, int *ppid, char *state, const char **path);
+extern int process_thread(unsigned slot, int *tgid, char *state);
+extern int process_tid(void);
+
+/* Linux TASK_COMM_LEN includes the terminating NUL. Empty names are
+ * valid, so distinguish an explicit name from the default basename. */
+struct task_name { int set; char text[16]; };
+static struct task_name thread_names[VFS_SLOTS];
 
 struct proc_view {
     unsigned slot;
-    int pid, ppid;
+    int pid, tid, ppid, task;
     char state;
     const char *path, *leaf;
 };
@@ -16,43 +23,84 @@ static int proc_tree(const char *p)
     return EQ(p, "/proc") || !strncmp(p, "/proc/", 6);
 }
 
+static int proc_number_in(const char **cursor)
+{
+    const char *p = *cursor;
+    if (*p < '1' || *p > '9') return 0;
+    unsigned n = 0;
+    while (*p >= '0' && *p <= '9') {
+        unsigned digit = *p++ - '0';
+        if (n > (0x7fffffffu - digit) / 10) return 0;
+        n = n * 10 + digit;
+    }
+    *cursor = p;
+    return (int)n;
+}
+
 static int proc_lookup(const char *p, struct proc_view *v)
 {
     if (strncmp(p, "/proc/", 6)) return 0;
     p += 6;
-    unsigned pid = 0;
+    int pid, tid = 0;
     if (!strncmp(p, "self", 4)) {
         pid = process_id();
         p += 4;
-    } else {
-        if (*p < '1' || *p > '9') return 0;
-        while (*p >= '0' && *p <= '9') {
-            unsigned digit = *p++ - '0';
-            if (pid > (0x7fffffffu - digit) / 10) return 0;
-            pid = pid * 10 + digit;
-        }
-    }
+    } else if (!strncmp(p, "thread-self", 11)) {
+        pid = process_id();
+        tid = process_tid();
+        p += 11;
+    } else pid = proc_number_in(&p);
     if (!pid || (*p && *p != '/')) return 0;
+    if (!tid && !strncmp(p, "/task/", 6)) {
+        p += 6;
+        tid = proc_number_in(&p);
+        if (!tid || (*p && *p != '/')) return 0;
+    }
     v->leaf = p;
+    v->task = !!tid;
+    v->tid = tid ? tid : pid;
     for (v->slot = 0; v->slot < VFS_SLOTS; ++v->slot) {
         v->pid = process_query(v->slot, &v->ppid, &v->state, &v->path);
-        if (v->pid == (int)pid) return 1;
+        if (v->pid == pid) break;
+    }
+    if (v->slot == VFS_SLOTS) return 0;
+    if (!tid) return 1;
+    for (v->slot = 0; v->slot < VFS_SLOTS; ++v->slot) {
+        int owner;
+        if (process_thread(v->slot, &owner, &v->state) == tid && owner == pid) return 1;
     }
     return 0;
+}
+
+static int proc_threads(int pid)
+{
+    int count = 0;
+    for (unsigned slot = 0; slot < VFS_SLOTS; ++slot) {
+        int owner;
+        char state;
+        if (process_thread(slot, &owner, &state) && owner == pid) ++count;
+    }
+    return count ? count : 1; /* retain the final zombie record */
+}
+
+static int proc_is_dir(const struct proc_view *v)
+{
+    return !*v->leaf || (!v->task && EQ(v->leaf, "/task"));
 }
 
 static int proc_dir(const char *p)
 {
     struct proc_view v;
-    return proc_lookup(p, &v) && !*v.leaf;
+    return proc_lookup(p, &v) && proc_is_dir(&v);
 }
 
 static int proc_kind(const char *p)
 {
     struct proc_view v;
     if (!proc_lookup(p, &v)) return -ENOENT;
-    if (!*v.leaf) return DIR_NODE;
-    if (EQ(v.leaf, "/stat") || EQ(v.leaf, "/status")) return PROC_NODE;
+    if (proc_is_dir(&v)) return DIR_NODE;
+    if (EQ(v.leaf, "/stat") || EQ(v.leaf, "/status") || EQ(v.leaf, "/comm"))
+        return PROC_NODE;
     if (EQ(v.leaf, "/exe")) return LINK_NODE;
     return -ENOENT;
 }
@@ -81,33 +129,80 @@ static char *proc_number(char *out, unsigned n)
     return out;
 }
 
+/* /proc/thread-self points to TGID/task/TID, unlike /proc/self which
+ * always identifies the thread group. Caller provides at least 27 bytes. */
+static const char *proc_self_link(const char *path, char *out)
+{
+    if (EQ(path, "/proc/self")) {
+        proc_number(out, process_id());
+    } else if (EQ(path, "/proc/thread-self")) {
+        char *end = proc_number(out, process_id());
+        strcpy(end, "/task/");
+        proc_number(end + 6, process_tid());
+    } else return NULL;
+    return out;
+}
+
+static void proc_canonical(char *out, const char *path)
+{
+    /* Resolve magic links at open time. A descriptor can be passed
+     * between threads or inherited by a child with a different PID. */
+    if (!strncmp(path, "/proc/thread-self", 17) && (!path[17] || path[17] == '/')) {
+        strcpy(out, "/proc/");
+        char *end = proc_number(out + 6, process_id());
+        strcpy(end, "/task/");
+        end = proc_number(end + 6, process_tid());
+        strcpy(end, path + 17);
+    } else if (!strncmp(path, "/proc/self/", 11) && !EQ(path, "/proc/self/fd")) {
+        strcpy(out, "/proc/");
+        char *end = proc_number(out + 6, process_id());
+        strcpy(end, path + 10);
+    } else if (out != path) strcpy(out, path);
+}
+
 static void proc_open_name(struct file *f, const char *path)
 {
-    /* Resolve self when opening the file, including across dup and fork. */
-    if (f->kind == PROC_NODE && !strncmp(path, "/proc/self/", 11)) {
-        strcpy(f->path, "/proc/");
-        char *end = proc_number(f->path + 6, process_id());
-        strcpy(end, path + 10);
-    } else strcpy(f->path, path);
+    proc_canonical(f->path, path);
     f->proc_tag = proc_tag(f->path);
 }
 
 /* Directory cookies are tied to slots. A disappearing task must not
  * shift another PID behind the cursor of a short getdents64 read. */
 static unsigned proc_cookie;
-static void proc_list(void (*emit)(const char *, int))
+static void proc_list(int tgid, void (*emit)(const char *, int))
 {
-    emit("self", 1);
+    if (!tgid) { emit("self", 1); emit("thread-self", 1); }
     for (unsigned slot = 0; slot < VFS_SLOTS; ++slot) {
-        struct proc_view v;
-        int pid = process_query(slot, &v.ppid, &v.state, &v.path);
-        if (!pid) continue;
+        int id, owner;
+        char state;
+        if (tgid) {
+            id = process_thread(slot, &owner, &state);
+            if (!id || owner != tgid) continue;
+        } else {
+            const char *path;
+            id = process_query(slot, &owner, &state, &path);
+            if (!id) continue;
+        }
         char name[11];
-        proc_number(name, pid);
-        proc_cookie = 3 + slot; /* ., .., self */
+        proc_number(name, id);
+        proc_cookie = (tgid ? 2 : 4) + slot;
         emit(name, 1);
     }
     proc_cookie = 0;
+}
+
+static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
+{
+    struct proc_view v;
+    if (EQ(p, "/proc")) { proc_list(0, emit); return 1; }
+    if (!proc_lookup(p, &v) || !proc_is_dir(&v)) return 0;
+    if (*v.leaf) proc_list(v.pid, emit);
+    else {
+        if (EQ(p, "/proc/self")) { emit("cwd", 0); emit("fd", 1); }
+        if (!v.task) emit("task", 1);
+        emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
+    }
+    return 1;
 }
 
 static char *proc_text(char *dst, const char *s)
@@ -127,31 +222,86 @@ static const char *state_name(char state)
     }
 }
 
-static long proc_read(struct file *f, char *buf, size_t count)
+static void proc_comm(const struct proc_view *v, char *comm)
+{
+    memset(comm, 0, 16);
+    if (thread_names[v->slot].set) {
+        memcpy(comm, thread_names[v->slot].text, 16);
+        return;
+    }
+    const char *name = v->path ? v->path : "";
+    for (const char *p = name; *p; ++p) if (*p == '/') name = p + 1;
+    for (unsigned i = 0; i < 15 && name[i]; ++i) comm[i] = name[i];
+}
+
+/* CLONE_THREAD and fork inherit the calling thread's name, not necessarily
+ * the leader's. The scheduler calls this before switching to the new task. */
+static void proc_inherit(unsigned slot)
+{
+    struct proc_view v;
+    thread_names[slot] = (struct task_name){0};
+    if (proc_lookup("/proc/thread-self", &v)) thread_names[slot] = thread_names[v.slot];
+}
+
+static int proc_set_name(unsigned slot, unsigned long src, size_t count)
+{
+    struct task_name name = { .set = 1 };
+    for (size_t i = 0; i < count && i < sizeof name.text - 1; ++i) {
+        if (!user_ok(src + i, 1)) return -EFAULT;
+        name.text[i] = *(const char *)(src + i);
+        if (!name.text[i]) break;
+    }
+    thread_names[slot] = name;
+    return 0;
+}
+
+static int proc_prctl(int operation, unsigned long addr)
+{
+    if (operation != 15 && operation != 16) return -ENOSYS;
+    struct proc_view v;
+    if (!proc_lookup("/proc/thread-self", &v)) return -ENOENT;
+    if (operation == 15) return proc_set_name(v.slot, addr, 15); /* PR_SET_NAME */
+    if (!user_writable(addr, 16)) return -EFAULT;
+    proc_comm(&v, (char *)addr); /* PR_GET_NAME */
+    return 0;
+}
+
+static int proc_can_name(const char *p)
+{
+    struct proc_view v;
+    return proc_lookup(p, &v) && v.pid == process_id() && EQ(v.leaf, "/comm");
+}
+
+static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
     struct proc_view v;
     if (!proc_lookup(f->path, &v) || generation[v.slot] != f->proc_tag) return -ENOENT;
-    /* Linux TASK_COMM_LEN includes the terminating NUL. Keep the one-line
-     * format intact even if a program name contains a control character. */
-    const char *name = v.path ? v.path : "";
-    for (const char *p = name; *p; ++p) if (*p == '/') name = p + 1;
-    char comm[16];
-    size_t i = 0;
-    while (i < sizeof comm - 1 && name[i]) {
-        unsigned char c = name[i];
-        comm[i++] = c < 32 || c == 127 ? '?' : c;
+    if (writing) {
+        /* pthread_setname_np writes the target thread's comm file. Recheck
+         * ownership after SCM_RIGHTS or fork, not only at open time. */
+        if (v.pid != process_id() || !EQ(v.leaf, "/comm")) return -EACCES;
+        TRY(proc_set_name(v.slot, (unsigned long)buf, count));
+        return count;
     }
-    comm[i] = 0;
-
+    char comm[16];
+    proc_comm(&v, comm);
+    /* Keep stat/status one-line fields intact for names with controls. */
+    if (!EQ(v.leaf, "/comm"))
+        for (size_t i = 0; comm[i]; ++i)
+            if ((unsigned char)comm[i] < 32 || comm[i] == 127) comm[i] = '?';
+    unsigned threads = proc_threads(v.pid);
     /* The longest record is under 200 bytes even with 10-digit PIDs. */
     char text[256], *p = text;
-    if (EQ(v.leaf, "/stat")) {
+    if (EQ(v.leaf, "/comm")) {
+        p = proc_text(p, comm);
+        *p++ = '\n';
+    } else if (EQ(v.leaf, "/stat")) {
         long group = 0, session = 0;
         if (v.state != 'Z') {
             group = runtime_call(121, v.pid, 0, 0, 0, 0, 0);
             session = runtime_call(124, v.pid, 0, 0, 0, 0, 0);
         }
-        p = proc_number(p, v.pid);
+        p = proc_number(p, v.tid);
         p = proc_text(p, " (");
         p = proc_text(p, comm);
         p = proc_text(p, ") ");
@@ -159,10 +309,10 @@ static long proc_read(struct file *f, char *buf, size_t count)
         p = proc_number(p, v.ppid); *p++ = ' ';
         p = proc_number(p, group > 0 ? group : 0); *p++ = ' ';
         p = proc_number(p, session > 0 ? session : 0);
-        /* Fields 7..24 end at RSS. One thread, no accounting yet. */
+        /* Fields 7..24 end at RSS. Counters are not yet measured. */
         for (unsigned field = 7; field <= 24; ++field) {
             *p++ = ' ';
-            *p++ = field == 20 ? '1' : '0';
+            p = proc_number(p, field == 20 ? threads : 0);
         }
         *p++ = '\n';
     } else {
@@ -175,10 +325,12 @@ static long proc_read(struct file *f, char *buf, size_t count)
         p = proc_text(p, ")\nTgid:\t");
         p = proc_number(p, v.pid);
         p = proc_text(p, "\nPid:\t");
-        p = proc_number(p, v.pid);
+        p = proc_number(p, v.tid);
         p = proc_text(p, "\nPPid:\t");
         p = proc_number(p, v.ppid);
-        p = proc_text(p, "\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n");
+        p = proc_text(p, "\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t");
+        p = proc_number(p, threads);
+        *p++ = '\n';
     }
     size_t n = p - text;
     if (f->pos >= n) return 0;

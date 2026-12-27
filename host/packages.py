@@ -23,7 +23,7 @@ from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
-LIMIT = 24 * 1024 * 1024
+LIMIT = 128 * 1024 * 1024
 DELTA_LIMIT = 32 * 1024 * 1024
 DOWNLOAD_LIMIT = 128 * 1024 * 1024
 MANIFEST = "etc/usherb.packages"

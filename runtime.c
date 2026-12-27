@@ -17,15 +17,16 @@ extern long task_futex_wake(word key, unsigned mask, unsigned limit);
 enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
     EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38, EOVERFLOW = 75,
-    PAGE = 4096, FIRST = 4 << 20, LAST = 96 << 20,
-    HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 80 << 20,
+    PAGE = 4096, FIRST = 4 << 20, LAST = 196 << 20,
+    HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
     FB_USER = 322 << 20, SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
-    SHM_END = 304 << 20, SHM_SLOTS = 4, WINDOW = 4 << 20,
+    SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8
 };
 
 #define FS_BASE 0xc0000100u
+#define GS_BASE 0xc0000101u
 #define CANT_MASK ((1UL << (9 - 1)) | (1UL << (19 - 1))) /* KILL, STOP */
 
 struct action { word handler, flags, restorer, mask; };
@@ -34,7 +35,7 @@ struct mapping { word physical, length, prot; int id; };
 struct runtime {
     struct mapping shared[SHM_SLOTS];
     struct usage self, children;
-    word fs, heap, mask, umask;
+    word heap, umask;
     int pid, pgid, sid;
     word fb_length, fb_prot;
     struct action actions[64];
@@ -42,7 +43,7 @@ struct runtime {
 };
 
 /* boot.S clears this supervisor-only region. Each slot owns its lower
-   page tables, so switching tasks never copies the 92 MiB user image. */
+   page tables, so switching tasks never copies the 192 MiB user image. */
 struct space {
     struct runtime state;
     _Alignas(PAGE) volatile word user[PAGES];
@@ -53,9 +54,17 @@ struct space {
 _Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (12UL << 20), "page table reserve");
 _Static_assert(FB_BYTES <= (2UL << 20), "one L2 slot for the display");
 _Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
-_Static_assert((352UL << 20) + (RUNTIME_SLOTS - 1) * (LAST - FIRST) <= (1000UL << 20),
+_Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= (2016UL << 20),
                "supervisor identity map");
-static unsigned active;
+/* Scheduler slots carry their own TLS and signal mask. Only leaders own
+   page tables. The leader's address space outlives its initiating thread. */
+static struct thread_state {
+    word fs, gs, mask, clear_tid;
+    unsigned owner;
+    int tid;
+} threads[RUNTIME_SLOTS];
+static unsigned running, active;
+#define local (threads[running])
 #define current (spaces[active].state)
 #define ptes (spaces[active].user)
 static int initialized;
@@ -68,9 +77,9 @@ static word msr(unsigned number)
     return ((word)hi << 32) | lo;
 }
 
-static void set_fs(word base)
+static void set_base(unsigned reg, word base)
 {
-    __asm__ volatile ("wrmsr" :: "c"(FS_BASE), "a"((unsigned)base),
+    __asm__ volatile ("wrmsr" :: "c"(reg), "a"((unsigned)base),
                       "d"((unsigned)(base >> 32)) : "memory");
 }
 
@@ -88,7 +97,7 @@ static void flush(void)
 
 static word backing(unsigned slot)
 {
-    return slot ? (352UL << 20) + (slot - 1) * (LAST - FIRST) : 128UL << 20;
+    return (480UL << 20) + slot * (LAST - FIRST);
 }
 
 /* Linux tasks have identical virtual ranges but different physical frames.
@@ -200,6 +209,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (flags != 1 || !length || offset % PAGE || length > WINDOW ||
         offset > bytes || length > bytes - offset) return -EINVAL;
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
+    if ((prot & WRITE) && !vfs_shm_writable(id)) return -EPERM;
     if (physical < SHM_BASE || physical >= SHM_END || physical % PAGE ||
         bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
@@ -222,6 +232,7 @@ static long change_shm(word addr, word length, word prot, int unmap)
     if (unmap) unmap_shm(i);
     else {
         if (prot & ~(word)(READ | WRITE)) return -13;
+        if ((prot & WRITE) && !vfs_shm_writable(m->id)) return -EPERM;
         m->prot = prot;
         install_shm_pages(i);
     }
@@ -445,7 +456,7 @@ static long signal_action(word sig, word action, word old, word size)
 static long signal_mask(word how, word set, word old, word size)
 {
     if (size != 8) return -EINVAL;
-    word mask = current.mask, bits;
+    word mask = local.mask, bits;
     if (set) {
         if (!user_ok(set, sizeof bits)) return -EFAULT;
         memcpy(&bits, (void *)set, sizeof bits);
@@ -454,8 +465,8 @@ static long signal_mask(word how, word set, word old, word size)
         else if (how == 2) mask = bits;
         else return -EINVAL;
     }
-    if (old && put(old, &current.mask, 8)) return -EFAULT;
-    current.mask = mask & ~CANT_MASK;
+    if (old && put(old, &local.mask, 8)) return -EFAULT;
+    local.mask = mask & ~CANT_MASK;
     return 0;
 }
 
@@ -474,7 +485,11 @@ int runtime_disposition(unsigned slot, unsigned sig)
     const struct runtime *p = &spaces[slot].state;
     word handler = p->actions[sig-1].handler;
     if (handler == 1) return 1;
-    return handler || (p->mask & (1UL << (sig-1))) ? -ENOSYS : 0;
+    if (handler) return -ENOSYS;
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (threads[i].tid && threads[i].owner == slot &&
+            !(threads[i].mask & (1UL << (sig - 1)))) return 0;
+    return -ENOSYS; /* all threads block this signal */
 }
 
 int runtime_pgid(void) { return current.pgid; }
@@ -483,8 +498,10 @@ int runtime_sid(void) { return current.sid; }
 static struct runtime *process_state(int pid)
 {
     if (!pid) return &current;
-    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i) {
         if (spaces[i].state.pid == pid) return &spaces[i].state;
+        if (threads[i].tid == pid) return &spaces[threads[i].owner].state;
+    }
     return NULL;
 }
 
@@ -635,6 +652,15 @@ static long sleep_until(int id, unsigned flags, word request)
     return task_sleep(delay);
 }
 
+/* Private keys combine the process slot and virtual address. Shared memfd
+   aliases rendezvous on the physical backing word across address spaces. */
+static word futex_key(word addr, int private)
+{
+    const struct mapping *m = private ? NULL : shared_range(addr, 4);
+    if (m) return m->physical + (addr - SHM_USER) % WINDOW;
+    return (1UL << 63) | ((word)active << 32) | addr;
+}
+
 static long futex(word addr, unsigned op, unsigned val, word timeout, unsigned mask)
 {
     enum { WAIT = 0, WAKE = 1, WAIT_BITSET = 9, WAKE_BITSET = 10,
@@ -647,14 +673,10 @@ static long futex(word addr, unsigned op, unsigned val, word timeout, unsigned m
     if (!mask || (addr & 3)) return -EINVAL;
     if (!user_ok(addr, 4)) return -EFAULT;
 
-    /* Only memfd pages can have peers: fork copies private user memory
-       and this kernel does not yet support multiple threads per task.
-       Different virtual addresses/offsets can name the same physical word. */
-    const struct mapping *m = (op & PRIVATE) ? NULL : shared_range(addr, 4);
-    word key = m ? m->physical + (addr - SHM_USER) % WINDOW : 0;
+    word key = futex_key(addr, op & PRIVATE);
     if (cmd == WAKE || cmd == WAKE_BITSET) {
         if ((int)val < 0) return -EINVAL;
-        return key && val ? task_futex_wake(key, mask, val) : 0;
+        return val ? task_futex_wake(key, mask, val) : 0;
     }
     if (*(const volatile unsigned *)addr != val) return -EAGAIN;
     word delay = ~0UL;
@@ -663,7 +685,6 @@ static long futex(word addr, unsigned op, unsigned val, word timeout, unsigned m
         if (err) return err;
         if (!delay) return -110; /* ETIMEDOUT */
     }
-    if (!key) return -ENOSYS;
     ++current.self.switches;
     return task_futex_wait(key, mask, delay);
 }
@@ -678,7 +699,7 @@ static long sys_info(word addr)
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
         if (!current.pages[i]) info[5] += PAGE;
     for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
-        if (spaces[i].state.pid) ++info[10];
+        if (threads[i].tid) ++info[10];
     info[13] = 1;
     return put(addr, info, sizeof info);
 }
@@ -720,6 +741,7 @@ void runtime_init(void)
            cannot leak to a new task. Unused slots consume no boot time. */
         clear_bytes(backing(0), LAST - FIRST);
         current.pid = process_id();
+        local.tid = current.pid;
         current.umask = 0022;
         timer_start = net_millis();
         wall_origin = rtc() * 1000;
@@ -733,8 +755,9 @@ void runtime_init(void)
     }
     memset(current.pages, 0, sizeof current.pages);
     current.heap = HEAP;
-    current.fs = 0;
-    set_fs(0);
+    local.fs = local.gs = local.clear_tid = 0;
+    set_base(FS_BASE, 0);
+    set_base(GS_BASE, 0);
     nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
     for (word i = 0; i < PAGES; ++i) {
         word addr = FIRST + i * PAGE;
@@ -776,7 +799,10 @@ int runtime_fork(unsigned slot, int child_pid)
     const struct space *parent = &spaces[active];
     child->state = current;
     child->state.pid = child_pid;
-    child->state.fs = msr(FS_BASE);
+    threads[slot] = (struct thread_state){
+        .fs = msr(FS_BASE), .gs = msr(GS_BASE), .mask = local.mask,
+        .owner = slot, .tid = child_pid
+    };
     child->state.children = (struct usage){0};
     if (current.fb_length) memcpy(child->pixels, parent->pixels, sizeof child->pixels);
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
@@ -806,13 +832,42 @@ int runtime_fork(unsigned slot, int child_pid)
     return 0;
 }
 
+void runtime_clone_thread(unsigned slot, int tid, word tls, word clear_tid)
+{
+    /* clone() has already validated the TLS pointer, TID and stack. */
+    threads[slot] = (struct thread_state){
+        .fs = tls == ~0UL ? msr(FS_BASE) : tls, .gs = msr(GS_BASE),
+        .mask = local.mask, .owner = active, .tid = tid, .clear_tid = clear_tid
+    };
+}
+
+void runtime_thread_exit(void)
+{
+    /* Recheck the address at exit: a sibling could have unmapped the
+       stack. Store zero before waking the waiter in pthread_join(). */
+    word addr = local.clear_tid;
+    if (addr && user_writable(addr, sizeof(int))) {
+        int zero = 0;
+        memcpy((void *)addr, &zero, sizeof zero);
+        task_futex_wake(futex_key(addr, 0), ~0u, 1);
+    }
+    local = (struct thread_state){0};
+}
+
 void runtime_switch(unsigned slot)
 {
-    if (slot == active || slot >= RUNTIME_SLOTS || !spaces[slot].state.pid) return;
-    if (current.pid) current.fs = msr(FS_BASE);
-    active = slot;
-    install_space();
-    set_fs(current.fs);
+    if (slot == running || slot >= RUNTIME_SLOTS || !threads[slot].tid) return;
+    if (local.tid) {
+        local.fs = msr(FS_BASE);
+        local.gs = msr(GS_BASE);
+    }
+    running = slot;
+    if (active != local.owner) {
+        active = local.owner;
+        install_space();
+    }
+    set_base(FS_BASE, local.fs);
+    set_base(GS_BASE, local.gs);
 }
 
 void runtime_drop(unsigned parent_slot)
@@ -828,6 +883,8 @@ void runtime_drop(unsigned parent_slot)
     }
     /* Leave PTE dirty history intact for the next occupant. The scheduler
        must switch to a live slot before returning to user mode. */
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (threads[i].owner == active) threads[i] = (struct thread_state){0};
     current.pid = 0;
 }
 
@@ -865,7 +922,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 13: return signal_action(a, b, c, d);
     case 14: return signal_mask(a, b, c, d);
     case 35: return sleep_until(1, 0, a); /* nanosleep */
-    case 39: case 186: return pid; /* getpid, gettid */
+    case 39: return pid;
+    case 186: return local.tid;
     case 62: /* kill */
         if (b > 64) return -EINVAL;
         if ((int)a > 0 && !process_state((int)a)) return -ESRCH;
@@ -886,7 +944,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (b && put(b, &zero, 8)) return -EFAULT;
         return a ? clock_value(0, a, 0, 1) : 0;
     case 97: return limits(0, a, 0, b);
-    case 98: /* getrusage: process and thread coincide on a single thread */
+    case 98: /* rusage memory counters cover the whole address space */
         if ((int)a == -1) return put_usage(b, &current.children);
         if ((int)a != 0 && (int)a != 1) return -EINVAL;
         record_peak(private_pages());
@@ -910,14 +968,18 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return nr == 124 ? p->sid : p->pgid;
     }
     case 127: return b == 8 ? put(a, &zero, 8) : -EINVAL; /* rt_sigpending */
+    case 143: case 145: /* sched_getparam / sched_getscheduler */
+        if (!process_state((int)a)) return -ESRCH;
+        return nr == 145 ? 0 : put(b, &id_zero, sizeof id_zero); /* SCHED_OTHER */
+    case 146: case 147: return a ? -EINVAL : 0;
     case 158: /* arch_prctl */
-        if (a == 0x1002) {
+        if (a == 0x1001 || a == 0x1002) {
             if (b && !user_ok(b, 1)) return -EPERM;
-            set_fs(b);
+            set_base(a == 0x1002 ? FS_BASE : GS_BASE, b);
             return 0;
         }
-        if (a == 0x1003) {
-            word base = msr(FS_BASE);
+        if (a == 0x1003 || a == 0x1004) {
+            word base = msr(a == 0x1003 ? FS_BASE : GS_BASE);
             return put(b, &base, 8);
         }
         return -EINVAL;
@@ -937,9 +999,10 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (put(c, &mask, sizeof mask)) return -EFAULT;
         return sizeof mask;
     }
-    case 218: /* set_tid_address: no siblings can observe the exit store */
-        if (a && !user_writable(a, 4)) return -EFAULT;
-        return pid;
+    case 218: /* set_tid_address */
+        if (a && !user_writable(a, sizeof(int))) return -EFAULT;
+        local.clear_tid = a;
+        return local.tid;
     case 228: case 229: return clock_value((int)a, b, nr == 229, 0);
     case 230: return sleep_until((int)a, (unsigned)b, c); /* clock_nanosleep */
     case 302: return limits((int)a, b, c, d);

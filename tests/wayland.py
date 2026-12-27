@@ -32,8 +32,38 @@ def check_frame(vm):
         (ROOT / "build/wltest.ppm").write_bytes(Path("screen.ppm").read_bytes())
 
 
-# Inspect dynamic dependencies as data, and execute both binaries only inside Usherb.
+def check_windows(vm, both):
+    width, height, rgb = vm.screenshot()
+    if (width, height) != (800, 600):
+        raise AssertionError(f"Unexpected output size {width}x{height}")
+    # Night at (72,84), Day at (292,228). Day has transparent corners.
+    # After destruction its former footprint must reveal Night, even though
+    # the client has already zeroed both released buffers.
+    samples = [
+        (72, 84, 0), (100, 164, 0x254583), (336, 194, 0xd5fff3),
+        (153, 250, 0x122449), (292, 228, 0x254583), (727, 515, 0),
+        (310, 247, 0xfa7953 if both else 0x254583),
+        (380, 296, 0xfa7953 if both else 0x107b90),
+        (451, 281, 0xfa7953 if both else 0x122449),
+        (600, 338, 0xffeb99 if both else 0),
+        (400, 421, 0x6d204a if both else 0),
+        (619, 510, 0x6d204a if both else 0),
+    ]
+    for x, y, expected in samples:
+        pos = 3 * (y * width + x)
+        color = int.from_bytes(rgb[pos:pos+3], "big")
+        if color != expected:
+            raise AssertionError(f"xdgtest ({x},{y}) got {color:06x}, expected {expected:06x}")
+    if both:
+        try:
+            vm.qmp("screendump", filename=str(ROOT / "build/xdgtest.png"), format="png")
+        except RuntimeError:
+            (ROOT / "build/xdgtest.ppm").write_bytes(Path("screen.ppm").read_bytes())
+
+
+# Inspect dynamic dependencies as data, and execute the programs only inside Usherb.
 for program, library in (("wltest", "libwayland-client.so.0"),
+                         ("xdgtest", "libwayland-client.so.0"),
                          ("wlserver", "libwayland-server.so.0")):
     deps = subprocess.check_output(["readelf", "-d", ROOT / "build" / program], text=True)
     if f"[{library}]" not in deps:
@@ -46,6 +76,7 @@ with tempfile.TemporaryDirectory() as work:
     with boot("data.img") as vm:
         vm.expect(timeout=45)
         vm.run("type -P wltest", "/usr/bin/wltest")
+        vm.run("type -P xdgtest", "/usr/bin/xdgtest")
         vm.run("type -P wlserver", "/usr/bin/wlserver")
         vm.run("type -P wlrun", "/usr/bin/wlrun")
         packages = vm.run("pkg list")
@@ -79,10 +110,25 @@ with tempfile.TemporaryDirectory() as work:
             if vm.screenshot()[:2] != old_mode:
                 raise AssertionError("wltest did not restore the text console")
 
+        vm.run("wlrun xdgtest --bad-ack", "xdgtest: cross-window ack rejected", timeout=45)
+        vm.run("echo bad-ack=$?", "bad-ack=1")
+        vm.process.stdin.write(b"wlrun /usr/bin/xdgtest\n")
+        vm.process.stdin.flush()
+        for both, marker in ((True, b"two windows. Press Enter to close Day."),
+                             (False, b"one window. Press Enter to close Night.")):
+            vm.expect(b"xdgtest: " + marker + b"\r\n", timeout=45)
+            check_windows(vm, both)
+            vm.process.stdin.write(b"\n")
+            vm.process.stdin.flush()
+        vm.expect()
+        vm.run("echo xdg-status=$?", "xdg-status=0")
+        if vm.screenshot()[:2] != old_mode:
+            raise AssertionError("xdgtest did not restore the text console")
+
     with boot("data.img", video="none") as vm:
         vm.expect(timeout=45)
         vm.run("wltest", "wltest: Framebuffer unavailable")
         vm.run("echo wl-status=$?", "wl-status=1")
         vm.run("wlrun /usr/bin/wltest --client", "wlrun: Framebuffer unavailable")
         vm.run("echo launcher-status=$?", "launcher-status=1")
-    print("Wayland client and server, shared memory, frame callback and no-VGA checks passed.")
+    print("Wayland client/server, xdg-shell, overlapping windows, callbacks and no-VGA checks passed.")
