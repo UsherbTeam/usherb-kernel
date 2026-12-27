@@ -2,7 +2,7 @@
 /* Test-only x86-64 ELF, no libc. The VM harness bounds deadlocks: the
    handshake deliberately cannot finish with a syscall-only scheduler. */
 #include <asm/errno.h>
-#include <asm/mman.h>
+#include <linux/mman.h>
 #include <asm/prctl.h>
 #include <asm/unistd.h>
 #include <linux/futex.h>

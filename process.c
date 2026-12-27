@@ -525,7 +525,12 @@ static long invoke(struct regs *r)
         if (!op) return 0;
         if (op != 0x01234567 && op != 0xcdef0123 && op != 0x4321fedc)
             return -22;
-        if (active) {
+        /* Upstream runit forks once more after stage 3 to issue reboot.
+         * Its child inherits the PID 1 image and has not execed a stage.
+         * Only other callers need to notify init and leave stage 2. */
+        int init_helper = active && !current.parent && !current.execed &&
+                          !strcmp(executable, INIT_PATH);
+        if (active && !init_helper) {
             request_shutdown(op == 0x01234567);
             return 0;
         }
