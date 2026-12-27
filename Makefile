@@ -12,7 +12,7 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -I. -MMD -MP
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
            build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
-           build/ide.o build/rtl8139.o build/net.o build/online.o
+           build/ide.o build/rtl8139.o build/net.o build/online.o build/display.o
 
 .PHONY: all clean run run-serial test
 all: build/usherb.iso $(DISK)

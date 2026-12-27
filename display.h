@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef USHERB_DISPLAY_H
+#define USHERB_DISPLAY_H
+
+/* QEMU standard VGA, four bytes per pixel in B, G, R, unused order. */
+#define FB_WIDTH  800
+#define FB_HEIGHT 600
+#define FB_STRIDE 3200
+#define FB_BYTES  (FB_HEIGHT * FB_STRIDE)
+
+int display_init(void);
+int display_ready(void);
+int display_acquire(void);
+void display_release(void);
+int display_active(void);
+
+/* Kernel only. The virtual pointer is valid while a reference is held. */
+volatile unsigned char *display_pixels(void);
+unsigned long display_physical(void);
+
+#endif

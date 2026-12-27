@@ -20,6 +20,7 @@ for dir in bin boot dev etc home lib mnt opt proc root run sbin sys tmp usr/bin 
 done
 chmod 1777 "$root/tmp"
 chmod 700 "$root/root"
+cp "$(dirname "$0")/examples/pixels.py" "$root/root/pixels.py"
 cat > "$root/etc/os-release" <<'EOF'
 NAME="Usherb"
 ID=usherb

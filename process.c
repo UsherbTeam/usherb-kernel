@@ -41,6 +41,8 @@ static long fork_child(struct regs *r)
 static void finish(struct regs *r, unsigned code)
 {
     if (!child) {
+        runtime_unmap_fb();
+        vfs_close_all();
         console_write("\nBash exited. Usherb recovery console.\n");
         shell_run();
         machine_halt();
@@ -95,7 +97,7 @@ static long exec_tool(struct regs *r)
 {
     static const char *const names[] = {
         "ls", "cat", "uname", "mkdir", "touch", "rm", "write", "clear",
-        "reboot", "halt", "pkg", "apt", "pacman", "net", NULL
+        "reboot", "halt", "pkg", "apt", "pacman", "net", "fbtest", NULL
     };
     char path[512];
     if (!user_str(r->rdi, sizeof path)) return -14;
@@ -160,6 +162,7 @@ static long exec_tool(struct regs *r)
     size_t length = (unsigned long)_binary_applets_bin_end -
                     (unsigned long)_binary_applets_bin_start;
     if (length > TOOL_ARG - TOOLS) return -8;
+    runtime_unmap_fb();
     vfs_exec();
     strcpy(executable, path);
     memcpy((void *)TOOLS, _binary_applets_bin_start, length);

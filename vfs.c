@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Linux x86-64 file ABI for ext2 text files and read-only package images. */
 #include "vfs.h"
+#include "display.h"
+#include "fbdev.h"
 #include "fs.h"
 #include "kernel.h"
 #include "packages.h"
 #include "string.h"
+#include <stddef.h>
 #include <stdint.h>
 
 #include "runtime.h"
@@ -13,7 +16,7 @@ extern const char *process_path(void);
 
 enum {
     ENOENT = 2, EIO = 5, EBADF = 9, EAGAIN = 11, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17,
-    ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
+    ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25,
     EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EROFS = 30, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
     ENOSYS = 38, ELOOP = 40, EOPNOTSUPP = 95
 };
@@ -22,7 +25,7 @@ enum {
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
-enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE, PACKAGE_NODE };
+enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE, PACKAGE_NODE, FB_NODE };
 
 /* These queues live in kernel memory across a synchronous child. Counts are
  * open descriptions, so dup and inheritance only affect file.refs. */
@@ -63,12 +66,21 @@ static struct file *get(int fd)
     return (unsigned)fd < NFD ? current.fd[fd].file : NULL;
 }
 
+int vfs_framebuffer(int fd)
+{
+    struct file *f = get(fd);
+    return f && f->kind == FB_NODE ? (int)(f->flags & 3) + 1 : 0;
+}
+
 static void drop(int fd)
 {
     struct file *f = get(fd);
-    if (f && --f->refs == 0 && f->kind == PIPE_NODE) {
-        if ((f->flags & 3) != 1) --f->pipe->readers;
-        if (f->flags & 3) --f->pipe->writers;
+    if (f && --f->refs == 0) {
+        if (f->kind == FB_NODE) display_release();
+        if (f->kind == PIPE_NODE) {
+            if ((f->flags & 3) != 1) --f->pipe->readers;
+            if (f->flags & 3) --f->pipe->writers;
+        }
     }
     current.fd[fd] = (struct descriptor){0};
 }
@@ -86,9 +98,14 @@ void vfs_exec(void)
         if (current.fd[i].cloexec) drop(i);
 }
 
-void vfs_restore(void)
+void vfs_close_all(void)
 {
     for (int i = 0; i < NFD; ++i) drop(i);
+}
+
+void vfs_restore(void)
+{
+    vfs_close_all();
     current = parent;
 }
 
@@ -216,10 +233,11 @@ static int control(int fd, int cmd, int arg)
 
 static const char *const commands[] = {
     "bash", "sh", "ls", "uname", "cat", "mkdir", "touch", "rm", "write",
-    "clear", "reboot", "halt", "pkg", "apt", "pacman", "net"
+    "clear", "reboot", "halt", "pkg", "apt", "pacman", "net", "fbtest"
 };
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
+static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
 static int proc_dir(const char *p) { return EQ(p, "/proc/self"); }
 static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
 
@@ -285,7 +303,7 @@ static int is_directory(const char *p)
     if (target) p = target;
     if (virtual_dir(p)) return 0;
     size_t unused;
-    if (command(p) || package_file(p, &unused)) return -ENOTDIR;
+    if (framebuffer(p) || command(p) || package_file(p, &unused)) return -ENOTDIR;
     return status(fs_is_dir(p));
 }
 
@@ -350,6 +368,9 @@ static int inspect(const char *path, size_t *size)
     if (pipe_target(path)) return PIPE_NODE;
     if (EQ(path, "/dev/tty")) return TTY_NODE;
     if (EQ(path, "/dev/null")) return NULL_NODE;
+    /* Reserve the device name even without a display: O_CREAT must never
+     * fall through to the data disk. Merely looking up fb0 does not switch modes. */
+    if (framebuffer(path)) return display_ready() ? FB_NODE : -ENODEV;
     if (command(path)) return COMMAND;
     if (package_file(path, size)) return PACKAGE_NODE;
     *size = 0;
@@ -388,6 +409,11 @@ static int open_file(const char *p, unsigned flags)
     if (type == PACKAGE_NODE && (flags & (3 | TRUNC))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3))
         TRY(status(fs_write(p, "")));
+    if (type == FB_NODE) {
+        /* One display reference per open description, shared by dup and fork. */
+        if ((flags & 3) == 3) return -EINVAL;
+        if (display_acquire() < 0) return -ENODEV;
+    }
     f->refs = 1;
     f->flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC);
     f->kind = type;
@@ -435,11 +461,30 @@ static void tty_print(char c)
     if (!color) console_putc(c);
 }
 
+/* The last mapped page can extend past the visible framebuffer. Never use
+ * that padding as part of the device, including for positioned I/O. */
+static long fb_transfer(struct file *f, unsigned char *buf, size_t count, int writing)
+{
+    volatile unsigned char *pixels = display_pixels();
+    if (!pixels) return -ENODEV;
+    if (f->pos >= FB_BYTES) return writing ? -ENOSPC : 0;
+    if (count > FB_BYTES - f->pos) count = FB_BYTES - f->pos;
+    pixels += f->pos;
+    if (writing) {
+        for (size_t i = 0; i < count; ++i) pixels[i] = buf[i];
+    } else {
+        for (size_t i = 0; i < count; ++i) buf[i] = pixels[i];
+    }
+    f->pos += count;
+    return count;
+}
+
 static long transfer(int fd, char *buf, size_t count, int writing)
 {
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
     if (!count) return 0;
+    if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
     if (f->kind == PIPE_NODE) return pipe_io(f->pipe, buf, count, writing);
     if (f->kind == DIR_NODE) return -EISDIR;
     if (f->kind == NULL_NODE) return writing ? (long)count : 0;
@@ -519,11 +564,15 @@ static long seek(int fd, long offset, int whence)
     if (f->kind == TTY_NODE || f->kind == PIPE_NODE) return -ESPIPE;
     size_t base = 0;
     if (whence == 1) base = f->pos;
-    else if (whence == 2) { TRY(inspect(f->path, &base)); }
+    else if (whence == 2) {
+        if (f->kind == FB_NODE) base = FB_BYTES;
+        else TRY(inspect(f->path, &base));
+    }
     else if (whence) return -EINVAL;
     long next;
     if (__builtin_add_overflow((long)base, offset, &next) || next < 0)
         return -EINVAL;
+    if (f->kind == FB_NODE && (size_t)next > FB_BYTES) return -EINVAL;
     f->pos = next;
     return next;
 }
@@ -569,6 +618,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
     case DIR_NODE: s.mode = 0040755; s.links = 2; s.size = 1024; break;
     case TTY_NODE: s.mode = 0020666; s.rdev = 0x500; break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
+    case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
     case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
     case COMMAND: s.mode = 0100755; break;
     case PACKAGE_NODE:
@@ -612,6 +662,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         for (unsigned i = 0; i < COUNT(commands); ++i) emit(commands[i], 0);
     if (EQ(p, "/dev")) {
         emit("tty", 0); emit("null", 0); emit("fd", 1);
+        if (display_ready()) emit("fb0", 0);
         emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
     }
     if (EQ(p, "/proc")) emit("self", 1);
@@ -622,7 +673,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 static struct {
     char *buf;
     size_t limit, used, index, skip;
-    int full;
+    int full, in_dev;
 } listing;
 
 static void emit_entry(const char *name, int is_dir)
@@ -632,12 +683,13 @@ static void emit_entry(const char *name, int is_dir)
     uint16_t span = (19 + n + 7) & ~7u;
     if (span > listing.limit - listing.used) { listing.full = 1; return; }
     char *p = listing.buf + listing.used;
-    uint64_t ino = file_id(name);
+    int fb = listing.in_dev && EQ(name, "fb0");
+    uint64_t ino = file_id(fb ? "/dev/fb0" : name);
     memset(p, 0, span);
     memcpy(p, &ino, 8);
     memcpy(p + 8, &listing.index, 8);
     memcpy(p + 16, &span, 2);
-    p[18] = is_dir ? 4 : 8;
+    p[18] = fb ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
     memcpy(p + 19, name, n);
     listing.used += span;
 }
@@ -649,6 +701,7 @@ static long entries(int fd, unsigned long buf, size_t count)
     if (f->kind != DIR_NODE) return -ENOTDIR;
     if (!user_writable(buf, count)) return -EFAULT;
     listing.buf = (char *)buf;
+    listing.in_dev = EQ(f->path, "/dev");
     listing.limit = count;
     listing.skip = f->pos;
     listing.used = listing.index = listing.full = 0;
@@ -660,10 +713,46 @@ static long entries(int fd, unsigned long buf, size_t count)
     return listing.used;
 }
 
+static int fb_ioctl(unsigned request, unsigned long arg)
+{
+    /* Zero-initialized physical address fields deliberately stay private. */
+    static const struct fb_fix_screeninfo fixed = {
+        .id = "Usherb", .smem_len = FB_BYTES, .type = FB_TYPE_PACKED_PIXELS,
+        .visual = FB_VISUAL_TRUECOLOR, .line_length = FB_STRIDE
+    };
+    static const struct fb_var_screeninfo mode = {
+        .xres = FB_WIDTH, .yres = FB_HEIGHT,
+        .xres_virtual = FB_WIDTH, .yres_virtual = FB_HEIGHT,
+        .bits_per_pixel = 32, .red = {16, 8, 0}, .green = {8, 8, 0},
+        .blue = {0, 8, 0}, .height = UINT32_MAX, .width = UINT32_MAX
+    };
+    _Static_assert(sizeof fixed == 80 &&
+                   offsetof(struct fb_fix_screeninfo, line_length) == 48 &&
+                   offsetof(struct fb_fix_screeninfo, mmio_start) == 56,
+                   "x86-64 fb_fix_screeninfo layout");
+    _Static_assert(sizeof mode == 160 &&
+                   offsetof(struct fb_var_screeninfo, red) == 32 &&
+                   offsetof(struct fb_var_screeninfo, transp) == 68,
+                   "x86-64 fb_var_screeninfo layout");
+
+    const void *value;
+    size_t size;
+    switch (request) {
+    case FBIOGET_FSCREENINFO: value = &fixed; size = sizeof fixed; break;
+    case FBIOGET_VSCREENINFO: value = &mode; size = sizeof mode; break;
+    case FBIOPUT_VSCREENINFO: case FBIOPAN_DISPLAY: return -EINVAL;
+    default: return -ENOTTY;
+    }
+    if (!user_writable(arg, size)) return -EFAULT;
+    memcpy((void *)arg, value, size);
+    return 0;
+}
+
 static int terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    if (f->kind == FB_NODE) return fb_ioctl(request, arg);
     if (f->kind == PIPE_NODE && request == 0x541b) { /* FIONREAD */
         int available = f->pipe->length;
         if (!user_writable(arg, sizeof available)) return -EFAULT;
@@ -791,13 +880,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
         size_t unused;
-        if (target || command(path) || virtual_dir(path) ||
+        if (target || framebuffer(path) || command(path) || virtual_dir(path) ||
             package_file(path, &unused)) return -EEXIST;
         return status(fs_mkdir(path));
     }
     case 87: case 263: { /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
-        if (target || command(path)) return -EACCES;
+        if (target || framebuffer(path) || command(path)) return -EACCES;
         size_t unused;
         if (package_file(path, &unused)) return -EROFS;
         if (virtual_dir(path)) return -EISDIR;

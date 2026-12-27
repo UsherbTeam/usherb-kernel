@@ -61,6 +61,57 @@ class Console:
             raise AssertionError(f"{cmd!r}: missing line {result!r} in {output!r}")
         return output
 
+    def screenshot(self):
+        target = Path("screen.ppm")
+        self.qmp("screendump", filename=str(target))
+        kind, dims, maxval, rgb = target.read_bytes().split(b"\n", 3)
+        w, h = map(int, dims.split())
+        if kind != b"P6" or maxval != b"255" or len(rgb) != w*h*3:
+            raise AssertionError("Invalid QEMU screendump")
+        return w, h, rgb
+
+    def check_graphics(self):
+        self.run("ls /dev", "fb0")
+        self.run("clear")
+        self.run("echo Text-mode", "Text-mode")
+        width, height, text = self.screenshot()
+        top = width * (height // 25) * 2 * 3
+        if not any(text[:top]):
+            raise AssertionError("No glyphs on initial VGA screen")
+        self.run("fbtest info", "800x600 32bpp BGRX stride=3200")
+        expected = [(5, 5, 16, 24, 36), (64, 96, 255, 255, 255),
+                    (160, 96, 255, 255, 0), (256, 96, 0, 255, 255),
+                    (352, 96, 0, 255, 0), (448, 96, 255, 0, 255),
+                    (544, 96, 255, 0, 0), (640, 96, 0, 0, 255),
+                    (736, 96, 0, 0, 0), (400, 350, 128, 128, 128),
+                    (400, 390, 128, 0, 0), (400, 410, 0, 128, 0),
+                    (400, 435, 0, 0, 128), (368, 520, 16, 16, 16),
+                    (432, 520, 235, 235, 235)]
+        first = None
+        for cmd in ("fbtest", "fbtest write"):
+            self.process.stdin.write((cmd + "\n").encode())
+            self.process.stdin.flush()
+            self.expect(b"Framebuffer ready. Press Enter to return.\r\n", timeout=30)
+            w, h, frame = self.screenshot()
+            if (w, h) != (800, 600):
+                raise AssertionError(f"{cmd}: unexpected display size {w}x{h}")
+            for x, y, *color in expected:
+                p = (y * w + x) * 3
+                if list(frame[p:p+3]) != color:
+                    raise AssertionError(f"{cmd} pixel {x},{y}: {frame[p:p+3]!r} expected {color}")
+            if first is not None and frame != first:
+                raise AssertionError("mmap and write produced different images")
+            first = frame
+            self.qmp("send-key", keys=[{"type": "qcode", "data": "ret"}],
+                     **{"hold-time": 30})
+            self.expect()
+            self.run("clear")
+            self.run("echo Text-mode", "Text-mode")
+            w, h, screen = self.screenshot()
+            if (w, h) != (width, height) or screen[:top] != text[:top]:
+                raise AssertionError(f"{cmd}: VGA font or text mode not restored")
+            print(f"\n{cmd}: 800x600 pixels, keyboard and text restoration passed")
+
     def check_keyboard_and_vga(self):
         for key in ("p", "w", "d", "ret"):
             self.qmp("send-key", keys=[{"type": "qcode", "data": key}],
@@ -76,9 +127,9 @@ class Console:
 
 
 @contextmanager
-def boot(disk, package_disk=None):
+def boot(disk, package_disk=None, video="std"):
     args = [
-        "qemu-system-x86_64", "-machine", "pc", "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", "320M",
+        "qemu-system-x86_64", "-machine", "pc", "-vga", video, "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", "320M",
         "-boot", "order=d", "-cdrom", str(ISO), "-nic", "none", "-display", "none",
         "-monitor", "none", "-serial", "stdio",
         "-qmp", "unix:monitor.sock,server=on,wait=off",
@@ -124,6 +175,7 @@ def test():
     with boot("test.img") as vm:
         assert "Filesystem unavailable" not in vm.expect()
         vm.check_keyboard_and_vga()
+        vm.check_graphics()
         # Recovery shell cannot pass these. Check Bash's own version and parser.
         version = vm.run('printf "BASH_VERSION=%s\\n" "$BASH_VERSION"')
         if not re.search(r"^BASH_VERSION=5\.\d+.*$", version, re.M):
@@ -172,7 +224,7 @@ def test():
         vm.run('echo "${#guard} ${guard: -2}"', "8000 42")
         vm.run("pkg add apt bad/name 2>/dev/null || echo rejected", "rejected")
         vm.run("uname -m", "x86_64")
-        vm.run("uname -r", "0.5")
+        vm.run("uname -r", "0.6")
         vm.run("uname -bad 2>/dev/null || echo invalid", "invalid")
         vm.run("cat < /tmp/log", "two")
         vm.run("cat - < /tmp/log", "one")
@@ -210,7 +262,7 @@ def test():
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("bash /tmp/hello.sh", "script-ok")
         vm.run("bash -c 'echo child-ok; exit 7'; echo status=$?", "status=7")
-        if "Usherb Kernel 0.5" not in vm.run("reboot"):
+        if "Usherb Kernel 0.6" not in vm.run("reboot"):
             raise AssertionError("reboot did not start the kernel")
         vm.run("cat /tmp/test/note", "Hello Usherb")
         vm.run("rm /tmp/test/note")
@@ -221,6 +273,11 @@ def test():
         assert "Filesystem unavailable" in vm.expect()
         vm.run("echo console works", "console works")
     print("\nBoot without data disk passed.")
+    with boot(None, video="none") as vm:
+        vm.expect(timeout=45)
+        vm.run("fbtest info", "Framebuffer unavailable")
+        vm.run("echo serial-ok", "serial-ok")
+    print("Serial fallback without VGA passed.")
     # An unrecognized data disk must never be formatted or changed by the guest.
     other = Path("other.img")
     original = b'\x5a' * (4 * 1024 * 1024)

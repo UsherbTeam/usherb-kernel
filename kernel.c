@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "kernel.h"
+#include "display.h"
 #include "packages.h"
 #include "net.h"
 #include "arch.h"
@@ -82,6 +83,7 @@ static void update_cursor(void) {
 }
 
 void console_clear(void) {
+    if (display_active()) return;
     for (unsigned i = 0; i < COLS * ROWS; i++) vga[i] = BLANK;
     cursor = 0;
     update_cursor();
@@ -89,6 +91,13 @@ void console_clear(void) {
 }
 
 void console_putc(char c) {
+    /* Keep serial diagnostics available during graphics, but leave the
+       saved text cursor, CRTC and video memory alone until the last close. */
+    if (display_active()) {
+        if (c == '\n') tx('\r');
+        tx(c);
+        return;
+    }
     switch (c) {
     case '\n':
         cursor += COLS - cursor % COLS;
@@ -281,7 +290,8 @@ void kernel_main(void) {
     init_interrupts();
     init_serial();
     console_clear();
-    console_write("Usherb Kernel 0.5 (x86_64)\n");
+    console_write("Usherb Kernel 0.6 (x86_64)\n");
+    if (!display_init()) console_write("Graphics: /dev/fb0 ready. Try fbtest in window mode.\n");
     if (pkg_init() < 0) console_write("Package archive is invalid. No packages loaded.\n");
     if (vfs_init() < 0)
         console_write("Filesystem unavailable. Running without a data disk.\n");

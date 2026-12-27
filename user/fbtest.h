@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef USHERB_USER_FBTEST_H
+#define USHERB_USER_FBTEST_H
+
+#include "fbdev.h"
+
+enum {
+    FB_WIDTH = 800, FB_HEIGHT = 600, FB_STRIDE = FB_WIDTH * 4,
+    FB_BYTES = FB_HEIGHT * FB_STRIDE
+};
+
+_Static_assert(sizeof(struct fb_fix_screeninfo) == 80 &&
+               offsetof(struct fb_fix_screeninfo, line_length) == 48, "fbdev fixed ABI");
+_Static_assert(sizeof(struct fb_var_screeninfo) == 160, "fbdev variable ABI");
+
+static long fb_syscall6(long number, long a, long b, long c, long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long result;
+    __asm__ volatile ("syscall" : "=a"(result)
+                      : "a"(number), "D"(a), "S"(b), "d"(c),
+                        "r"(r10), "r"(r8), "r"(r9)
+                      : "rcx", "r11", "cc", "memory");
+    return result;
+}
+
+static int fb_channel(struct fb_bitfield b, unsigned shift)
+{
+    return b.offset == shift && b.length == 8 && !b.msb_right;
+}
+
+/* Lines contain 800 little-endian 0x00RRGGBB pixels, with no row padding. */
+static int fb_check(int fd)
+{
+    struct fb_fix_screeninfo fix;
+    struct fb_var_screeninfo var;
+    if (call(16, fd, FBIOGET_FSCREENINFO, (long)&fix) < 0 ||
+        call(16, fd, FBIOGET_VSCREENINFO, (long)&var) < 0) return -1;
+    return fix.type == FB_TYPE_PACKED_PIXELS && fix.visual == FB_VISUAL_TRUECOLOR && fix.line_length == FB_STRIDE &&
+           fix.smem_len >= FB_BYTES && var.xres == FB_WIDTH && var.yres == FB_HEIGHT &&
+           !var.xoffset && !var.yoffset && var.bits_per_pixel == 32 && !var.grayscale &&
+           fb_channel(var.red, 16) && fb_channel(var.green, 8) &&
+           fb_channel(var.blue, 0) && !var.transp.length;
+}
+
+static uint32_t fb_pattern(unsigned x, unsigned y)
+{
+    static const uint32_t bars[8] = {
+        0xffffff, 0xffff00, 0x00ffff, 0x00ff00,
+        0xff00ff, 0xff0000, 0x0000ff, 0x000000
+    };
+    static const uint8_t levels[8] = {0, 4, 8, 16, 235, 243, 251, 255};
+    const uint32_t margin = 0x101824;
+
+    /* An edge line shows cropping. The inner 768 pixels fit 256 exact steps. */
+    if (!x || x == FB_WIDTH - 1 || !y || y == FB_HEIGHT - 1) return 0xa8b2c2;
+    if (x < 16 || x >= 784 || y < 16 || y >= 584) return margin;
+    x -= 16;
+    if (y < 312) return bars[x / 96];
+    if (y < 328) return margin;
+    unsigned v = x / 3;
+    if (y < 376) return v * 0x010101;
+    if (y < 400) return v << 16;
+    if (y < 424) return v << 8;
+    if (y < 448) return v;
+    if (y < 464) return margin;
+
+    /* Coarse and single-pixel checks flank near-black and near-white swatches. */
+    if (x < 128) return ((x ^ y) & 4) ? 0xffffff : 0;
+    if (x >= 640) return ((x ^ y) & 1) ? 0xffffff : 0;
+    return levels[(x - 128) / 64] * 0x010101;
+}
+
+static int fb_draw(int fd, volatile uint32_t *mapping)
+{
+    uint32_t row[FB_WIDTH];
+    for (unsigned y = 0; y < FB_HEIGHT; ++y) {
+        volatile uint32_t *pixels = mapping ? mapping + y * FB_WIDTH : row;
+        for (unsigned x = 0; x < FB_WIDTH; ++x) pixels[x] = fb_pattern(x, y);
+        if (!mapping) {
+            for (long offset = 0; offset < FB_STRIDE; ) {
+                long n = call(1, fd, (long)row + offset, FB_STRIDE - offset);
+                if (n <= 0) return -1;
+                offset += n;
+            }
+        }
+    }
+    return 0;
+}
+
+static int fb_wait(void)
+{
+    if (send(1, "Framebuffer ready. Press Enter to return.\n")) return -1;
+    for (;;) {
+        char c;
+        long n = call(0, 0, (long)&c, 1);
+        if (n < 0) return -1;
+        if (!n || c == '\n' || c == '\r') return 0;
+    }
+}
+
+static int fbtest(int argc, char **argv)
+{
+    int info = argc == 2 && equal(argv[1], "info");
+    int write_rows = argc == 2 && equal(argv[1], "write");
+    if (argc != 1 && !info && !write_rows) {
+        send(2, "Usage: fbtest [info|write]\n");
+        return 2;
+    }
+    int fd = (int)call(2, (long)"/dev/fb0", 2, 0); /* O_RDWR */
+    int mode = fd < 0 ? -1 : fb_check(fd);
+    if (mode != 1 || info) {
+        if (fd >= 0) call(3, fd, 0, 0);
+        if (mode == 1) return send(1, "800x600 32bpp BGRX stride=3200\n");
+        send(2, mode < 0 ? "Framebuffer unavailable\n" : "Unsupported framebuffer mode\n");
+        return 1;
+    }
+
+    long addr = 0;
+    if (!write_rows) {
+        /* PROT_READ | PROT_WRITE, MAP_SHARED, offset zero. The mapping holds
+           its own reference to the framebuffer after close. */
+        addr = fb_syscall6(9, 0, FB_BYTES, 3, 1, fd, 0);
+        call(3, fd, 0, 0);
+        if (addr <= 0) {
+            send(2, "Framebuffer mapping failed. Try fbtest write.\n");
+            return 1;
+        }
+    }
+    int failed = fb_draw(fd, (volatile uint32_t *)addr) || fb_wait();
+    long release = write_rows ? call(3, fd, 0, 0) : call(11, addr, FB_BYTES, 0);
+    if (failed || release < 0) {
+        send(2, "Framebuffer I/O failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+#endif

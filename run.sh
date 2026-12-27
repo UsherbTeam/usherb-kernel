@@ -84,7 +84,7 @@ else
     set -- -nic none "$@"
 fi
 echo "Usherb Kernel / GNU Bash. Use halt before closing QEMU. Ctrl+C exits the terminal VM."
-exec "$qemu" -machine pc -accel "$accel" -cpu "$cpu" -m 320M -boot order=d \
+exec "$qemu" -machine pc -vga std -accel "$accel" -cpu "$cpu" -m 320M -boot order=d \
     -cdrom "$iso" -drive "file=$disk,format=raw,if=ide,index=0" \
     -drive file=packages.img,format=raw,if=ide,index=1 \
     -monitor none "$@"

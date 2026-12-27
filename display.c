@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Single-CPU QEMU standard VGA. Leave the firmware's text mode alone
+   until the first open and restore it when the last reference goes away. */
+#include <stddef.h>
+#include <stdint.h>
+#include "display.h"
+
+enum {
+    PCI_ADDR = 0xcf8, PCI_DATA = 0xcfc,
+    SEQ = 0x3c4, GFX = 0x3ce, CRTC = 0x3d4, MISC = 0x3cc,
+    ATTR = 0x3c0, STATUS = 0x3da, VIDEO_ON = 0x20,
+    DISPI = 0x1ce, DISPI_DATA = 0x1cf,
+    ID = 0, XRES = 1, YRES = 2, BPP = 3, ENABLE = 4,
+    PITCH = 6, VHEIGHT = 7, XOFF = 8, YOFF = 9, MEM_64K = 10,
+    ON = 1, GET_CAPS = 2, LFB = 0x40, NO_CLEAR = 0x80,
+    WINDOW = 0x14000000, LARGE_PAGE = 2 << 20,
+    MAPPED_BYTES = (FB_BYTES + 4095) & ~4095
+};
+
+_Static_assert(FB_STRIDE == FB_WIDTH * 4 && MAPPED_BYTES <= LARGE_PAGE,
+               "framebuffer layout exceeds the reserved VRAM window");
+
+static volatile uint32_t *const vram = (volatile uint32_t *)WINDOW;
+static uintptr_t physical;
+static unsigned references;
+static struct {
+    uint16_t dispi_index, mode[MEM_64K];
+    uint8_t crt_index, seq_index, gfx_index, attr;
+    uint8_t crt[25], seq[5], gfx[7];
+    /* BAR0 interleaves all four VGA planes, including the two font maps
+       in plane 2. Saving only the 0xb8000 text cells would lose glyphs. */
+    uint32_t planes[(256 * 1024) / sizeof(uint32_t)];
+} text;
+
+static inline uint8_t in8(uint16_t port) {
+    uint8_t v;
+    __asm__ volatile ("inb %1,%0" : "=a"(v) : "Nd"(port) : "memory");
+    return v;
+}
+
+static inline uint16_t in16(uint16_t port) {
+    uint16_t v;
+    __asm__ volatile ("inw %1,%0" : "=a"(v) : "Nd"(port) : "memory");
+    return v;
+}
+
+static inline uint32_t in32(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile ("inl %1,%0" : "=a"(v) : "Nd"(port) : "memory");
+    return v;
+}
+
+static inline void out8(uint16_t port, uint8_t v) {
+    __asm__ volatile ("outb %0,%1" :: "a"(v), "Nd"(port) : "memory");
+}
+
+static inline void out16(uint16_t port, uint16_t v) {
+    __asm__ volatile ("outw %0,%1" :: "a"(v), "Nd"(port) : "memory");
+}
+
+static inline void out32(uint16_t port, uint32_t v) {
+    __asm__ volatile ("outl %0,%1" :: "a"(v), "Nd"(port) : "memory");
+}
+
+static uint16_t get_mode(unsigned index) {
+    out16(DISPI, index);
+    return in16(DISPI_DATA);
+}
+
+static void set_mode(unsigned index, unsigned value) {
+    out16(DISPI, index);
+    out16(DISPI_DATA, value);
+}
+
+static uint8_t read_reg(uint16_t port, uint8_t index) {
+    out8(port, index);
+    return in8(port + 1);
+}
+
+static void write_reg(uint16_t port, uint8_t index, uint8_t value) {
+    out8(port, index);
+    out8(port + 1, value);
+}
+
+static uint32_t pci_read(unsigned fn, unsigned offset) {
+    out32(PCI_ADDR, 0x80000000u | (fn << 8) | offset);
+    return in32(PCI_DATA);
+}
+
+static uintptr_t find_vram(void) {
+    uint32_t previous = in32(PCI_ADDR), bar = 0;
+    for (unsigned fn = 0; fn < 32 * 8; ++fn) {
+        if (pci_read(fn, 0) != 0x11111234 || (pci_read(fn, 8) >> 16) != 0x0300)
+            continue;
+        if (pci_read(fn, 4) & 2) bar = pci_read(fn, 0x10);
+        break;
+    }
+    out32(PCI_ADDR, previous);
+
+    /* Primary VGA with an assigned 32-bit prefetchable BAR outside RAM.
+       Read size via DISPI instead of disabling PCI memory decoding. */
+    uintptr_t base = bar & ~15u;
+    if ((bar & 15) != 8 || base < WINDOW || (base & (LARGE_PAGE - 1)) ||
+        base + LARGE_PAGE > 0xfec00000UL || !(in8(MISC) & 1)) return 0;
+    uint16_t index = in16(DISPI);
+    unsigned id = get_mode(ID);
+    unsigned enable = get_mode(ENABLE);
+    uintptr_t size = (uintptr_t)get_mode(MEM_64K) << 16;
+    out16(DISPI, index);
+    if (id < 0xb0c0 || id > 0xb0c5 || (enable & (ON | GET_CAPS))) return 0;
+    if (size < LARGE_PAGE || (size & (size - 1)) || (base & (size - 1)) ||
+        base + size > 0xfec00000UL) return 0;
+    return base;
+}
+
+/* The bootstrap's page tables live entirely in the kernel below 4 MiB. */
+static uint64_t *table(uint64_t entry) {
+    uintptr_t addr = entry & 0x000ffffffffff000UL;
+    if (addr < (1 << 20) || addr >= (4 << 20)) return NULL;
+    return (uint64_t *)addr;
+}
+
+int display_init(void) {
+    if (physical) return 0;
+    uintptr_t base = find_vram();
+    if (!base) return -1;
+
+    uintptr_t cr3;
+    __asm__ volatile ("mov %%cr3,%0" : "=r"(cr3));
+    uint64_t *pml4 = table(cr3);
+    if (!pml4 || !(pml4[0] & 1)) return -1;
+    uint64_t *pdpt = table(pml4[0]);
+    if (!pdpt || (pdpt[0] & 0x81) != 1) return -1;
+    uint64_t *dir = table(pdpt[0]);
+    unsigned slot = WINDOW / LARGE_PAGE;
+    if (!dir || dir[slot]) return -1;
+
+    uint32_t efer;
+    __asm__ volatile ("rdmsr" : "=a"(efer) : "c"(0xc0000080u) : "edx");
+    uint64_t nx = (efer & (1u << 11)) ? 1ULL << 63 : 0;
+    /* Present, writable, PWT+PCD (uncached), 2 MiB page. U/S stays clear. */
+    dir[slot] = base | nx | 0x9b;
+    __asm__ volatile ("invlpg (%0)" :: "r"((uintptr_t)WINDOW) : "memory");
+    physical = base;
+    return 0;
+}
+
+/* Reading STATUS puts the attribute controller into index mode. Blank
+   while the shared memory is being repurposed, leaving its palette alone. */
+static void attribute_index(uint8_t value) {
+    in8(STATUS);
+    out8(ATTR, value);
+    in8(STATUS);
+}
+
+static void save_text(void) {
+    text.dispi_index = in16(DISPI);
+    for (unsigned i = 1; i < MEM_64K; ++i) text.mode[i] = get_mode(i);
+    text.crt_index = in8(CRTC);
+    text.seq_index = in8(SEQ);
+    text.gfx_index = in8(GFX);
+    for (unsigned i = 0; i < sizeof text.crt; ++i) text.crt[i] = read_reg(CRTC, i);
+    for (unsigned i = 2; i <= 4; ++i) text.seq[i] = read_reg(SEQ, i);
+    for (unsigned i = 5; i <= 6; ++i) text.gfx[i] = read_reg(GFX, i);
+    in8(STATUS);
+    text.attr = in8(ATTR);
+    for (unsigned i = 0; i < sizeof text.planes / 4; ++i) text.planes[i] = vram[i];
+}
+
+static void restore_text(void) {
+    attribute_index(text.attr & ~VIDEO_ON);
+    for (unsigned i = 0; i < sizeof text.planes / 4; ++i) vram[i] = text.planes[i];
+
+    /* DISPI rewrites legacy VGA registers as long as it remains enabled.
+       Restore its disabled state before programming any VGA register. */
+    set_mode(ENABLE, text.mode[ENABLE]);
+    for (unsigned i = 1; i < MEM_64K; ++i)
+        if (i != ENABLE && i != VHEIGHT) set_mode(i, text.mode[i]);
+    out16(DISPI, text.dispi_index);
+
+    for (unsigned i = 2; i <= 4; ++i) write_reg(SEQ, i, text.seq[i]);
+    /* Unlock CRTC 0..7, including horizontal width and overflow. Restore
+       the original cursor position, scanlines and start address as well. */
+    write_reg(CRTC, 0x11, text.crt[0x11] & 0x7f);
+    for (unsigned i = 0; i < sizeof text.crt; ++i)
+        if (i != 0x11) write_reg(CRTC, i, text.crt[i]);
+    write_reg(CRTC, 0x11, text.crt[0x11]);
+    write_reg(GFX, 5, text.gfx[5]);
+    write_reg(GFX, 6, text.gfx[6]);
+    out8(CRTC, text.crt_index);
+    out8(SEQ, text.seq_index);
+    out8(GFX, text.gfx_index);
+    attribute_index(text.attr);
+}
+
+int display_acquire(void) {
+    if (!physical || references == ~0u) return -1;
+    if (references) {
+        ++references;
+        return 0;
+    }
+    save_text();
+    attribute_index(text.attr & ~VIDEO_ON);
+    set_mode(ENABLE, 0);
+    set_mode(XRES, FB_WIDTH);
+    set_mode(YRES, FB_HEIGHT);
+    set_mode(BPP, 32);
+    set_mode(ENABLE, ON | LFB | NO_CLEAR);
+    /* QEMU clamps unsupported settings and may silently adjust the pitch. */
+    if ((get_mode(ENABLE) & (ON | LFB)) != (ON | LFB) ||
+        get_mode(XRES) != FB_WIDTH || get_mode(YRES) != FB_HEIGHT ||
+        get_mode(BPP) != 32 || get_mode(PITCH) != FB_WIDTH ||
+        get_mode(XOFF) || get_mode(YOFF)) {
+        restore_text();
+        return -1;
+    }
+    /* Zero the last partial page too, before a user mapping can expose it. */
+    for (unsigned i = 0; i < MAPPED_BYTES / 4; ++i) vram[i] = 0;
+    attribute_index(text.attr | VIDEO_ON);
+    references = 1;
+    return 0;
+}
+
+void display_release(void) {
+    if (!references) return;
+    if (--references == 0) restore_text();
+}
+
+int display_ready(void) { return physical != 0; }
+int display_active(void) { return references != 0; }
+unsigned long display_physical(void) { return physical; }
+
+volatile unsigned char *display_pixels(void) {
+    return references ? (volatile unsigned char *)vram : NULL;
+}

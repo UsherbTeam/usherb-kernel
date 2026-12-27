@@ -14,10 +14,14 @@ from boot import boot, ROOT
 def make_disk(path):
     subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none",
                     str(ROOT / "tests/abi.S"), "-o", "abi"], check=True)
+    subprocess.run(["gcc", "-Os", "-nostdlib", "-static", "-fno-stack-protector",
+                    "-ffreestanding", "-no-pie", "-mgeneral-regs-only", "-mno-red-zone",
+                    "-Wl,--build-id=none", str(ROOT / "tests/fbabi.c"), "-o", "fbabi"], check=True)
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, body, mode in (("etc/usherb.packages", b"test abi 1\n", 0o444),
-                                 ("usr/bin/abi", Path("abi").read_bytes(), 0o555)):
+                                 ("usr/bin/abi", Path("abi").read_bytes(), 0o555),
+                                 ("usr/bin/fbabi", Path("fbabi").read_bytes(), 0o555)):
             item = tarfile.TarInfo(name)
             item.size, item.mode = len(body), mode
             tar.addfile(item, io.BytesIO(body))
@@ -40,6 +44,8 @@ with tempfile.TemporaryDirectory() as work:
     with boot("data.img", disk) as vm:
         vm.expect(timeout=45)
         vm.run("pkg list", "test abi 1")
+        vm.run("fbabi; echo status=$?", "status=132")
+        vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("abi; echo status=$?", "status=132")
         vm.run("echo shell-ok", "shell-ok")
         vm.run("hello", "Hello, world!")

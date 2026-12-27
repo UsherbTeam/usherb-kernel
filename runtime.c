@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "string.h"
 #include "vfs.h"
+#include "display.h"
 
 typedef unsigned long word;
 extern int process_id(void);
@@ -22,6 +23,7 @@ enum {
 struct action { word handler, flags, restorer, mask; };
 struct runtime {
     word fs, heap, mask, umask, pgid;
+    word fb_length, fb_prot;
     struct action actions[64];
     unsigned char pages[PAGES];
 };
@@ -70,8 +72,57 @@ static void update(word i, word dirty)
     ptes[i] = (FIRST + i * PAGE) | flags | (dirty & PTE_DIRTY);
 }
 
+/* Dedicated virtual aperture outside guest RAM and fork snapshots. Only
+   actual pixel pages are user-accessible, never the entire PCI BAR. */
+enum { FB_USER = 322UL << 20 };
+_Static_assert(FB_BYTES <= (2UL << 20), "one L2 slot for the display");
+static volatile word pixel_pt[512] __attribute__((aligned(PAGE)));
+
+static void install_fb_pages(void)
+{
+    const word mask = 0x000ffffffffff000UL;
+    word *l4 = (word *)(cr3() & mask);
+    word *l3 = (word *)(l4[0] & mask);
+    word *l2 = (word *)(l3[0] & mask);
+    word pages = (current.fb_length + PAGE - 1) / PAGE;
+    word flags = 0x1d | nx; /* present, user, uncached, never executable */
+    if (current.fb_prot & WRITE) flags |= 2;
+    word base = display_physical();
+    for (unsigned i = 0; i < 512; ++i)
+        pixel_pt[i] = i < pages ? ((base + i * PAGE) | flags) : 0;
+    l2[FB_USER >> 21] = pages ? ((word)pixel_pt | 7) : 0;
+    flush();
+}
+
+void runtime_unmap_fb(void)
+{
+    if (!current.fb_length) return;
+    current.fb_length = current.fb_prot = 0;
+    install_fb_pages();
+    display_release();
+}
+
+static long map_fb(word length, word prot, word flags, int fd, word offset)
+{
+    int access = vfs_framebuffer(fd);
+    if (!access) return -ENOSYS;
+    if (flags != 1 || offset || !length || length > FB_BYTES) return -EINVAL;
+    if (!(access & 1) || !prot || (prot & ~(word)(READ | WRITE)) ||
+        ((prot & WRITE) && !(access & 2))) return -13; /* EACCES */
+    if (current.fb_length) return -16; /* EBUSY */
+    if (display_acquire() < 0) return -EIO;
+    current.fb_length = length;
+    current.fb_prot = prot;
+    install_fb_pages();
+    return FB_USER;
+}
+
 int user_ok(word addr, word size)
 {
+    if (addr >= FB_USER) {
+        word offset = addr - FB_USER;
+        return offset < current.fb_length && size <= current.fb_length - offset;
+    }
     if (addr < FIRST || addr >= LAST || size > LAST - addr) return 0;
     if (!size) return 1;
     for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
@@ -91,6 +142,7 @@ int user_str(word addr, word max)
 int user_writable(word addr, word size)
 {
     if (!user_ok(addr, size)) return 0;
+    if (addr >= FB_USER) return (current.fb_prot & WRITE) != 0;
     if (!size) return 1;
     for (word i = (addr - FIRST) / PAGE; i * PAGE < addr - FIRST + size; ++i)
         if (!(current.pages[i] & WRITE)) return 0;
@@ -357,6 +409,7 @@ static long random_bytes(word addr, word count, word flags)
 
 void runtime_init(void)
 {
+    runtime_unmap_fb();
     memset(&current, 0, sizeof current);
     current.heap = HEAP;
     current.umask = 0022;
@@ -409,6 +462,9 @@ void runtime_save(void)
 {
     current.fs = msr(FS_BASE);
     parent = current;
+    /* An existing mapping already owns the device. Retain the suspended
+       parent's reference while the child can close or replace its own. */
+    if (parent.fb_length) (void)display_acquire();
     for (word i = 0; i < PAGES; ++i) {
         saved_dirty[i] = zero_baseline ? ptes[i] & PTE_DIRTY : PTE_DIRTY;
         if (saved_dirty[i])
@@ -418,7 +474,9 @@ void runtime_save(void)
 
 void runtime_restore(void)
 {
+    runtime_unmap_fb();
     current = parent;
+    if (current.fb_length) install_fb_pages();
     set_fs(current.fs);
     for (word i = 0; i < PAGES; ++i) {
         word addr = FIRST + i * PAGE;
@@ -437,9 +495,19 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     unsigned root = 0;
     word zero = 0;
     switch (nr) {
-    case 9: return map_private(a, b, c, d, (int)e, f);
+    case 9:
+        if ((d & 1) && !(d & MAP_ANONYMOUS))
+            return map_fb(b, c, d, (int)e, f);
+        return map_private(a, b, c, d, (int)e, f);
     case 10: return change_pages(a, b, c, 0);
-    case 11: return change_pages(a, b, 0, 1);
+    case 11:
+        if (a == FB_USER && current.fb_length) {
+            if (b != current.fb_length &&
+                b != ((current.fb_length + PAGE - 1) & ~(word)(PAGE - 1))) return -EINVAL;
+            runtime_unmap_fb();
+            return 0;
+        }
+        return change_pages(a, b, 0, 1);
     case 12: /* brk returns the unchanged break on failure */
         if (a >= HEAP && a <= MAP_START) {
             if (a > current.heap)
@@ -457,7 +525,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return b ? -ENOSYS : 0;
     case 63: {
         static const char name[6][65] = {
-            "Usherb", "usherb", "0.5", "Usherb Kernel", "x86_64", "(none)"
+            "Usherb", "usherb", "0.6", "Usherb Kernel", "x86_64", "(none)"
         };
         return put(a, name, sizeof name);
     }

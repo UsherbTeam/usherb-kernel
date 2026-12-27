@@ -126,17 +126,20 @@ static int network(int argc, char **argv)
     return 2;
 }
 
+#include "fbtest.h"
+
 static int utility(int argc, char **argv)
 {
     const char *cmd = argv[0];
+    if (equal(cmd, "fbtest")) return fbtest(argc, argv);
     if (equal(cmd, "net")) return network(argc, argv);
     if (equal(cmd, "pkg") || equal(cmd, "apt") || equal(cmd, "pacman"))
         return package(argc, argv);
     if (equal(cmd, "uname")) {
         if (argc == 1 || (argc == 2 && equal(argv[1], "-s"))) return send(1, "Usherb\n");
         if (argc == 2 && equal(argv[1], "-m")) return send(1, "x86_64\n");
-        if (argc == 2 && equal(argv[1], "-r")) return send(1, "0.5\n");
-        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb 0.5 x86_64\n");
+        if (argc == 2 && equal(argv[1], "-r")) return send(1, "0.6\n");
+        if (argc == 2 && equal(argv[1], "-a")) return send(1, "Usherb usherb 0.6 x86_64\n");
         send(2, "Usage: uname [-s|-m|-r|-a]\n");
         return 2;
     }

@@ -28,7 +28,7 @@ jobs:
           python3 tests/broker.py
       - name: Build BIOS ISO and new ext2 disk
         run: make -j2
-      - name: Test Git, static and dynamic ELF, GNU Bash, VGA and ext2 persistence
+      - name: Test the framebuffer, VGA restoration, Git, ELF, Bash and ext2
         run: make test
       - name: Test networking, jq dependencies, Python via APT and Pacman, offline restart
         run: |
@@ -104,6 +104,9 @@ jobs:
             host/dependencies.py
             host/python_runtime.py
             host/serve.py
+            examples/pixels.py
+            user/fbtest.h
+            fbdev.h
             PACKAGES.md
             README.md
             VM.md

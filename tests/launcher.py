@@ -56,6 +56,8 @@ def start(folder, expected=None, *flags):
                 raise AssertionError("Python did not start")
             terminal.run("python -c 'print(6 * 7)'", "42", timeout=45)
             terminal.run("python3 /tmp/calc.py", "42", timeout=45)
+            terminal.run("python /root/pixels.py < /tmp/launch && echo pixels-ok",
+                         "pixels-ok", timeout=45)
             terminal.run("python -c 'import sys; print(sys.stdin.isatty())'", "True", timeout=45)
             terminal.run("python -c 'import sys; print(sys.stdin.isatty())' < /tmp/calc.py",
                          "False", timeout=45)
