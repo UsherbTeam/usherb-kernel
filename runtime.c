@@ -34,7 +34,8 @@ enum {
 #endif
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
 #ifdef NATIVE_DESKTOP
-    SHM_USER = 3UL << 30, SHM_BASE = VFS_IPC_END, SHM_END = VFS_SHM_END,
+#define SHM_USER (3UL << 30)
+    SHM_BASE = VFS_IPC_END, SHM_END = VFS_SHM_END,
     SHM_SLOTS = 64, WINDOW = 16 << 20, SHM_TABLES = WINDOW >> 21,
 #else
     SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
@@ -234,9 +235,10 @@ _Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame p
 #define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
 #define BLOCK (512UL * PAGE)
 #define ANONYMOUS 32u
-/* x86-64 bits 52..57 of a 4-KiB leaf are software-available. An allocated
-   nonpresent leaf represents a zero-filled page, with its permissions. */
-#define MODE(x) ((unsigned)(((x) >> 52) & 63))
+#define DENY_EXEC 64u
+/* Bits 52..58 are software-available. Keep DENY_EXEC with each private
+   page across demand faults, fork, descriptor reuse and mprotect. */
+#define MODE(x) ((unsigned)(((x) >> 52) & 127))
 #define META(mode) ((word)(mode) << 52)
 
 /* boot.S stages the variable-length Multiboot E820 map at 510 MiB.
@@ -520,6 +522,11 @@ static void release_private(void)
     flush();
 }
 
+int runtime_has_nx(void)
+{
+    return nx != 0; /* EFER.NXE was enabled at boot and read by runtime_init. */
+}
+
 int runtime_exec_room(word bytes)
 {
     /* A vfork child cannot reclaim any of its parent's frames. */
@@ -727,20 +734,24 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
        A writable descriptor for the same object cannot grant this map access. */
     int readonly = vfs_shm_readonly(fd);
     if ((prot & WRITE) && readonly) return -13; /* EACCES */
-    if ((prot & WRITE) && !vfs_shm_writable(id)) return -EPERM;
+    /* Snapshot the write ceiling when the mapping is created. A later
+       F_SEAL_FUTURE_WRITE must not revoke pre-existing writable aliases. */
+    if (!vfs_shm_new_writer(id)) {
+        if (prot & WRITE) return -EPERM;
+        readonly = 1;
+    }
     if (physical < SHM_BASE || physical >= SHM_END || physical % PAGE ||
         bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
-    for (unsigned i = 0; i < SHM_SLOTS; ++i) {
-        if (maps.shared[i].length) continue;
+    word i = 0;
+    while (i < SHM_SLOTS && maps.shared[i].length) ++i;
+    if (i == SHM_SLOTS) return -ENOMEM;
 #ifdef NATIVE_DESKTOP
-        if (resize_shm_tables(i, length)) return -ENOMEM;
+    if (resize_shm_tables(i, length)) return -ENOMEM;
 #endif
-        vfs_shm_ref(id);
-        maps.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
-        install_shm_pages(i);
-        return SHM_USER + i * WINDOW;
-    }
-    return -ENOMEM;
+    vfs_shm_ref(id);
+    maps.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
+    install_shm_pages(i);
+    return SHM_USER + i * WINDOW;
 }
 
 static int full_shm_length(const struct mapping *m, word length)
@@ -1110,6 +1121,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
             volatile word *p = leaf(a);
             if (!p || !(MODE(*p) & ALLOCATED)) return -ENOMEM;
             if ((prot & WRITE) && (MODE(*p) & SHARED_RO)) return -13;
+            if ((prot & EXEC) && (MODE(*p) & DENY_EXEC)) return -13;
         }
     }
     record_peak(maps.resident);
@@ -1228,6 +1240,11 @@ static long map_private(word hint, word length, word prot, word flags,
 #ifdef NATIVE_DESKTOP
     unsigned mode = ALLOCATED | shared | prot;
     if (flags & MAP_ANONYMOUS) mode |= ANONYMOUS;
+    else if (vfs_memfd_noexec(fd)) {
+        /* Validate before native_map can replace a MAP_FIXED target. */
+        if ((prot & EXEC) || !runtime_has_nx()) return -13;
+        mode |= DENY_EXEC;
+    }
     long mapped = native_map(addr, span, mode, file, bytes, flags);
 #ifdef NATIVE_DIAGNOSTICS
     if (mapped >= 0 && maps.moz[0].file && file && !offset && vfs_is_package(fd))

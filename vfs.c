@@ -575,6 +575,15 @@ static int user_path(int at, unsigned long addr, int flags, char *path, int crea
     return 0;
 }
 
+/* Internal names used by fstat and /proc/self/fd links. Reopened
+   aliases of the same memfd keep the object's unique name and seals. */
+static const struct file *internal_file(const char *path)
+{
+    for (unsigned i = 0; i < NOPEN; ++i)
+        if (files[i].refs && EQ(files[i].path, path)) return &files[i];
+    return NULL;
+}
+
 /* Synthetic commands are visible to PATH lookup but have no file payload. */
 static int inspect(const char *path, size_t *size)
 {
@@ -585,14 +594,10 @@ static int inspect(const char *path, size_t *size)
         return process_wants_reboot() ? COMMAND : -ENOENT;
     if (pipe_target(path)) return PIPE_NODE;
     if (*path != '/') {
-        /* Internal names supplied only by fstat or the /proc/self/fd links. */
-        for (unsigned i = 0; i < NOPEN; ++i) {
-            struct file *f = &files[i];
-            if (!f->refs || !EQ(f->path, path)) continue;
-            if (f->kind == SHM_NODE) *size = ipc->shared[f->shm].length;
-            return f->kind;
-        }
-        return -ENOENT;
+        const struct file *f = internal_file(path);
+        if (!f) return -ENOENT;
+        if (f->kind == SHM_NODE) *size = ipc->shared[f->shm].length;
+        return f->kind;
     }
     if (bound_name(path)) return SOCKET_NODE;
     if (tty_device(path)) return TTY_NODE;
@@ -1028,7 +1033,12 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     case URANDOM_NODE: s.mode = 0020444; s.rdev = 0x109; s.blksize = 4096; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
     case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
-    case SHM_NODE: s.mode = 0100777; s.dev = 5; s.links = 0; s.blksize = 4096; break;
+    case SHM_NODE:
+        s.mode = 0100777;
+#ifdef NATIVE_DESKTOP
+        if (memfd_noexec(internal_file(p))) s.mode &= ~0111u;
+#endif
+        s.dev = 5; s.links = 0; s.blksize = 4096; break;
     case SOCKET_NODE: s.mode = 0140777; s.dev = 6; s.blksize = 4096; break;
     case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
     case COMMAND: s.mode = 0100755; break;

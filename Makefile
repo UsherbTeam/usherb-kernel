@@ -13,7 +13,7 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
 ifeq ($(NATIVE_DESKTOP),1)
 CPPFLAGS += -DNATIVE_DESKTOP
 ifeq ($(NATIVE_DIAGNOSTICS),1)
-CPPFLAGS += -DNATIVE_DIAGNOSTICS
+CPPFLAGS += -DNATIVE_DIAGNOSTICS -g1
 endif
 CFLAGS += $(CPPFLAGS)
 endif

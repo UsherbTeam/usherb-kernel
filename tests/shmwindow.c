@@ -38,7 +38,9 @@ static unsigned char *map(int fd, size_t length)
 static void full(int fd)
 {
     /* A second mapping of an existing fd uses no new file or storage. */
-    CHECK(mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENOMEM);
+    void *result = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    if (result != MAP_FAILED) fprintf(stderr, "unexpected extra slot at %p\n", result);
+    CHECK(result == MAP_FAILED && errno == ENOMEM);
 }
 
 static void share(unsigned char **p, int fd)
@@ -80,6 +82,7 @@ int main(void)
     for (int i = 0; i < LAST; ++i) {
         int fd = create(SMALL, fixed);
         p[i] = map(fd, SMALL);
+        CHECK((uintptr_t)p[i] == (3UL << 30) + (size_t)i * WINDOW);
         CHECK(!close(fd));
         p[i][0] = i + 1;
         p[i][SMALL - 1] = 128 + i;

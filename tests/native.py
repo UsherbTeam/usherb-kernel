@@ -224,8 +224,14 @@ def application(name):
                 # The guest writes one byte at a time. Drain the diagnostic
                 # line before taking a screenshot or interrupting the VM.
                 if any(marker in log and b"\n" in log[log.index(marker):]
-                       for marker in (b"first frame", b"User fault", b"native exit")):
+                       for marker in (b"first frame", b"User fault", b"native exit", b"Halted.")):
                     break
+        if b"CPU fault" in log:
+            import re
+            where = re.search(rb"rip=(0x[0-9a-fA-F]+)", log)
+            if where:
+                subprocess.run(["addr2line", "-f", "-i", "-e", ROOT / "build/kernel.elf",
+                                where.group(1).decode()], check=False)
         if b"User fault" in log:
             import re
             match = re.search(rb"User fault [^\n]*? pid=(0x[0-9a-fA-F]+)", log)

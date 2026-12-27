@@ -210,6 +210,11 @@ int vfs_shm_writable(int id)
     return (m->open || m->maps) && !(m->seals & 8);
 }
 
+int vfs_shm_new_writer(int id)
+{
+    return vfs_shm_writable(id) && !(ipc->shared[id].seals & 16);
+}
+
 int vfs_shm_range(int id, unsigned long physical, unsigned long length)
 {
     if ((unsigned)id >= SHM_COUNT) return 0;
@@ -229,9 +234,33 @@ void vfs_shm_put(int id)
     if ((unsigned)id < SHM_COUNT && ipc->shared[id].maps) --ipc->shared[id].maps;
 }
 
+#ifdef NATIVE_DESKTOP
+enum { MFD_NOEXEC_SEAL = 8, F_SEAL_EXEC = 32 };
+
+static int memfd_noexec(const struct file *f)
+{
+    return f && f->kind == SHM_NODE && (ipc->shared[f->shm].seals & F_SEAL_EXEC);
+}
+
+int vfs_memfd_noexec(int fd)
+{
+    return memfd_noexec(get(fd));
+}
+#endif
+
 static int memfd_create(unsigned long name, unsigned flags)
 {
-    if (flags & ~3u) return -EINVAL; /* MFD_CLOEXEC, MFD_ALLOW_SEALING */
+    unsigned seals = (flags & 2) ? 0u : 1u; /* MFD_ALLOW_SEALING or F_SEAL_SEAL */
+#ifdef NATIVE_DESKTOP
+    if (flags & ~(3u | MFD_NOEXEC_SEAL)) return -EINVAL;
+    if (flags & MFD_NOEXEC_SEAL) {
+        if (!runtime_has_nx()) return -EINVAL;
+        /* MFD_NOEXEC_SEAL implies MFD_ALLOW_SEALING. */
+        seals = F_SEAL_EXEC;
+    }
+#else
+    if (flags & ~3u) return -EINVAL;
+#endif
     if (!user_str(name, 250)) return -EFAULT;
     int fd = free_fd(0);
     struct file *f = free_file();
@@ -239,7 +268,7 @@ static int memfd_create(unsigned long name, unsigned flags)
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->open || m->maps) continue;
-        *m = (struct shared_file){ .open = 1, .seals = (flags & 2) ? 0u : 1u };
+        *m = (struct shared_file){ .open = 1, .seals = seals };
         *f = (struct file){ .kind = SHM_NODE, .refs = 1, .flags = 2, .shm = id };
         /* Keep the original two-digit names and extend them past 99. */
         char *digits = f->path + 7;
@@ -346,7 +375,7 @@ static long shm_io(struct file *f, char *buf, size_t count, int writing)
     struct shared_file *m = &ipc->shared[f->shm];
     size_t pos = writing && (f->flags & APPEND) ? m->length : f->pos;
     if (writing) {
-        if (!vfs_shm_writable(f->shm)) return -EPERM;
+        if (!vfs_shm_new_writer(f->shm)) return -EPERM;
         if (pos >= SHM_MAX) return -EFBIG;
         if (count > SHM_MAX - pos) count = SHM_MAX - pos;
         if (pos + count > m->length) TRY(shm_resize(f, pos + count));
@@ -367,9 +396,16 @@ static int shm_control(struct file *f, int cmd, unsigned bits)
     struct shared_file *m = &ipc->shared[f->shm];
     if (cmd == 1034) return m->seals; /* F_GET_SEALS */
     if (!(f->flags & 3) || (m->seals & 1)) return -EPERM;
-    /* F_SEAL_SEAL, SHRINK, GROW and WRITE. Existing shared mappings may
-     * permit writes. Refuse sealing until they have all been unmapped. */
-    if (bits & ~15u) return -EINVAL;
+    /* F_SEAL_FUTURE_WRITE (16) restricts new writers immediately.
+     * F_SEAL_WRITE additionally requires all existing mappings to be gone. */
+#ifdef NATIVE_DESKTOP
+    if (bits & ~(31u | F_SEAL_EXEC)) return -EINVAL;
+    /* Only the immutable non-executable mode is supported. A late seal
+       on an executable inode would require Linux's other implied seals. */
+    if ((bits & F_SEAL_EXEC) && !(m->seals & F_SEAL_EXEC)) return -EOPNOTSUPP;
+#else
+    if (bits & ~31u) return -EINVAL;
+#endif
     if ((bits & 8) && !(m->seals & 8) && m->maps) return -EBUSY;
     m->seals |= bits;
     return 0;

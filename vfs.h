@@ -11,6 +11,8 @@
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
 #define VFS_SHM_END   (VFS_IPC_END + (96UL << 20))
 int vfs_is_home(int fd);
+/* A private copy must retain this restriction independently of its fd. */
+int vfs_memfd_noexec(int fd);
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
 #else
 #define VFS_SLOTS 8
@@ -49,6 +51,8 @@ int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
  * and is independent of the object-wide seals checked below. */
 int vfs_shm_readonly(int fd);
 int vfs_shm_writable(int id);
+/* An existing writable mapping can survive F_SEAL_FUTURE_WRITE. */
+int vfs_shm_new_writer(int id);
 /* Test a proposed mapping against the pinned object's current file size,
  * even after the creating descriptor has been closed or reused. */
 int vfs_shm_range(int id, unsigned long physical, unsigned long length);

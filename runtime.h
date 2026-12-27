@@ -21,6 +21,7 @@ int runtime_sigreturn(struct regs *frame);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);
 int runtime_exec_room(unsigned long bytes);
+int runtime_has_nx(void);
 /* Native i386: private DSO mappings, interpreter, program and heap must
    fit below the existing user stack. Static executables retain their
    original full image range and do not get a dynamic mmap arena. */

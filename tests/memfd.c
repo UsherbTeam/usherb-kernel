@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Gecko exports a read-only memfd by reopening the proc descriptor link. */
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -9,7 +10,15 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 8u
+#endif
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 32
+#endif
 
 #define CHECK(test) do { \
     if (!(test)) { \
@@ -90,8 +99,71 @@ static int pass(int fd)
     return fd;
 }
 
+static void noexec(void)
+{
+    unsigned a, b, c, d;
+    int nx = __get_cpuid(0x80000001u, &a, &b, &c, &d) && (d & (1u << 20));
+    int fd = memfd_create("noexec", MFD_NOEXEC_SEAL | MFD_CLOEXEC);
+    if (!nx) {
+        CHECK(fd == -1 && errno == EINVAL);
+        return;
+    }
+    CHECK(fd >= 0);
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(fcntl(fd, F_GET_SEALS) == F_SEAL_EXEC);
+    CHECK(ftruncate(fd, PAGE) == 0);
+    CHECK(write(fd, text, sizeof text) == (ssize_t)sizeof text);
+    struct stat s;
+    CHECK(fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && !(s.st_mode & 0111));
+    CHECK(fchmod(fd, 0777) == -1);
+    int alias = dup(fd);
+    CHECK(alias >= 0);
+    int ro = reader(alias);
+    CHECK(fcntl(alias, F_ADD_SEALS, F_SEAL_EXEC | F_SEAL_SHRINK) == 0);
+    CHECK(close(alias) == 0 && close(fd) == 0);
+    CHECK(fstat(ro, &s) == 0 && !(s.st_mode & 0111));
+    CHECK(fcntl(ro, F_GET_SEALS) == (F_SEAL_EXEC | F_SEAL_SHRINK));
+    int rx = PROT_READ | PROT_EXEC;
+    CHECK(mmap(NULL, PAGE, rx, MAP_SHARED, ro, 0) == MAP_FAILED && errno == EACCES);
+    CHECK(mmap(NULL, PAGE, rx, MAP_PRIVATE, ro, 0) == MAP_FAILED && errno == EACCES);
+    char *shared = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, ro, 0);
+    CHECK(shared != MAP_FAILED);
+    CHECK(mprotect(shared, PAGE, rx) == -1 && errno == EACCES);
+    CHECK(munmap(shared, PAGE) == 0);
+    char *copy = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0);
+    CHECK(copy != MAP_FAILED && !memcmp(copy, text, sizeof text));
+    copy[0] = 'Z';
+    CHECK(mmap(copy, PAGE, rx, MAP_PRIVATE | MAP_FIXED, ro, 0) == MAP_FAILED &&
+          errno == EACCES && copy[0] == 'Z');
+    CHECK(close(ro) == 0);
+    fd = create(); /* Reuse the fd and object slot while the private copy lives. */
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_EXEC) == -1 && errno == EOPNOTSUPP);
+    CHECK(fcntl(fd, F_GET_SEALS) == 0);
+    CHECK(close(fd) == 0);
+    CHECK(mprotect(copy, PAGE, PROT_NONE) == 0);
+    CHECK(mprotect(copy, PAGE, PROT_READ) == 0);
+    CHECK(mprotect(copy, PAGE, rx) == -1 && errno == EACCES);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0)
+        _exit(mprotect(copy, PAGE, rx) == -1 && errno == EACCES ? 0 : 1);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(copy[0] == 'Z');
+    /* A new, unrelated anonymous mapping must start with fresh metadata. */
+    CHECK(mmap(copy, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+               -1, 0) == copy);
+    CHECK(copy[0] == 0 && mprotect(copy, PAGE, rx) == 0);
+    CHECK(munmap(copy, PAGE) == 0);
+
+    fd = memfd_create("mozilla-ipc-test", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
+    CHECK(fd >= 0 && fcntl(fd, F_GET_SEALS) == F_SEAL_EXEC);
+    CHECK(close(fd) == 0);
+}
+
 int main(void)
 {
+    noexec();
     int rw = create();
     CHECK(write(rw, text, sizeof text) == (ssize_t)sizeof text);
     int ro = reader(rw);
@@ -131,6 +203,26 @@ int main(void)
     CHECK(memcmp(map, text, sizeof text) == 0 && map[100] == '!');
     CHECK(munmap(map, PAGE) == 0);
     CHECK(close(other) == 0);
+
+    /* Firefox freezes the buffer after populating its first view. */
+    rw = create();
+    int dupfd = dup(rw);
+    CHECK(dupfd >= 0);
+    char *early = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+    CHECK(early != MAP_FAILED);
+    int frozen = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE;
+    CHECK(fcntl(rw, F_ADD_SEALS, frozen) == 0 && fcntl(dupfd, F_GET_SEALS) == frozen);
+    CHECK(pwrite(dupfd, "x", 1, 0) == -1 && errno == EPERM);
+    CHECK(mmap(NULL, PAGE, PROT_WRITE, MAP_SHARED, dupfd, 0) == MAP_FAILED && errno == EPERM);
+    char *late = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, dupfd, 0);
+    CHECK(late != MAP_FAILED);
+    CHECK(mprotect(late, PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    CHECK(mprotect(early, PAGE, PROT_READ) == 0);
+    CHECK(mprotect(early, PAGE, PROT_READ | PROT_WRITE) == 0);
+    early[23] = 'Z';
+    CHECK(late[23] == 'Z');
+    CHECK(!munmap(early, PAGE) && !munmap(late, PAGE));
+    CHECK(!close(dupfd) && !close(rw));
 
     /* More cycles than the object pool to catch leaked reopen references. */
     for (unsigned i = 0; i < 512; ++i) {
