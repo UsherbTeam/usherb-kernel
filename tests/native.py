@@ -16,7 +16,7 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session(home=None):
+def session(home=None, video="vmware"):
     args = ["-nic", "none", "-debugcon", "file:trace.bin"]
     for i, name in enumerate(("Usherb", "Packages", "Home", "Desktop")):
         path = MACHINE / (name + "-flat.vmdk")
@@ -26,7 +26,7 @@ def session(home=None):
         if home and name == "Home":
             path, mode = home, "cache=writeback"
         args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
-    with boot(None, video="vmware", iso=None, network=args,
+    with boot(None, video=video, iso=None, network=args,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         banner = vm.expect(timeout=70)
         if "recovery console" in banner or "Package archive is invalid" in banner:
@@ -54,6 +54,7 @@ def resources():
         with session(disk) as vm:
             vm.run("hometest " + task, "hometest " + task + " OK", timeout=50)
     with session() as vm:
+        vm.run("urandomtest", "urandomtest OK", timeout=40)
         vm.run("pairtest", "pairtest OK", timeout=40)
         vm.run("waketest", "waketest OK", timeout=40)
         vm.run("memfdtest", "memfdtest OK", timeout=40)
@@ -61,10 +62,40 @@ def resources():
         vm.run("resourcestest", "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
 
+def scheduler_snapshot(vm):
+    """Read the emulated scheduler on a test timeout. No guest files are saved."""
+    import struct
+    # Match the desktop x86-64 task table in process.c. Only report wait
+    # states and syscall numbers, never saved user buffers, paths or keys.
+    path = Path("state.tmp")
+    vm.qmp("pmemsave", val=504 << 20, size=88 * 1280, filename=str(path))
+    data = path.read_bytes()
+    path.unlink()
+    rows = []
+    for offset in range(0, len(data), 1280):
+        pid, group, status, execed, stopped, changed, fatal, parent, held, leader, state = \
+            struct.unpack_from("<11i", data, offset + 1184)
+        if not state:
+            continue
+        if not (0 < state < 8 and 0 < pid < 32768 and 0 <= leader < 88):
+            print("Scheduler layout changed, skipping diagnostic")
+            return
+        nr, arg, op = struct.unpack_from("<3Q", data, offset)
+        names = ("free", "run", "retry", "sleep", "futex", "vfork", "exited", "zombie")
+        rows.append((pid, leader, names[state], nr if state in (2, 4) else None,
+                     op if state == 4 else None))
+    print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows)
+
+
 def application(name):
     with session() as vm:
         print("Opening", name, "from YDE", flush=True)
-        vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2\n")
+        if name != "firefox":
+            from kde import prepare, exercise
+            prepare(vm, name)
+        else:
+            vm.run("export MOZ_LOG=timestamp,sync,Widget:4,WidgetWayland:4,nsAppRunner:4")
+        vm.process.stdin.write(b"USHERB_QPA_TRACE=1 ushell2 800x600\n")
         vm.process.stdin.flush()
         vm.expect(READY, timeout=40)
         time.sleep(.8)
@@ -89,7 +120,7 @@ def application(name):
                     break
         print(log[-3400:].decode(errors="replace"), flush=True)
         if b"first frame" not in log:
-            print(vm.qmp("human-monitor-command", **{"command-line": "info registers"})[:440])
+            scheduler_snapshot(vm)
         time.sleep(2)
         w, h, frame = vm.screenshot()
         save_frame(vm, "native-" + name)
@@ -98,8 +129,11 @@ def application(name):
         marker = b"Usherb Wayland: first frame" if name == "firefox" else b"Usherb QPA: first frame"
         if marker not in log or (w, h) != (800, 600) or colors < 8:
             raise AssertionError(name + " failed to present its own window")
-        key(vm, "f4", "alt")
         (MACHINE.parent / (name + ".frame-ok")).touch()
+        if name != "firefox":
+            exercise(vm, name, frame)
+        else:
+            key(vm, "f4", "alt")
 
 
 def versions():
@@ -138,7 +172,15 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["theme"]:
             from ushell2 import run_ushell2
             with session() as vm:
+                run_ushell2(vm, svga=True)
+            # Exercise QHD on the very same disks with a device that reports
+            # enough horizontal pixels. QEMU SVGA II caps width at 2368.
+            with session(video="std") as vm:
                 run_ushell2(vm)
+        elif sys.argv[1:] == ["counter"]:
+            from qt6 import run_counter
+            with session() as vm:
+                run_counter(vm)
         elif len(sys.argv) > 1:
             application(sys.argv[1])
         else:

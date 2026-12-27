@@ -24,19 +24,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
-      - name: Build native kernel and root volume
-        run: make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS=${{ inputs.diagnostics && '1' || '0' }} build/usherb.iso build/empty.img build/qpa/libqusherb.so
       - name: Assemble a standalone VMware machine
         id: image
+        env:
+          NATIVE_DIAGNOSTICS: ${{ inputs.diagnostics && '1' || '0' }}
         run: |
           echo "version=$(python3 host/version.py)" >> "$GITHUB_OUTPUT"
-          readelf -Wl build/usherb.elf
-          for test in pty home resources lock memfd pair wake; do
-            gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
-          done
-          python3 host/native_packages.py build/desktop.img
-          python3 host/home_disk.py build/home.img
-          python3 host/native_vm.py 6144
+          bash host/build_native.sh
           python3 host/native_sources.py
           cp -r build/qt-notices build/native/
           cp "$RUNNER_TEMP/usherb.tar.gz" build/native/
@@ -55,6 +49,10 @@ jobs:
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         id: theme
         run: python3 tests/native.py theme
+      - name: Install and operate a Qt 6 Widgets application on the standalone guest
+        id: counter
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: python3 tests/native.py counter
       - name: Exercise guest graphics with real input and capture the screen
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
@@ -70,6 +68,7 @@ jobs:
           path: |
             build/native-*.p*
             build/ushell2*.p*
+            build/qt6pad.p*
           if-no-files-found: ignore
           retention-days: 14
       - name: Record actual application probe results
@@ -92,3 +91,24 @@ jobs:
           compression-level: 4
           if-no-files-found: error
           retention-days: 14
+
+  firefox-diagnostics:
+    # A disposable instrumented kernel runs independently of the VM archive.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install distribution binaries on the disposable image builder
+        run: bash host/native_deps.sh
+      - name: Assemble a diagnostic VM without publishing any disks
+        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Capture the Firefox startup checkpoint with guest diagnostics
+        run: |
+          readelf -Wl /usr/lib/firefox/libxul.so
+          readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libmozglue.so,libxul.so} | grep gMozCrashReason || true
+          python3 tests/native.py firefox

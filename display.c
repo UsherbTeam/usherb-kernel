@@ -282,6 +282,7 @@ int display_mode(unsigned width, unsigned height, int test) {
     if (!((width == FB_WIDTH && height == FB_HEIGHT) ||
           (width == 1024 && height == 768) ||
           (width == 1280 && height == 720) ||
+          (width == 1920 && height == 1080) ||
           (width == 2560 && height == 1440))) return -22; /* EINVAL */
     if (width * height * 4 > mapped_bytes ||
         (vmware && !svga_supports(width, height))) return -22;

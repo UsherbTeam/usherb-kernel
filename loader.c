@@ -292,6 +292,12 @@ static int launch(const char *path, const uint8_t *image, size_t size,
     if (!runtime_exec_room(need)) return -12;
 #endif
     runtime_init();
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+    if (!strcmp(path, "/usr/lib/firefox/firefox-bin")) {
+        extern void runtime_moz_image(uintptr_t, const uint8_t *, uintptr_t);
+        runtime_moz_image(program.bias, image, size);
+    }
+#endif
     vfs_exec();
     runtime_clear_user();
     uint8_t modes[IMAGE_PAGES] = {0};
@@ -340,6 +346,10 @@ _Noreturn void arch_fault(const uintptr_t *frame, uintptr_t cr2) {
         if (frame[0] == 14) {
             console_write(" cr2="); hex(cr2);
         }
+#ifdef NATIVE_DIAGNOSTICS
+        extern void runtime_moz_fault(uintptr_t, void (*)(uintptr_t));
+        runtime_moz_fault(frame[2], hex);
+#endif
         console_write("\n");
 #endif
         process_fault(frame[0]);

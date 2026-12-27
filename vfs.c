@@ -36,7 +36,7 @@ enum {
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
 enum kind {
-    FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE,
+    FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, URANDOM_NODE, COMMAND, LINK_NODE, PIPE_NODE,
     PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
@@ -384,6 +384,7 @@ static const char *const commands[] = {
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
 static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
+static int urandom(const char *p) { return EQ(p, "/dev/urandom"); }
 static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
 
 /* Reserve the entire input directory. A missing event device must never
@@ -506,7 +507,7 @@ static int is_directory(const char *p)
 #endif
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     size_t unused;
-    if (tty_device(p) || framebuffer(p) || command(p) || package_file(p, &unused))
+    if (tty_device(p) || framebuffer(p) || urandom(p) || command(p) || package_file(p, &unused))
         return -ENOTDIR;
     return archive_only ? -ENOENT : status(fs_is_dir(p));
 }
@@ -595,6 +596,7 @@ static int inspect(const char *path, size_t *size)
 #endif
     if (input_child(path)) return input_device(path) >= 0 ? INPUT_NODE : -ENOENT;
     if (EQ(path, "/dev/null")) return NULL_NODE;
+    if (urandom(path)) return URANDOM_NODE;
     /* Reserve the device name even without a display: O_CREAT must never
      * fall through to the data disk. Merely looking up fb0 does not switch modes. */
     if (framebuffer(path)) return display_ready() ? FB_NODE : -ENODEV;
@@ -659,6 +661,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     if ((flags & DIRECTORY) && type != DIR_NODE) return -ENOTDIR;
     if (type == DIR_NODE && (flags & 3)) return -EISDIR;
     if (type == PIPE_NODE) return pipe_end(pipe_target(p), flags);
+    if (type == URANDOM_NODE && (flags & (3 | TRUNC))) return -EACCES;
 #ifdef NATIVE_DESKTOP
     if (type == TTY_NODE) {
         unsigned device = pt_device(p);
@@ -793,6 +796,26 @@ static long fb_transfer(struct file *f, unsigned char *buf, size_t count, int wr
     return count;
 }
 
+/* NSS and other libraries open /dev/urandom directly. Use exactly the
+   getrandom source and user-memory validation, including its hardware
+   failure path. The syscall returns at most 256 bytes per invocation.
+   Bound time spent in a single nonpreemptible device read. */
+static long urandom_read(char *buf, size_t count)
+{
+    size_t done = 0;
+    if (count > 65536) count = 65536;
+    while (done < count) {
+        long n = runtime_call(318, (unsigned long)(buf + done), count - done, 0, 0, 0, 0);
+        if (n <= 0) {
+            if (done) return done;
+            if (n == -ENOSYS) return -ENODEV;
+            return n ? n : -EIO;
+        }
+        done += n;
+    }
+    return done;
+}
+
 static long transfer(int fd, char *buf, size_t count, int writing)
 {
     struct file *f = get(fd);
@@ -817,6 +840,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (f->kind == EPOLL_NODE) return -EINVAL;
     if (f->kind == DIR_NODE) return -EISDIR;
     if (f->kind == NULL_NODE) return writing ? (long)count : 0;
+    if (f->kind == URANDOM_NODE) return writing ? -EBADF : urandom_read(buf, count);
     if (f->kind == TTY_NODE) {
         if (!writing) {
             if (!tty_ready()) return would_block(f, 0);
@@ -911,7 +935,7 @@ static long seek(int fd, long offset, int whence)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
-    if (f->kind == NULL_NODE) return 0;
+    if (f->kind == NULL_NODE || f->kind == URANDOM_NODE) return 0;
     if (unseekable(f)) return -ESPIPE;
     if (proc_stale(f)) return -ENOENT;
     size_t base = 0;
@@ -983,6 +1007,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         break;
     case TTY_NODE: s.mode = 0020666; s.rdev = tty_device(p); break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
+    case URANDOM_NODE: s.mode = 0020444; s.rdev = 0x109; s.blksize = 4096; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
     case PIPE_NODE: s.mode = 0010600; s.dev = 2; s.blksize = 4096; break;
     case SHM_NODE: s.mode = 0100777; s.dev = 5; s.links = 0; s.blksize = 4096; break;
@@ -1106,7 +1131,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (EQ(p, "/dev")) {
         for (unsigned i = 0; i < COUNT(terminals); ++i)
             emit(terminals[i].path + sizeof("/dev/") - 1, 0);
-        emit("null", 0); emit("fd", 1); emit("input", 1);
+        emit("null", 0); emit("urandom", 0); emit("fd", 1); emit("input", 1);
 #ifdef NATIVE_DESKTOP
         emit("ptmx", 0); emit("pts", 1);
 #endif
@@ -1149,6 +1174,7 @@ static void emit_entry(const char *name, int is_dir)
     if (listing.in_dev) {
         if (EQ(name, "fb0")) device = "/dev/fb0";
         if (EQ(name, "null")) device = "/dev/null";
+        if (EQ(name, "urandom")) device = "/dev/urandom";
         for (unsigned i = 0; i < COUNT(terminals); ++i)
             if (EQ(name, terminals[i].path + sizeof("/dev/") - 1))
                 device = terminals[i].path;
@@ -1549,7 +1575,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (kind < 0) return kind;
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
             !(kind == PACKAGE_NODE && pkg_exec(p))) return -EACCES;
-        if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE)) return -EACCES;
+        if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE || kind == URANDOM_NODE))
+            return -EACCES;
         if ((b & 2) && (EQ(p, INPUT_DIR) || (proc_tree(p) && !proc_can_name(p)))) return -EROFS;
         if ((b & 2) && (kind == PACKAGE_NODE ||
             (kind == DIR_NODE && virtual_dir(p) && fs_is_dir(p)))) return -EROFS;
@@ -1568,8 +1595,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #ifdef NATIVE_DESKTOP
         if (pt_child(path)) return pt_device(path) ? -EEXIST : -EROFS;
 #endif
-        if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
-            package_file(path, &unused)) return -EEXIST;
+        if (target || tty_device(path) || framebuffer(path) || urandom(path) || command(path) ||
+            virtual_dir(path) || package_file(path, &unused)) return -EEXIST;
 #ifdef NATIVE_DESKTOP
         if (home_path(path)) return home_create(path, 1, b & ~runtime_umask());
 #endif
@@ -1584,7 +1611,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #ifdef NATIVE_DESKTOP
         if (pt_child(path)) return pt_device(path) ? -EACCES : -ENOENT;
 #endif
-        if (target || tty_device(path) || framebuffer(path) || command(path)) return -EACCES;
+        if (target || tty_device(path) || framebuffer(path) || urandom(path) || command(path))
+            return -EACCES;
         size_t unused;
         if (package_file(path, &unused)) return -EROFS;
         if (virtual_dir(path)) return -EISDIR;

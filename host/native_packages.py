@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest"):
+    for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest", "pairtest", "waketest", "urandomtest"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # KService can regenerate its local catalogue. KIO also ships helpers
     # outside the standard plugin directory on Ubuntu.
@@ -133,14 +133,21 @@ def collect():
     volume.files["/usr/bin/firefox"] = (
         b'#!/bin/bash\nexport LD_LIBRARY_PATH=/usr/lib/firefox\n'
         b'case "$1" in --version|-v|--help|-h|--headless) exec /usr/lib/firefox/firefox "$@" ;; esac\n'
+        b'if (( $# == 0 )); then\n'
+        b'    profile="$HOME/.mozilla-usherb"\n'
+        b'    [[ -d "$profile" ]] || (umask 077; mkdir "$profile") || exit 1\n'
+        b'    set -- --no-remote --profile "$profile" about:blank\n'
+        b'fi\n'
         b'exec /usr/bin/wlrun --gtk /usr/lib/firefox/firefox "$@"\n')
     for folder in ("kate", "katepart", "konsole", "dolphin", "katexmltools",
                    "org.kde.syntax-highlighting", "kservices5", "kservicetypes5",
                    "kxmlgui5", "kf5", "mime"):
-        if folder == "mime":
-            volume.tree("/usr/share/mime", "*")
-        else:
-            volume.tree(Path("/usr/share") / folder)
+        volume.tree(Path("/usr/share") / folder)
+    # KService needs a freedesktop application menu when generating its
+    # per-user cache. This is the complete list of standalone guest entries.
+    volume.files["/etc/xdg/menus/kf5-applications.menu"] = (
+        b"<Menu><Name>Applications</Name><DefaultAppDirs/>"
+        b"<Include><All/></Include></Menu>\n")
     for folder in ("platforminputcontexts", "imageformats", "iconengines",
                    "styles", "kf5/parts", "kf5/kio", "ktexteditor"):
         for plugin in sorted((LIB / "qt5/plugins" / folder).rglob("*.so")):

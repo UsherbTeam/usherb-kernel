@@ -1449,6 +1449,38 @@ static void release(void)
     front = NULL;
 }
 
+/* Probe the mode before allocating the canvas or positioning windows.
+   Some SVGA II emulators impose a width limit independent of video RAM. */
+static void choose_mode(void)
+{
+    static const int modes[][2] = {{2560,1440}, {1920,1080}, {1280,720}, {1024,768}, {800,600}};
+    int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    struct fb_var_screeninfo v;
+    if (!ioctl(fd, FBIOGET_VSCREENINFO, &v)) {
+        for (int i = 0; i < COUNT(modes); i++) {
+            if (modes[i][0] > W || modes[i][1] > H) continue;
+            v.xres = v.xres_virtual = modes[i][0];
+            v.yres = v.yres_virtual = modes[i][1];
+            v.xoffset = v.yoffset = 0;
+            v.activate = FB_ACTIVATE_TEST;
+            v.bits_per_pixel = 32;
+            if (ioctl(fd, FBIOPUT_VSCREENINFO, &v)) {
+                if (errno == EINVAL) continue;
+                break;
+            }
+            if ((int)v.xres != W || (int)v.yres != H) {
+                fprintf(stderr, "yde: %dx%d unavailable, using %ux%u\n",
+                        W, H, v.xres, v.yres);
+                W = v.xres;
+                H = v.yres;
+            }
+            break;
+        }
+    }
+    close(fd);
+}
+
 static int acquire(void)
 {
     int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
@@ -1606,13 +1638,16 @@ int main(int argc, char **argv)
         --argc;
         ++argv;
     }
-    if (argc == 2 && !strcmp(argv[1], "1024x768")) W = 1024, H = 768;
+    if (argc == 1 && start_u2) W = 1280, H = 720;
+    else if (argc == 2 && !strcmp(argv[1], "1024x768")) W = 1024, H = 768;
     else if (argc == 2 && !strcmp(argv[1], "1280x720")) W = 1280, H = 720;
+    else if (argc == 2 && !strcmp(argv[1], "1920x1080")) W = 1920, H = 1080;
     else if (argc == 2 && !strcmp(argv[1], "2560x1440")) W = 2560, H = 1440;
     else if (argc != 1 && (argc != 2 || strcmp(argv[1], "800x600"))) {
-        fputs("Usage: yde [--ushell2] [800x600|1024x768|1280x720|2560x1440]\n", stderr);
+        fputs("Usage: yde [--ushell2] [800x600|1024x768|1280x720|1920x1080|2560x1440]\n", stderr);
         return 2;
     }
+    choose_mode();
     size_t bytes = (size_t)W * H * sizeof *pix;
     pix = malloc(bytes);
     previous = malloc(bytes);

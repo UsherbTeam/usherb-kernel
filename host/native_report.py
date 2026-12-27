@@ -10,13 +10,15 @@ def report():
     lines = ["Usherb Native " + Path("VERSION").read_text().strip(),
              "Revision " + os.getenv("GITHUB_SHA", "local"),
              "QEMU with VMware SVGA, four IDE volumes, networking disabled", "",
-             "Application   --version    First application frame"]
+             "Application   --version    First frame   Input test"]
     for name in PROGRAMS:
         results = ["PASS" if (BUILD / (name + "." + step + "-ok")).is_file()
-                   else "UNCONFIRMED" for step in ("version", "frame")]
-        lines.append(f"{name:13} {results[0]:12} {results[1]}")
+                   else "UNCONFIRMED" for step in ("version", "frame", "input")]
+        lines.append(f"{name:13} {results[0]:12} {results[1]:12} {results[2]}")
     lines += ["", "PASS only covers the tested operation. It does not certify full application functionality.",
               "UNCONFIRMED means the operation failed or did not complete during the probe."]
+    if (BUILD / "qt6pad.png").exists():
+        shutil.copyfile(BUILD / "qt6pad.png", BUILD / "native/qt6pad.png")
     for item in BUILD.glob("ushell2*.p*"):
         shutil.copyfile(item, BUILD / "native" / item.name)
     text = "\n".join(lines) + "\n"

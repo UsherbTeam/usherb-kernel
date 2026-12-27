@@ -7,6 +7,11 @@
 #include "display.h"
 #ifdef NATIVE_DESKTOP
 #include "kernel.h"
+#ifdef NATIVE_DIAGNOSTICS
+#include "packages.h"
+#include <elf.h>
+struct moz_image { const unsigned char *file; unsigned long size, base; };
+#endif
 #endif
 
 typedef unsigned long word;
@@ -48,6 +53,9 @@ struct runtime {
     struct action actions[64];
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
+#ifdef NATIVE_DIAGNOSTICS
+    struct moz_image moz[3];
+#endif
 #else
     unsigned char pages[PAGES];
 #endif
@@ -295,6 +303,108 @@ static volatile word *leaf(word addr)
     volatile word *table = (volatile word *)frame_alias(dir & PHYSICAL);
     return &table[(addr / PAGE) & 511];
 }
+
+#ifdef NATIVE_DIAGNOSTICS
+/* Match only package objects. These Firefox DSOs map file offset zero at the load bias. */
+static const char *const moz_paths[] = {
+    "/usr/lib/firefox/firefox-bin", "/usr/lib/firefox/libmozglue.so",
+    "/usr/lib/firefox/libxul.so"
+};
+
+void runtime_moz_image(word base, const unsigned char *file, word size)
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        word bytes;
+        if (!pkg_stat(moz_paths[i], &bytes) || bytes != size ||
+            pkg_lookup(moz_paths[i], NULL) != file) continue;
+        current.moz[i] = (struct moz_image){file, size, base};
+        break;
+    }
+}
+
+static const void *moz_part(const struct moz_image *m, word off, word n)
+{
+    return m->file && off <= m->size && n <= m->size - off ? m->file + off : NULL;
+}
+
+static const Elf64_Phdr *moz_segment(const struct moz_image *m, word addr, word n)
+{
+    const Elf64_Ehdr *h = moz_part(m, 0, sizeof *h);
+    if (!h || addr < m->base || h->e_phnum > 128 ||
+        h->e_phentsize != sizeof(Elf64_Phdr)) return NULL;
+    const Elf64_Phdr *p = moz_part(m, h->e_phoff, h->e_phnum * sizeof *p);
+    if (!p) return NULL;
+    word rel = addr - m->base;
+    for (unsigned i = 0; i < h->e_phnum; ++i, ++p)
+        if (p->p_type == PT_LOAD && rel >= p->p_vaddr && p->p_memsz >= n &&
+            rel - p->p_vaddr <= p->p_memsz - n) return p;
+    return NULL;
+}
+
+/* Return only an already resident user word at the exported reason symbol.
+   No faults, demand allocation or arbitrary guest strings in the log. */
+static word moz_reason(const struct moz_image *m)
+{
+    const Elf64_Ehdr *h = moz_part(m, 0, sizeof *h);
+    if (!h || h->e_shnum > 1024 || h->e_shentsize != sizeof(Elf64_Shdr)) return 0;
+    const Elf64_Shdr *sections = moz_part(m, h->e_shoff, h->e_shnum * sizeof *sections);
+    if (!sections) return 0;
+    for (unsigned i = 0; i < h->e_shnum; ++i) {
+        const Elf64_Shdr *s = &sections[i];
+        if (s->sh_type != SHT_DYNSYM || s->sh_link >= h->e_shnum ||
+            s->sh_entsize != sizeof(Elf64_Sym) || s->sh_size > (16UL << 20)) continue;
+        const Elf64_Sym *syms = moz_part(m, s->sh_offset, s->sh_size);
+        const Elf64_Shdr *str = &sections[s->sh_link];
+        const char *names = moz_part(m, str->sh_offset, str->sh_size);
+        static const char name[] = "gMozCrashReason";
+        if (!syms || !names || str->sh_size < sizeof name) continue;
+        for (word j = 0; j < s->sh_size / sizeof *syms; ++j) {
+            const Elf64_Sym *sym = &syms[j];
+            if (!sym->st_shndx || sym->st_name > str->sh_size - sizeof name ||
+                memcmp(names + sym->st_name, name, sizeof name)) continue;
+            word a = m->base + sym->st_value;
+            if (a % sizeof(word) || !moz_segment(m, a, sizeof(word))) return 0;
+            volatile word *pte = leaf(a);
+            if (!pte || (*pte & 5) != 5 || !(MODE(*pte) & READ)) return 0;
+            return *(const word *)(frame_alias(*pte & PHYSICAL) + a % PAGE);
+        }
+    }
+    return 0;
+}
+
+void runtime_moz_fault(word rip, void (*hex)(word))
+{
+    if (!current.moz[0].file) return;
+    word reason = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const struct moz_image *m = &current.moz[i];
+        const Elf64_Phdr *p = moz_segment(m, rip, 1);
+        if (p && (p->p_flags & PF_X)) {
+            console_write(" image="); console_write(moz_paths[i]);
+            console_write("+"); hex(rip - m->base);
+            console_write(" file_offset="); hex(p->p_offset + (rip - m->base - p->p_vaddr));
+        }
+        if (!reason) reason = moz_reason(m);
+    }
+    if (!reason) return;
+    for (unsigned i = 0; i < 3; ++i) {
+        const struct moz_image *m = &current.moz[i];
+        const Elf64_Phdr *p = moz_segment(m, reason, 4);
+        if (!p || (p->p_flags & PF_W) || !(p->p_flags & PF_R)) continue;
+        word off = reason - m->base - p->p_vaddr;
+        const char *bytes = moz_part(m, p->p_offset, p->p_filesz);
+        if (!bytes || off >= p->p_filesz || p->p_filesz - off < 4 ||
+            memcmp(bytes + off, "MOZ_", 4)) continue;
+        console_write(" reason=");
+        for (word j = 0; j < 200 && j < p->p_filesz - off; ++j) {
+            unsigned char c = bytes[off + j];
+            if (c < 32 || c > 126) break;
+            console_putc(c);
+        }
+        break;
+    }
+}
+#endif
 
 static int populate(volatile word *p)
 {
@@ -961,14 +1071,13 @@ static long map_private(word hint, word length, word prot, word flags,
     long result = placement(hint, pages, flags);
     if (result < 0) return result;
 
-    word addr = (word)result, bytes = 0;
+    word addr = (word)result, bytes = 0, size = 0;
     const unsigned char *file = NULL;
     if (flags & MAP_FIXED) record_peak(private_pages());
     if (!(flags & MAP_ANONYMOUS)) {
 #ifdef NATIVE_DESKTOP
         if (vfs_is_home(fd)) return map_home(addr, span, ALLOCATED | prot, fd, offset, flags);
 #endif
-        word size;
         file = vfs_mapping(fd, &size);
         if (!file) return -EBADF;
         if (offset >= size) return -EINVAL;
@@ -978,7 +1087,12 @@ static long map_private(word hint, word length, word prot, word flags,
 #ifdef NATIVE_DESKTOP
     unsigned mode = ALLOCATED | shared | prot;
     if (flags & MAP_ANONYMOUS) mode |= ANONYMOUS;
-    return native_map(addr, span, mode, file, bytes, flags);
+    long mapped = native_map(addr, span, mode, file, bytes, flags);
+#ifdef NATIVE_DIAGNOSTICS
+    if (mapped >= 0 && current.moz[0].file && file && !offset && vfs_is_package(fd))
+        runtime_moz_image(addr, file, size);
+#endif
+    return mapped;
 #else
     if (file) copy_bytes(addr, (word)file, bytes);
     /* Include the final page's available file bytes. A reservation extending
@@ -1418,6 +1532,9 @@ void runtime_init(void)
     }
 #ifdef NATIVE_DESKTOP
     release_private();
+#ifdef NATIVE_DIAGNOSTICS
+    memset(current.moz, 0, sizeof current.moz);
+#endif
 #else
     memset(current.pages, 0, sizeof current.pages);
 #endif

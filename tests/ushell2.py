@@ -37,7 +37,9 @@ def samples(vm, label, expected):
 def launch(vm, command):
     vm.process.stdin.write(command.encode("ascii") + b"\n")
     vm.process.stdin.flush()
-    assert "wallpaper unavailable" not in vm.expect(READY, timeout=60)
+    output = vm.expect(READY, timeout=60)
+    assert "wallpaper unavailable" not in output
+    return output
 
 
 def workspace(vm, number):
@@ -52,10 +54,10 @@ def glass(rgb):
                for n in (16, 8, 0))
 
 
-def run_ushell2(vm):
+def run_ushell2(vm, svga=False):
     vm.run("type -P ushell2", "/usr/bin/ushell2")
     old_mode = vm.screenshot()[:2]
-    launch(vm, "ushell2 1280x720")
+    launch(vm, "ushell2")
     shell = [(170, 21, BAR), (13, 5, 0xf3eeeb), (38, 10, ACTIVE),
              (X, Y+96, RIM), (X+489, Y+300, RIM), (X+246, Y+385, RIM)]
     logo = [(X+x, Y+y, SAND) for x, y in ((20, 24), (133, 27), (205, 67),
@@ -116,15 +118,18 @@ def run_ushell2(vm):
     check_pixels(vm, "uShell 2 option", [(155, 113, RIM), (175, 137, SAND)])
     exit_yde(vm, old_mode)
 
-    launch(vm, "ushell2 2560x1440")
-    def qhd(frame):
+    output = launch(vm, "ushell2 2560x1440")
+    reduced = "2560x1440 unavailable, using 1920x1080" in output
+    assert not reduced or svga, "Standard VGA must support the requested QHD mode"
+    w, h = (1920, 1080) if reduced else (2560, 1440)
+    def large(frame):
         def at(x, y):
-            i = 3 * (y*2560 + x)
+            i = 3 * (y*w + x)
             return int.from_bytes(frame[i:i+3], "big")
         return at(38, 10) == ACTIVE and all(
-            at(x+640, y+360) == ink for x, y, ink in shell[3:] + logo)
-    until(vm, "QHD uShell 2", qhd, (2560, 1440))
-    save_frame(vm, "ushell2-1440p")
+            at(x+(w-1280)//2, y+(h-720)//2) == ink for x, y, ink in shell[3:] + logo)
+    until(vm, "large uShell 2", large, (w, h))
+    save_frame(vm, f"ushell2-{h}p")
     serial_exit(vm, old_mode)
 
 

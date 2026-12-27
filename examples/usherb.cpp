@@ -158,7 +158,7 @@ class UsherbScreen final : public QFbScreen
         if (!mode.isEmpty()) {
             bool valid = false;
             for (const QSize size : {QSize(800,600), QSize(1024,768),
-                                     QSize(1280,720), QSize(2560,1440)}) {
+                                     QSize(1280,720), QSize(1920,1080), QSize(2560,1440)}) {
                 if (mode != QByteArray::number(size.width()) + 'x' +
                             QByteArray::number(size.height())) continue;
                 valid = true;

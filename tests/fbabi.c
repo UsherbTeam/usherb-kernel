@@ -207,6 +207,7 @@ void _start(void)
     CHECK(fd >= 0);
     CHECK(call(write, fd, &pixel, 4) == 4);
     CHECK(!request_mode(fd, 1280, 720, FB_ACTIVATE_TEST));
+    CHECK(!request_mode(fd, 1920, 1080, FB_ACTIVATE_TEST));
     CHECK(request_mode(fd, 1280, 768, FB_ACTIVATE_TEST) == -EINVAL);
     check_mode(fd, 800, 600);
     CHECK(call(lseek, fd, 0, 1) == 4);
