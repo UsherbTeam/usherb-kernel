@@ -841,6 +841,7 @@ static long invoke(struct regs *r)
     case 231: finish((a & 255) << 8); return 0;
     case 61: return wait_child((int)a, b, (unsigned)c, d);
 #ifdef NATIVE_DESKTOP
+    case 131: return runtime_sigaltstack(a, b, r->rsp);
     case 247: return wait_id((unsigned)a, (int)b, c, (unsigned)d, e);
 #endif
     case 62: return send_signal((int)a, (unsigned)b);
@@ -1055,7 +1056,8 @@ void syscall_dispatch(struct regs *r)
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
     diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202 || nr == 144) ?
-               r->rsi : (nr == 54 || nr == 55) ? r->rdx : 0);
+               r->rsi : (nr == 54 || nr == 55 || nr == 46 || nr == 47) ? r->rdx :
+               (nr == 41 || nr == 157) ? r->rdi : nr == 9 ? r->r10 : 0);
 #endif
     if (rc == BLOCKED) {
         if (current.state == RUN) current.state = RETRY;

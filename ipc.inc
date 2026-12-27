@@ -4,16 +4,21 @@
  * VFS_RETRY before changing any descriptor, queue, or user buffer. */
 
 enum {
-    SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
-    SHM_PAGE = 4096, SHM_PAGES = (16 << 20) / SHM_PAGE,
+    SHM_PAGE = 4096,
 #ifdef NATIVE_DESKTOP
-    NSOCK = 64,
+    SHM_COUNT = 256, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
+    SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 64,
 #else
-    NSOCK = 24,
+    SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
+    SHM_BYTES = 16 << 20, NSOCK = 24,
 #endif
+    SHM_PAGES = SHM_BYTES / SHM_PAGE,
     BACKLOG = 8, MAX_RIGHTS = 28, MAX_BATCH = 32,
     IOV_MAX = 1024, UNIX_PATH = 108
 };
+_Static_assert(SHM_BASE % SHM_PAGE == 0 && SHM_BYTES % SHM_PAGE == 0 &&
+               SHM_MAX <= SHM_BYTES, "shared memory extent bounds");
+_Static_assert(SHM_COUNT <= 1000, "memfd decimal names and 10-bit SysV slots");
 enum {
     ENOTSOCK = 88, EMSGSIZE = 90, ENOPROTOOPT = 92, EPROTONOSUPPORT = 93,
     EAFNOSUPPORT = 97, EADDRINUSE = 98, EISCONN = 106, ENOTCONN = 107,
@@ -236,9 +241,13 @@ static int memfd_create(unsigned long name, unsigned flags)
         if (m->open || m->maps) continue;
         *m = (struct shared_file){ .open = 1, .seals = (flags & 2) ? 0u : 1u };
         *f = (struct file){ .kind = SHM_NODE, .refs = 1, .flags = 2, .shm = id };
-        strcpy(f->path, "memfd:[00]");
-        f->path[7] += id / 10;
-        f->path[8] += id % 10;
+        /* Keep the original two-digit names and extend them past 99. */
+        char *digits = f->path + 7;
+        strcpy(f->path, "memfd:[");
+        if (id >= 100) *digits++ = '0' + id / 100;
+        *digits++ = '0' + id / 10 % 10;
+        *digits++ = '0' + id % 10;
+        strcpy(digits, "]");
         current.fd[fd] = (struct descriptor){ f, flags & 1 };
         return fd;
     }
@@ -269,16 +278,18 @@ static unsigned shm_pages(size_t n)
     return (n + SHM_PAGE - 1) / SHM_PAGE;
 }
 
-static int shm_available(const struct shared_file *m, unsigned first, unsigned pages)
+/* Return zero for a fit or the next possible start. Jump past entire
+ * occupied extents instead of probing every 4 KiB page in the pool. */
+static unsigned shm_conflict(const struct shared_file *m, unsigned first, unsigned pages)
 {
-    if (first > SHM_PAGES - pages) return 0;
+    if (first > SHM_PAGES - pages) return SHM_PAGES;
     for (unsigned i = 0; i < SHM_COUNT; ++i) {
         const struct shared_file *other = &ipc->shared[i];
         if (other == m || (!other->open && !other->maps) || !other->length) continue;
-        if (other->first < first + pages && first < other->first + shm_pages(other->length))
-            return 0;
+        unsigned end = other->first + shm_pages(other->length);
+        if (other->first < first + pages && first < end) return end;
     }
-    return 1;
+    return 0;
 }
 
 static int shm_resize(struct file *f, size_t length)
@@ -296,13 +307,17 @@ static int shm_resize(struct file *f, size_t length)
     } else {
         unsigned pages = shm_pages(length);
         unsigned first = m->first;
-        if (!shm_available(m, first, pages)) {
+        if (shm_conflict(m, first, pages)) {
             /* Growth in place preserves all existing page aliases. Only
              * unmapped objects can move when the next pages are occupied. */
             if (m->maps) return -EBUSY;
-            for (first = 0; first <= SHM_PAGES - pages; ++first)
-                if (shm_available(m, first, pages)) break;
-            if (first > SHM_PAGES - pages) return -ENOSPC;
+            first = 0;
+            for (;;) {
+                unsigned next = shm_conflict(m, first, pages);
+                if (!next) break;
+                if (next > SHM_PAGES - pages) return -ENOSPC;
+                first = next;
+            }
             unsigned long from = shm_address(f->shm);
             m->first = first;
             if (m->length) memmove((void *)shm_address(f->shm), (void *)from, m->length);

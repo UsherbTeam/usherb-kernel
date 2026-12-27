@@ -102,7 +102,8 @@ def collect():
     for binary in ("ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
-                   "elf32pie", "elf32exec", "stackattrstest", "stackattrs32",
+                   "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
+                   "clock32", "shmwindow",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
     # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it

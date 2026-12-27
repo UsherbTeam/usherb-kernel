@@ -133,7 +133,7 @@ int main(void)
     CHECK(close(other) == 0);
 
     /* More cycles than the object pool to catch leaked reopen references. */
-    for (unsigned i = 0; i < 32; ++i) {
+    for (unsigned i = 0; i < 512; ++i) {
         rw = create();
         ro = reader(rw);
         CHECK(close(ro) == 0);

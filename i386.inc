@@ -2,6 +2,7 @@
 /* Included by process.c, for compatibility mode int $0x80 only. A 32-bit
  * pointer is zero-extended, a signed fd or offset is interpreted separately.
  * Never dispatch an unrecognized number through the amd64 table. */
+extern long runtime_clock32(unsigned nr, word a, word b, word c);
 extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
 extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
@@ -94,8 +95,12 @@ static long invoke32(struct regs *r)
     case 76: case 191: return runtime_getrlimit32(a, b, nr == 76);
     case 340: return runtime_call(302, a, b, c, d, 0, 0); /* prlimit64 */
     case 355: return runtime_call(318, a, b, c, 0, 0, 0);
-    case 403: case 406: return runtime_call(nr == 403 ? 228 : 229, a, b, 0, 0, 0, 0);
-    case 407: return runtime_call(230, a, b, c, d, 0, 0);
+    case 13: case 78: case 162: /* time, gettimeofday, nanosleep */
+    case 265: case 266: case 267: /* time32 clock_gettime/getres/nanosleep */
+    case 407: /* clock_nanosleep_time64 has padding after tv_nsec */
+        return runtime_clock32(nr, a, b, c);
+    case 403: case 406: /* time64 output layout matches amd64 */
+        return runtime_call(nr == 403 ? 228 : 229, a, b, 0, 0, 0, 0);
 
     case 45: return runtime_call(12, a, 0, 0, 0, 0, 0);
     case 91: return runtime_call(11, a, b, 0, 0, 0, 0);

@@ -81,9 +81,11 @@ def resources():
         vm.run("elf32check", "elf32check OK", timeout=45)
         vm.run("echo bash64-restored", "bash64-restored")
         vm.run("stackattrstest", "stackattrs OK", timeout=40)
+        vm.run("shmwindow", "shmwindow OK", timeout=60)
         vm.run("wlsession", "wlsession OK", timeout=60)
         vm.run("memopstest", "memopstest OK", timeout=50)
         vm.run("spawntest", "spawntest OK", timeout=50)
+        vm.run("sigstack", "sigstack OK", timeout=40)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -113,6 +115,10 @@ def multilib():
             errors.append(name)
     if errors:
         raise AssertionError("i386 glibc probe failed: " + ", ".join(errors))
+    with session() as vm:
+        out = vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 clock32; echo rc=$?", "clock32 OK", timeout=60)
+        if "rc=0" not in out.splitlines():
+            raise AssertionError("i386 clock check exited with an error")
     (MACHINE.parent / "glibc32-ok").touch()
 
 
@@ -285,6 +291,9 @@ if __name__ == "__main__":
             check_valve_libraries()
         elif sys.argv[1:] == ["kpty"]:
             with session() as vm:
+                vm.run("shmwindow", "shmwindow OK", timeout=60)
+                vm.run("sigstack", "sigstack OK", timeout=40)
+                vm.run("stackattrstest", "stackattrs OK", timeout=40)
                 vm.run("kptytest --no-utmp", "kptytest OK", timeout=50)
                 vm.run("kptytest", "kptytest OK", timeout=55)
         elif sys.argv[1:] == ["theme"]:

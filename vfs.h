@@ -8,6 +8,8 @@
 /* Identity mapped after the E820 and high RAM alias tables. */
 #define VFS_IPC_START (512UL << 20)
 #define VFS_IPC_END   (524UL << 20)
+/* Physical backing shared by memfd and SysV, before the private frame pool. */
+#define VFS_SHM_END   (VFS_IPC_END + (96UL << 20))
 int vfs_is_home(int fd);
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
 #else

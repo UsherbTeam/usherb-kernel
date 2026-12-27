@@ -33,8 +33,13 @@ enum {
     FIRST = 4 << 20, HEAP = 16 << 20, MAP_START = 32 << 20, MAP_END = 180 << 20,
 #endif
     PAGES = (LAST - FIRST) / PAGE, PTE_DIRTY = 1 << 6,
+#ifdef NATIVE_DESKTOP
+    SHM_USER = 3UL << 30, SHM_BASE = VFS_IPC_END, SHM_END = VFS_SHM_END,
+    SHM_SLOTS = 64, WINDOW = 16 << 20, SHM_TABLES = WINDOW >> 21,
+#else
     SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
+#endif
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8, SHARED_RO = 16
 };
 
@@ -87,9 +92,11 @@ struct space {
     _Alignas(PAGE) volatile word user[PAGES];
 #endif
     _Alignas(PAGE) word pixels[FB_WINDOW / PAGE];
-    word shared[SHM_SLOTS][WINDOW / PAGE];
 #ifdef NATIVE_DESKTOP
+    _Alignas(PAGE) word shared[SHM_SLOTS][SHM_TABLES];
     _Alignas(PAGE) word directory[DIRECTORIES];
+#else
+    word shared[SHM_SLOTS][WINDOW / PAGE];
 #endif
 };
 #ifdef NATIVE_DESKTOP
@@ -107,10 +114,23 @@ _Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
 _Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= FB_USER,
                "supervisor identity map");
 #endif
+#ifdef NATIVE_DESKTOP
+/* x86-64 Linux stack_t. Keep the padding explicit and zero on copyout. */
+struct altstack { word base; unsigned flags, pad; word size; };
+_Static_assert(sizeof(struct altstack) == 24, "x86-64 stack_t");
+#define SS_ONSTACK 1u
+#define SS_DISABLE 2u
+#define SS_AUTODISARM (1u << 31)
+#define SA_ONSTACK 0x08000000UL
+#endif
+
 /* Scheduler slots carry their own TLS and signal mask. A thread group
    holds one reference to its address space until the last thread exits. */
 static struct thread_state {
     word fs, gs, mask, clear_tid;
+#ifdef NATIVE_DESKTOP
+    struct altstack alt;
+#endif
     unsigned owner;
     int tid;
 } threads[RUNTIME_SLOTS];
@@ -206,7 +226,9 @@ static void update(word i, word dirty)
    Large allocations use sparse x86-64 tables above 4 GiB. Keep the low
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
-#define FRAME_FIRST VFS_IPC_END
+#define FRAME_FIRST VFS_SHM_END
+_Static_assert(SHM_USER == (3UL << 30) && (word)SHM_USER + SHM_SLOTS * WINDOW == HIGH &&
+               sizeof(spaces[0].shared) == PAGE, "one private directory for shared mappings");
 #define FRAME_END   LOW_PTES_START
 _Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame pool");
 #define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
@@ -570,12 +592,18 @@ static void install_space(void)
     for (word i = 0; i < FB_WINDOW / PAGE; i += 512)
         video[((FB_USER >> 21) & 511) + i / 512] = i * PAGE < maps.fb_length ?
             ((word)&s->pixels[i] | 7) : 0;
+#ifdef NATIVE_DESKTOP
+    /* PDPT slot 3 is above the supervisor-only app disk and below HIGH.
+       The RAM backing the objects is never directly user accessible. */
+    l3[SHM_USER >> 30] = (word)s->shared | 7;
+#else
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         word index = (SHM_USER + i * WINDOW) >> 21;
         for (unsigned j = 0; j < WINDOW / PAGE / 512; ++j)
             l2[index + j] = maps.shared[i].length ?
                 ((word)&s->shared[i][j * 512] | 7) : 0;
     }
+#endif
     flush();
 }
 
@@ -601,11 +629,41 @@ void runtime_unmap_fb(void)
     display_release();
 }
 
+#ifdef NATIVE_DESKTOP
+/* Only allocate a 4-KiB leaf table for each populated 2-MiB chunk.
+   A failed resize must leave both the old PTEs and the length intact.
+   A private fork copies the tables and shares only the underlying data. */
+static int resize_shm_tables(unsigned i, word length)
+{
+    word *dir = spaces[VM_SLOT].shared[i];
+    unsigned need = (length + BLOCK - 1) / BLOCK;
+    unsigned have = 0;
+    while (have < SHM_TABLES && dir[have]) ++have;
+    if (need > SHM_TABLES || (need > have && need - have > available)) return -ENOMEM;
+    while (have > need) {
+        word frame = dir[--have] & PHYSICAL;
+        dir[have] = 0;
+        give_frame(frame);
+        --maps.tables;
+    }
+    while (have < need) {
+        word frame = take_frame();
+        clear_bytes(frame_alias(frame), PAGE);
+        dir[have++] = frame | 7;
+        ++maps.tables;
+    }
+    return 0;
+}
+#endif
+
 static void unmap_shm(unsigned i)
 {
     struct mapping *m = &maps.shared[i];
     if (!m->length) return;
     int id = m->id;
+#ifdef NATIVE_DESKTOP
+    resize_shm_tables(i, 0);
+#endif
     *m = (struct mapping){0};
     install_space();
     vfs_shm_put(id);
@@ -635,12 +693,23 @@ static long map_fb(word length, word prot, word flags, int fd, word offset)
 static void install_shm_pages(unsigned i)
 {
     const struct mapping *m = &maps.shared[i];
-    word *table = spaces[VM_SLOT].shared[i];
     word flags = 1 | nx;
     if (m->prot) flags |= 4;
     if (m->prot & WRITE) flags |= 2;
+#ifdef NATIVE_DESKTOP
+    for (unsigned t = 0; t < SHM_TABLES && t * BLOCK < m->length; ++t) {
+        word frame = spaces[VM_SLOT].shared[i][t] & PHYSICAL;
+        word *table = (word *)frame_alias(frame);
+        for (unsigned j = 0; j < 512; ++j) {
+            word off = t * BLOCK + j * PAGE;
+            table[j] = off < m->length ? ((m->physical + off) | flags) : 0;
+        }
+    }
+#else
+    word *table = spaces[VM_SLOT].shared[i];
     for (unsigned j = 0; j < WINDOW / PAGE; ++j)
         table[j] = j * PAGE < m->length ? ((m->physical + j * PAGE) | flags) : 0;
+#endif
     install_space();
 }
 
@@ -663,6 +732,9 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         if (maps.shared[i].length) continue;
+#ifdef NATIVE_DESKTOP
+        if (resize_shm_tables(i, length)) return -ENOMEM;
+#endif
         vfs_shm_ref(id);
         maps.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
         install_shm_pages(i);
@@ -694,6 +766,9 @@ static long remap_shm(word addr, word old_length, word length, word flags)
        as the requested size before changing either the metadata or PTEs. */
     if (!vfs_shm_range(m->id, m->physical, length)) return -EFAULT;
     if ((m->prot & WRITE) && (m->readonly || !vfs_shm_writable(m->id))) return -EPERM;
+#ifdef NATIVE_DESKTOP
+    if (resize_shm_tables(i, length)) return -ENOMEM;
+#endif
     m->length = length;
     install_shm_pages(i);
     return addr;
@@ -731,7 +806,7 @@ static int user_access(word addr, word size, unsigned mask)
 #ifdef NATIVE_DESKTOP
     if (addr >= HIGH || addr < LAST) return native_access(addr, size, mask);
 #endif
-    if (addr >= FB_USER) {
+    if (addr >= FB_USER && addr - FB_USER < FB_WINDOW) {
         word offset = addr - FB_USER;
         return offset < maps.fb_length && size <= maps.fb_length - offset &&
                (maps.fb_prot & mask);
@@ -1211,13 +1286,15 @@ struct saved_signal {
     struct regs frame;
     _Alignas(16) unsigned char fx[512];
     word stack, mask;
+    struct altstack alt;
 };
 /* The task array occupies the lower half of the 504 MiB reserve. */
 #define saved_signals ((struct saved_signal *)((504UL << 20) + (1UL << 19)))
 _Static_assert(sizeof(struct saved_signal) * RUNTIME_SLOTS <= (1UL << 19), "signal reserve");
 
 struct signal_context {
-    word flags, link, stack_pointer, stack_flags, stack_size;
+    word flags, link;
+    struct altstack alt;
     word r8, r9, r10, r11, r12, r13, r14, r15;
     word rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags;
     word selectors, error, trap, oldmask, cr2, fpstate, reserved[8];
@@ -1231,6 +1308,43 @@ struct signal_frame {
 };
 _Static_assert(sizeof(struct signal_context) == 304 &&
                offsetof(struct signal_frame, fpstate) == 440, "x86-64 signal frame");
+
+/* The stack grows downward. Its initial, one-past-the-end SP is valid. */
+static int on_altstack(word sp)
+{
+    return !(local.alt.flags & SS_AUTODISARM) && sp > local.alt.base &&
+           sp - local.alt.base <= local.alt.size;
+}
+
+long runtime_sigaltstack(word set, word get, word sp)
+{
+    struct altstack old = local.alt;
+    old.flags &= SS_AUTODISARM;
+    if (!old.size) old.flags |= SS_DISABLE;
+    else if (on_altstack(sp)) old.flags |= SS_ONSTACK;
+
+    if (set) {
+        struct altstack next;
+        if (!user_ok(set, sizeof next)) return -EFAULT;
+        memcpy(&next, (const void *)set, sizeof next);
+        if (old.flags & SS_ONSTACK) return -EPERM;
+        unsigned mode = next.flags & ~SS_AUTODISARM;
+        if (mode == SS_DISABLE) {
+            next.base = next.size = 0;
+        } else {
+            if (mode && mode != SS_ONSTACK) return -EINVAL;
+            if (next.size < 2048) return -ENOMEM;
+            /* Do not prefault a potentially large region or reject guard
+               pages. Validate the actual writable frame on every delivery. */
+            word limit = next.base >= HIGH ? TOP : LAST;
+            if (next.base < FIRST || next.base >= limit ||
+                next.size > limit - next.base) return -EFAULT;
+        }
+        next.pad = 0;
+        local.alt = next;
+    }
+    return get ? put(get, &old, sizeof old) : 0;
+}
 
 void runtime_queue_child(unsigned parent, const struct child_info *info)
 {
@@ -1258,18 +1372,24 @@ int runtime_deliver_child(struct regs *r)
 {
     if (!runtime_child_ready(running)) return 0;
     const struct action a = current.actions[16];
-    /* Use the libc restorer and the normal user stack. Reserve the SysV
-       red zone and give the handler a 16n+8 stack and aligned FP state. */
     if (!(a.flags & 0x04000000UL) || !native_access(a.handler, 1, EXEC) ||
-        !native_access(a.restorer, 1, EXEC) || r->rsp < sizeof(struct signal_frame) + 192 ||
-        r->rsp > TOP || r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b)
-        return -1;
-    word fp = (r->rsp - 128 - 512) & ~63UL;
+        !native_access(a.restorer, 1, EXEC) || r->rsp > TOP ||
+        r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b) return -1;
+
+    /* Only the interrupted stack has a SysV red zone to preserve. Keep
+       handler RSP at 16n+8 with a 64-byte aligned floating-point image. */
+    int already = on_altstack(r->rsp);
+    int enter = (a.flags & SA_ONSTACK) && local.alt.size && !already;
+    if (!enter && r->rsp < sizeof(struct signal_frame) + 192) return -1;
+    word top = enter ? local.alt.base + local.alt.size : r->rsp - 128;
+    word fp = (top - 512) & ~63UL;
     word sp = fp - offsetof(struct signal_frame, fpstate);
-    if (!native_access(sp, sizeof(struct signal_frame), WRITE)) return -1;
+    if (((enter || already) && sp <= local.alt.base) ||
+        !native_access(sp, sizeof(struct signal_frame), WRITE)) return -1;
 
     struct saved_signal *save = &saved_signals[running];
     save->stack = sp;
+    save->alt = local.alt;
     save->mask = local.mask;
     save->frame = *r;
     __asm__ volatile ("fxsave64 %0" : "=m"(save->fx));
@@ -1278,7 +1398,7 @@ int runtime_deliver_child(struct regs *r)
     sf->restorer = a.restorer;
     sf->info = current.pending;
     sf->context = (struct signal_context){
-        .flags = 2, .stack_flags = 2, /* UC_SIGCONTEXT_SS, SS_DISABLE */
+        .flags = 2, .alt = local.alt, /* UC_SIGCONTEXT_SS */
         .r8 = r->r8, .r9 = r->r9, .r10 = r->r10, .r11 = r->r11,
         .r12 = r->r12, .r13 = r->r13, .r14 = r->r14, .r15 = r->r15,
         .rdi = r->rdi, .rsi = r->rsi, .rbp = r->rbp, .rbx = r->rbx,
@@ -1287,6 +1407,8 @@ int runtime_deliver_child(struct regs *r)
         .selectors = r->cs | (r->ss << 48), .fpstate = fp,
         .oldmask = local.mask, .mask = local.mask
     };
+    if (!local.alt.size) sf->context.alt.flags |= SS_DISABLE;
+    if (local.alt.flags & SS_AUTODISARM) local.alt = (struct altstack){0};
     /* FXSAVE64 bytes 416..511 are reserved, not processor state. */
     memcpy(sf->fpstate, save->fx, 416);
     current.pending.signo = 0;
@@ -1309,6 +1431,7 @@ int runtime_sigreturn(struct regs *r)
     if (!save->stack || r->rsp != save->stack + sizeof(word)) return -EINVAL;
     *r = save->frame;
     local.mask = save->mask;
+    local.alt = save->alt;
     __asm__ volatile ("fxrstor64 %0" :: "m"(save->fx) : "memory");
     save->stack = 0;
     return 0;
@@ -1516,7 +1639,9 @@ static int read_clock(int id, word *ms)
     return 0;
 }
 
-static long clock_value(int id, word addr, int resolution, int timeval)
+enum time_format { TS64, TV64, TS32, TV32, TS64_I386 };
+
+static long clock_value(int id, word addr, int resolution, enum time_format format)
 {
     /* REALTIME, MONOTONIC, MONOTONIC_RAW, both COARSE clocks, BOOTTIME. */
     if (id != 0 && id != 1 && id != 4 && id != 5 && id != 6 && id != 7)
@@ -1524,17 +1649,33 @@ static long clock_value(int id, word addr, int resolution, int timeval)
     if (resolution && !addr) return 0;
     word ms = 1;
     if (!resolution && read_clock(id, &ms)) return -EIO;
-    word pair[2] = {ms / 1000, (ms % 1000) * (timeval ? 1000 : 1000000)};
+    word fraction = (ms % 1000) * (format == TV32 || format == TV64 ? 1000 : 1000000);
+    if (format == TS32 || format == TV32) {
+        /* Linux's old i386 ABI returns the low 32 bits of epoch seconds. */
+        int pair[2] = {(int)(ms / 1000), (int)fraction};
+        return put(addr, pair, sizeof pair);
+    }
+    word pair[2] = {ms / 1000, fraction};
     return put(addr, pair, sizeof pair);
 }
 
 /* Copy and validate all user arguments before the scheduler may change
    the active address space. Relative durations round past a partial tick. */
-static long delay_ms(int id, int absolute, word request, word *delay)
+static long delay_ms(int id, int absolute, word request, enum time_format format, word *delay)
 {
     long ts[2];
-    if (!user_ok(request, sizeof ts)) return -EFAULT;
-    memcpy(ts, (const void *)request, sizeof ts);
+    if (format == TS32) {
+        int old[2];
+        if (!user_ok(request, sizeof old)) return -EFAULT;
+        memcpy(old, (const void *)request, sizeof old);
+        ts[0] = old[0];
+        ts[1] = old[1];
+    } else {
+        if (!user_ok(request, sizeof ts)) return -EFAULT;
+        memcpy(ts, (const void *)request, sizeof ts);
+        /* i386 time64 uses a 64-bit time_t, a 32-bit long and four pad bytes. */
+        if (format == TS64_I386) ts[1] = (unsigned)ts[1];
+    }
     if (ts[0] < 0 || (word)ts[1] >= 1000000000) return -EINVAL;
     if ((word)ts[0] > (~0UL - 1000) / 1000) return -EOVERFLOW;
     word ms = (word)ts[0] * 1000 + (ts[1] + 999999) / 1000000;
@@ -1549,16 +1690,44 @@ static long delay_ms(int id, int absolute, word request, word *delay)
     return 0;
 }
 
-static long sleep_until(int id, unsigned flags, word request)
+static long sleep_until(int id, unsigned flags, word request, enum time_format format)
 {
     if (id != 0 && id != 1 && id != 7) return -EINVAL;
     if (flags & ~1u) return -EINVAL; /* TIMER_ABSTIME */
     word delay;
-    long err = delay_ms(id, flags, request, &delay);
+    long err = delay_ms(id, flags, request, format, &delay);
     if (err || !delay) return err;
     ++current.self.switches;
     return task_sleep(delay);
 }
+
+#ifdef NATIVE_DESKTOP
+/* The existing scheduler completes a sleep with 0. No remainder is written
+   on success. A caught-signal path would also need i386 signal frames. */
+long runtime_clock32(unsigned nr, word a, word b, word c)
+{
+    switch (nr) {
+    case 13: { /* time */
+        word ms;
+        if (read_clock(0, &ms)) return -EIO;
+        int seconds = (int)(ms / 1000);
+        if (a && put(a, &seconds, sizeof seconds)) return -EFAULT;
+        return seconds;
+    }
+    case 78: { /* gettimeofday */
+        long rc = a ? clock_value(0, a, 0, TV32) : 0;
+        const int utc[2] = {0, 0};
+        if (rc || !b) return rc;
+        return put(b, utc, sizeof utc);
+    }
+    case 162: return sleep_until(1, 0, a, TS32);
+    case 265: case 266: return clock_value((int)a, b, nr == 266, TS32);
+    case 267: case 407:
+        return sleep_until((int)a, (unsigned)b, c, nr == 267 ? TS32 : TS64_I386);
+    default: return -ENOSYS;
+    }
+}
+#endif
 
 /* Private keys combine the process slot and virtual address. Shared memfd
    aliases rendezvous on the physical backing word across address spaces. */
@@ -1637,7 +1806,7 @@ static long futex(word addr, unsigned op, unsigned val, word timeout, word addr2
     if (*(const volatile unsigned *)addr != val) return -EAGAIN;
     word delay = ~0UL;
     if (timeout) {
-        long err = delay_ms((op & REALTIME) ? 0 : 1, cmd == WAIT_BITSET, timeout, &delay);
+        long err = delay_ms((op & REALTIME) ? 0 : 1, cmd == WAIT_BITSET, timeout, TS64, &delay);
         if (err) return err;
         if (!delay) return -110; /* ETIMEDOUT */
     }
@@ -1760,6 +1929,7 @@ void runtime_init(void)
     maps.heap32_start = 0;
     current.pending.signo = 0;
     saved_signals[running].stack = 0;
+    local.alt = (struct altstack){0};
 #ifdef NATIVE_DIAGNOSTICS
     memset(maps.moz, 0, sizeof maps.moz);
 #endif
@@ -1923,6 +2093,9 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
 #endif
     threads[slot] = (struct thread_state){
         .fs = msr(FS_BASE), .gs = msr(GS_BASE), .mask = local.mask,
+#ifdef NATIVE_DESKTOP
+        .alt = local.alt, /* fork and vfork inherit it, pthreads start disabled */
+#endif
         .owner = slot, .tid = child_pid, .clear_tid = clear_tid
     };
     if (share_vm) return 0;
@@ -1933,7 +2106,20 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         if (!maps.shared[i].length) continue;
         vfs_shm_ref(maps.shared[i].id);
+#ifdef NATIVE_DESKTOP
+        for (unsigned t = 0; t < SHM_TABLES; ++t) {
+            word table = parent->shared[i][t] & PHYSICAL;
+            if (!table) {
+                child->shared[i][t] = 0;
+                continue;
+            }
+            word frame = take_frame();
+            copy_bytes(frame_alias(frame), frame_alias(table), PAGE);
+            child->shared[i][t] = frame | 7;
+        }
+#else
         memcpy(child->shared[i], parent->shared[i], sizeof child->shared[i]);
+#endif
     }
 
 #ifdef NATIVE_DESKTOP
@@ -2092,7 +2278,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return maps.heap;
     case 13: return signal_action(a, b, c, d);
     case 14: return signal_mask(a, b, c, d);
-    case 35: return sleep_until(1, 0, a); /* nanosleep */
+    case 35: return sleep_until(1, 0, a, TS64); /* nanosleep */
     case 39: return pid;
     case 186: return local.tid;
     case 62: /* kill */
@@ -2113,7 +2299,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     }
     case 96: /* gettimeofday */
         if (b && put(b, &zero, 8)) return -EFAULT;
-        return a ? clock_value(0, a, 0, 1) : 0;
+        return a ? clock_value(0, a, 0, TV64) : 0;
     case 97: return limits(0, a, 0, b);
     case 98: /* rusage memory counters cover the whole address space */
         if ((int)a == -1) return put_usage(b, &current.children);
@@ -2203,8 +2389,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a && !user_writable(a, sizeof(int))) return -EFAULT;
         local.clear_tid = a;
         return local.tid;
-    case 228: case 229: return clock_value((int)a, b, nr == 229, 0);
-    case 230: return sleep_until((int)a, (unsigned)b, c); /* clock_nanosleep */
+    case 228: case 229: return clock_value((int)a, b, nr == 229, TS64);
+    case 230: return sleep_until((int)a, (unsigned)b, c, TS64); /* clock_nanosleep */
     case 302: return limits((int)a, b, c, d);
     case 309: /* getcpu: CPU 0, NUMA node 0, obsolete cache ignored */
         if (a && put(a, &id_zero, sizeof id_zero)) return -EFAULT;
