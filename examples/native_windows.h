@@ -15,7 +15,7 @@ struct native_window {
     uint32_t sequence;
     const char *status;
     struct input_event pending[96];
-    int count;
+    int count, withdrawn;
 };
 static struct native_window native[LINUX_APPS];
 
@@ -46,6 +46,7 @@ static int linux_open(int i)
     surface = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (surface == MAP_FAILED) goto fail;
     surface->magic = DESKTOP_MAGIC;
+    surface->withdrawn = 0;
     pid_t pid = fork();
     if (pid < 0) goto fail;
     if (!pid) {
@@ -55,6 +56,14 @@ static int linux_open(int i)
         char path[64];
         const char *name = linux_names[i];
         snprintf(path, sizeof path, "/usr/bin/%.*s", LINUX_NAME, name);
+        if (i >= NATIVE_PLOT) {
+            /* Only wlserver may map the desktop channel. The Qt client
+             * inherits a private Wayland socket from wlrun. */
+            execl("/usr/bin/wlrun", "wlrun", path, i == NATIVE_PLOT ? "3" : (char *)NULL,
+                  (char *)NULL);
+            perror("/usr/bin/wlrun");
+            _exit(127);
+        }
         char *argv[] = {path, NULL, NULL, NULL};
         if (!strcmp(name, "kate")) {
             argv[1] = "--block";
@@ -154,7 +163,9 @@ static void native_request_close(int i)
     linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
 }
 
-/* Reap minimized clients too. No extra frame copies, and no wait on a
+enum { NATIVE_VISIBILITY = 3 };
+
+/* Reap minimized and withdrawn clients too. No extra frame copies, and no wait on a
  * producer that has been preempted halfway through a repaint. */
 static int linux_tick(int i)
 {
@@ -172,6 +183,13 @@ static int linux_tick(int i)
         return -1;
     }
     native_flush(w);
+    int withdrawn = __atomic_load_n(&w->surface->withdrawn, __ATOMIC_ACQUIRE) == 1;
+    if (withdrawn != w->withdrawn) {
+        w->withdrawn = withdrawn;
+        fprintf(stderr, "native window %s /usr/bin/%s\n",
+                withdrawn ? "withdrawn" : "restored", linux_names[i]);
+        return NATIVE_VISIBILITY;
+    }
     uint32_t n = __atomic_load_n(&w->surface->sequence, __ATOMIC_ACQUIRE);
     if ((n & 1) || n == w->sequence) return 0;
     w->sequence = n;

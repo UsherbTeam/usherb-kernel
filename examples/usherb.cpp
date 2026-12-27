@@ -452,8 +452,17 @@ public:
 
     void start()
     {
-        if (surface)
-            connect(qGuiApp, &QCoreApplication::aboutToQuit, this, [] { stage(Stage::AboutToQuit); });
+        if (surface) {
+            connect(qGuiApp, &QCoreApplication::aboutToQuit, this, [this] {
+                stage(Stage::AboutToQuit);
+                // Only an accepted, explicit last-window close sets finalClose.
+                // Qt's quit handlers and worker joins may still take time.
+                if (!finalClose || QGuiApplication::modalWindow()) return;
+                for (auto *w : QGuiApplication::topLevelWindows())
+                    if (w->isVisible()) return;
+                __atomic_store_n(&surface->withdrawn, 1, __ATOMIC_RELEASE);
+            });
+        }
         initializeCompositor();
         if (mScreenImage.isNull()) qFatal("Usherb QPA: no memory for the compositor");
         mScreenImage.fill(Qt::black);
@@ -499,8 +508,8 @@ protected:
         // cross the screen edge. Copy only clipped spans to uncached VRAM.
         stage(Stage::Redraw);
         const QRegion damage = QFbScreen::doRedraw().intersected(mGeometry);
-        // Keep the last frame until waitpid retires the desktop window,
-        // unless the application puts up another window during shutdown.
+        // Suppress an empty final frame. A later dialog cancels withdrawal
+        // only after its backing store has been published for YDE.
         if (finalClose && mWindowStack.isEmpty()) return damage;
         finalClose = false;
         if (surface && !damage.isEmpty()) desktop_begin(surface);
@@ -508,7 +517,11 @@ protected:
             for (int y = rect.top(); y <= rect.bottom(); ++y)
                 std::memcpy(fb + y * pitch + 4 * rect.x(),
                             mScreenImage.constScanLine(y) + 4 * rect.x(), 4 * rect.width());
-        if (surface && !damage.isEmpty()) desktop_end(surface);
+        if (surface && !damage.isEmpty()) {
+            desktop_end(surface);
+            if (!mWindowStack.isEmpty())
+                __atomic_store_n(&surface->withdrawn, 0, __ATOMIC_RELEASE);
+        }
         if (!presented) {
             for (auto *w : mWindowStack) {
                 if (!w->window()->isVisible() || !w->backingStore() ||

@@ -204,7 +204,7 @@ int main(int argc, char **argv)
         return missing ? 127 : 126;
     }
 
-    int channel = gtk && (getenv(DESKTOP_SURFACE_FD) || getenv(DESKTOP_INPUT_FD));
+    int channel = getenv(DESKTOP_SURFACE_FD) || getenv(DESKTOP_INPUT_FD);
     int surface = channel ? desktop_fd(DESKTOP_SURFACE_FD) : -1;
     int input = channel ? desktop_fd(DESKTOP_INPUT_FD) : -1;
     if (channel && (surface == input || fcntl(surface, F_GETFD) < 0 ||
@@ -241,6 +241,10 @@ int main(int argc, char **argv)
             snprintf(listener, sizeof listener, "%d", session.listener);
             unsetenv("LD_LIBRARY_PATH");
             execl("/usr/bin/wlserver", "wlserver", fd, "--gtk", listener, (char *)NULL);
+        } else if (channel) {
+            /* A single connected Wayland peer still needs the desktop seat
+             * for input and xdg_toplevel.close. No listener or GTK env. */
+            execl("/usr/bin/wlserver", "wlserver", fd, "--gtk", (char *)NULL);
         } else execl("/usr/bin/wlserver", "wlserver", fd, (char *)NULL);
         perror("wlrun: /usr/bin/wlserver");
         _exit(126);
@@ -254,7 +258,7 @@ int main(int argc, char **argv)
     }
 
     /* The private desktop channel belongs exclusively to wlserver.
-     * Do not give the browser or its helpers access to these descriptors. */
+     * Do not give the client or its helpers access to these descriptors. */
     if (channel) {
         close(surface);
         close(input);

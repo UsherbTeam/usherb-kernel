@@ -2,6 +2,7 @@
 /* Included by process.c, for compatibility mode int $0x80 only. A 32-bit
  * pointer is zero-extended, a signed fd or offset is interpreted separately.
  * Never dispatch an unrecognized number through the amd64 table. */
+extern long runtime_futex32(unsigned nr, word a, word b, word c, word d, word e, word f);
 extern long runtime_clock32(unsigned nr, word a, word b, word c);
 extern long runtime_sigaction32(word sig, word action, word old, word size);
 extern long runtime_robust32(unsigned nr, word a, word b, word c);
@@ -10,6 +11,7 @@ extern long vfs_legacy_stat(unsigned nr, word arg, word dst);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
 extern long vfs_compat_vec(int fd, word addr, unsigned count, int writing);
 extern long vfs_compat_msg(int fd, word addr, unsigned flags, int writing);
+extern long vfs_compat_sendmmsg(int fd, word addr, unsigned count, unsigned flags);
 
 static long file_result32(int fd, long result)
 {
@@ -25,6 +27,7 @@ static long socket32(unsigned nr, const uint32_t arg[6])
     int fd = (int32_t)arg[0];
     word b = arg[1], c = arg[2], d = arg[3], e = arg[4], f = arg[5];
     if (nr == 46 || nr == 47) return vfs_compat_msg(fd, b, c, nr == 46);
+    if (nr == 307) return vfs_compat_sendmmsg(fd, b, c, d);
 
     /* Both VFS socket backends accept only fixed-width sockopts. */
     if (nr == 54 && (int32_t)e < 0) return -22;
@@ -51,9 +54,9 @@ static long socketcall32(unsigned call, word vector)
         [5] = {43, 3}, [6] = {51, 3}, [7] = {52, 3}, [8] = {53, 4},
         [9] = {44, 4}, [10] = {45, 4}, [11] = {44, 6}, [12] = {45, 6},
         [13] = {48, 2}, [14] = {54, 5}, [15] = {55, 5},
-        [16] = {46, 3}, [17] = {47, 3}, [18] = {288, 4}
+        [16] = {46, 3}, [17] = {47, 3}, [18] = {288, 4}, [20] = {307, 4}
     };
-    if (call == 19 || call == 20) return -38; /* recvmmsg, sendmmsg */
+    if (call == 19) return -38; /* recvmmsg */
     if (!call || call >= sizeof ops / sizeof ops[0]) return -22;
 
     /* For syscall 102 EBX holds the operation, not the fd expected by
@@ -238,9 +241,8 @@ static long invoke32(struct regs *r)
     /* Both ABIs use eight kernel signal-mask bytes, little endian. */
     case 175: return runtime_call(14, a, b, c, d, 0, 0); /* rt_sigprocmask */
     case 176: return runtime_call(127, a, b, 0, 0, 0, 0);
-    case 240: case 422: /* Untimed futex or explicit 64-bit timespec. */
-        if (nr == 240 && d && ((b & 127) == 0 || (b & 127) == 9)) return -38;
-        return runtime_call(202, a, b, c, d, e, f);
+    case 240: case 422:
+        return runtime_futex32(nr, a, b, c, d, e, f);
     case 243: case 244: return thread_area32(a, nr == 243);
     case 258: return runtime_call(218, a, 0, 0, 0, 0, 0);
     case 311: case 312: return runtime_robust32(nr, a, b, c);
@@ -263,6 +265,7 @@ static long invoke32(struct regs *r)
     case 219: return runtime_call(28, a, b, c, 0, 0, 0);
 
     case 102: return socketcall32(a, b);
+    case 345: return file_result32((int)a, vfs_compat_sendmmsg((int)a, b, c, d));
     case 359: case 360: case 361: case 362: case 363:
     case 364: case 365: case 366: case 367: case 368:
     case 369: case 370: case 371: case 372: case 373: {

@@ -27,6 +27,79 @@ struct Window {
     wl_shm *shm = nullptr;
     xdg_wm_base *shell = nullptr;
     bool configured = false, presented = false, released = false, closed = false;
+    wl_seat *seat = nullptr;
+    wl_keyboard *keyboard = nullptr;
+    wl_pointer *pointer = nullptr;
+    int (*key)(unsigned) = nullptr;
+    bool (*click)(int, int) = nullptr;
+    int x = 0, y = 0;
+    unsigned shifts = 0;
+    bool dirty = false;
+
+    void keyboardEvent(unsigned code, int value) {
+        if (closed) return;
+        if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) {
+            unsigned bit = code == KEY_LEFTSHIFT ? 1 : 2;
+            shifts = value ? shifts | bit : shifts & ~bit;
+        } else if (value == 1) {
+            if (!key) {
+                closed = code == KEY_ENTER || code == KEY_ESC;
+                return;
+            }
+            int action = key(code | (shifts ? 1u << 16 : 0));
+            closed = action < 0;
+            dirty |= action > 0;
+        }
+    }
+};
+
+// The desktop compositor sends evdev codes over a private wl_seat. These
+// clients consume physical key positions, so no XKB layout is needed.
+const wl_keyboard_listener keyboardEvents = {
+    [](void *, wl_keyboard *, uint32_t, int32_t fd, uint32_t) { close(fd); },
+    [](void *, wl_keyboard *, uint32_t, wl_surface *, wl_array *) {},
+    [](void *p, wl_keyboard *, uint32_t, wl_surface *) { static_cast<Window *>(p)->shifts = 0; },
+    [](void *p, wl_keyboard *, uint32_t, uint32_t, uint32_t code, uint32_t state) {
+        static_cast<Window *>(p)->keyboardEvent(code, state);
+    },
+    [](void *, wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
+    nullptr // repeat_info requires a newer seat than v1
+};
+
+void position(void *p, wl_pointer *, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+    auto &win = *static_cast<Window *>(p);
+    win.x = wl_fixed_to_int(x);
+    win.y = wl_fixed_to_int(y);
+}
+const wl_pointer_listener pointerEvents = [] {
+    wl_pointer_listener events{};
+    events.enter = [](void *p, wl_pointer *ptr, uint32_t, wl_surface *, wl_fixed_t x, wl_fixed_t y) {
+        position(p, ptr, 0, x, y);
+    };
+    events.leave = [](void *, wl_pointer *, uint32_t, wl_surface *) {};
+    events.motion = position;
+    events.button = [](void *p, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+        auto &win = *static_cast<Window *>(p);
+        if (!win.closed && button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED)
+            win.dirty |= win.click(win.x, win.y);
+    };
+    events.axis = [](void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {};
+    return events;
+}();
+
+const wl_seat_listener seatEvents = {
+    [](void *p, wl_seat *seat, uint32_t caps) {
+        auto &win = *static_cast<Window *>(p);
+        if (!win.keyboard && (caps & WL_SEAT_CAPABILITY_KEYBOARD)) {
+            win.keyboard = wl_seat_get_keyboard(seat);
+            wl_keyboard_add_listener(win.keyboard, &keyboardEvents, p);
+        }
+        if (win.click && !win.pointer && (caps & WL_SEAT_CAPABILITY_POINTER)) {
+            win.pointer = wl_seat_get_pointer(seat);
+            wl_pointer_add_listener(win.pointer, &pointerEvents, p);
+        }
+    },
+    nullptr // name is not sent to v1 seats
 };
 void discover(void *data, wl_registry *reg, uint32_t id, const char *name, uint32_t) {
     auto &win = *static_cast<Window *>(data);
@@ -36,6 +109,10 @@ void discover(void *data, wl_registry *reg, uint32_t id, const char *name, uint3
         win.shm = static_cast<wl_shm *>(wl_registry_bind(reg, id, &wl_shm_interface, 1));
     if (!std::strcmp(name, "xdg_wm_base"))
         win.shell = static_cast<xdg_wm_base *>(wl_registry_bind(reg, id, &xdg_wm_base_interface, 1));
+    else if (!win.seat && !std::strcmp(name, "wl_seat")) {
+        win.seat = static_cast<wl_seat *>(wl_registry_bind(reg, id, &wl_seat_interface, 1));
+        wl_seat_add_listener(win.seat, &seatEvents, data);
+    }
 }
 const wl_registry_listener registryEvents = {discover, [](void *, wl_registry *, uint32_t) {}};
 const xdg_wm_base_listener shellEvents = {
@@ -70,7 +147,8 @@ const wl_buffer_listener bufferEvents = {
 }
 
 int run_window(int argc, char **argv, const char *title,
-               void (*paint)(QPainter &), int (*key)(unsigned), int interval_ms) {
+               void (*paint)(QPainter &), int (*key)(unsigned), int interval_ms,
+               bool (*click)(int, int)) {
     if (!std::getenv("WAYLAND_SOCKET")) {
         std::fprintf(stderr, "Run this application from YDE or use wlrun.\n");
         return 2;
@@ -91,6 +169,8 @@ int run_window(int argc, char **argv, const char *title,
     QCoreApplication app(argc, argv);
 #endif
     Window win;
+    win.key = key;
+    win.click = click;
     wl_display *d = wl_display_connect(nullptr);
     if (!d) return 3;
     auto reg = wl_display_get_registry(d);
@@ -117,6 +197,7 @@ int run_window(int argc, char **argv, const char *title,
     close(fd);
     wl_buffer_add_listener(buffer, &bufferEvents, &win);
     auto draw = [&]() {
+        win.dirty = false;
         QImage image(pixels, W, H, 4 * W, QImage::Format_RGB32);
         QPainter painter(&image);
         paint(painter);
@@ -132,36 +213,46 @@ int run_window(int argc, char **argv, const char *title,
             if (wl_display_dispatch(d) < 0) return false;
         return !win.closed;
     };
-    // This compositor has no wl_seat yet. YDE releases evdev before exec.
-    int input = key ? open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-                    : STDIN_FILENO;
-    if (input < 0 || !draw()) return 8;
-    unsigned shifts = 0;
+    // Never open the desktop's evdev device or consume its serial input.
+    // Standalone wlrun has no seat and keeps its original controls.
+    int input = win.seat ? wl_display_get_fd(d) :
+                key ? open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC) : STDIN_FILENO;
+    if (input < 0 || (win.seat && !win.keyboard)) return 8;
+    // A dispatch waiting for a frame can itself receive a key. Callbacks
+    // update state only. Repaint after release, never recursively.
+    auto refresh = [&]() {
+        do {
+            if (!draw()) return false;
+        } while (win.dirty);
+        return true;
+    };
+    if (!refresh()) return win.closed ? 0 : 8;
     QSocketNotifier keys(input, QSocketNotifier::Read);
     QObject::connect(&keys, &QSocketNotifier::activated, [&] {
-        if (!key) { std::getchar(); app.quit(); return; }
-        input_event events[32];
-        ssize_t n = read(input, events, sizeof events);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-        if (n <= 0) { app.exit(9); return; }
-        bool redraw = false;
-        for (int i = 0; i < int(n / sizeof events[0]); ++i) {
-            const auto &ev = events[i];
-            if (ev.type == EV_SYN && ev.code == SYN_DROPPED) shifts = 0;
-            if (ev.type != EV_KEY) continue;
-            if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT) {
-                unsigned bit = ev.code == KEY_LEFTSHIFT ? 1 : 2;
-                shifts = ev.value ? shifts | bit : shifts & ~bit;
-            } else if (ev.value == 1) {
-                int action = key(ev.code | (shifts ? 1u << 16 : 0));
-                if (action < 0) { app.quit(); return; }
-                redraw |= action > 0;
+        if (win.seat) {
+            if (wl_display_dispatch(d) < 0) { app.exit(9); return; }
+        } else if (!key) {
+            std::getchar();
+            app.quit();
+            return;
+        } else {
+            input_event events[32];
+            ssize_t n = read(input, events, sizeof events);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+            if (n <= 0) { app.exit(9); return; }
+            for (int i = 0; i < int(n / sizeof events[0]); ++i) {
+                const auto &ev = events[i];
+                if (ev.type == EV_SYN && ev.code == SYN_DROPPED) win.shifts = 0;
+                if (ev.type == EV_KEY) win.keyboardEvent(ev.code, ev.value);
             }
         }
-        if (redraw && !draw()) app.exit(8);
+        if (win.closed) app.quit();
+        else if (win.dirty && !refresh()) app.exit(win.closed ? 0 : 8);
     });
     QTimer timer;
-    QObject::connect(&timer, &QTimer::timeout, [&] { if (!draw()) app.exit(8); });
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        if (!refresh()) app.exit(win.closed ? 0 : 8);
+    });
     if (interval_ms > 0) timer.start(interval_ms);
     std::printf("%s ready.%s\n", title, key ? "" : " Press Enter to return.");
     std::fflush(stdout);
@@ -170,7 +261,10 @@ int run_window(int argc, char **argv, const char *title,
 #ifdef USHERB_WIDGETS
     for (auto *w : QApplication::topLevelWidgets()) delete w;
 #endif
-    if (key) close(input);
+    if (!win.seat && key) close(input);
+    if (win.pointer) wl_pointer_destroy(win.pointer);
+    if (win.keyboard) wl_keyboard_destroy(win.keyboard);
+    if (win.seat) wl_seat_destroy(win.seat);
     wl_buffer_destroy(buffer);
     xdg_toplevel_destroy(top);
     xdg_surface_destroy(role);

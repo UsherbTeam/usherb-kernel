@@ -16,9 +16,12 @@
 
 #define DESKTOP_SURFACE_FD "USHERB_SURFACE_FD"
 #define DESKTOP_INPUT_FD "USHERB_INPUT_FD"
-enum { DESKTOP_MAGIC = 0x59444501, DESKTOP_W = 800, DESKTOP_H = 600 };
+enum { DESKTOP_MAGIC = 0x59444502, DESKTOP_W = 800, DESKTOP_H = 600 };
 struct desktop_surface {
     uint32_t magic, sequence;
+    /* A client can withdraw its final window during ordinary teardown.
+     * This bit only controls visibility. Process lifetime belongs to waitpid. */
+    uint32_t withdrawn;
     uint32_t pixels[DESKTOP_H * DESKTOP_W];
 };
 

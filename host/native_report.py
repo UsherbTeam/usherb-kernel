@@ -25,6 +25,10 @@ def report():
               + ("PASS" if (BUILD / "crossmsg-ok").is_file() else "UNCONFIRMED"),
               "i386 SysV semaphores, FIFO and epoll    "
               + ("PASS" if (BUILD / "ipc32-ok").is_file() else "UNCONFIRMED"),
+              "glibc cancellation of worker in ppoll  "
+              + ("PASS" if (BUILD / "pthreadcancel-ok").is_file() else "UNCONFIRMED"),
+              "i386 DNS and TCP to Valve, UID 1000     "
+              + ("PASS" if (BUILD / "inet32-ok").is_file() else "UNCONFIRMED"),
               "E1000 parallel TCP transfers            "
               + ("PASS" if (BUILD / "tcp-ok").is_file() else "UNCONFIRMED"),
               "Resolver and certificate-verified HTTPS "
@@ -33,8 +37,12 @@ def report():
               + ("PASS" if (BUILD / "firefox.web-ok").is_file() else "UNCONFIRMED"),
               "Firefox HTTPS via F3 and Ctrl+L         "
               + ("PASS" if (BUILD / "firefox.browse-ok").is_file() else "UNCONFIRMED"),
+              "Firefox second origin and history Back  "
+              + ("PASS" if (BUILD / "firefox.history-ok").is_file() else "UNCONFIRMED"),
               "Two native windows, drag and activation "
               + ("PASS" if (BUILD / "windows-ok").is_file() else "UNCONFIRMED"),
+              "Windowed Qt 6, keyboard, mouse and exit "
+              + ("PASS" if (BUILD / "qt-window-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
               + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
               "Steam is not bundled. The optional steam-probe does not test login or gameplay.",
@@ -42,6 +50,16 @@ def report():
               "UNCONFIRMED means the operation failed or did not complete during the probe.",
               "Input tests use the guest keyboard and mouse. Kate saves a file, Dolphin creates a directory,",
               "Konsole runs a Bash command and Firefox loads a local two-colour HTML document."]
+    lines += ["", "Elapsed seconds to first frame in separate cold QEMU runs.",
+              "Shared CI machine, software CPU emulation. Not a VMware benchmark."]
+    for name in PROGRAMS:
+        log = BUILD / (name + ".log")
+        prefix = name + " cold launch to first frame, seconds "
+        if log.is_file():
+            for row in log.read_text(errors="replace").splitlines():
+                if row.startswith(prefix) and row[len(prefix):].replace(".", "", 1).isdigit():
+                    lines.append(f"{name:13} {row[len(prefix):]}")
+                    break
     if (BUILD / "qt6pad.png").exists():
         shutil.copyfile(BUILD / "qt6pad.png", BUILD / "native/qt6pad.png")
     for item in BUILD.glob("ushell2*.p*"):

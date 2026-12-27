@@ -64,6 +64,10 @@ static struct task tasks[SLOTS] = {
 };
 #endif
 static unsigned active;
+/* One past the last potentially occupied slot. All fork and clone paths
+ * enter start_child. Shrink lazily in schedule, keeping zombies and exited
+ * leaders until reaped. Leave the slot numbering and task ABI unchanged. */
+static unsigned task_end = 1;
 #define current (tasks[active])
 #define owner (tasks[current.leader])
 #define executable (owner.path)
@@ -95,7 +99,7 @@ static int group_live(unsigned slot)
 
 static int has_siblings(void)
 {
-    for (unsigned i = 0; i < SLOTS; ++i)
+    for (unsigned i = 0; i < task_end; ++i)
         if (i != active && live(i) && tasks[i].leader == current.leader) return 1;
     return 0;
 }
@@ -191,6 +195,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     struct task *t = &tasks[slot];
     memset(t, 0, sizeof *t);
     t->pid = id;
+    if (slot >= task_end) task_end = slot + 1;
     t->leader = leader;
     t->state = RUN;
     t->frame = *r;
@@ -323,7 +328,7 @@ static void finish(int status)
         shell_run();
         machine_halt();
     }
-    for (unsigned i = 1; i < SLOTS; ++i) {
+    for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (t->state == FREE) continue;
         if (i != leader && t->leader == leader) t->state = FREE;
@@ -367,7 +372,7 @@ static int child_event(void)
     /* PID 1 uses a self-pipe for SIGCHLD. Interrupt it at most once per
      * child. An unreaped zombie must not turn every poll into EINTR. */
     if (current.leader) return 0;
-    for (unsigned i = 1; i < SLOTS; ++i) {
+    for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (!t->parent && t->state == ZOMBIE && t->changed) {
             t->changed = 0;
@@ -387,7 +392,7 @@ enum {
 static long wait_event(unsigned which, int id, unsigned options, int *status, unsigned *slot)
 {
     int found = 0;
-    for (unsigned i = 1; i < SLOTS; ++i) {
+    for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (t->state == FREE || t->leader != i || t->parent != current.leader) continue;
         if (which == BY_PID && t->pid != id) continue;
@@ -461,7 +466,7 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
     if (sid <= 0 || pgrp <= 0 ||
         (sig != 1 && sig != 2 && sig != 3 && sig != 20 && sig != 28)) return -22;
     int seen = 0;
-    for (unsigned i = 1; i < SLOTS; ++i) {
+    for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (!group_live(i) || (process_uid() && process_uid_at(i) != process_uid()) ||
             runtime_call(124, t->pid, 0, 0, 0, 0, 0) != sid ||
@@ -493,7 +498,7 @@ static long send_signal(int target, unsigned sig)
     if (target == 1) return -1; /* PID 1 owns system shutdown. */
     unsigned hits = 0;
     int failure = -3;
-    for (unsigned i = 1; i < SLOTS; ++i) {
+    for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (!group_live(i) || (target > 0 && t->pid != target)) continue;
         if (target == -1 && current.leader == i) continue;
@@ -562,7 +567,7 @@ long task_futex_wait(word key, unsigned mask, word ms)
 long task_futex_wake(word key, unsigned mask, unsigned limit)
 {
     unsigned count = 0;
-    for (unsigned i = 0; i < SLOTS && count < limit; ++i) {
+    for (unsigned i = 0; i < task_end && count < limit; ++i) {
         struct task *t = &tasks[i];
         if (t->state != FUTEX || t->key != key || !(t->mask & mask) || expired(t))
             continue;
@@ -832,6 +837,10 @@ static long thread_signal(int pid, int tid, unsigned sig)
         int tgid = tasks[tasks[i].leader].pid;
         if (pid && pid != tgid) return -3;
         if (process_uid() && process_uid_at(i) != process_uid()) return -1;
+#ifdef NATIVE_DESKTOP
+        /* NPTL's reserved SIGCANCEL must never become a group kill. */
+        if (pid && sig == 32) return runtime_queue_cancel(i);
+#endif
         return sig ? send_signal(tgid, sig) : 0;
     }
     return -3;
@@ -1001,9 +1010,9 @@ static int ready(unsigned slot)
             t->state = RUN;
         }
 #ifdef NATIVE_DESKTOP
-        else if (runtime_child_ready(slot)) {
+        else if (runtime_signal_ready(slot)) {
             activate(slot);
-            interrupt_call(t, runtime_child_ready(slot));
+            interrupt_call(t, runtime_signal_ready(slot));
         }
 #endif
         else return 0;
@@ -1020,7 +1029,7 @@ static int ready(unsigned slot)
                   -9 : invoke(&t->frame);
         if (rc == BLOCKED) {
 #ifdef NATIVE_DESKTOP
-            int restart = runtime_child_ready(slot);
+            int restart = runtime_signal_ready(slot);
             if (!restart) return 0;
             interrupt_call(t, restart);
 #else
@@ -1052,13 +1061,16 @@ static void schedule(struct regs *r)
            if every client is sleeping inside poll or a blocking read. */
         inet_pump();
 #endif
-        for (unsigned n = 1; n <= SLOTS; ++n) {
-            unsigned next = (previous + n) % SLOTS;
+        while (task_end > 1 && tasks[task_end - 1].state == FREE) --task_end;
+        unsigned next = previous;
+        for (unsigned n = 0; n < task_end; ++n) {
+            /* The previous thread itself may have freed the last slot. */
+            if (++next >= task_end) next = 0;
             if (!ready(next)) continue;
             *r = current.frame;
             __asm__ volatile ("fxrstor64 %0" :: "m"(current.fx) : "memory");
 #ifdef NATIVE_DESKTOP
-            if (runtime_deliver_child(r) < 0) {
+            if (runtime_deliver_signal(r) < 0) {
                 finish(11); /* no valid handler, restorer or writable user stack */
                 continue;
             }
@@ -1100,7 +1112,8 @@ void int80_dispatch(struct regs *r)
     long rc = invoke32(r);
 #ifdef NATIVE_DIAGNOSTICS
     /* High bit distinguishes int 0x80 records from native syscall numbers. */
-    diagnostic(current.pid, 0x8000u | (nr & 0x7fffu), rc, nr == 192 ? r->rsi : 0);
+    diagnostic(current.pid, 0x8000u | (nr & 0x7fffu), rc,
+               nr == 192 ? r->rsi : nr == 240 || nr == 422 ? r->rcx : 0);
 #endif
     if (rc == BLOCKED) {
         if (current.state == RUN) current.state = RETRY;
@@ -1123,7 +1136,7 @@ void syscall_dispatch(struct regs *r)
        the internal BLOCKED sentinel, so bypass the normal syscall epilogue. */
     if (nr == 15) {
         if (runtime_sigreturn(r) < 0) r->rax = (word)-22;
-        if (runtime_deliver_child(r) < 0) {
+        if (runtime_deliver_signal(r) < 0) {
             finish(11);
             schedule(r);
         }
@@ -1135,7 +1148,7 @@ void syscall_dispatch(struct regs *r)
     if (nr == 9 && rc == -12)
         diagnostic(current.pid, 0x7ff9, rc, (r->rsi + (1UL << 20) - 1) >> 20);
     diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202 || nr == 144) ?
-               r->rsi : (nr == 54 || nr == 55 || nr == 46 || nr == 47) ? r->rdx :
+               r->rsi : (nr == 54 || nr == 55 || nr == 46 || nr == 47 || nr == 234) ? r->rdx :
                (nr == 41 || nr == 157) ? r->rdi : nr == 9 ? r->r10 : 0);
 #endif
     if (rc == BLOCKED) {
@@ -1147,7 +1160,7 @@ void syscall_dispatch(struct regs *r)
     if (current.state != RUN || owner.stopped || owner.fatal || nr == 24 || nr == 62)
         schedule(r);
 #ifdef NATIVE_DESKTOP
-    else if (runtime_deliver_child(r) < 0) {
+    else if (runtime_deliver_signal(r) < 0) {
         finish(11);
         schedule(r);
     }

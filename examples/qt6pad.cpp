@@ -60,6 +60,15 @@ void paint(QPainter &p) {
     for (int i=0; i<3; ++i) panel->buttons[i]->selected = panel->index == i;
     panel->render(&p);
 }
+bool click(int x, int y) {
+    for (int i = 0; i < 3; ++i) {
+        if (!panel->buttons[i]->geometry().contains(x, y)) continue;
+        panel->index = i;
+        panel->buttons[i]->click();
+        return true;
+    }
+    return false;
+}
 int key(unsigned code) {
     if (code == KEY_ESC) return -1;
     if (code == KEY_LEFT || code == KEY_RIGHT)
@@ -71,5 +80,5 @@ int key(unsigned code) {
 }
 }
 int main(int argc, char **argv) {
-    return run_window(argc, argv, "Qt 6 Counter", paint, key, 0);
+    return run_window(argc, argv, "Qt 6 Counter", paint, key, 0, click);
 }

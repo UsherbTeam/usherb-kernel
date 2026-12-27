@@ -169,8 +169,9 @@ def run_windows(vm):
 
     closing = True
     click(1229, 93)
+    withdrawn = b"native window withdrawn /usr/bin/dolphin"
     before = wait("Dolphin closed and Konsole refocused",
-                  lambda f: CLOSED in log and controls(f, k, True)
+                  lambda f: (CLOSED in log or withdrawn in log) and controls(f, k, True)
                   and title(f, k) == konsole and desktop_right(f) and uncovered(f), 60)
     # The surviving process must still receive keystrokes and publish pixels.
     # A cached image, a focus decoration or a blinking caret cannot pass.
@@ -184,5 +185,8 @@ def run_windows(vm):
         new = crop(frame, *k, 800, 600)[::6]
         return sum(a != b for a, b in zip(old, new)) > 250
 
-    wait("Konsole input after Dolphin exit", response, 45)
+    wait("Konsole input after closing Dolphin's window", response, 45)
+    print("Dolphin window closed, Konsole still accepts input", flush=True)
+    # Returning focus and actually reaping the child are separate requirements.
+    wait("normal Dolphin process exit", lambda f: CLOSED in log and response(f), 60)
     print("Native window management OK", flush=True)

@@ -236,7 +236,12 @@ static void term_read(void)
 #define QT_BIN "/usr/bin/"
 #define QT_SUFFIX ".qtapp"
 enum { QT_NAME = 24, QT_LIMIT = 384 }; /* at most 768 catalog files, two per app */
-static char qt_apps[QT_LIMIT][QT_NAME + 1], qt_path[sizeof QT_BIN + QT_NAME];
+static char qt_apps[QT_LIMIT][QT_NAME + 1];
+#ifdef NATIVE_DESKTOP
+_Static_assert((int)LINUX_NAME >= (int)QT_NAME, "desktop slot must fit a Qt application name");
+#else
+static char qt_path[sizeof QT_BIN + QT_NAME];
+#endif
 static int qt_count, qt_error;
 
 static int qt_name(const char *s)
@@ -315,8 +320,23 @@ static int qt_request(const char *name)
     } else if (!qt_available(name)) {
         launch_error("Приложение Qt недоступно. Проверьте список в меню F1.");
     } else {
+#ifdef NATIVE_DESKTOP
+        /* A rescan may reorder qt_apps. Keep the running application's
+         * name in its window slot until it has actually been reaped. */
+        int slot = -1;
+        for (int i = LINUX_BUILTINS; i < LINUX_APPS; ++i) {
+            if (!strcmp(linux_names[i], name)) return open_linux(i);
+            if (slot < 0 && guest[i].state == YDE_STOPPED) slot = i;
+        }
+        if (slot < 0) launch_error("Нет свободных окон. Закройте одно из приложений.");
+        else {
+            strcpy(linux_names[slot], name);
+            return open_linux(slot);
+        }
+#else
         snprintf(qt_path, sizeof qt_path, QT_BIN "%.*s", QT_NAME, name);
         return ACT_QT;
+#endif
     }
     return ACT_NONE;
 }
@@ -356,8 +376,10 @@ static int term_submit(void)
         if (u2 != (verb == 7)) switch_theme();
         if (u2) u2_desk = u2_home[TERM];
 #ifdef NATIVE_DESKTOP
-    } else if (!busy && desktop_app >= 0 && desktop_app < 4) {
+    } else if (!busy && desktop_app >= 0 && desktop_app < NATIVE_PLOT) {
         action = open_linux(desktop_app);
+    } else if (!busy && single && qt_available(command)) {
+        action = qt_request(command);
 #endif
     } else if (!busy && (remote || (verb == 2 && !strncmp(command, "qt", 2)))) {
         char *name = command + verb;
@@ -840,6 +862,12 @@ static void connection_lost(int i)
 static int open_linux(int i)
 {
     int id = LOCAL_APPS + i;
+#ifdef NATIVE_DESKTOP
+    if (native[i].withdrawn) {
+        launch_error("Приложение ещё завершает работу.");
+        return ACT_NONE;
+    }
+#endif
     if (guest[i].state != YDE_CONNECTED) {
         if (!linux_installed(i)) {
 #ifdef NATIVE_DESKTOP
@@ -894,7 +922,8 @@ static int close_next_window(void)
 {
     for (int j = APPS - 1; j >= 0; --j) {
         int id = order[j];
-        if (id < LOCAL_APPS || guest[id-LOCAL_APPS].state != YDE_CONNECTED) continue;
+        if (id < LOCAL_APPS || guest[id-LOCAL_APPS].state != YDE_CONNECTED ||
+            native[id-LOCAL_APPS].withdrawn) continue;
         raise_win(id);
         hide_window(id, 1);
         logout_window = id;
@@ -921,6 +950,17 @@ static int update_linux(int *visible)
                 linux_close(i);
                 guest[i].state = YDE_STOPPED;
                 win[id].open = 0;
+            }
+            dirty_id = -1;
+        } else if (changed == NATIVE_VISIBILITY) {
+            /* Keep this slot, the input pipe, mapping and PID until waitpid.
+             * A nested dialog during cleanup must remain interactive. */
+            if (native[i].withdrawn) {
+                if (top_win() == id) release_input();
+                win[id].open = 0;
+            } else {
+                logout_window = -1;
+                raise_win(id);
             }
             dirty_id = -1;
         } else if (showing) {
@@ -1084,7 +1124,7 @@ static void refresh_linux(void)
     }
 
 #ifdef NATIVE_DESKTOP
-    linux_count = 4;
+    linux_count = NATIVE_PLOT;
     for (int i = 0; i < linux_count; ++i) linux_ids[i] = i;
 #else
     DIR *dir = opendir("/usr/bin");
@@ -1134,6 +1174,9 @@ static void draw_linux_menu(void)
         int wide = strlen(linux_names[i]) > 16;
         const wchar_t *label = !guest[i].installed ? L"Нет" :
             guest[i].state != YDE_CONNECTED ? L"Запуск" :
+#ifdef NATIVE_DESKTOP
+            native[i].withdrawn ? L"Закрытие" :
+#endif
             win[LOCAL_APPS+i].open ? (wide ? L"Окно" : L"Открыто") : L"Скрыто";
         text(x + (wide ? 218 : 184), y+10, label, guest[i].installed ? ACCENT : MUTED, 0);
     }
@@ -1250,7 +1293,11 @@ static int choose(int i)
     }
     else if (qt) return qt_request(qt_apps[i]);
     else if (i == 4) return ACT_WINDOWS;
+#ifdef NATIVE_DESKTOP
+    else if (i == 5) return open_linux(NATIVE_PLOT);
+#else
     else if (i == 5) return ACT_PLOT;
+#endif
     else if (dirty && !discard) {
         discard = 1;
         raise_win(EDIT);
@@ -1765,8 +1812,10 @@ int main(int argc, char **argv)
         return 1;
     }
     static char *const windows[] = { "/usr/bin/wlrun", "xdgtest", NULL };
+#ifndef NATIVE_DESKTOP
     static char *const plot[] = { "/usr/bin/wlrun", "qtplot", "3", NULL };
     static char *const qt[] = { "/usr/bin/wlrun", qt_path, NULL };
+#endif
     ui_init();
 #ifdef NATIVE_DESKTOP
     if (!access("/home/desktop", F_OK)) strcpy(cwd, "/home/desktop");
@@ -1797,10 +1846,10 @@ int main(int argc, char **argv)
         int changed = update_linux(&visible);
 #ifdef NATIVE_DESKTOP
         if (logout_window >= 0) {
-            int state = guest[logout_window-LOCAL_APPS].state;
-            if (state != YDE_CONNECTED) {
+            int i = logout_window - LOCAL_APPS;
+            if (guest[i].state != YDE_CONNECTED || native[i].withdrawn) {
                 logout_window = -1;
-                if (state == YDE_STOPPED && !close_next_window()) break;
+                if (guest[i].state != YDE_DISCONNECTED && !close_next_window()) break;
             }
         }
 #endif
@@ -1845,7 +1894,11 @@ int main(int argc, char **argv)
 #endif
                 running = 0;
             } else {
-                char *const *argv = action == ACT_WINDOWS ? windows : action == ACT_PLOT ? plot : qt;
+                char *const *argv = windows;
+#ifndef NATIVE_DESKTOP
+                if (action == ACT_PLOT) argv = plot;
+                if (action == ACT_QT) argv = qt;
+#endif
                 if (launch(argv)) running = 0, result = 1;
             }
             break;                      /* descriptors changed */
@@ -1856,7 +1909,7 @@ int main(int argc, char **argv)
     /* Serial return or display failure: cap the wait for unresponsive
      * clients, then let EOF wake remaining compositors. */
     for (int i = 0; i < LINUX_APPS; ++i)
-        if (guest[i].state == YDE_CONNECTED) native_request_close(i);
+        if (guest[i].state == YDE_CONNECTED && !native[i].withdrawn) native_request_close(i);
     for (int pass = 0; pass < 100; ++pass) {
         int live = 0;
         for (int i = 0; i < LINUX_APPS; ++i) {

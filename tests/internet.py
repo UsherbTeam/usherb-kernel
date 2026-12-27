@@ -41,5 +41,12 @@ def test_network(session, build):
     except (RuntimeError, TimeoutError, AssertionError) as error:
         print(repr(error), flush=True)
         errors.append("external DNS/HTTPS")
+    try:
+        with session(nat=True) as vm:
+            vm.run("desktopuser --lib32 /usr/bin/inet32", "inet32 OK", timeout=90)
+            (build / "inet32-ok").touch()
+    except (RuntimeError, TimeoutError, AssertionError) as error:
+        print(repr(error), flush=True)
+        errors.append("i386 DNS/TCP")
     if errors:
         raise AssertionError("Network tests failed: " + ", ".join(errors))

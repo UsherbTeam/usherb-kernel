@@ -230,6 +230,33 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
     return 0;
 }
 
+/* i386 sendmmsg, both direct and via socketcall(20). The ABI has no
+ * padding after msg_len. Validate each result field before enqueueing
+ * its datagram. An error after a successful prefix, including VFS_RETRY,
+ * must return that prefix rather than send it again on a scheduler retry. */
+long vfs_compat_sendmmsg(int fd, unsigned long addr, unsigned count, unsigned flags)
+{
+    struct multi32 { struct message32 hdr; uint32_t length; };
+    _Static_assert(sizeof(struct multi32) == 32 && offsetof(struct multi32, length) == 28,
+                   "Linux i386 mmsghdr");
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
+    if (f->kind != INET_NODE) return f->kind == SOCKET_NODE ? -EOPNOTSUPP : -ENOTSOCK;
+    if (f->inet.type != SOCK_DGRAM || (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | 0x800u)))
+        return -EOPNOTSUPP;
+    if (count > 1024) count = 1024;
+    for (unsigned i = 0; i < count; ++i, addr += sizeof(struct multi32)) {
+        unsigned long dst = addr + offsetof(struct multi32, length);
+        if (addr > UINT32_MAX - (sizeof(struct multi32) - 1) ||
+            !user_writable(dst, sizeof(uint32_t))) return i ? (long)i : -EFAULT;
+        long rc = vfs_compat_msg(fd, addr, flags, 1);
+        if (rc < 0) return i ? (long)i : rc;
+        uint32_t sent = rc;
+        memcpy((void *)dst, &sent, sizeof sent);
+    }
+    return count;
+}
+
 static long ip_call(long nr, struct file *f, unsigned long b, unsigned long c,
                     unsigned long d, unsigned long e, unsigned long h)
 {

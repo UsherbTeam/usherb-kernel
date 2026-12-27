@@ -13,8 +13,8 @@ done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \
     tests/memops.c -o build/memopstest
 gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/stackattrs.c -o build/stackattrs32
-for test in clock32 socket32 valve32 signals32; do
-    gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/$test.c -o build/$test
+for test in clock32 socket32 valve32 signals32 inet32; do
+    gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/$test.c -o build/$test
 done
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/crossmsg.c -o build/crossmsg32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/crossmsg.c -o build/crossmsg
@@ -22,6 +22,7 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
 gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/desktopuser.c -o build/desktopuser
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/webcheck.c -o build/webcheck -lssl -lcrypto
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/sockscale.c -o build/sockscale
+gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/pthreadcancel.c -o build/pthreadcancel
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/threadscale.c -o build/threadscale
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/sigstack.c -o build/sigstack
 as --32 tests/elf32.S -o build/elf32.o

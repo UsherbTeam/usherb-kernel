@@ -46,6 +46,7 @@ static unsigned pseudo(const byte *ip, unsigned length)
 
 #ifdef NATIVE_DESKTOP
 static int inet_was_online;
+static int renewal_reply(int n);
 static int port_used(unsigned type, unsigned port);
 static void inet_input(unsigned n);
 static void inet_invalidate(void);
@@ -122,7 +123,10 @@ static int receive(void)
 #ifdef NATIVE_DESKTOP
     /* Blocking HTTP and DNS use distinct ports. Dispatch their other
        input too, so background browser connections keep making progress. */
-    if (online && n > 0) inet_input((unsigned)n);
+    if (online && n > 0) {
+        if (dynamic && renewal_reply(n)) return online ? 0 : -1;
+        inet_input((unsigned)n);
+    }
 #endif
     return n;
 }
@@ -169,10 +173,9 @@ static byte *ip_packet(const struct peer *to, unsigned protocol, unsigned n)
 
 /* Return only complete, unfragmented datagrams for the active flow.
    Only DHCP uses a NULL peer and validates its IP endpoints separately. */
-static int packet(const struct peer *from, unsigned protocol,
-                  unsigned remote, unsigned local_port, const byte **payload)
+static int payload_in(int n, const struct peer *from, unsigned protocol,
+                      unsigned remote, unsigned local_port, const byte **payload)
 {
-    int n = receive();
     if (n <= 0) return n;
     if (n < ETH + IP || read16(rx + 12) != 0x0800 ||
         (memcmp(rx, mac, 6) && (from || memcmp(rx, broadcast, 6)))) return 0;
@@ -192,28 +195,43 @@ static int packet(const struct peer *from, unsigned protocol,
     return (int)length;
 }
 
+static int packet(const struct peer *from, unsigned protocol,
+                  unsigned remote, unsigned local_port, const byte **payload)
+{
+    return payload_in(receive(), from, protocol, remote, local_port, payload);
+}
+
 /* Minimal DHCPv4 for an Ethernet NAT. No address is in use until a
    matching ACK has supplied a complete IPv4 configuration. */
 enum { DISCOVER = 1, OFFER = 2, REQUEST = 3, DHCP_ACK = 5, NAK = 6 };
 struct lease {
-    uint32_t address, server, mask, gateway, dns, seconds;
+    uint32_t address, server, mask, gateway, dns, seconds, t1, t2;
 };
 
-static int dhcp_send(uint32_t xid, const struct lease *offer, unsigned seconds)
+static const struct peer all_servers = {{255,255,255,255}, {255,255,255,255,255,255}};
+
+static uint32_t transaction_id(unsigned long now)
 {
-    static const struct peer all = {{255,255,255,255}, {255,255,255,255,255,255}};
+    static uint32_t counter;
+    return (uint32_t)now ^ read32(mac + 2) ^ (++counter * 0x9e3779b9u);
+}
+
+static int dhcp_send(uint32_t xid, const struct lease *offer, unsigned seconds,
+                     const struct peer *renew)
+{
     enum { SIZE = 8 + 300 }; /* UDP and a padded BOOTP datagram */
-    byte *udp = ip_packet(&all, UDP, SIZE);
+    byte *udp = ip_packet(renew ? renew : &all_servers, UDP, SIZE);
     memset(udp, 0, SIZE);
     put16(udp, 68); put16(udp + 2, 67); put16(udp + 4, SIZE);
     byte *p = udp + 8;
     p[0] = 1; p[1] = 1; p[2] = 6;
     put32(p + 4, xid); put16(p + 8, seconds);
-    put16(p + 10, 0x8000); /* broadcast reply */
+    if (renew) memcpy(p + 12, local, 4); /* ciaddr, no options 50 or 54 */
+    else put16(p + 10, 0x8000); /* broadcast reply */
     memcpy(p + 28, mac, 6);
     put32(p + 236, 0x63825363);
     byte *q = p + 240;
-    *q++ = 53; *q++ = 1; *q++ = offer ? REQUEST : DISCOVER;
+    *q++ = 53; *q++ = 1; *q++ = (offer || renew) ? REQUEST : DISCOVER;
     *q++ = 61; *q++ = 7; *q++ = 1; memcpy(q, mac, 6); q += 6;
     if (offer) {
         *q++ = 50; *q++ = 4; put32(q, offer->address); q += 4;
@@ -266,6 +284,8 @@ static int dhcp_reply(uint32_t xid, const byte *p, unsigned size, struct lease *
         case 3: field = &l->gateway; break;
         case 6: field = &l->dns; break;
         case 51: field = &l->seconds; break;
+        case 58: if (len == 4) l->t1 = read32(v); continue;
+        case 59: if (len == 4) l->t2 = read32(v); continue;
         default: continue;
         }
         /* The first router and DNS server suffice. Other values are scalars. */
@@ -295,7 +315,7 @@ static int dhcp_step(uint32_t xid, unsigned long started,
 {
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         unsigned long start = net_millis();
-        if (dhcp_send(xid, offer, (start - started) / 1000)) return -1;
+        if (dhcp_send(xid, offer, (start - started) / 1000, NULL)) return -1;
         while (net_millis() - start < 800 + 400 * attempt) {
             const byte *udp;
             int n = packet(NULL, UDP, 67, 68, &udp);
@@ -317,11 +337,88 @@ static int dhcp_step(uint32_t xid, unsigned long started,
     return fail(offer ? "No valid DHCP ACK" : "No DHCP offer");
 }
 
+#ifdef NATIVE_DESKTOP
+static struct {
+    struct peer server;
+    unsigned long next, rebind, sent;
+    uint32_t xid;
+    int pending;
+} renewal;
+#endif
+
+/* A finite lease remains valid only until the last confirmed deadline.
+   No background retransmission may extend it without a matching ACK. */
+static void lease_timers(const struct lease *l, unsigned long start)
+{
+    unsigned long duration = l->seconds * 1000UL;
+    expires = l->seconds == UINT32_MAX ? 0 : start + duration;
+#ifdef NATIVE_DESKTOP
+    renewal.pending = 0;
+    if (!expires) return;
+    unsigned long t1 = l->t1 * 1000UL, t2 = l->t2 * 1000UL;
+    if (!t2 || t2 >= duration) t2 = duration * 7 / 8;
+    if (!t1 || t1 >= t2) t1 = duration / 2;
+    if (t1 >= t2) t2 = duration * 7 / 8;
+    renewal.next = start + t1;
+    renewal.rebind = start + t2;
+    /* On a directly attached NAT, the ACK's Ethernet source is the
+       next hop back to the server. Rebinding does not rely on that MAC. */
+    put32(renewal.server.ip, l->server);
+    memcpy(renewal.server.mac, rx + 6, 6);
+    if ((rx[6] & 1) || (!read32(rx + 6) && !read16(rx + 10)))
+        renewal.next = renewal.rebind;
+#endif
+}
+
+#ifdef NATIVE_DESKTOP
+/* One nonblocking DHCPREQUEST per deadline, even with no open sockets.
+   RFC 2131 section 4.4.5: retry halfway to T2 or expiry, at least 60 s
+   apart unless the lease reaches the next phase sooner. */
+static void renew_lease(unsigned long now)
+{
+    int rebind = now >= renewal.rebind;
+    unsigned long limit = rebind ? expires : renewal.rebind;
+    unsigned long delay = (limit - now) / 2;
+    if (delay < 60000) delay = 60000;
+    renewal.next = delay < limit - now ? now + delay : limit;
+    renewal.sent = now;
+    renewal.xid = transaction_id(now);
+    renewal.pending = !dhcp_send(renewal.xid, NULL, 0,
+                                 rebind ? &all_servers : &renewal.server);
+}
+
+static int renewal_reply(int n)
+{
+    if (!renewal.pending || !expires) return 0;
+    const byte *udp;
+    int length = payload_in(n, NULL, UDP, 67, 68, &udp);
+    if (length < 8) return 0;
+    struct lease l = {0};
+    int type = dhcp_reply(renewal.xid, udp + 8, (unsigned)length - 8, &l);
+    /* Only the VM's original NAT server can renew or reject this lease.
+       Do not migrate active connections to a different address or route. */
+    if (!type || l.server != read32(renewal.server.ip) ||
+        l.server != read32(rx + ETH + 12)) return 1;
+    if (type == NAK) {
+        renewal.pending = online = 0;
+        inet_invalidate();
+        fail("DHCP renewal rejected");
+        return 1;
+    }
+    if (type != DHCP_ACK || l.address != read32(local) || !l.seconds ||
+        (l.mask && l.mask != mask) || (l.gateway && l.gateway != read32(router)) ||
+        (l.dns && l.dns != read32(resolver))) return 1;
+    unsigned long now = net_millis();
+    if (now < expires && now - renewal.sent < l.seconds * 1000UL)
+        lease_timers(&l, renewal.sent);
+    return 1;
+}
+#endif
+
 static int configure_dhcp(void)
 {
-    static uint32_t counter;
     unsigned long started = net_millis();
-    uint32_t xid = (uint32_t)started ^ read32(mac + 2) ^ (++counter * 0x9e3779b9u);
+    uint32_t xid = transaction_id(started);
     struct lease offer, lease;
     memset(local, 0, 4); /* DISCOVER and REQUEST use 0.0.0.0 */
     if (dhcp_step(xid, started, NULL, &offer) ||
@@ -330,13 +427,13 @@ static int configure_dhcp(void)
     put32(router, lease.gateway);
     put32(resolver, lease.dns);
     mask = lease.mask;
-    expires = lease.seconds == 0xffffffffu ? 0 : net_millis() + lease.seconds * 1000UL;
+    lease_timers(&lease, net_millis());
     return 0;
 }
 
 int net_init(void)
 {
-    /* No background worker. Reacquire on the next operation after expiry. */
+    /* Reacquire after hard expiry or a rejected renewal. */
     if (online && !nic_connected()) {
 #ifdef NATIVE_DESKTOP
         inet_invalidate();

@@ -3,17 +3,23 @@
  * the guest and owns input focus, z-order, composition and the cursor. */
 #ifndef USHERB_LINUXAPPS_H
 #define USHERB_LINUXAPPS_H
+#ifdef NATIVE_DESKTOP
+/* The F3 catalog has four fixed entries. A separate range uses wlrun:
+ * one trusted built-in plot and stable slots for verified .qtapp files. */
+enum { NATIVE_PLOT = 4, LINUX_BUILTINS = NATIVE_PLOT + 1, LINUX_APPS = 32, LINUX_NAME = 24 };
+static int qt_available(const char *name);
+static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
+    "dolphin", "kate", "konsole", "firefox", "qtplot"
+};
+#else
 enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20 };
-#ifndef NATIVE_DESKTOP
 #include "../online.h"
 #include <zlib.h>
 enum { APP_WIDTH = 704, APP_HEIGHT = 456, APP_BYTES = APP_WIDTH*APP_HEIGHT*4 };
-#endif
 static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
     "dolphin", "kate", "konsole", "firefox", "qt6widgets",
     "mousepad", "galculator", "xterm", "geany"
 };
-#ifndef NATIVE_DESKTOP
 struct linux_surface {
     uint32_t *pixels;
     const char *status;
@@ -53,7 +59,8 @@ static int linux_find(const char *name)
 static int linux_installed(int i)
 {
 #ifdef NATIVE_DESKTOP
-    if (i < 0 || i >= 4) return 0;
+    if (i < 0 || i >= LINUX_APPS) return 0;
+    if (i >= LINUX_BUILTINS) return qt_available(linux_names[i]);
     char binary[80];
     snprintf(binary, sizeof binary, "/usr/bin/%.*s", LINUX_NAME, linux_names[i]);
     return access(binary, X_OK) == 0;

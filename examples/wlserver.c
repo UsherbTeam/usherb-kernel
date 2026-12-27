@@ -319,7 +319,9 @@ static void configure(struct surface *s)
     if (s->popup) {
         xdg_popup_send_configure(s->top, s->relative_x, s->relative_y,
                                  s->popup_width, s->popup_height);
-    } else if (gtk_mode) {
+    } else if (gtk_mode && (!desktop || s->server->session)) {
+        /* Only the GTK session asks clients to maximize. A direct desktop
+         * socket uses the same seat but the Qt client chooses its size. */
         uint32_t flags[] = { XDG_TOPLEVEL_STATE_MAXIMIZED, XDG_TOPLEVEL_STATE_ACTIVATED };
         states.data = flags;
         states.size = sizeof flags;
@@ -615,10 +617,13 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
 static void metadata(struct wl_client *c, struct wl_resource *r, const char *text)
 {
     (void)c; (void)r;
-    /* The isolated browser check needs one known title. Never log browsing
-       history, URLs or arbitrary strings from the display client. */
-    if (getenv("USHERB_WEB_TEST") && text && strstr(text, "Example Domain"))
+    /* Only emit fixed test markers. Don't log browsing history, URLs or
+       arbitrary strings from the display client. */
+    if (!getenv("USHERB_WEB_TEST") || !text) return;
+    if (strstr(text, "Example Domain"))
         fputs("Wayland saw the Example Domain title\n", stderr);
+    if (strstr(text, "The Linux Kernel Archives"))
+        fputs("Wayland saw the Kernel Archives title\n", stderr);
 }
 
 static void size_hint(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)

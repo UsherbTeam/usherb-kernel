@@ -103,13 +103,15 @@ def collect():
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
-                   "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "valve32", "signals32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "sockscale",
+                   "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "inet32", "valve32", "signals32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "pthreadcancel", "sockscale",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
-    # Multilib comes from the signed Ubuntu libc6-i386 package. Keep it
+    # pthread_cancel loads the unwinder dynamically, outside of DT_NEEDED.
+    volume.add(LIB / "libgcc_s.so.1", "/lib/x86_64-linux-gnu/libgcc_s.so.1")
+    # Keep the signed Ubuntu multilib libc and unwinder
     # separate from /lib/x86_64-linux-gnu, including the i386 ELF loader.
     for name in ("ld-linux.so.2", "libc.so.6", "libdl.so.2", "librt.so.1",
-                 "libm.so.6", "libpthread.so.0"):
+                 "libm.so.6", "libpthread.so.0", "libgcc_s.so.1"):
         source = Path("/usr/lib32") / name
         blob = volume.add(source, "/lib32/" + name)
         if not blob.startswith(b"\x7fELF\x01\x01") or blob[18:20] != b"\x03\x00":

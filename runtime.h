@@ -20,7 +20,7 @@ struct regs;
 int process_uid_at(unsigned slot);
 int runtime_private_vm(void);
 int vfs_enter_desktop(void);
-/* Linux x86-64 siginfo_t, SIGCHLD variant. */
+/* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {
     int signo, error, code, padding;
     int pid, uid, status, reserved;
@@ -28,8 +28,9 @@ struct child_info {
 };
 _Static_assert(sizeof(struct child_info) == 128, "x86-64 siginfo");
 void runtime_queue_child(unsigned parent, const struct child_info *info);
-int runtime_child_ready(unsigned slot);
-int runtime_deliver_child(struct regs *frame);
+int runtime_queue_cancel(unsigned slot);
+int runtime_signal_ready(unsigned slot);
+int runtime_deliver_signal(struct regs *frame);
 int runtime_sigreturn(struct regs *frame);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);

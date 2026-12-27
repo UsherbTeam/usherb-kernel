@@ -142,6 +142,7 @@ static struct thread_state {
 #ifdef NATIVE_DESKTOP
     struct altstack alt;
     uint32_t robust32;
+    uint16_t cancels, cancel_uid;
 #endif
     unsigned owner;
     int tid;
@@ -1324,10 +1325,11 @@ static long change_pages(word addr, word length, word prot, int unmap)
 #endif
 
 #ifdef NATIVE_DESKTOP
-/* One non-nesting SIGCHLD frame per thread. The user copy gives libc its
+/* One non-nesting SIGCHLD or SIGCANCEL frame per thread. The user copy gives libc its
    usual handler ABI. Never use writable user memory as an iret or fxrstor
    source. In particular a forged rt_sigreturn cannot set CS or RFLAGS. */
 #define CHLD_BIT (1UL << 16)
+#define CANCEL_BIT (1UL << 31)
 struct saved_signal {
     struct regs frame;
     _Alignas(16) unsigned char fx[512];
@@ -1404,20 +1406,61 @@ void runtime_queue_child(unsigned parent, const struct child_info *info)
     p->pending = *info;
 }
 
-/* Return 2 if interrupted blocking I/O should restart after the handler. */
-int runtime_child_ready(unsigned slot)
+/* x86-64 NPTL uses tgkill(TGID,TID,32) to interrupt a cancellation
+   point. Only the registered user handler decides whether to unwind.
+   Within a single TGID, requests by the same UID have identical siginfo.
+   Count them separately so a masked realtime signal is never coalesced. */
+int runtime_queue_cancel(unsigned slot)
 {
-    const struct thread_state *t = &threads[slot];
-    if (!t->tid || (t->mask & CHLD_BIT) || saved_signals[slot].stack) return 0;
-    const struct runtime *p = &spaces[t->owner].state;
-    if (!p->pending.signo || p->actions[16].handler <= 1) return 0;
-    return (p->actions[16].flags & 0x10000000UL) ? 2 : 1;
+    if (slot >= RUNTIME_SLOTS || !threads[slot].tid) return -ESRCH;
+    struct thread_state *t = &threads[slot];
+    if (t->owner != active) return -EPERM;
+    if (maps.compat) return -ENOSYS;
+    const struct action *a = &current.actions[31];
+    if (a->handler == 1) return 0; /* SIG_IGN */
+    if (!a->handler || !(a->flags & 0x04000000UL) ||
+        !native_access(a->handler, 1, EXEC) ||
+        !native_access(a->restorer, 1, EXEC)) return -ENOSYS;
+    unsigned uid = process_uid();
+    if (uid > UINT16_MAX || t->cancels == UINT16_MAX ||
+        (t->cancels && t->cancel_uid != uid)) return -EAGAIN;
+    t->cancel_uid = uid;
+    ++t->cancels;
+    return 0;
 }
 
-int runtime_deliver_child(struct regs *r)
+static void clear_cancels(void)
 {
-    if (!runtime_child_ready(running)) return 0;
-    const struct action a = current.actions[16];
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (threads[i].owner == active) threads[i].cancels = 0;
+}
+
+static unsigned pending_signal(unsigned slot)
+{
+    const struct thread_state *t = &threads[slot];
+    if (!t->tid || saved_signals[slot].stack) return 0;
+    const struct runtime *p = &spaces[t->owner].state;
+    if (t->cancels && !(t->mask & CANCEL_BIT) && p->actions[31].handler > 1)
+        return 32;
+    if (p->pending.signo && !(t->mask & CHLD_BIT) && p->actions[16].handler > 1)
+        return 17;
+    return 0;
+}
+
+/* Return 2 if interrupted blocking I/O should restart after the handler. */
+int runtime_signal_ready(unsigned slot)
+{
+    unsigned sig = pending_signal(slot);
+    if (!sig) return 0;
+    const struct runtime *p = &spaces[threads[slot].owner].state;
+    return (p->actions[sig - 1].flags & 0x10000000UL) ? 2 : 1;
+}
+
+int runtime_deliver_signal(struct regs *r)
+{
+    unsigned sig = pending_signal(running);
+    if (!sig) return 0;
+    const struct action a = current.actions[sig - 1];
     if (!(a.flags & 0x04000000UL) || !native_access(a.handler, 1, EXEC) ||
         !native_access(a.restorer, 1, EXEC) || r->rsp > TOP ||
         r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b) return -1;
@@ -1442,7 +1485,16 @@ int runtime_deliver_child(struct regs *r)
     struct signal_frame *sf = (struct signal_frame *)sp;
     memset(sf, 0, sizeof *sf);
     sf->restorer = a.restorer;
-    sf->info = current.pending;
+    if (sig == 32) {
+        sf->info = (struct child_info){
+            .signo = 32, .code = -6, /* SI_TKILL */
+            .pid = current.pid, .uid = local.cancel_uid
+        };
+        --local.cancels;
+    } else {
+        sf->info = current.pending;
+        current.pending.signo = 0;
+    }
     sf->context = (struct signal_context){
         .flags = 2, .alt = local.alt, /* UC_SIGCONTEXT_SS */
         .r8 = r->r8, .r9 = r->r9, .r10 = r->r10, .r11 = r->r11,
@@ -1457,13 +1509,15 @@ int runtime_deliver_child(struct regs *r)
     if (local.alt.flags & SS_AUTODISARM) local.alt = (struct altstack){0};
     /* FXSAVE64 bytes 416..511 are reserved, not processor state. */
     memcpy(sf->fpstate, save->fx, 416);
-    current.pending.signo = 0;
     local.mask |= a.mask;
-    if (!(a.flags & 0x40000000UL)) local.mask |= CHLD_BIT;
-    if (a.flags & 0x80000000UL) current.actions[16].handler = 0;
+    if (!(a.flags & 0x40000000UL)) local.mask |= 1UL << (sig - 1);
+    if (a.flags & 0x80000000UL) {
+        current.actions[sig - 1].handler = 0;
+        if (sig == 32) clear_cancels();
+    }
     r->rsp = sp;
     r->rip = a.handler;
-    r->rdi = 17;
+    r->rdi = sig;
     r->rsi = (word)&sf->info;
     r->rdx = (word)&sf->context;
     r->rax = 0;
@@ -1499,6 +1553,7 @@ static long signal_action(word sig, word action, word old, word size)
         *slot = next;
 #ifdef NATIVE_DESKTOP
         if (sig == 17 && next.handler <= 1) current.pending.signo = 0;
+        if (sig == 32 && next.handler <= 1) clear_cancels();
 #endif
     }
     return 0;
@@ -1952,7 +2007,7 @@ static long wake_op(word key, int first_count, int second_count,
 }
 
 static long futex(word addr, unsigned op, unsigned val, word timeout, word addr2,
-                  unsigned mask)
+                  unsigned mask, enum time_format format)
 {
     enum { WAIT = 0, WAKE = 1, WAKE_OP = 5, WAIT_BITSET = 9, WAKE_BITSET = 10,
            PRIVATE = 128, REALTIME = 256 };
@@ -1972,13 +2027,22 @@ static long futex(word addr, unsigned op, unsigned val, word timeout, word addr2
     if (*(const volatile unsigned *)addr != val) return -EAGAIN;
     word delay = ~0UL;
     if (timeout) {
-        long err = delay_ms((op & REALTIME) ? 0 : 1, cmd == WAIT_BITSET, timeout, TS64, &delay);
+        long err = delay_ms((op & REALTIME) ? 0 : 1, cmd == WAIT_BITSET, timeout, format, &delay);
         if (err) return err;
         if (!delay) return -110; /* ETIMEDOUT */
     }
     ++current.self.switches;
     return task_futex_wait(key, mask, delay);
 }
+
+#ifdef NATIVE_DESKTOP
+/* i386 futex(240) reads an eight-byte timeout, futex_time64(422)
+ * reads a padded sixteen-byte one. For WAKE_OP 'd' is a count. */
+long runtime_futex32(unsigned nr, word a, word b, word c, word d, word e, word f)
+{
+    return futex(a, b, c, d, e, f, nr == 240 ? TS32 : TS64_I386);
+}
+#endif
 
 static long sys_info(word addr)
 {
@@ -2098,6 +2162,7 @@ void runtime_init(void)
     maps.compat = maps.direct_loader = 0;
     maps.heap32_start = 0;
     current.pending.signo = 0;
+    local.cancels = 0;
     saved_signals[running].stack = 0;
     local.alt = (struct altstack){0};
 #ifdef NATIVE_DIAGNOSTICS
@@ -2519,6 +2584,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         word pending = 0;
 #ifdef NATIVE_DESKTOP
         if (current.pending.signo) pending = local.mask & CHLD_BIT;
+        if (local.cancels) pending |= local.mask & CANCEL_BIT;
 #endif
         return b == 8 ? put(a, &pending, 8) : -EINVAL;
     }
@@ -2563,7 +2629,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a && put(a, &now, 8)) return -EFAULT;
         return now;
     }
-    case 202: return futex(a, (unsigned)b, (unsigned)c, d, e, (unsigned)f);
+    case 202: return futex(a, (unsigned)b, (unsigned)c, d, e, (unsigned)f, TS64);
     case 203: /* sched_setaffinity: CPU 0 is the only online CPU */
         if ((int)a < 0 || !b) return -EINVAL;
         if (!process_state((int)a)) return -ESRCH;

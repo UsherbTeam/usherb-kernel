@@ -3,7 +3,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <sched.h>
+#include <time.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -138,9 +140,40 @@ static int group_exit(enum mode mode)
     return 0;
 }
 
+static int timed_waits(void)
+{
+    unsigned val = 0;
+    int32_t old[2] = {0, 2000000};
+    struct { int64_t sec; int32_t ns; uint32_t padding; } wide = {0, 2000000, ~0u};
+    CHECK(syscall(240, &val, FUTEX_WAIT_PRIVATE, 0, old, NULL, 0) == -1 && errno == ETIMEDOUT);
+    CHECK(syscall(422, &val, FUTEX_WAIT_PRIVATE, 0, &wide, NULL, 0) == -1 && errno == ETIMEDOUT);
+    old[1] = 1000000000;
+    CHECK(syscall(240, &val, FUTEX_WAIT_PRIVATE, 0, old, NULL, 0) == -1 && errno == EINVAL);
+    CHECK(syscall(240, &val, FUTEX_WAIT_PRIVATE, 0, (void *)1, NULL, 0) == -1 && errno == EFAULT);
+    old[1] = 0;
+    CHECK(syscall(240, &val, FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME, 0,
+                  old, NULL, FUTEX_BITSET_MATCH_ANY) == -1 && errno == ETIMEDOUT);
+
+    /* Exercise the same glibc path as applications waiting for another thread. */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+    struct timespec deadline;
+    CHECK(!pthread_mutex_lock(&lock) && !clock_gettime(CLOCK_REALTIME, &deadline));
+    deadline.tv_nsec += 20000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000;
+    }
+    CHECK(pthread_cond_timedwait(&ready, &lock, &deadline) == ETIMEDOUT);
+    CHECK(!pthread_mutex_unlock(&lock) && !pthread_cond_destroy(&ready));
+    CHECK(!pthread_mutex_destroy(&lock));
+    puts("i386 timed futex and glibc condition variable OK");
+    return 0;
+}
+
 int main(void)
 {
-    if (actions() || thread_exit() || group_exit(EXIT) ||
+    if (timed_waits() || actions() || thread_exit() || group_exit(EXIT) ||
         group_exit(READ_ONLY) || group_exit(EXEC64)) return 1;
     puts("signals32 OK");
     return 0;

@@ -49,6 +49,7 @@ def session(home=None, video="vmware", expect_home=True, nat=False):
                 print("mmap ENOMEM (pid, requested MiB, low 16 bits)",
                       [(p, opt) for p, nr, status, opt in events if nr == 0x7ff9][-20:])
                 print("Syscall counts", Counter(events).most_common(10))
+                print("tgkill", [e for e in events if e[1] == 234][-8:])
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
                 print("Mapping and IPC", [e for e in events if e[1] in (25,42,49,50,53,54,55,77,288,319) and e[2] != -4096][-35:])
                 print("mremap", [e for e in events if e[1] == 25][-30:])
@@ -132,14 +133,17 @@ def multilib():
         vm.run("crossmsg", "crossmsg OK", timeout=60)
         vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 signals32", "signals32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/valve32", "valve32 OK", timeout=70)
+        vm.run("desktopuser --lib32 /usr/bin/inet32 --offline", "inet32 offline OK", timeout=60)
+        vm.run("pthreadcancel", "pthreadcancel OK", timeout=45)
+        (MACHINE.parent / "pthreadcancel-ok").touch()
         (MACHINE.parent / "ipc32-ok").touch()
     (MACHINE.parent / "crossmsg-ok").touch()
 
 
-def observe_steam(vm, download=False):
+def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
-    cmd = "steam-probe --run" if download else "desktopuser --lib32 /opt/audit/steam"
+    cmd = "steam-probe --run" if download or reuse else "desktopuser --lib32 /opt/audit/steam"
     offset = Path("trace.bin").stat().st_size
     vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
     vm.process.stdin.flush()
@@ -161,7 +165,10 @@ def observe_steam(vm, download=False):
         if log.endswith(PROMPT):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
-    save_frame(vm, "native-steam-download" if download else "native-steam-probe")
+    suffix = "cached" if reuse else "download" if download else "probe"
+    save_frame(vm, "native-steam-" + suffix)
+    if reuse and (b"Downloading " in log or b"Starting Valve bootstrap on Usherb" not in log):
+        raise AssertionError("Offline restart did not reuse the verified Steam bootstrap")
     if download and b"Steam sealed i386 ELF SHA256 OK" not in log:
         raise AssertionError("Guest could not fetch and seal the Valve bootstrap")
     # Only this one executable in the fresh VM uses int 0x80 here.
@@ -172,7 +179,14 @@ def observe_steam(vm, download=False):
         raise AssertionError("No sustained i386 execution from the Valve package")
     print("Steam i386 bootstrap entered the kernel", len(seen), "times")
     print("Steam i386 last calls", seen[-20:])
+    if not log.endswith(PROMPT):
+        scheduler_snapshot(vm)
     print("Steam UI and login: UNCONFIRMED")
+    if download or reuse:
+        if b"Steam Client launched with:" not in log:
+            raise AssertionError("Steam bootstrap did not reach its startup message")
+        if b"The futex facility returned an unexpected error code" in log:
+            raise AssertionError("i386 glibc aborted a futex wait")
 
 
 def check_valve_libraries():
@@ -205,6 +219,7 @@ def scheduler_snapshot(vm):
     data = path.read_bytes()
     path.unlink()
     rows = []
+    joins = []
     for offset in range(0, len(data), 1280):
         pid, group, status, execed, stopped, changed, fatal, parent, held, leader, state = \
             struct.unpack_from("<11i", data, offset + 1184)
@@ -214,12 +229,17 @@ def scheduler_snapshot(vm):
             print("Scheduler layout changed, skipping diagnostic")
             return
         nr, arg, op = struct.unpack_from("<3Q", data, offset)
+        if state == 4 and nr == 202 and op == 265:
+            joins.append((pid, leader, struct.unpack_from("<Q", data, offset + 24)[0]))
         names = ("free", "run", "retry", "sleep", "futex", "vfork", "exited", "zombie")
         rows.append((pid, leader, names[state], nr if state in (2, 4) else None,
                      op if state == 4 else None))
     from collections import Counter
     print("Guest tasks by leader", len(rows), Counter(t[1] for t in rows))
     print("Guest tasks (pid, leader slot, state, syscall, futex op)", rows[:100])
+    living = {(pid, leader) for pid, leader, state, *_ in rows if state not in ("exited", "zombie")}
+    print("Possible thread joins (waiting TID, live TID in group)",
+          [(pid, tid if (tid, leader) in living else None) for pid, leader, tid in joins][:100])
 
 
 def client_pixels(w, h, frame):
@@ -264,6 +284,52 @@ def check_website(vm, log, direct):
         if not success:
             print(log[-2000:].decode(errors="replace"))
             scheduler_snapshot(vm)
+
+
+def check_navigation(vm):
+    """Reuse the same tab for a second, independent HTTPS origin and Back."""
+    from kde import type_text
+    def transition(marker, name, reference, timeout):
+        start = time.monotonic()
+        tail = bytearray()
+        try:
+            while time.monotonic() - start < timeout:
+                if select.select([vm.process.stdout], [], [], .4)[0]:
+                    data = os.read(vm.process.stdout.fileno(), 8192)
+                    if not data:
+                        break
+                    tail.extend(data)
+                    del tail[:-96000]
+                if any(m in tail for m in (b"native exit", b"User fault", b"Halted.")):
+                    break
+                if marker not in tail:
+                    continue
+                # A changed title alone could be a pending navigation. Require
+                # the body of the new page to differ substantially as well.
+                pixels = client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
+                if (sum(x < 100 for x in pixels) > 40 and
+                        sum(abs(x-y) > 30 for x, y in zip(pixels, reference)) > 2500):
+                    time.sleep(4)
+                    print(name, "page transition after", round(time.monotonic()-start, 1), "seconds")
+                    return client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
+                time.sleep(.5)
+            raise AssertionError("Browser did not finish " + name)
+        finally:
+            save_frame(vm, "native-" + name)
+
+    initial = client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
+    key(vm, "l", "ctrl")
+    time.sleep(2)
+    type_text(vm, "https")
+    key(vm, "semicolon", "shift")
+    type_text(vm, "//www.kernel.org/")
+    time.sleep(4)
+    key(vm, "ret")
+    second = transition(b"Wayland saw the Kernel Archives title", "firefox-second", initial, 180)
+    key(vm, "left", "alt")
+    transition(b"Wayland saw the Example Domain title", "firefox-back", second, 100)
+    print("Firefox cross-site navigation and history OK")
+    (MACHINE.parent / "firefox.history-ok").touch()
 
 
 def check_firefox_page(vm, direct, online=False):
@@ -318,7 +384,8 @@ def check_firefox_page(vm, direct, online=False):
             if online:
                 done.set()
                 worker.join()
-                return check_website(vm, tail, False)
+                check_website(vm, tail, False)
+                return check_navigation(vm)
         deadline = time.monotonic() + (150 if direct else 240)
         while time.monotonic() < deadline:
             time.sleep(.5)
@@ -519,6 +586,15 @@ if __name__ == "__main__":
                     scheduler_snapshot(vm)
                     raise
             (MACHINE.parent / "windows-ok").touch()
+        elif sys.argv[1:] == ["qt-window"]:
+            from qtwindows import run_qt_windows
+            with session() as vm:
+                try:
+                    run_qt_windows(vm)
+                except (AssertionError, TimeoutError, RuntimeError):
+                    save_frame(vm, "native-qt-failed")
+                    raise
+            (MACHINE.parent / "qt-window-ok").touch()
         elif sys.argv[1:] == ["network"]:
             from internet import test_network
             test_network(session, MACHINE.parent)
@@ -529,8 +605,14 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
         elif sys.argv[1:] == ["steam-start"]:
-            with session(nat=True) as vm:
+            # Private, disposable Home. Never put proprietary files in the release.
+            disk = Path.cwd() / "data.raw"
+            subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
+            with session(disk, nat=True) as vm:
                 observe_steam(vm, download=True)
+            with session(disk) as vm:
+                observe_steam(vm, reuse=True)
+            print("Steam offline bootstrap restart OK")
         elif sys.argv[1:] == ["steam-fetch"]:
             with session(nat=True) as vm:
                 vm.run("steam-probe --check", "Steam sealed i386 ELF SHA256 OK", timeout=270)

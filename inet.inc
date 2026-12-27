@@ -646,31 +646,34 @@ static void inet_input(unsigned n)
 
 void inet_pump(void)
 {
-    /* Also service the last completed flow during its short FIN linger. */
-    if (!clients) {
-        if (!retired) return;
-        if (pool->closed[(retired - 1) % FINISHED].until <= net_millis()) {
-            retired = 0;
-            return;
-        }
-    }
     if (!online) {
         /* A synchronous transfer may have noticed a NIC failure first. */
         if (inet_was_online) inet_invalidate();
         return;
     }
-    if (lease_expired() || !nic_connected()) {
+    unsigned long now = net_millis();
+    int due = dynamic && expires && now >= renewal.next;
+    if (!clients && !due) {
+        /* After each request allow a brief receive window even if the
+           browser closed every fd. Avoid polling an idle NIC indefinitely. */
+        if (retired && pool->closed[(retired - 1) % FINISHED].until <= now)
+            retired = 0;
+        if (!retired && !(dynamic && renewal.pending && now - renewal.sent < 4000)) return;
+    }
+    if ((expires && now >= expires) || !nic_connected()) {
         inet_invalidate();
         online = 0;
         return;
     }
+    if (due) renew_lease(now);
     for (unsigned i = 0; i < 48 && online; ++i) {
         int n = receive();
         if (n < 0) { inet_invalidate(); return; }
         if (!n) break;
     }
+    if (!online) { inet_invalidate(); return; }
     if (!clients) return;
-    unsigned long now = net_millis();
+    now = net_millis();
     /* Bound the amount of output work per pass. Rotate the first client
        even under continuous input or a saturated sender. */
     unsigned start = cursor;
