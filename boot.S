@@ -291,11 +291,18 @@ syscall_return:
     pushq %rcx
     iretq
 
-.global irq_wake, irq_timer
+/* Only wake the polling loop. A slave IRQ also occupies master IRQ2. */
+.global irq_slave_wake, irq_wake, irq_timer
+irq_slave_wake:
+    pushq %rax
+    movb $0x20, %al
+    outb %al, $0xa0
+    jmp .Leoi_master
 irq_timer:
 irq_wake:
     pushq %rax
     movb $0x20, %al
+.Leoi_master:
     outb %al, $0x20
     popq %rax
     iretq

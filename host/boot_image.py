@@ -76,6 +76,7 @@ def build(target, archives):
     for stage in "123":
         files["etc/runit/" + stage] = (True, (ROOT / "init" / stage).read_bytes())
     include_calculator(files, runtime, binaries)
+    files["usr/bin/wmtest"] = (True, (ROOT / "build/wmtest").read_bytes())
     save(target, files, manifest)
 
 

@@ -131,6 +131,101 @@ class Console:
                 raise AssertionError(f"{cmd}: VGA font or text mode not restored")
             print(f"\n{cmd}: 800x600 pixels, keyboard and text restoration passed")
 
+    def check_workspace(self):
+        """Drive a foreground fbdev + evdev client via the *virtual* PS/2 ports."""
+        self.run("ls /dev/input", "event0")
+        self.run("ls /dev/input", "event1")
+        old_mode = self.screenshot()[:2]
+        ready = b"wmtest ready. Esc in QEMU or Enter on serial to exit.\r\n"
+
+        def launch():
+            self.process.stdin.write(b"wmtest\n")
+            self.process.stdin.flush()
+            self.expect(ready, timeout=30)
+
+        def key(code):
+            self.qmp("send-key", keys=[{"type": "qcode", "data": code}],
+                     **{"hold-time": 30})
+            time.sleep(0.08)
+
+        def button(down):
+            event = {"type": "btn", "data": {"button": "left", "down": down}}
+            self.qmp("input-send-event", events=[event])
+
+        def motion(dx, dy):
+            self.qmp("input-send-event", events=[
+                {"type": "rel", "data": {"axis": "x", "value": dx}},
+                {"type": "rel", "data": {"axis": "y", "value": dy}},
+            ])
+
+        def pixel(rgb, x, y):
+            offset = 3 * (y*800 + x)
+            return int.from_bytes(rgb[offset:offset+3], "big")
+
+        def wait_for(message, condition):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                w, h, frame = self.screenshot()
+                if (w, h) == (800, 600) and condition(frame):
+                    return frame
+                time.sleep(0.05)
+            raise AssertionError(f"wmtest did not show {message}")
+
+        mint, amber, quiet, paper = 0x59e5bd, 0xffae72, 0x394b66, 0xe9f1fc
+        launch()
+        wait_for("initial focus", lambda f: pixel(f, 345, 266) == amber and
+                 pixel(f, 90, 112) == quiet)
+        try:
+            self.qmp("screendump", filename=str(ROOT / "build/wmtest.png"), format="png")
+        except RuntimeError:
+            (ROOT / "build/wmtest.ppm").write_bytes(Path("screen.ppm").read_bytes())
+
+        key("tab")
+        wait_for("focus change", lambda f: pixel(f, 90, 112) == mint)
+        # One physical key should produce two distinct, nonempty glyphs.
+        def glyph(frame, x):
+            return [sum(16 >> col for col in range(5)
+                        if pixel(frame, x+col*3+1, 233+row*3) == paper)
+                    for row in range(7)]
+        key("a")
+        wait_for("Russian letter Ef", lambda f:
+                 glyph(f, 113) == [4, 14, 21, 21, 21, 14, 4])
+        key("f2")
+        wait_for("English layout", lambda f: pixel(f, 378, 172) == paper)
+        key("a")
+        wait_for("English letter A", lambda f:
+                 glyph(f, 131) == [14, 17, 17, 31, 17, 17, 17])
+        key("right")
+        wait_for("keyboard move", lambda f: pixel(f, 90, 112) != mint and
+                 pixel(f, 102, 112) == mint)
+        # Cursor starts on the exposed title of the rear panel.
+        button(True)
+        wait_for("mouse focus and press", lambda f: pixel(f, 345, 266) == amber and
+                 pixel(f, 365, 435) == amber)
+        motion(50, 30)
+        wait_for("drag in both axes", lambda f: pixel(f, 345, 266) != amber and
+                 pixel(f, 395, 296) == amber and pixel(f, 735, 296) == amber)
+        button(False)
+        wait_for("mouse release", lambda f: pixel(f, 415, 465) == quiet)
+        motion(-50, -30)
+        wait_for("independent cursor", lambda f: pixel(f, 522, 284) == paper and
+                 pixel(f, 735, 296) == amber)
+        key("esc")
+        self.expect()
+        if self.screenshot()[:2] != old_mode:
+            raise AssertionError("wmtest did not restore text mode")
+        self.run("echo wm-exit=$?", "wm-exit=0")
+        for letter in ("p", "w", "d", "ret"):
+            key(letter)
+        if "pwd\n/\n" not in self.expect():
+            raise AssertionError("PS/2 keyboard did not return to Bash")
+        launch()
+        self.process.stdin.write(b"\n")
+        self.process.stdin.flush()
+        self.expect()
+        self.run("echo serial-exit=$?", "serial-exit=0")
+        print("\nwmtest: PS/2, RU/EN, focus, drag, release, Esc and serial exit passed")
+
     def check_keyboard_and_vga(self):
         for key in ("p", "w", "d", "ret"):
             self.qmp("send-key", keys=[{"type": "qcode", "data": key}],
@@ -207,6 +302,7 @@ def test():
         vm.run("bash -c 'cd /tmp; pwd'", "/tmp")
         vm.run("pwd", "/")
         vm.check_graphics()
+        vm.check_workspace()
         # Recovery shell cannot pass these. Check Bash's own version and parser.
         version = vm.run('printf "BASH_VERSION=%s\\n" "$BASH_VERSION"')
         if not re.search(r"^BASH_VERSION=5\.\d+.*$", version, re.M):
@@ -325,6 +421,7 @@ def test():
         vm.expect(timeout=45)
         vm.run("fbtest info", "Framebuffer unavailable")
         vm.run("fbtest kernel", "Framebuffer unavailable")
+        vm.run("wmtest", "Framebuffer unavailable")
         vm.run("echo serial-ok", "serial-ok")
         vm.process.stdin.write(b"exit\n")
         vm.process.stdin.flush()

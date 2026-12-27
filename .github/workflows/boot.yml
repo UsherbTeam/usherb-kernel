@@ -120,6 +120,7 @@ jobs:
             build/usherb.iso
             build/empty.img
             build/fbtest.p*
+            build/wmtest.p*
             run.sh
             host/packages.py
             host/dependencies.py
@@ -130,6 +131,8 @@ jobs:
             host/python_runtime.py
             host/serve.py
             examples/pixels.py
+            examples/wmtest.c
+            examples/wmfont.h
             hrghuiet.py
             user/fbtest.h
             fbdev.h

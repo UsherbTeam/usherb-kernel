@@ -12,7 +12,7 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -I. -MMD -MP
 OBJECTS := build/boot.o build/kernel.o build/string.o build/fs.o build/shell.o \
            build/loader.o build/runtime.o build/vfs.o build/process.o build/packages.o build/applets.o \
-           build/ide.o build/rtl8139.o build/net.o build/online.o build/display.o build/framebuffer.o
+           build/ide.o build/rtl8139.o build/net.o build/online.o build/display.o build/framebuffer.o build/input.o
 
 .PHONY: all clean run run-serial test bump-patch
 all: build/usherb.iso $(DISK)
@@ -49,8 +49,12 @@ build/usherb.elf: build/kernel.elf
 	$(OBJCOPY) -O elf32-i386 $< $@
 	grub-file --is-x86-multiboot $@
 
+# Freestanding Linux-ABI example, executed in user mode.
+build/wmtest: examples/wmtest.c examples/wmfont.h Makefile | build
+	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,--build-id=none $< -o $@
+
 # Host-side package extraction only, no maintainer scripts.
-build/packages.tar: hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
+build/packages.tar: build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build
 	mkdir -p build/debs
 	# Hosted runners can have a newer Git installed from a removed PPA.
 	# Select the newest indexed amd64 binary, ignoring dpkg-only versions.
@@ -89,4 +93,4 @@ test: build/usherb.iso
 clean:
 	rm -rf build
 
--include $(OBJECTS:.o=.d) build/tools.d
+-include $(OBJECTS:.o=.d) build/tools.d build/wmtest.d

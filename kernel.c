@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "kernel.h"
+#include "input.h"
 #include "display.h"
 #include "packages.h"
 #include "net.h"
@@ -26,9 +27,8 @@ static inline void out8(uint16_t port, uint8_t value) {
     __asm__ volatile ("outb %0, %1" :: "a"(value), "Nd"(port));
 }
 
-/* Console input is consumed synchronously, with interrupts only enabled
-   around HLT. Keep the BIOS timer as a fallback in addition to PS/2 and
-   serial wakeups, so missing an edge cannot leave the console asleep. */
+/* IRQ handlers only acknowledge wakeups. The polling loops consume data.
+   Keep the BIOS timer as a fallback in case an input edge is missed. */
 struct gate {
     uint16_t low, selector;
     uint8_t ist, flags;
@@ -37,12 +37,19 @@ struct gate {
 } __attribute__((packed));
 
 static struct gate idt[48];
-extern void irq_wake(void);
+extern void irq_wake(void), irq_slave_wake(void);
 
+/* Always allow IRQ0 (PIT), IRQ1 (keyboard) and IRQ4 (UART). Open the
+   cascade on master IRQ2 and slave IRQ12 only for a live mouse session. */
+void mouse_irq(int enabled) {
+    out8(0xa1, enabled ? 0xef : 0xff);
+    out8(0x21, enabled ? 0xe8 : 0xec);
+}
 
 static void init_interrupts(void) {
     for (unsigned i = 0; i < 48; i++) {
-        uintptr_t fn = (uintptr_t)(i < 32 ? fault_handlers[i] : irq_wake);
+        uintptr_t fn = (uintptr_t)(i < 32 ? fault_handlers[i] :
+                                   i < 40 ? irq_wake : irq_slave_wake);
         idt[i] = (struct gate){fn, 8, 0, 0x8e, fn >> 16, fn >> 32, 0};
     }
     const struct {
@@ -56,7 +63,7 @@ static void init_interrupts(void) {
     out8(0x21, 0x20); out8(0xa1, 0x28);
     out8(0x21, 4);    out8(0xa1, 2);
     out8(0x21, 1);    out8(0xa1, 1);
-    out8(0x21, 0xec); out8(0xa1, 0xff);
+    mouse_irq(0);
 }
 
 static void init_serial(void) {
@@ -136,51 +143,6 @@ void console_write(const char *s) {
     while (*s) console_putc(*s++);
 }
 
-/* BIOS-initialized PC keyboard, translated scan set 1, US layout. */
-static int key_event(uint8_t sc) {
-    static const char plain[] =
-        "\0\0331234567890-=\b\t"
-        "qwertyuiop[]\n\0"
-        "asdfghjkl;'\x60\0\\"
-        "zxcvbnm,./\0*\0 ";
-    static const char shifted[] =
-        "\0\033!@#$%^&*()_+\b\t"
-        "QWERTYUIOP{}\n\0"
-        "ASDFGHJKL:\"~\0|"
-        "ZXCVBNM<>?\0*\0 ";
-    static bool extended, ctrl, caps;
-    static unsigned shift;
-    if (sc == 0xe0) {
-        extended = true;
-        return -1;
-    }
-    bool ext = extended;
-    extended = false;
-    bool down = !(sc & 0x80);
-    unsigned key = sc & 0x7f;
-    if (key == 0x1d) {
-        ctrl = down;
-        return -1;
-    }
-    if (ext) {
-        if (down && key == 0x1c) return '\n';
-        if (down && key == 0x35) return '/';
-        return -1;
-    }
-    if (key == 0x2a || key == 0x36) {
-        unsigned mask = key == 0x2a ? 1 : 2;
-        shift = down ? shift | mask : shift & ~mask;
-        return -1;
-    }
-    if (!down) return -1;
-    if (key == 0x3a) caps = !caps;
-    if (key >= sizeof(plain) - 1 || !plain[key]) return -1;
-    char c = plain[key];
-    bool letter = c >= 'a' && c <= 'z';
-    if (ctrl && letter) return c - 'a' + 1;
-    return (!!shift != (letter && caps)) ? shifted[key] : c;
-}
-
 static int serial_event(uint8_t c) {
     static bool previous_cr;
     static unsigned escape;
@@ -208,22 +170,21 @@ static int serial_event(uint8_t c) {
     return c;
 }
 
+static int try_getc(void) {
+    int c = input_tty_char();
+    if (c >= 0) return c;
+    /* Bound a poll even if the UART keeps sending ignored escape bytes. */
+    for (unsigned i = 0; serial && i < 64 && (in8(COM1 + 5) & 1); ++i) {
+        c = serial_event(in8(COM1));
+        if (c >= 0) return c;
+    }
+    return -1;
+}
+
 int console_getc(void) {
     for (;;) {
-        uint8_t status = in8(0x64);
-        if (status != 0xff && (status & 1)) {
-            uint8_t sc = in8(0x60);
-            if (!(status & 0xe0)) {
-                int c = key_event(sc);
-                if (c >= 0) return c;
-            }
-            continue;
-        }
-        if (serial && (in8(COM1 + 5) & 1)) {
-            int c = serial_event(in8(COM1));
-            if (c >= 0) return c;
-            continue;
-        }
+        int c = try_getc();
+        if (c >= 0) return c;
         __asm__ volatile ("sti; hlt; cli" ::: "memory");
     }
 }
@@ -240,50 +201,66 @@ _Noreturn void machine_reboot(void) {
     machine_halt();
 }
 
-/* Bash runs without readline. Hold a canonical line for its small reads. */
-int tty_read(char *dst, unsigned long count) {
-    static char line[1024];
-    static unsigned pos, end;
-    if (!count) return 0;
-    if (pos == end) {
-        pos = end = 0;
-        int full = 0;
-        for (;;) {
-            int c = console_getc();
-            if (c == 4 && !full) break; /* EOF must never submit a truncated command. */
-            if (c == 3 || c == 21) {
-                end = 0;
-                full = 0;
-                console_write(c == 3 ? "^C\n" : "^U\n");
-                line[end++] = '\n';
-                break;
+/* Poll and read share one canonical line. An empty complete line is a
+   pending EOF, consumed by the next nonzero-length read exactly once. */
+static struct {
+    char line[1024];
+    unsigned pos, end;
+    bool complete, full;
+} tty;
+
+int tty_ready(void) {
+    if (tty.complete) return 1;
+    for (unsigned i = 0; i <= sizeof tty.line; ++i) {
+        int c = try_getc();
+        if (c < 0) return 0;
+        if (c == 4 && !tty.full) {
+            tty.complete = true;
+            return 1;
+        }
+        if (c == 3 || c == 21) {
+            tty.end = 0;
+            console_write(c == 3 ? "^C\n" : "^U\n");
+            tty.line[tty.end++] = '\n';
+            tty.complete = true;
+            return 1;
+        }
+        if (c == '\n' || c == 4) {
+            console_putc('\n');
+            if (tty.full) {
+                console_write("Input too long. Line discarded.\n");
+                tty.end = 0;
             }
-            if (c == '\n' || c == 4) {
-                console_putc('\n');
-                if (full) {
-                    console_write("Input too long. Line discarded.\n");
-                    end = 0;
-                }
-                line[end++] = '\n';
-                break;
-            }
-            if (full) continue;
-            if (c == '\b' || c == 127) {
-                if (end) { --end; console_putc('\b'); }
-            } else if (c == '\t' || (c >= 32 && c <= 126)) {
-                if (end >= sizeof line - 1) full = 1;
-                else {
-                    if (c == '\t') c = ' ';
-                    line[end++] = (char)c;
-                    console_putc(c);
-                }
+            tty.line[tty.end++] = '\n';
+            tty.complete = true;
+            return 1;
+        }
+        if (tty.full) continue;
+        if (c == '\b' || c == 127) {
+            if (tty.end) { --tty.end; console_putc('\b'); }
+        } else if (c == '\t' || (c >= 32 && c <= 126)) {
+            if (tty.end == sizeof tty.line - 1) tty.full = true;
+            else {
+                if (c == '\t') c = ' ';
+                tty.line[tty.end++] = (char)c;
+                console_putc(c);
             }
         }
     }
-    unsigned n = end - pos;
+    return 0;
+}
+
+int tty_read(char *dst, unsigned long count) {
+    if (!count) return 0;
+    while (!tty_ready()) __asm__ volatile ("sti; hlt; cli" ::: "memory");
+    unsigned n = tty.end - tty.pos;
     if (count < n) n = count;
-    memcpy(dst, line + pos, n);
-    pos += n;
+    if (n) memcpy(dst, tty.line + tty.pos, n);
+    tty.pos += n;
+    if (tty.pos == tty.end) {
+        tty.pos = tty.end = 0;
+        tty.full = tty.complete = false;
+    }
     return (int)n;
 }
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Linux x86-64 file ABI for ext2 text files and read-only package images. */
+/* Linux x86-64 file ABI for ext2, read-only package images and devices. */
 #include "vfs.h"
 #include "arch.h"
 #include "display.h"
@@ -7,6 +7,7 @@
 #include "framebuffer.h"
 #include "fb_draw.h"
 #include "fs.h"
+#include "input.h"
 #include "kernel.h"
 #include "packages.h"
 #include "string.h"
@@ -14,7 +15,6 @@
 #include <stdint.h>
 
 #include "runtime.h"
-extern int tty_read(char *dst, unsigned long count);
 extern const char *process_path(void);
 extern const char *process_init_path(void);
 
@@ -29,7 +29,7 @@ enum {
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
     NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
 };
-enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE, PACKAGE_NODE, FB_NODE };
+enum kind { FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, COMMAND, LINK_NODE, PIPE_NODE, PACKAGE_NODE, FB_NODE, INPUT_NODE };
 
 /* These queues live in kernel memory across a synchronous child. Counts are
  * open descriptions, so dup and inheritance only affect file.refs. */
@@ -57,7 +57,7 @@ static int status(int fs_result)
 struct file {
     unsigned refs, flags;
     enum kind kind;
-    union { size_t pos; struct channel *pipe; };
+    union { size_t pos; struct channel *pipe; int device; };
     char path[PATH];
 };
 struct descriptor { struct file *file; int cloexec; };
@@ -79,11 +79,31 @@ int vfs_readable(int fd)
     struct file *f = get(fd);
     if (!f) return -EBADF;
     if ((f->flags & 3) == 1) return 0;
+    if (f->kind == INPUT_NODE) return input_ready(f->device);
     if (f->kind == PIPE_NODE)
         return f->pipe->length != 0 || !f->pipe->writers; /* data or EOF */
-    /* Only the blocking reader can sample the console. Other reads,
-     * including EOF on regular files, complete without waiting. */
-    return f->kind != TTY_NODE;
+    return f->kind == TTY_NODE ? tty_ready() : 1;
+}
+
+short vfs_poll(int fd, short events)
+{
+    enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256 };
+    struct file *f = get(fd);
+    if (!f) return NVAL;
+    short result = 0;
+    if (events & (IN | RDNORM)) {
+        int ready = vfs_readable(fd);
+        if (ready < 0) return ERR;
+        if (ready) result |= events & (IN | RDNORM);
+    }
+    if (f->kind == PIPE_NODE && (f->flags & 3) != 1 && !f->pipe->writers)
+        result |= HUP;
+    if (f->flags & 3) {
+        if (f->kind == PIPE_NODE && !f->pipe->readers) result |= ERR;
+        else if (f->kind != PIPE_NODE || f->pipe->length < PIPE_SIZE)
+            result |= events & (OUT | WRNORM);
+    }
+    return result;
 }
 
 int vfs_framebuffer(int fd)
@@ -97,6 +117,7 @@ static void drop(int fd)
     struct file *f = get(fd);
     if (f && --f->refs == 0) {
         if (f->kind == FB_NODE) display_release();
+        if (f->kind == INPUT_NODE) input_close(f->device);
         if (f->kind == PIPE_NODE) {
             if ((f->flags & 3) != 1) --f->pipe->readers;
             if (f->flags & 3) --f->pipe->writers;
@@ -265,6 +286,23 @@ static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
 static int proc_dir(const char *p) { return EQ(p, "/proc/self") || EQ(p, "/proc/1"); }
 static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
 
+/* Reserve the entire input directory. A missing event device must never
+ * turn into an ordinary file on the optional data disk. */
+#define INPUT_DIR "/dev/input"
+static const char *const input_paths[] = { INPUT_DIR "/event0", INPUT_DIR "/event1" };
+
+static int input_child(const char *p)
+{
+    return !strncmp(p, INPUT_DIR "/", sizeof INPUT_DIR);
+}
+
+static int input_device(const char *p)
+{
+    for (unsigned i = 0; i < COUNT(input_paths); ++i)
+        if (EQ(p, input_paths[i])) return (int)i;
+    return -1;
+}
+
 /* One physical console, with the usual Linux device aliases. */
 static const struct { const char *path; unsigned rdev; } terminals[] = {
     {"/dev/tty", 0x500}, {"/dev/console", 0x501}, {"/dev/tty0", 0x400}
@@ -313,7 +351,7 @@ static const char *link_target(const char *p)
  * Packages can add siblings, but never override built-ins or device/proc nodes. */
 static int base_dir(const char *p)
 {
-    return proc_dir(p) || fd_dir(p) || EQ(p, "/dev") || EQ(p, "/proc") ||
+    return proc_dir(p) || fd_dir(p) || EQ(p, INPUT_DIR) || EQ(p, "/dev") || EQ(p, "/proc") ||
            EQ(p, "/usr") || EQ(p, "/run") || bin(p) || EQ(p, "/");
 }
 
@@ -339,6 +377,7 @@ static int is_directory(const char *p)
     const char *target = link_target(p);
     if (target) p = target;
     if (virtual_dir(p)) return 0;
+    if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     size_t unused;
     if (tty_device(p) || framebuffer(p) || command(p) || package_file(p, &unused))
         return -ENOTDIR;
@@ -409,6 +448,7 @@ static int inspect(const char *path, size_t *size)
         return process_wants_reboot() ? COMMAND : -ENOENT;
     if (pipe_target(path)) return PIPE_NODE;
     if (tty_device(path)) return TTY_NODE;
+    if (input_child(path)) return input_device(path) >= 0 ? INPUT_NODE : -ENOENT;
     if (EQ(path, "/dev/null")) return NULL_NODE;
     /* Reserve the device name even without a display: O_CREAT must never
      * fall through to the data disk. Merely looking up fb0 does not switch modes. */
@@ -438,6 +478,7 @@ static int open_file(const char *p, unsigned flags)
     size_t size;
     int type = inspect(p, &size);
     if (type == -ENOENT && (flags & CREATE) && !(flags & DIRECTORY)) {
+        if (input_child(p)) return -EROFS;
         TRY(status(fs_touch(p)));
         /* A new inode is empty. Do not truncate it again or flush a second
            metadata transaction while opening a new redirected file. */
@@ -457,10 +498,16 @@ static int open_file(const char *p, unsigned flags)
         if ((flags & 3) == 3) return -EINVAL;
         if (display_acquire() < 0) return -ENODEV;
     }
+    if (type == INPUT_NODE) {
+        /* Only the first open claims the stream. dup and fork share its
+         * status flags and queue until drop releases the last reference. */
+        if (flags & (3 | TRUNC)) return -EACCES;
+        f->device = input_device(p);
+        TRY(input_open(f->device));
+    } else f->pos = 0;
     f->refs = 1;
     f->flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC);
     f->kind = type;
-    f->pos = 0;
     strcpy(f->path, p);
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
     return fd;
@@ -531,11 +578,16 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
     if (!count) return 0;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
+    if (f->kind == INPUT_NODE)
+        return input_read(f->device, buf, count, !!(f->flags & NONBLOCK));
     if (f->kind == PIPE_NODE) return pipe_io(f->pipe, buf, count, writing);
     if (f->kind == DIR_NODE) return -EISDIR;
     if (f->kind == NULL_NODE) return writing ? (long)count : 0;
     if (f->kind == TTY_NODE) {
-        if (!writing) return tty_read(buf, count);
+        if (!writing) {
+            if (count && (f->flags & NONBLOCK) && !tty_ready()) return -EAGAIN;
+            return tty_read(buf, count);
+        }
         if (count == 7 && !memcmp(buf, "\033[2J\033[H", 7)) {
             console_clear();
             return 7;
@@ -586,6 +638,8 @@ void vfs_output(int fd, const char *text)
 static long vectored(int fd, unsigned long p, size_t count, int writing)
 {
     struct vector { unsigned long base, len; };
+    struct file *f = get(fd);
+    if (!f) return -EBADF;
     if (count > 1024) return -EINVAL;
     if (!user_ok(p, count * sizeof(struct vector))) return -EFAULT;
     long total = 0;
@@ -594,6 +648,10 @@ static long vectored(int fd, unsigned long p, size_t count, int writing)
         memcpy(&v, (void *)(p + i * sizeof v), sizeof v);
         if (!v.len) continue;
         if (!(writing ? user_ok : user_writable)(v.base, v.len)) return total ? total : -EFAULT;
+        /* A blocking readv must not wait for another batch of events once
+         * an earlier vector has already consumed the available records. */
+        if (total && !writing && f->kind == INPUT_NODE && vfs_readable(fd) <= 0)
+            break;
         long n = transfer(fd, (char *)v.base, v.len, writing);
         if (n < 0) return total ? total : n;
         total += n;
@@ -607,7 +665,7 @@ static long seek(int fd, long offset, int whence)
     struct file *f = get(fd);
     if (!f) return -EBADF;
     if (f->kind == NULL_NODE) return 0;
-    if (f->kind == TTY_NODE || f->kind == PIPE_NODE) return -ESPIPE;
+    if (f->kind == TTY_NODE || f->kind == PIPE_NODE || f->kind == INPUT_NODE) return -ESPIPE;
     size_t base = 0;
     if (whence == 1) base = f->pos;
     else if (whence == 2) {
@@ -650,7 +708,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
         s.size = strlen(target);
     } else type = inspect(p, &s.size);
     if (type < 0) return type;
-    if (type == FILE_NODE || (type == DIR_NODE && !proc_dir(p) && !fd_dir(p))) {
+    if (type == FILE_NODE || (type == DIR_NODE && !proc_dir(p) && !fd_dir(p) && !EQ(p, INPUT_DIR))) {
         int ino = fs_ino(p);
         if (ino > 0) s.ino = (unsigned)ino;
         else if (type == DIR_NODE && virtual_dir(p))
@@ -661,7 +719,13 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
         s.dev = 3;
     }
     switch (type) {
-    case DIR_NODE: s.mode = 0040755; s.links = 2; s.size = 1024; break;
+    case DIR_NODE:
+        s.mode = EQ(p, INPUT_DIR) ? 0040555 : 0040755;
+        s.links = 2; s.size = 1024; break;
+    case INPUT_NODE:
+        s.mode = 0020444;
+        s.rdev = (13u << 8) | (64u + input_device(p)); /* Linux evdev */
+        break;
     case TTY_NODE: s.mode = 0020666; s.rdev = tty_device(p); break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
@@ -682,6 +746,12 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
 
 int vfs_list(const char *p, void (*emit)(const char *, int))
 {
+    if (EQ(p, INPUT_DIR)) {
+        for (unsigned i = 0; i < COUNT(input_paths); ++i)
+            emit(input_paths[i] + sizeof INPUT_DIR, 0);
+        return 0;
+    }
+    if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     if (proc_dir(p)) {
         if (EQ(p, "/proc/1")) emit("exe", 0);
         else { emit("cwd", 0); emit("exe", 0); emit("fd", 1); }
@@ -710,7 +780,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (EQ(p, "/dev")) {
         for (unsigned i = 0; i < COUNT(terminals); ++i)
             emit(terminals[i].path + sizeof("/dev/") - 1, 0);
-        emit("null", 0); emit("fd", 1);
+        emit("null", 0); emit("fd", 1); emit("input", 1);
         if (display_ready()) emit("fb0", 0);
         emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
     }
@@ -722,7 +792,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 static struct {
     char *buf;
     size_t limit, used, index, skip;
-    int full, in_dev, in_proc;
+    int full, in_dev, in_input, in_proc;
 } listing;
 
 static void emit_entry(const char *name, int is_dir)
@@ -739,8 +809,12 @@ static void emit_entry(const char *name, int is_dir)
         for (unsigned i = 0; i < COUNT(terminals); ++i)
             if (EQ(name, terminals[i].path + sizeof("/dev/") - 1))
                 device = terminals[i].path;
+    } else if (listing.in_input) {
+        for (unsigned i = 0; i < COUNT(input_paths); ++i)
+            if (EQ(name, input_paths[i] + sizeof INPUT_DIR)) device = input_paths[i];
     }
     uint64_t ino = file_id(device ? device : name);
+    if (listing.in_dev && EQ(name, "input")) ino = file_id(INPUT_DIR);
     memset(p, 0, span);
     memcpy(p, &ino, 8);
     memcpy(p + 8, &listing.index, 8);
@@ -759,6 +833,7 @@ static long entries(int fd, unsigned long buf, size_t count)
     if (!user_writable(buf, count)) return -EFAULT;
     listing.buf = (char *)buf;
     listing.in_dev = EQ(f->path, "/dev");
+    listing.in_input = EQ(f->path, INPUT_DIR);
     listing.in_proc = proc_dir(f->path);
     listing.limit = count;
     listing.skip = f->pos;
@@ -879,10 +954,11 @@ static int fb_ioctl(unsigned request, unsigned long arg)
     return 0;
 }
 
-static int terminal(int fd, unsigned request, unsigned long arg)
+static long terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    if (f->kind == INPUT_NODE) return input_ioctl(f->device, request, arg);
     if (f->kind == FB_NODE)
         return request == USHERB_FB_DRAW ? draw_request(f, arg) : fb_ioctl(request, arg);
     if (f->kind == PIPE_NODE && request == 0x541b) { /* FIONREAD */
@@ -945,7 +1021,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 16: return terminal(fd, b, c);
     case 17: case 18: { /* pread64 / pwrite64 */
         if (!file) return -EBADF;
-        if (file->kind == TTY_NODE || file->kind == PIPE_NODE) return -ESPIPE;
+        if (file->kind == TTY_NODE || file->kind == PIPE_NODE || file->kind == INPUT_NODE)
+            return -ESPIPE;
         if ((long)d < 0) return -EINVAL;
         if (c && !(nr == 18 ? user_ok : user_writable)(b, c)) return -EFAULT;
         size_t saved = file->pos;
@@ -1005,7 +1082,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (kind < 0) return kind;
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
             !(kind == PACKAGE_NODE && pkg_exec(p))) return -EACCES;
-        if ((b & 2) && kind == COMMAND) return -EACCES;
+        if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE)) return -EACCES;
+        if ((b & 2) && EQ(p, INPUT_DIR)) return -EROFS;
         if ((b & 2) && (kind == PACKAGE_NODE ||
             (kind == DIR_NODE && virtual_dir(p) && fs_is_dir(p)))) return -EROFS;
         return 0;
@@ -1016,12 +1094,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
         size_t unused;
+        if (input_child(path)) return input_device(path) >= 0 ? -EEXIST : -EROFS;
         if (target || tty_device(path) || framebuffer(path) || command(path) || virtual_dir(path) ||
             package_file(path, &unused)) return -EEXIST;
         return status(fs_mkdir(path));
     }
     case 87: case 263: { /* unlink / unlinkat */
         if (nr == 263 && b) return -EOPNOTSUPP;
+        if (input_child(path)) return input_device(path) >= 0 ? -EACCES : -ENOENT;
         if (target || tty_device(path) || framebuffer(path) || command(path)) return -EACCES;
         size_t unused;
         if (package_file(path, &unused)) return -EROFS;

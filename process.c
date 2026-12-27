@@ -6,6 +6,7 @@
 #include "online.h"
 #include "kernel.h"
 #include "runtime.h"
+#include "rtl8139.h"
 #include "vfs.h"
 #include "string.h"
 
@@ -140,23 +141,47 @@ static long wait_child(long pid, unsigned long status, unsigned long usage)
 /* runit polls a nonblocking self-pipe before waitpid(WNOHANG). A child
  * that has already exited interrupts the wait, without a 14 second delay.
  * No general sleeping scheduler or asynchronous signal injection yet. */
-static long poll_read(unsigned long addr, unsigned long n, int timeout)
+static long poll_read(unsigned long addr, unsigned long n, unsigned long timeout)
 {
     struct poll_fd { int fd; short events, revents; } *fds = (void *)addr;
     if (n > 256) return -22;
     if (n && !user_writable(addr, n * sizeof(*fds))) return -14;
-    int ready = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        struct poll_fd *p = &fds[i];
-        p->revents = 0;
-        if (p->fd < 0) continue;
-        int state = vfs_readable(p->fd);
-        if (state < 0) p->revents = 32; /* POLLNVAL */
-        else if (state && (p->events & 1)) p->revents = 1;
-        if (p->revents) ++ready;
+    unsigned long start = timeout ? net_millis() : 0;
+    for (;;) {
+        int ready = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            struct poll_fd *p = &fds[i];
+            p->revents = p->fd < 0 ? 0 : vfs_poll(p->fd, p->events);
+            if (p->revents) ++ready;
+        }
+        if (ready || !timeout) return ready;
+        if (exited[depth].count) return -4; /* EINTR */
+        /* One extra tick accounts for the fractional first millisecond. */
+        unsigned long elapsed = net_millis() - start;
+        if (elapsed > timeout) return 0;
+        if (timeout - elapsed > 55)
+            __asm__ volatile ("sti; hlt; cli" ::: "memory");
+        else
+            __asm__ volatile ("pause");
     }
-    if (ready || !timeout) return ready;
-    return exited[depth].count ? -4 : -38;
+}
+
+static long ppoll_read(unsigned long addr, unsigned long n, unsigned long ts,
+                       unsigned long mask, unsigned long mask_size)
+{
+    if (mask) {
+        if (mask_size != sizeof(unsigned long)) return -22;
+        if (!user_ok(mask, mask_size)) return -14;
+        /* Cannot atomically replace a signal mask in the synchronous runtime. */
+        return -38;
+    }
+    if (!ts) return poll_read(addr, n, ~0UL);
+    long time[2];
+    if (!user_ok(ts, sizeof time)) return -14;
+    memcpy(time, (const void *)ts, sizeof time);
+    if (time[0] < 0 || (unsigned long)time[1] >= 1000000000) return -22;
+    if ((unsigned long)time[0] > (~0UL - 1000) / 1000) return -75;
+    return poll_read(addr, n, time[0] * 1000UL + (time[1] + 999999) / 1000000);
 }
 
 /* Linux-style argv insertion for the two interpreters in this image.
@@ -280,7 +305,8 @@ void syscall_dispatch(struct regs *r)
     long rc;
     switch (nr) {
     case SYS_ONLINE: rc = online_call(a, b, c); break;
-    case 7: rc = poll_read(a, b, (int)c); break;
+    case 7: rc = poll_read(a, b, (int)c < 0 ? ~0UL : (unsigned)c); break;
+    case 271: rc = ppoll_read(a, b, c, d, e); break;
     case 56: /* glibc fork uses clone with SIGCHLD and child TID flags */
         if ((a & ~0x01200000UL) != 17 || b) { rc = -22; break; }
         if ((a & 0x01000000) && !user_writable(d, 4)) { rc = -14; break; }

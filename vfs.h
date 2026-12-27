@@ -16,8 +16,10 @@ void vfs_output(int fd, const char *text);
 const unsigned char *vfs_mapping(int fd, unsigned long *size);
 /* Access bits for a framebuffer fd: read = 1, write = 2, other fd = 0. */
 int vfs_framebuffer(int fd);
-/* Read readiness: 1 for data or EOF, 0 for idle, -EBADF for a closed fd. */
+/* Poll without consuming input events. Return 1 for data or EOF, 0 for idle,
+ * or a negative errno for a closed fd or unavailable device. */
 int vfs_readable(int fd);
+short vfs_poll(int fd, short events);
 long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
               unsigned long d, unsigned long e, unsigned long f);
 
