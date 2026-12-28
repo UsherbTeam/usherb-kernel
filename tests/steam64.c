@@ -17,36 +17,28 @@
     fprintf(stderr, "steam64 prep: line %d failed (%s), errno %d\n", \
             __LINE__, #expr, errno); return 1; } } while (0)
 
-int main(int argc, char **argv)
+/* The immutable input envelopes are created only after the archive hash and
+ * exact member names have been checked. Destination paths are fixed here. */
+static int stage(const char *version, const char *name)
 {
     static const char header[] = "USHERB-STEAM64\n";
     static unsigned char buf[128 * 1024];
-    char path[80];
+    char path[160], dest[160];
     struct stat st;
-    CHECK(argc == 2 && (!strcmp(argv[1], "1792618285") || !strcmp(argv[1], "1797911173")));
-    CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
-          getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
-    umask(0077);
-    snprintf(path, sizeof path, "/opt/audit/steam64-%s", argv[1]);
+    int program = !strcmp(name, "steamrt64/steam");
+    int len = snprintf(path, sizeof path, "/opt/audit/steam64-%s%s%s", version,
+                     program ? "" : "-ui/", program ? "" : name);
+    CHECK(len > 0 && len < (int)sizeof path);
+    len = snprintf(dest, sizeof dest, ROOT "/%s", name);
+    CHECK(len > 0 && len < (int)sizeof dest);
+    printf("Steam audit staging %s\n", name);
     int src = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     CHECK(src >= 0 && !fstat(src, &st) && S_ISREG(st.st_mode) && !(st.st_mode & 0111));
     off_t size = st.st_size - (off_t)(sizeof header - 1);
-    CHECK(size >= 64 && size <= (16 << 20));
+    CHECK(size >= 8 && size <= (program ? 16 << 20 : 32 << 20));
     CHECK(read(src, buf, sizeof header - 1) == (ssize_t)sizeof header - 1 &&
           !memcmp(buf, header, sizeof header - 1));
-    /* Require a new Steam installation, never touch an existing one. */
-    const char *dirs[] = {DESKTOP_HOME "/.local", DESKTOP_HOME "/.local/share"};
-    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
-        CHECK(!mkdir(dirs[i], 0700) || errno == EEXIST);
-        CHECK(!lstat(dirs[i], &st) && S_ISDIR(st.st_mode) && st.st_uid == DESKTOP_UID);
-    }
-    CHECK(!mkdir(ROOT, 0700) && !mkdir(ROOT "/steamrt64", 0700));
-    /* Model a previously updated installation, including the two
-       spellings used for the links on opposite sides of its restart. */
-    CHECK(!mkdir(DESKTOP_HOME "/.steam", 0700) || errno == EEXIST);
-    CHECK(!symlink(ROOT "/", DESKTOP_HOME "/.steam/root"));
-    CHECK(!symlink(ROOT, DESKTOP_HOME "/.steam/steam"));
-    int dst = open(CLIENT, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
+    int dst = open(dest, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, program ? 0700 : 0600);
     CHECK(dst >= 0);
     off_t copied = 0;
     while (copied < size) {
@@ -62,6 +54,46 @@ int main(int argc, char **argv)
         copied += n;
     }
     CHECK(!close(src) && !close(dst));
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    static const char *const ui[] = {
+        "clientui/fonts/GoNotoKurrent-Regular.ttf",
+        "clientui/fonts/GoNotoKurrent-Bold.ttf",
+        "clientui/fonts/clientui.uifont",
+        "public/steambootstrapper_english.txt",
+    };
+    struct stat st;
+    CHECK(argc == 3 && (!strcmp(argv[1], "1792618285") || !strcmp(argv[1], "1797911173")));
+    CHECK(!strcmp(argv[2], "xwin") || !strcmp(argv[2], "sdl"));
+    CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
+          getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
+    umask(0077);
+    /* Require a new Steam installation, never touch an existing one. */
+    const char *dirs[] = {DESKTOP_HOME "/.local", DESKTOP_HOME "/.local/share"};
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
+        CHECK(!mkdir(dirs[i], 0700) || errno == EEXIST);
+        CHECK(!lstat(dirs[i], &st) && S_ISDIR(st.st_mode) && st.st_uid == DESKTOP_UID);
+    }
+    CHECK(!mkdir(ROOT, 0700) && !mkdir(ROOT "/steamrt64", 0700));
+    /* Model a previously updated installation, including the two
+       spellings used for the links on opposite sides of its restart. */
+    CHECK(!mkdir(DESKTOP_HOME "/.steam", 0700) || errno == EEXIST);
+    CHECK(!symlink(ROOT "/", DESKTOP_HOME "/.steam/root"));
+    CHECK(!symlink(ROOT, DESKTOP_HOME "/.steam/steam"));
+    CHECK(!mkdir(ROOT "/public", 0700) && !mkdir(ROOT "/clientui", 0700) &&
+          !mkdir(ROOT "/clientui/fonts", 0700));
+    CHECK(!stage(argv[1], "steamrt64/steam"));
+    for (unsigned i = 0; i < sizeof ui / sizeof ui[0]; ++i)
+        CHECK(!stage(argv[1], ui[i]));
+    /* Exercise the native X11 fallback in a separate fresh VM so that a
+     * working SDL run cannot hide a crash in the original configuration. */
+    if (!strcmp(argv[2], "sdl")) {
+        CHECK(!stage(argv[1], "steamrt64/libSDL3.so.0"));
+        CHECK(!stage(argv[1], "steamrt64/libSDL3_ttf.so.0"));
+    }
     /* Usherb checks the native-disk allowlist at X_OK and again on exec. */
     CHECK(!access(CLIENT, X_OK) && !chdir(ROOT));
     printf("Steam amd64 %s staged on empty Home, UID %u\n", argv[1], (unsigned)getuid());

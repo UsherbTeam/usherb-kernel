@@ -62,6 +62,7 @@ struct vm_state {
     int compat, direct_loader;
 #ifdef NATIVE_DIAGNOSTICS
     struct moz_image moz[3];
+    unsigned shared_full;
 #endif
 #endif
 };
@@ -462,6 +463,12 @@ static word moz_reason(const struct moz_image *m)
 void runtime_moz_fault(word rip, void (*hex)(word))
 {
     if (!maps.moz[0].file) return;
+    unsigned used = 0;
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) used += !!maps.shared[i].length;
+    console_write(" shared_slots="); hex(used);
+    console_write(" shared_limit="); hex(SHM_SLOTS);
+    console_write(" full_slot_failures="); hex(maps.shared_full);
+    console_write(" free_frames="); hex(available);
     word reason = 0;
     for (unsigned i = 0; i < 3; ++i) {
         const struct moz_image *m = &maps.moz[i];
@@ -737,15 +744,15 @@ static long map_fb(word length, word prot, word flags, int fd, word offset)
     return FB_USER;
 }
 
-static void install_shm_pages(unsigned i)
+static void fill_shm_pages(struct space *s, unsigned i)
 {
-    const struct mapping *m = &maps.shared[i];
+    const struct mapping *m = &s->memory.shared[i];
     word flags = 1 | nx;
     if (m->prot) flags |= 4;
     if (m->prot & WRITE) flags |= 2;
 #ifdef NATIVE_DESKTOP
     for (unsigned t = 0; t < SHM_TABLES && t * BLOCK < m->length; ++t) {
-        word frame = spaces[VM_SLOT].shared[i][t] & PHYSICAL;
+        word frame = s->shared[i][t] & PHYSICAL;
         word *table = (word *)frame_alias(frame);
         for (unsigned j = 0; j < 512; ++j) {
             word off = t * BLOCK + j * PAGE;
@@ -753,15 +760,59 @@ static void install_shm_pages(unsigned i)
         }
     }
 #else
-    word *table = spaces[VM_SLOT].shared[i];
+    word *table = s->shared[i];
     for (unsigned j = 0; j < WINDOW / PAGE; ++j)
         table[j] = j * PAGE < m->length ? ((m->physical + j * PAGE) | flags) : 0;
 #endif
+}
+
+static void install_shm_pages(unsigned i)
+{
+    fill_shm_pages(&spaces[VM_SLOT], i);
     install_space();
 }
 
+#ifdef NATIVE_DESKTOP
+/* A mapped memfd may outgrow its original contiguous allocation. Each
+   distinct VM owns its PTE tables. A vfork shares one VM and one set of
+   mapping references. Verify that every pin is accounted for before
+   copying, including aliases made through another fd or inherited by fork.
+   Mapping lengths do not change, so the second pass cannot allocate or fail.
+   The VFS serializes the operation on the kernel's single CPU. */
+int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes)
+{
+    if (!bytes || bytes > WINDOW || (from | to) % PAGE ||
+        from < SHM_BASE || to < SHM_BASE || from > SHM_END - bytes ||
+        to > SHM_END - bytes) return -EINVAL;
+    unsigned found = 0;
+    for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
+        if (!vm_refs[vm]) continue;
+        for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+            const struct mapping *m = &spaces[vm].memory.shared[i];
+            if (!m->length || m->id != id) continue;
+            if (m->physical < from || m->length > bytes ||
+                m->physical - from > bytes - m->length) return -EIO;
+            ++found;
+        }
+    }
+    if (found != aliases) return -16; /* EBUSY: a non-mapping pin */
+    memmove((void *)to, (void *)from, bytes);
+    for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
+        if (!vm_refs[vm]) continue;
+        for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+            struct mapping *m = &spaces[vm].memory.shared[i];
+            if (!m->length || m->id != id) continue;
+            m->physical = to + (m->physical - from);
+            fill_shm_pages(&spaces[vm], i);
+        }
+    }
+    flush();
+    return 0;
+}
+#endif
+
 /* One retained object reference per mmap, independent of the originating
-   descriptor. The VFS keeps mapped objects at a fixed physical address. */
+   descriptor. The backing may move while the virtual addresses stay put. */
 static long map_shared(word length, word prot, word flags, int fd, word offset)
 {
     word physical, bytes;
@@ -784,7 +835,14 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
     word i = 0;
     while (i < SHM_SLOTS && maps.shared[i].length) ++i;
-    if (i == SHM_SLOTS) return -ENOMEM;
+    if (i == SHM_SLOTS) {
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+        /* Syscall recording can fill before a later cross-site transition.
+           Distinguish an exhausted per-process window from absent RAM. */
+        ++maps.shared_full;
+#endif
+        return -ENOMEM;
+    }
 #ifdef NATIVE_DESKTOP
     if (resize_shm_tables(i, length)) return -ENOMEM;
 #endif
@@ -801,8 +859,8 @@ static int full_shm_length(const struct mapping *m, word length)
 }
 
 /* Each memfd mapping already owns a whole WINDOW of virtual space, so even
- * with MREMAP_MAYMOVE we can grow in place. The physical extent is pinned
- * by this mapping and may have grown since the original fd was closed. */
+ * with MREMAP_MAYMOVE we can grow in place. This object may have grown
+ * through a separate descriptor since the original fd was closed. */
 static long remap_shm(word addr, word old_length, word length, word flags)
 {
     if (addr < SHM_USER || addr - SHM_USER >= SHM_SLOTS * WINDOW)
@@ -1903,11 +1961,18 @@ long runtime_clock32(unsigned nr, word a, word b, word c)
 #endif
 
 /* Private keys combine the process slot and virtual address. Shared memfd
-   aliases rendezvous on the physical backing word across address spaces. */
+   aliases rendezvous on the same backing word across address spaces. */
 static word futex_key(word addr, int private)
 {
     const struct mapping *m = private ? NULL : shared_range(addr, 4);
-    if (m) return m->physical + (addr - SHM_USER) % WINDOW;
+    if (m) {
+        word physical = m->physical + (addr - SHM_USER) % WINDOW;
+#ifdef NATIVE_DESKTOP
+        return vfs_shm_key(m->id, physical);
+#else
+        return physical;
+#endif
+    }
     /* Slot tags must not collide with 64-bit mmap addresses. */
     return (1UL << 63) | ((word)VM_SLOT << 48) | addr;
 }
@@ -2207,6 +2272,7 @@ void runtime_init(void)
     local.alt = (struct altstack){0};
 #ifdef NATIVE_DIAGNOSTICS
     memset(maps.moz, 0, sizeof maps.moz);
+    maps.shared_full = 0;
 #endif
 #else
     runtime_unmap_shared();
@@ -2377,6 +2443,9 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
     struct space *child = &spaces[target];
     const struct space *parent = &spaces[VM_SLOT];
     child->memory = maps;
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+    child->memory.shared_full = 0;
+#endif
     if (maps.fb_length) memcpy(child->pixels, parent->pixels, sizeof child->pixels);
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         if (!maps.shared[i].length) continue;

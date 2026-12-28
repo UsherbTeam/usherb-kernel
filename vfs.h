@@ -15,6 +15,7 @@
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
 #define VFS_SHM_END   (VFS_IPC_END + (96UL << 20))
 int vfs_is_home(int fd);
+unsigned long vfs_shm_key(int id, unsigned long physical);
 /* A private copy must retain this restriction independently of its fd. */
 int vfs_memfd_noexec(int fd);
 /* Borrowed until close. Pin the returned SHM ID before replacing the VM. */

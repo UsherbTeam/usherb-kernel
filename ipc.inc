@@ -91,7 +91,13 @@ struct endpoint {
 struct binding { char path[UNIX_PATH]; unsigned char abstract_len; int uid; struct endpoint *owner; };
 /* open counts distinct open descriptions. dup, SCM_RIGHTS and fork
    retain the description via file.refs. Mappings pin the object separately. */
-struct shared_file { unsigned open, maps, seals, first; size_t length; };
+struct shared_file {
+    unsigned open, maps, seals, first;
+    size_t length;
+#ifdef NATIVE_DESKTOP
+    unsigned long sequence;
+#endif
+};
 
 #ifdef NATIVE_DESKTOP
 enum { NSETS = 64, NWATCH = VFS_FD_LIMIT };
@@ -290,6 +296,22 @@ void vfs_shm_put(int id)
 }
 
 #ifdef NATIVE_DESKTOP
+/* Like the shared inode sequence plus file offset in Linux v6.12
+ * kernel/futex/core.c:get_futex_key, keep the key stable across physical
+ * moves. The top bit belongs to private keys. The object initializer
+ * resets sequence on reuse. A live shared mapping pins the object. */
+unsigned long vfs_shm_key(int id, unsigned long physical)
+{
+    static unsigned long next_sequence;
+    _Static_assert(SHM_MAX <= (1u << 24), "shared futex offset bits");
+    struct shared_file *m = &ipc->shared[id];
+    if (!m->sequence) {
+        next_sequence = (next_sequence % ((1UL << 39) - 1)) + 1;
+        m->sequence = next_sequence;
+    }
+    return (m->sequence << 24) | (physical - shm_address(id));
+}
+
 enum { MFD_NOEXEC_SEAL = 8, F_SEAL_EXEC = 32 };
 
 static int memfd_noexec(const struct file *f)
@@ -412,9 +434,10 @@ static int shm_resize_bounded(struct file *f, size_t length, size_t limit)
         unsigned pages = shm_pages(length);
         unsigned first = m->first;
         if (shm_conflict(m, first, pages)) {
-            /* Growth in place preserves all existing page aliases. Only
-             * unmapped objects can move when the next pages are occupied. */
+            /* The small kernel has no movable mapping tables. */
+#ifndef NATIVE_DESKTOP
             if (m->maps) return -EBUSY;
+#endif
             first = 0;
             for (;;) {
                 unsigned next = shm_conflict(m, first, pages);
@@ -423,8 +446,14 @@ static int shm_resize_bounded(struct file *f, size_t length, size_t limit)
                 first = next;
             }
             unsigned long from = shm_address(f->shm);
+            unsigned long to = SHM_BASE + (unsigned long)first * SHM_PAGE;
+#ifdef NATIVE_DESKTOP
+            if (m->maps) {
+                TRY(runtime_move_shared(f->shm, m->maps, from, to, m->length));
+            } else
+#endif
+            if (m->length) memmove((void *)to, (void *)from, m->length);
             m->first = first;
-            if (m->length) memmove((void *)shm_address(f->shm), (void *)from, m->length);
         }
         /* A guest PTE exposes the complete final page, even past EOF. */
         memset((void *)(shm_address(f->shm) + m->length), 0, pages * SHM_PAGE - m->length);

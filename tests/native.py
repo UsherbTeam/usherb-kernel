@@ -50,6 +50,11 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
             if trace:
                 import struct
                 events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
+                if len(events) > 300000:
+                    later = events[300000:]
+                    print("Late forks and execs", [ev for ev in later
+                          if ev[1] in (56, 59, 322, 435)][-30:])
+                    print("Late resource failures", [ev for ev in later if ev[2] < 0][-30:])
                 from collections import Counter
                 if hasattr(vm, "fault_pid"):
                     print("Faulting thread tail", [e[1:] for e in events if e[0] == vm.fault_pid][-60:])
@@ -156,6 +161,10 @@ def multilib():
         vm.run("sockopts", "sockopts OK", timeout=45)
         vm.run("desktopuser --lib32 /usr/bin/sockopts32", "sockopts OK", timeout=45)
         vm.run("desktopuser /usr/bin/guest_scripttest", "guest script exec OK", timeout=60)
+        vm.run("desktopuser /usr/bin/realpath --no-symlinks /home/guest/./../guest",
+               "/home/guest", timeout=45)
+        vm.run("desktopuser /usr/bin/getopt -o '' --long runtime: -- --runtime steamrt",
+               " --runtime 'steamrt' --", timeout=45)
         vm.run("pthreadcancel", "pthreadcancel OK", timeout=45)
         (MACHINE.parent / "pthreadcancel-ok").touch()
         (MACHINE.parent / "ipc32-ok").touch()
@@ -238,7 +247,9 @@ def observe_steam(vm, download=False, reuse=False):
         print("Valve amd64 startup count", len(launches), flush=True)
         for line in log.splitlines():
             if line.startswith((b"steam-probe:", b"steam:", b"FATAL:", b"Starting Valve ",
-                                b"X11 mapped window", b"Steam requested restart")):
+                                b"X11 mapped window", b"Steam requested restart", b"User fault",
+                                b"ReexecSteamLinux", b"ReexecToLauncher", b"free():",
+                                b"pressure-vessel", b"environment: line", b"bwrap:")):
                 print("Steam stage", line[:220].decode("ascii", "replace"), flush=True)
     suffix = "cached" if reuse else "download" if download else "probe"
     save_frame(vm, "native-steam-" + suffix)
@@ -259,6 +270,11 @@ def observe_steam(vm, download=False, reuse=False):
     trace = Path("trace.bin").read_bytes()[offset:]
     seen = [(p, nr-32768, status) for p, nr, status, _ in
             struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]) if 32768 <= nr < 33280]
+    if download or reuse:
+        tail = trace[300000 * 8:]
+        if tail:
+            print("Late process and allocation events (pid, nr, status, MiB)",
+                  list(struct.iter_unpack("<HHhH", tail[:len(tail)//8*8]))[-40:])
     if reuse and updated:
         if b"Steam Client launched with:" not in log and b"Startup - " not in log:
             raise AssertionError("Reused Steam client did not reach its startup message")
@@ -486,6 +502,11 @@ def check_navigation(vm):
                     return client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
                 time.sleep(.5)
             print("Cross-site change, expected title observed:", marker in tail)
+            errors = [line[:220] for line in tail.splitlines() if
+                      any(t in line.lower() for t in (b"abort", b"fault", b"crash",
+                          b"exhaust", b"fatal", b"assert", b"allocation failed",
+                          b"out of memory", b"channel error", b"segmentation"))]
+            print("Navigation failure context", errors[-20:])
             print("Last navigation messages", tail[-2500:].decode(errors="replace"))
             scheduler_snapshot(vm)
             raise AssertionError("Browser did not finish " + name)
@@ -806,14 +827,26 @@ if __name__ == "__main__":
             disk = Path.cwd() / "data.raw"
             subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
             print("Steam observer KVM available:", os.access("/dev/kvm", os.R_OK | os.W_OK))
+            failures = []
             try:
                 with session(disk, nat=True, prefer_kvm=True) as vm:
                     observe_steam(vm, download=True)
+            except AssertionError as error:
+                # A child can fault even though both updates were installed.
+                # Preserve the failure and independently exercise the disk.
+                print("Steam online assertion", error)
+                failures.append(error)
             finally:
                 home_summary(disk)
-            with session(disk, prefer_kvm=True) as vm:
-                observe_steam(vm, reuse=True)
-            print("Steam offline executable reuse OK")
+            try:
+                with session(disk, prefer_kvm=True) as vm:
+                    observe_steam(vm, reuse=True)
+                print("Steam offline executable reuse OK")
+            except AssertionError as error:
+                print("Steam restart assertion", error)
+                failures.append(error)
+            if failures:
+                raise ExceptionGroup("Valve guest checks", failures)
         elif sys.argv[1:] == ["steam-fetch"]:
             with session(nat=True) as vm:
                 vm.run("steam-probe --check", "Steam sealed i386 ELF SHA256 OK", timeout=270)

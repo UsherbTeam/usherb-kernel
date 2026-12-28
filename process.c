@@ -18,6 +18,7 @@
 #define TOOL_ARG (TOOLS + 0x10000)
 #define TOOL_TOP (183 * MIB)
 #ifdef NATIVE_DESKTOP
+#include "home.h"
 #define MAX_ARGS 192
 #else
 #define MAX_ARGS 64
@@ -726,8 +727,12 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
         unsigned long bytes = 0;
         const unsigned char *file;
 #ifdef NATIVE_DESKTOP
-        size_t length = strlen(path);
-        if (length > 3 && !strcmp(path + length - 3, ".sh") && vfs_installed32(path)) {
+        /* A script may have no suffix. This read only selects a handler.
+         * Both handlers recheck the complete pinned snapshot. */
+        unsigned char tag[2];
+        if (vfs_installed32(path) && home_read(path, 0, tag, sizeof tag) == 2 &&
+            tag[0] == '#' && tag[1] == '!') {
+            size_t length = strlen(path);
             /* The same UID, NX, execute-bit and snapshot policy used by
              * installed ELF, but with a separate script digest list. */
             int id = vfs_snapshot32(path, &file, &bytes);
@@ -1151,8 +1156,24 @@ void task_tick(struct regs *r)
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
-    static unsigned calls;
-    if (calls++ >= 300000) return;
+    static unsigned calls, launches;
+    if (calls < 300000) ++calls;
+    else {
+        /* Large downloads can fill the trace before the updater execs
+         * its replacement. Keep a small, bounded tail for child startup,
+         * failed allocation sizes and resource errors. No addresses. */
+        if (nr != 59 && nr != 322 && nr != 56 && nr != 435 &&
+            nr != (0x8000 | 11) && nr != (0x8000 | 358) &&
+            nr != (0x8000 | 120) && nr != (0x8000 | 435) &&
+            nr != 0x7ff8 && nr != 0x7ff9 &&
+            status != -12 && status != -28 && status != -24 && status != -23 &&
+            !((nr == 285 || nr == 77 || nr == 25 || nr == 319 || nr == 9) &&
+              status < 0 && status >= -4095))
+            return;
+        if (launches >= 2048) return;
+        ++launches;
+        if (nr != 0x7ff8 && nr != 0x7ff9) option = 0;
+    }
     uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
     for (unsigned i = 0; i < sizeof(record); ++i)
         __asm__ volatile ("outb %0,$0xe9" :: "a"(((const unsigned char *)record)[i]));

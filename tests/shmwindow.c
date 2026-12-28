@@ -3,6 +3,10 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -75,8 +79,63 @@ static void share(unsigned char **p, int fd)
     CHECK(p[LAST][WINDOW - 1] == 0x6d);
 }
 
+/* Growing a mapped Gecko-style pool must keep shared aliases usable even
+   when a second buffer occupies its next physical page. */
+static void grow_mapped(void)
+{
+    int fd = create(2 * PAGE, F_SEAL_SHRINK);
+    int neighbor = create(PAGE, 0);
+    unsigned char *base = map(fd, 2 * PAGE), *guard = map(neighbor, PAGE);
+    base[PAGE + 12] = 0x5a;
+    guard[0] = 0x7d;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int ro = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(ro >= 0);
+    unsigned char *view = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, ro, PAGE);
+    CHECK(view != MAP_FAILED && view[12] == 0x5a && !close(ro));
+    int ready[2];
+    CHECK(!pipe(ready));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        struct timespec limit = {10, 0};
+        CHECK(!close(ready[0]) && !close(fd));
+        CHECK(write(ready[1], "r", 1) == 1);
+        CHECK(!syscall(SYS_futex, view, FUTEX_WAIT, 0, &limit, NULL, 0));
+        CHECK(view[12] == 0x5a && view[13] == 0xc3);
+        base[PAGE + 14] = 0x6b;
+        _exit(0);
+    }
+    char byte;
+    CHECK(!close(ready[1]) && read(ready[0], &byte, 1) == 1 && !close(ready[0]));
+    CHECK(!fallocate(fd, 0, 0, 5 * PAGE));
+    CHECK(guard[0] == 0x7d && view[12] == 0x5a);
+    CHECK(mprotect(view, PAGE, PROT_WRITE) == -1 && errno == EACCES);
+    base[PAGE + 13] = 0xc3;
+    long woke = 0;
+    for (unsigned i = 0; i < 10000 && !woke; ++i) {
+        woke = syscall(SYS_futex, base + PAGE, FUTEX_WAKE, 1, NULL, NULL, 0);
+        if (!woke) sched_yield();
+    }
+    CHECK(woke == 1);
+    int status;
+    pid_t done;
+    do done = waitpid(pid, &status, 0); while (done == -1 && errno == EINTR);
+    CHECK(done == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(view[14] == 0x6b && base[PAGE + 14] == 0x6b);
+    base = mremap(base, 2 * PAGE, 5 * PAGE, MREMAP_MAYMOVE);
+    CHECK(base != MAP_FAILED && base[PAGE + 12] == 0x5a);
+    for (unsigned i = 2 * PAGE; i < 5 * PAGE; ++i) CHECK(!base[i]);
+    CHECK(!fcntl(fd, F_ADD_SEALS, F_SEAL_GROW));
+    CHECK(fallocate(fd, 0, 0, 6 * PAGE) == -1 && errno == EPERM);
+    CHECK(!munmap(view, PAGE) && !munmap(base, 5 * PAGE) && !munmap(guard, PAGE));
+    CHECK(!close(fd) && !close(neighbor));
+}
+
 int main(void)
 {
+    grow_mapped();
     unsigned char *p[SLOTS];
     const int fixed = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
     for (int i = 0; i < LAST; ++i) {

@@ -275,7 +275,7 @@ static int launch(char *program, int amd64, int bootstrap)
     /* desktopuser dropped inherited credentials and descriptors. Keep root's
      * session environment out of the child, including loader overrides. */
     char *env[] = {
-        "PATH=/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
+        "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
         "USER=desktop", "LOGNAME=desktop", "LANG=en_US.UTF-8", "DISPLAY=:0",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
         "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11",

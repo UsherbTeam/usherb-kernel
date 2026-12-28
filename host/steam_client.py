@@ -7,6 +7,7 @@ extracts an archive tree, and distributes only hashes and sizes.
 """
 import hashlib
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess as sp
@@ -59,20 +60,32 @@ PROGRAMS = {
     "steamrt64/steam", "steamrt64/steamwebhelper", "steamrt64/steam_monitor",
     "steamrt64/steam-launch-wrapper", "steamrt64/reaper", "steamrt64/gamelauncher",
 }
-PV = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/"
+RUNTIME = "steamrt64/pv-runtime/steam-runtime-steamrt/"
+PV = RUNTIME + "pressure-vessel/"
 # bin/srt-logger is a 43-byte relative link in both pinned releases.
 # Pin only the known ELF member, never follow a path supplied by a ZIP.
 PROGRAMS.add(PV + "libexec/steam-runtime-tools-0/srt-logger")
 PROGRAMS.update(PV + "bin/" + p for p in (
-    "pressure-vessel-wrap", "pressure-vessel-unruntime",
+    "pressure-vessel-wrap",
     "steam-runtime-check-requirements", "steam-runtime-supervisor",
     "steam-runtime-launch-client", "steam-runtime-launcher-service",
 ))
 SCRIPTS = {
+    RUNTIME + "_v2-entry-point", RUNTIME + "run", PV + "bin/pressure-vessel-unruntime",
     "steamrt64/pv-run.sh", "steamrt64/steamwebhelper.sh",
     "steamrt64/pv-runtime/steam-runtime-steamrt.sh",
     "ubuntu12_64/steamwebhelper.sh", "ubuntu12_64/steamwebhelper_sniper_wrap.sh",
 }
+# Build-time diagnostic only. Report candidate command names, without
+# executing the script, logging its contents or authorizing other tools.
+TOOL_NAMES = frozenset("""
+    awk basename bwrap cat chmod cmp cp cut date dbus-run-session dbus-send
+    df diff dirname du env file find flock getconf getopt grep gzip head
+    id ldconfig ldd ln ls lsblk mkdir mkfifo mktemp mount mv nice nproc
+    paste perl readelf readlink realpath rm rmdir sed sha256sum sleep sort
+    stat strings tail tar tee timeout touch tr uname unshare wc which xargs
+    xdg-user-dir xz zenity zstd
+""".split())
 SHEBANG = tuple(b"#!" + path + b"\n" for path in (
     b"/bin/bash", b"/usr/bin/bash", b"/usr/bin/env bash",
     b"/bin/sh", b"/usr/bin/sh", b"/usr/bin/env sh",
@@ -120,6 +133,8 @@ def inspect(work, name, data):
             return
         digest = hashlib.sha256(data).hexdigest()
         print("Steam update script", name, len(data), digest)
+        tokens = re.findall(r"[a-zA-Z0-9_.-]+", data.decode("utf-8", "replace"))
+        print("Steam script tool references", name, *sorted(TOOL_NAMES.intersection(tokens)))
         return "shell", name, len(data), digest
     if name.startswith(PV) and data[:4] != b"\x7fELF":
         # Some pressure-vessel entries are scripts or link placeholders,
@@ -192,6 +207,11 @@ def collect():
                     if name in seen:
                         raise ValueError(f"Duplicate Valve ZIP member: {name}")
                     seen.add(name)
+                    # Inspect regular files only. A ZIP symlink must never
+                    # supply script text or redirect the pinning decision.
+                    if ((member.external_attr >> 16) & 0o170000) not in (0, 0o100000):
+                        print("Skipping non-regular Steam member", name)
+                        continue
                     low, high = (8, 65536) if name in SCRIPTS else (52, 16 << 20)
                     # A pinned amd64 steamwebhelper can exceed a 16 MiB
                     # SHM window. Its larger snapshot is kernel-only.

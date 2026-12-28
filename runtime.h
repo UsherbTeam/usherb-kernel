@@ -21,6 +21,9 @@ struct regs;
  * The desktop session has one primary group and no supplementary groups. */
 int process_uid_at(unsigned slot);
 int runtime_private_vm(void);
+/* Retarget every shared mapping of an object before its old extent is freed. */
+int runtime_move_shared(int id, unsigned aliases, unsigned long from,
+                        unsigned long to, unsigned long bytes);
 int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
 int vfs_enter_desktop(int surface, int input);

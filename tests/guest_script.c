@@ -14,11 +14,11 @@
     fprintf(stderr, "guest script test line %d failed (%s), errno %d\n", \
             __LINE__, #test, errno); return 1; } } while (0)
 
-int main(void)
+static int check_script(const char *suffix)
 {
     char path[128], data[512];
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID);
-    snprintf(path, sizeof path, DESKTOP_HOME "/test args-%d.sh", (int)getpid());
+    snprintf(path, sizeof path, DESKTOP_HOME "/test args-%d%s", (int)getpid(), suffix);
     int src = open("/usr/share/usherb/test-script", O_RDONLY | O_CLOEXEC);
     CHECK(src >= 0);
     ssize_t n = read(src, data, sizeof data);
@@ -54,6 +54,13 @@ int main(void)
     CHECK(access(path, X_OK) < 0 && errno == EACCES);
     CHECK(execve(path, args, env) < 0 && errno == EACCES);
     CHECK(!unlink(path));
+    return 0;
+}
+
+int main(void)
+{
+    CHECK(!check_script(".sh"));
+    CHECK(!check_script(""));
     puts("guest script exec OK");
     return 0;
 }

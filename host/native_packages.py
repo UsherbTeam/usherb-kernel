@@ -143,6 +143,25 @@ def collect():
         volume.files["/usr/bin/installed64"].ljust(24 << 20, b"\0")).digest()
     from steam_client import add_client
     add_client(volume)
+    # SteamRT scripts require GNU realpath --no-symlinks and util-linux
+    # getopt with long options. Keep the general-purpose tools available
+    # to other desktop applications without overriding shell commands.
+    for name in ("realpath", "readlink", "getopt", "dirname", "basename", "stat",
+                 "mktemp", "head", "tail", "sed", "grep", "cut", "id", "env",
+                 "install", "find", "xargs", "flock", "sort", "tr", "uniq", "wc",
+                 "cp", "ln", "mv", "chmod", "sha256sum", "cmp", "tar", "xz",
+                 "gzip", "bzip2", "zstd", "timeout"):
+        path = Path("/usr/bin") / name
+        blob = volume.add(path)
+        if not blob.startswith(b"\x7fELF\x02\x01"):
+            raise ValueError(f"Expected a native Ubuntu program at {path}")
+        volume.dependencies(path)
+    # Steam's PATH is private. Leave the kernel's small built-ins intact
+    # for the rest of the system, including the recovery console.
+    for name in ("ls", "cat", "mkdir", "rm", "touch"):
+        path = Path("/usr/bin") / name
+        volume.add(path, "/usr/lib/usherb-runtime/bin/" + name)
+        volume.dependencies(path)
     from x11_runtime import add_x11
     add_x11(volume)
     # Use only the Mozilla root certificates from the distribution package.

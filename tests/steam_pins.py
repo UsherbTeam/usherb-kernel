@@ -83,6 +83,20 @@ class SteamPins(unittest.TestCase):
         self.assertEqual(self.collect([(name, image + b"\0")]), [])
         self.assertEqual(self.collect([("steamrt64/steam", image)]), [])
 
+    def test_runtime_wrappers(self):
+        base = "steamrt64/pv-runtime/steam-runtime-steamrt/"
+        for entry in ("run", "_v2-entry-point", "pressure-vessel/bin/pressure-vessel-unruntime"):
+            name = base + entry
+            script = b"#!/bin/sh\nexit 3\n"
+            digest = hashlib.sha256(script).hexdigest()
+            self.assertEqual(self.collect([(name, script)]), [("shell", name, len(script), digest)])
+            link = zipfile.ZipInfo(name)
+            link.external_attr = 0o120777 << 16
+            self.assertEqual(self.collect([(link, script)]), [])
+            self.assertEqual(self.collect([(name, b"../some-target")]), [])
+            self.assertEqual(self.collect([(name, Path("/usr/bin/true").read_bytes())]), [])
+            self.assertEqual(self.collect([("unrelated/" + entry, script)]), [])
+
     def test_shell_snapshots(self):
         name = "steamrt64/steamwebhelper.sh"
         data = b"#!/usr/bin/env bash\nexit 0\n"
