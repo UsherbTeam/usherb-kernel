@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* IPv4 clients on the Linux syscall ABI. No fd is exported outside the
+/* IPv4 sockets on the Linux syscall ABI. No fd is exported outside the
  * guest. The address and port in sockaddr_in use network byte order. */
 struct ip_address {
     uint16_t family;
@@ -35,6 +35,16 @@ static const unsigned char *resolver_text(size_t *size)
     return (const unsigned char *)buf;
 }
 
+static int ip_install(int fd, struct file *f, int id, unsigned type, unsigned flags)
+{
+    *f = (struct file){ .kind = INET_NODE, .refs = 1, .flags = 2 | (flags & NONBLOCK),
+                        .inet = {id, type} };
+    strcpy(f->path, "socket:[ip");
+    strcpy(ip_decimal(f->path + 10, id), "]");
+    current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+    return fd;
+}
+
 static int ip_open(unsigned type, int protocol)
 {
     unsigned kind = type & ~(CLOEXEC | NONBLOCK);
@@ -45,12 +55,7 @@ static int ip_open(unsigned type, int protocol)
     if (fd < 0 || !f) return -EMFILE;
     int id = inet_open(kind);
     if (id < 0) return id;
-    *f = (struct file){ .kind = INET_NODE, .refs = 1, .flags = 2 | (type & NONBLOCK),
-                        .inet = {id, kind} };
-    strcpy(f->path, "socket:[ip");
-    strcpy(ip_decimal(f->path + 10, id), "]");
-    current.fd[fd] = (struct descriptor){f, !!(type & CLOEXEC)};
-    return fd;
+    return ip_install(fd, f, id, kind, type);
 }
 
 static short ip_poll(struct file *f, short events)
@@ -254,7 +259,7 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
             return 0;
         }
         if (level == 6 || (level == 1 && (opt == 9 ||
-            ((opt == 7 || opt == 8) && f->inet.type == SOCK_STREAM))))
+            ((opt == 2 || opt == 7 || opt == 8) && f->inet.type == SOCK_STREAM))))
             return inet_tcp_option(f->inet.id, level, opt, 1, result);
         /* Datagram queues have a fixed number of packet slots. */
         if (level == 1 && (opt == 7 || opt == 8) && result > 0) return 0;
@@ -268,7 +273,7 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
     if (!level && opt == 11) {
         result = inet_recverr(f->inet.id, -1);
         if (result < 0) return result;
-    } else if (level == 6 || (level == 1 && (opt == 7 || opt == 8 || opt == 9) &&
+    } else if (level == 6 || (level == 1 && (opt == 2 || opt == 7 || opt == 8 || opt == 9 || opt == 30) &&
                              f->inet.type == SOCK_STREAM)) {
         result = inet_tcp_option(f->inet.id, level, opt, 0, 0);
         if (result < 0) return result;
@@ -321,11 +326,36 @@ static long ip_call(long nr, struct file *f, unsigned long b, unsigned long c,
     int id = f->inet.id;
     inet_pump();
     switch (nr) {
+    case 50: return inet_listen(id, (unsigned)b);
+    case 43: case 288: { /* accept, accept4 */
+        unsigned flags = nr == 288 ? (unsigned)d : 0;
+        if (flags & ~(CLOEXEC | NONBLOCK)) return -EINVAL;
+        unsigned n = 0, port;
+        struct ip_address a = {.family = 2};
+        if (b) TRY(ip_output_size(b, c, &n));
+        /* Do not consume a queued connection if the fd table is full. */
+        int fd = free_fd(0);
+        struct file *next = free_file();
+        if (fd < 0 || !next) return -EMFILE;
+        int child = inet_accept(id, a.ip, &port);
+        ep_after_io(f, child, 0);
+        if (child == -EAGAIN) return ip_retry(f, 0, 0, child);
+        if (child < 0) return child;
+        if (b) {
+            a.port[0] = port >> 8;
+            a.port[1] = port;
+            if (n) memcpy((void *)b, &a, n);
+            n = sizeof a;
+            memcpy((void *)c, &n, sizeof n);
+        }
+        return ip_install(fd, next, child, SOCK_STREAM, flags);
+    }
     case 42: case 49: {
         struct ip_address a;
         TRY(ip_in(b, c, &a));
         if (nr == 49) return inet_bind(id, a.ip, ip_port(&a));
         int rc = inet_connect(id, a.ip, ip_port(&a));
+        if (rc == -EAGAIN) return ip_retry(f, 1, 0, rc);
         if (rc == -115) ++ipc->file_wakes[f - files].output;
         return rc == -115 || rc == -114 ? ip_retry(f, 1, 0, rc) : rc;
     }

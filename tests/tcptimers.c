@@ -2,6 +2,7 @@
 /* Deterministic host test. Only time and the NIC are simulated. */
 #include <stdio.h>
 #include <stdlib.h>
+#define USHERB_INET_HOST_TEST 1
 #include "../net.c"
 
 #define CHECK(x) do { if (!(x)) { \
@@ -60,8 +61,74 @@ static void reply(unsigned long now, uint32_t ack)
     tcp_input(&flow, p, sizeof p);
 }
 
+static void local_transport(void)
+{
+    reset();
+    const byte loop[] = {127,0,0,1}, other[] = {127,0,0,2}, wildcard[] = {0,0,0,0};
+    const byte external[] = {192,0,2,9};
+    int listener = inet_open(STREAM);
+    CHECK(listener >= 0 && !inet_bind(listener, wildcard, 30120) && !inet_listen(listener, 1));
+    CHECK(!find_client(STREAM, 30120, external, 23100));
+    int a = inet_open(STREAM), b = inet_open(STREAM);
+    CHECK(a >= 0 && b >= 0 && !inet_bind(a, other, 23100));
+    CHECK(inet_connect(a, external, 443) == -101);
+    CHECK(!inet_connect(a, loop, 30120));
+    CHECK(inet_connect(b, loop, 30120) == -11);
+    CHECK(!find_client(STREAM, 23100, loop, 30120));
+    CHECK(!inet_tcp_option(a, 1, 7, 1, 2048));
+    byte bytes[8192], copy[4096], remote[4];
+    unsigned port;
+    for (unsigned i = 0; i < sizeof bytes; ++i) bytes[i] = (byte)(i * 13 + 1);
+    CHECK(inet_send(a, bytes, sizeof bytes, NULL, 0) == 4096);
+    CHECK(inet_send(a, bytes, 1, NULL, 0) == -11 && !(inet_events(a) & OUT));
+    /* Neither loss of the DHCP lease nor a new lease can reset local IPC. */
+    inet_invalidate();
+    CHECK(inet_events(listener) & IN);
+    int end = inet_accept(listener, remote, &port);
+    CHECK(end >= 0 && port == 23100 && !memcmp(remote, other, 4));
+    CHECK(!inet_name(end, 0, remote, &port) && port == 30120 && !memcmp(remote, loop, 4));
+    CHECK(!inet_connect(b, loop, 30120));
+    CHECK(inet_recv(end, copy, sizeof copy, NULL, NULL, 0) == 4096);
+    CHECK(!memcmp(copy, bytes, sizeof copy) && (inet_events(a) & OUT));
+    for (int j = 0; j < 65; ++j) {
+        CHECK(inet_send(a, bytes, 3037, NULL, 0) == 3037);
+        CHECK(inet_recv(end, copy, sizeof copy, NULL, NULL, 0) == 3037);
+        CHECK(!memcmp(copy, bytes, 3037));
+    }
+    inet_close(listener);
+    CHECK(inet_error(b) == 104 && !inet_error(b));
+    CHECK(inet_send(b, bytes, 1, NULL, 0) == -32);
+    CHECK(!inet_shutdown(a, 1) && (inet_events(end) & RDHUP));
+    CHECK(inet_recv(end, copy, 1, NULL, NULL, 0) == 0);
+    CHECK(inet_send(end, bytes, 1, NULL, 0) == 1);
+    inet_close(end);
+    CHECK(inet_recv(a, copy, 1, NULL, NULL, 0) == 1);
+    CHECK(inet_recv(a, copy, 1, NULL, NULL, 0) == 0);
+    inet_close(a);
+    inet_close(b);
+    CHECK(!clients && !sends);
+    for (unsigned i = 0; i < 2 * CLIENTS; ++i) {
+        listener = inet_open(STREAM);
+        a = inet_open(STREAM);
+        CHECK(!inet_bind(listener, loop, 30120) && !inet_listen(listener, 0));
+        CHECK(inet_connect(a, other, 30120) == -111);
+        CHECK(!inet_connect(a, loop, 30120));
+        inet_close(a);
+        b = inet_open(STREAM); /* reuse the slot before accepting */
+        CHECK(b == a);
+        end = inet_accept(listener, NULL, NULL);
+        CHECK(end >= 0 && inet_send(end, bytes, 1, NULL, 0) == -32);
+        inet_close(listener);
+        inet_close(end);
+        inet_close(b);
+        CHECK(!clients && !sends);
+    }
+    puts("guest-only TCP loopback, lease isolation, backpressure and slot reuse OK");
+}
+
 int main(void)
 {
+    local_transport();
     reset();
     flow.tcp.keepalive = 1;
     flow.tcp.keepidle = 2;

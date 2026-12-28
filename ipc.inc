@@ -1610,6 +1610,14 @@ static short file_poll(struct file *f, short events);
 static struct ep_wakes ep_wakes_for(struct file *f)
 {
     if (f->kind == SOCKET_NODE) return f->socket->wakes;
+#ifdef NATIVE_DESKTOP
+    if (f->kind == INET_NODE) {
+        struct ep_wakes w = ipc->file_wakes[f - files];
+        w.input += inet_generation(f->inet.id, 0);
+        w.output += inet_generation(f->inet.id, 1);
+        return w;
+    }
+#endif
     if (f->kind == PIPE_NODE) return ipc->pipe_wakes[f->pipe - ipc->pipes];
     return ipc->file_wakes[f - files];
 }

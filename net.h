@@ -22,6 +22,11 @@ const char *net_error(void);
 int inet_open(int type);
 void inet_close(int id);
 int inet_bind(int id, const unsigned char ip[4], unsigned port);
+/* Guest-only loopback streams. A wildcard listener is never exposed
+   to the virtual NIC. Returned accepted IDs own one open reference. */
+int inet_listen(int id, unsigned backlog);
+int inet_accept(int id, unsigned char ip[4], unsigned *port);
+unsigned long inet_generation(int id, int writing);
 int inet_connect(int id, const unsigned char ip[4], unsigned port);
 int inet_send(int id, const void *data, unsigned len, const unsigned char *ip, unsigned port);
 int inet_recv(int id, void *data, unsigned len, unsigned char *ip, unsigned *port, unsigned flags);

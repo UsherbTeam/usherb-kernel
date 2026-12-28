@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by net.c. One CPU, no blocking on the wire and no user pointers
-   retained across calls. Only client IPv4 unicast, MTU 1500, no fragments. */
+   retained across calls. Client unicast over the NIC (MTU 1500) and
+   guest-local TCP listeners. No incoming network servers or fragments. */
 #include "arch.h"
 
 enum {
     FINISHED = 256,
     CLIENTS = 128, ARP_SLOTS = 128, BUFSIZE = 65536, DATAGRAM = 1472, QUEUE = 16,
     STREAM = 1, DGRAM = 2,
-    IDLE, RESOLVING, SYN_SENT, ESTABLISHED, FAILED,
+    IDLE, RESOLVING, SYN_SENT, ESTABLISHED, FAILED, LISTEN_LOCAL, CONNECTED_LOCAL,
+    LOCAL_BACKLOG = 32,
     IN = 1, OUT = 4, ERR = 8, HUP = 16, RDHUP = 8192
 };
 
@@ -49,6 +51,11 @@ struct client {
             int sent_fin, ack_fin, got_fin, pending_fin;
             unsigned long retry, progress, last_rx, last_probe;
             unsigned keepalive, keepidle, keepintvl, keepcnt, unanswered, user_timeout;
+            /* Local transport never shares packet state with a NIC. */
+            byte loop_ip[4];
+            unsigned partner, accepted, reuse, head, pending, backlog;
+            unsigned queue[LOCAL_BACKLOG];
+            unsigned long readable, writable;
         } tcp;
     };
 };
@@ -76,7 +83,12 @@ struct inet_pool {
     struct neighbor arp[ARP_SLOTS];
 };
 _Static_assert(sizeof(struct inet_pool) <= (NATIVE_NET_SIZE_MIB * (1UL << 20)), "IPv4 reserve");
+#ifdef USHERB_INET_HOST_TEST
+static struct inet_pool unit_pool;
+static struct inet_pool *const pool = &unit_pool;
+#else
 static struct inet_pool *const pool = (void *)(NATIVE_NET_MIB * (1UL << 20));
+#endif
 static unsigned clients, cursor, retired;
 
 static unsigned smaller(unsigned a, unsigned b) { return a < b ? a : b; }
@@ -114,7 +126,8 @@ static void inet_invalidate(void)
     retired = 0;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *s = &pool->slots[i];
-        if (s->type && s->phase != FAILED &&
+        if (s->type && s->phase != FAILED && s->phase != LISTEN_LOCAL &&
+            s->phase != CONNECTED_LOCAL &&
             (s->phase != IDLE || (s->type == DGRAM && s->udp.out.size)))
             broken(s, 101); /* ENETUNREACH */
     }
@@ -122,10 +135,11 @@ static void inet_invalidate(void)
 
 /* The synchronous kernel client uses a different ephemeral range and
    skips explicit binds, so packets can never be delivered to both APIs. */
-static int port_used(unsigned type, unsigned port)
+static int port_busy(unsigned type, unsigned port, int reuse)
 {
     for (unsigned i = 0; i < CLIENTS; ++i) {
         const struct client *s = &pool->slots[i];
+        if (reuse && s->type == STREAM && s->tcp.accepted && s->tcp.reuse) continue;
         if (s->type && (!type || s->type == type) && s->port == port) return 1;
     }
     if (!type || type == STREAM) {
@@ -135,6 +149,11 @@ static int port_used(unsigned type, unsigned port)
         }
     }
     return 0;
+}
+
+static int port_used(unsigned type, unsigned port)
+{
+    return port_busy(type, port, 0);
 }
 
 static unsigned ephemeral(unsigned type)
@@ -616,7 +635,8 @@ static struct client *find_client(unsigned type, unsigned port,
     if (!port || !remote) return NULL;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *s = &pool->slots[i];
-        if (s->type != type || s->port != port) continue;
+        if (s->type != type || s->port != port || s->phase == LISTEN_LOCAL ||
+            s->phase == CONNECTED_LOCAL || (type == STREAM && s->tcp.loop_ip[0])) continue;
         if (s->remote && (s->remote != remote || memcmp(ip, s->peer.ip, 4))) return NULL;
         return s;
     }
@@ -736,7 +756,8 @@ void inet_pump(void)
     for (unsigned i = 0; i < CLIENTS && online; ++i) {
         unsigned id = (start + i) % CLIENTS;
         struct client *s = &pool->slots[id];
-        if (!s->type) continue;
+        if (!s->type || s->phase == LISTEN_LOCAL || s->phase == CONNECTED_LOCAL ||
+            (s->type == STREAM && s->tcp.loop_ip[0])) continue;
         if (s->detached && now >= s->until) release_client(s);
         else if (s->type == DGRAM) {
             drive_udp(s, now);
@@ -786,11 +807,19 @@ long inet_timeout_ms(int id, int writing, long ms)
     return s->timeout[!!writing];
 }
 
+#include "loopback.inc"
+
 int inet_tcp_option(int id, int level, int name, int set, int value)
 {
     struct client *s = client(id);
     if (!s) return -9;
     if (s->type != STREAM) return -92;
+    if (level == 1 && name == 30 && !set) return s->phase == LISTEN_LOCAL; /* SO_ACCEPTCONN */
+    if (level == 1 && name == 2) { /* SO_REUSEADDR */
+        if (!set) return s->tcp.reuse;
+        s->tcp.reuse = !!value;
+        return 0;
+    }
     if (level == 1 && (name == 7 || name == 8)) {
         /* Like Linux, double for accounting and clamp to the system
            maximum. Never drop buffered or unacknowledged bytes on shrink. */
@@ -800,6 +829,11 @@ int inet_tcp_option(int id, int level, int name, int set, int value)
         unsigned next = smaller((unsigned)value, BUFSIZE / 2) * 2;
         if (next < 4096) next = 4096;
         *limit = next;
+        if (s->phase == CONNECTED_LOCAL) {
+            struct client *other = local_partner(s);
+            if (name == 8 && other) ++other->tcp.writable;
+            else if (name == 7) ++s->tcp.writable;
+        }
         if (name == 8 && s->phase == ESTABLISHED && receive_window(s) > s->tcp.advertised)
             acknowledge(s);
         return 0;
@@ -840,9 +874,11 @@ int inet_bind(int id, const byte ip[4], unsigned port)
     if (!s) return -9;
     if (s->port || port > 65535) return -22;
     int specific = ip && read32(ip);
-    if (specific && (!online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
+    int loop = specific && s->type == STREAM && ip[0] == 127;
+    if (specific && !loop && (!online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
     if (!port) port = ephemeral(s->type);
-    if (!port || port_used(s->type, port)) return -98;
+    if (!port || port_busy(s->type, port, s->type == STREAM && s->tcp.reuse)) return -98;
+    if (loop) memcpy(s->tcp.loop_ip, ip, 4);
     s->port = port;
     s->bound_ip = specific;
     return 0;
@@ -885,10 +921,16 @@ int inet_connect(int id, const byte ip[4], unsigned port)
     if (!s) return -9;
     if (!ip || !port || port > 65535) return -22;
     if (s->type == STREAM && s->phase != IDLE) {
+        if (s->phase == CONNECTED_LOCAL) return -106;
+        if (s->phase == LISTEN_LOCAL) return -106;
         if (s->phase == FAILED) return s->error ? -inet_error(id) : -107;
         int same = s->remote == port && !memcmp(s->peer.ip, ip, 4);
         if (s->phase == ESTABLISHED) return same ? 0 : -106; /* EISCONN */
         return same ? -115 : -114;
+    }
+    if (s->type == STREAM) {
+        if (ip[0] == 127) return connect_local(s, ip, port);
+        if (s->tcp.loop_ip[0]) return -101;
     }
     if (!reachable(ip)) return -101;
     if (!s->port) s->port = ephemeral(s->type);
@@ -916,9 +958,10 @@ int inet_name(int id, int peer, byte ip[4], unsigned *port)
     struct client *s = client(id);
     if (!s) return -9;
     if (!ip || !port) return -22;
-    if (peer && s->phase != ESTABLISHED) return -107;
+    if (peer && s->phase != ESTABLISHED && s->phase != CONNECTED_LOCAL) return -107;
     *port = peer ? s->remote : s->port;
     if (peer) memcpy(ip, s->peer.ip, 4);
+    else if (s->type == STREAM && s->tcp.loop_ip[0]) memcpy(ip, s->tcp.loop_ip, 4);
     else if (s->bound_ip || s->remote) memcpy(ip, local, 4);
     else memset(ip, 0, 4);
     return 0;
@@ -951,7 +994,8 @@ int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned p
         drive_udp(s, net_millis());
         return s->error ? -inet_error(id) : (int)len;
     }
-    if (s->phase == IDLE) return -107;
+    if (s->phase == IDLE || s->phase == LISTEN_LOCAL) return -107;
+    if (s->phase == CONNECTED_LOCAL) return send_local(s, data, len);
     if (s->phase != ESTABLISHED) return -11;
     if (!len) return 0;
     struct ring *q = &s->tcp.output;
@@ -994,7 +1038,7 @@ int inet_recv(int id, void *data, unsigned len, byte *ip, unsigned *port, unsign
         if (!peek) pop_packet(q);
         return truncate ? d->length : n;
     }
-    if (s->phase == IDLE) return -107;
+    if (s->phase == IDLE || s->phase == LISTEN_LOCAL) return -107;
     struct ring *q = &s->tcp.input;
     if (!q->size) {
         if (s->error) return -inet_error(id);
@@ -1006,6 +1050,10 @@ int inet_recv(int id, void *data, unsigned len, byte *ip, unsigned *port, unsign
     if (!truncate) ring_copy(q, 0, data, n, 0);
     if (n && !peek) {
         discard(q, n);
+        if (s->phase == CONNECTED_LOCAL) {
+            struct client *sender = local_partner(s);
+            if (sender) ++sender->tcp.writable;
+        }
         if (s->phase == ESTABLISHED && (!s->tcp.advertised ||
             receive_window(s) >= s->tcp.advertised + MSS)) acknowledge(s);
     }
@@ -1024,6 +1072,15 @@ int inet_events(int id)
         if (s->udp.out.size < QUEUE) events |= OUT;
         return events;
     }
+    if (s->phase == LISTEN_LOCAL) return events | (s->tcp.pending ? IN : 0);
+    if (s->phase == CONNECTED_LOCAL) {
+        struct client *peer = local_partner(s);
+        if (s->tcp.input.size) events |= IN;
+        if (s->tcp.got_fin) events |= IN | RDHUP;
+        if (!peer || s->wr || peer->rd || local_space(s, peer)) events |= OUT;
+        if (!peer || (s->wr && (s->rd || s->tcp.got_fin))) events |= HUP;
+        return events;
+    }
     if (s->phase == FAILED) return events | IN | OUT | HUP | RDHUP;
     if (s->phase == IDLE) return events | OUT | HUP;
     if (s->phase != ESTABLISHED) return events;
@@ -1039,6 +1096,7 @@ int inet_shutdown(int id, unsigned how)
     struct client *s = client(id);
     if (!s) return -9;
     if (how > 2) return -22;
+    if (s->phase == CONNECTED_LOCAL) return shutdown_local(s, how);
     if (s->phase != ESTABLISHED) return -107;
     if (how != 1) {
         s->rd = 1;
@@ -1059,6 +1117,10 @@ void inet_close(int id)
 {
     struct client *s = client(id);
     if (!s) return;
+    if (s->phase == LISTEN_LOCAL || s->phase == CONNECTED_LOCAL) {
+        close_local(s);
+        return;
+    }
     if (s->type == DGRAM) {
         if (!s->udp.out.size) { release_client(s); return; }
     } else {

@@ -23,6 +23,8 @@
     fprintf(stderr, "resources line %d: %s errno %d\n", __LINE__, #expr, errno); \
     exit(1); } } while (0)
 
+#include "loopback.inc"
+
 static void shared(void)
 {
     int key = 142357;
@@ -188,6 +190,7 @@ int main(int argc, char **argv)
 {
     desktop_channels();
     shared();
+    local_tcp();
     fork_threads();
     int pfd[2];
     CHECK(pipe(pfd) == 0 && dup2(pfd[0], 511) == 511);

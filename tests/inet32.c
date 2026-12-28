@@ -18,6 +18,8 @@ _Static_assert(sizeof(void *) == 4 && sizeof(struct mmsghdr) == 32, "Linux i386"
     fprintf(stderr, "inet32 line %d: %s (errno %d)\n", __LINE__, #x, errno); \
     exit(1); } } while (0)
 
+#include "loopback.inc"
+
 static void batch(int local)
 {
     /* AF_INET alone normally uses a single query in glibc. Exercise both
@@ -94,6 +96,7 @@ int main(int argc, char **argv)
     CHECK(getuid() == 1000 && geteuid() == 1000);
     int local = argc == 2 && !strcmp(argv[1], "--offline");
     CHECK(local || argc == 1);
+    local_tcp();
     batch(local);
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM,
                               .ai_protocol = IPPROTO_TCP, .ai_flags = AI_NUMERICSERV };
