@@ -137,6 +137,14 @@ static void provider(int dir)
         CHECK(open(handle, O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
         CHECK(!mkdir(path, 0700));
         CHECK(!stat(alt, &st) && S_ISDIR(st.st_mode) && st.st_uid == DESKTOP_UID);
+        char numeric[128];
+        snprintf(numeric, sizeof numeric, "/proc/%d/fd/%d/lib/x86_64-linux-gnu", getpid(), target);
+        CHECK(!stat(numeric, &st) && S_ISDIR(st.st_mode));
+        char *resolved = realpath(path, NULL);
+        CHECK(resolved && !strcmp(resolved, FIXTURE "/lib/x86_64-linux-gnu"));
+        free(resolved);
+        snprintf(numeric, sizeof numeric, "/proc/%d/fd/%d", getppid(), target);
+        CHECK(lstat(numeric, &st) == -1 && errno == ENOENT);
         /* libcapsule opens its destination with this exact flag set. */
         int overrides = open(path, O_RDWR | O_DIRECTORY | O_CLOEXEC | O_PATH);
         CHECK(overrides >= 0 && !fstat(overrides, &st) && S_ISDIR(st.st_mode));
@@ -169,7 +177,7 @@ static void provider(int dir)
 
 /* Only present on a disposable audit VM. Exercise Valve's actual ELF as
    UID 1000 with a fresh inherited overrides dir, not a pre-made link. */
-static void capture(void)
+static void capture(const char *comparison, int expect_link)
 {
     char root[] = DESKTOP_HOME "/provider-XXXXXX";
     CHECK(mkdtemp(root));
@@ -177,15 +185,19 @@ static void capture(void)
     CHECK(base >= 0 && !mkdirat(base, "lib", 0700));
     int target = dup(base);
     CHECK(target >= 0);
-    char path[128];
+    int container = open("/", O_DIRECTORY | O_RDONLY);
+    CHECK(container >= 0);
+    char path[128], provider[128];
     snprintf(path, sizeof path, "/proc/self/fd/%d/lib/x86_64-linux-gnu", target);
+    snprintf(provider, sizeof provider, "/proc/self/fd/%d", container);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        CHECK(!unsetenv("LD_LIBRARY_PATH"));
         execl("/opt/audit/capture-amd64", "x86_64-linux-gnu-capsule-capture-libs",
               "--provider", "/", "--fallback-paths", "/lib/x86_64-linux-gnu:/lib64",
               "--remap-link-prefix", "/lib=/run/host/lib", "--dest", path,
-              "even-if-older:no-dependencies:path:/lib/x86_64-linux-gnu/libgcc_s.so.1",
+              "--container", provider, comparison, "no-dependencies:soname:libgcc_s.so.1",
               (char *)NULL);
         perror("capsule-capture-libs");
         _exit(125);
@@ -193,13 +205,19 @@ static void capture(void)
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     const char *leaf = "lib/x86_64-linux-gnu/libgcc_s.so.1";
-    literal(target, leaf, "/run/host/lib/x86_64-linux-gnu/libgcc_s.so.1");
-    CHECK(openat(target, leaf, O_RDONLY) == -1 && errno == EACCES);
-    CHECK(!unlinkat(target, leaf, 0));
+    CHECK(!close(container));
+    if (expect_link) {
+        literal(target, leaf, "/run/host/lib/x86_64-linux-gnu/libgcc_s.so.1");
+        CHECK(openat(target, leaf, O_RDONLY) == -1 && errno == EACCES);
+        CHECK(!unlinkat(target, leaf, 0));
+    } else {
+        struct stat st;
+        CHECK(fstatat(target, leaf, &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT);
+    }
     CHECK(!unlinkat(base, "lib/x86_64-linux-gnu", AT_REMOVEDIR));
     CHECK(!unlinkat(base, "lib", AT_REMOVEDIR));
     CHECK(!close(target) && !close(base) && !rmdir(root));
-    puts("guest Valve capture provider OK");
+    printf("guest Valve comparison %s OK\n", comparison);
 }
 
 static void stage(void)
@@ -281,7 +299,11 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "capture")) {
         CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID);
-        capture();
+        /* Equal providers. First prove that the container was found,
+           then exercise the other tie-break on a fresh destination. */
+        capture("--compare-by=name,container", 0);
+        capture("--compare-by=name,provider", 1);
+        puts("guest Valve capture provider OK");
         return 0;
     }
     if (argc != 2 || (strcmp(argv[1], "stage") && strcmp(argv[1], "verify"))) {

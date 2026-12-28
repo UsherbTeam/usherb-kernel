@@ -187,6 +187,10 @@ static void private_tree(int proc, int syncfd)
     CHECK(!chdir("/"));
     CHECK(openat(old, "files/private", O_RDONLY) == -1);
     CHECK(openat(stale, "passwd", O_RDONLY) == -1);
+    snprintf(fdpath, sizeof fdpath, "/proc/%d/fd/%d/passwd", getpid(), stale);
+    CHECK(open(fdpath, O_RDONLY) == -1);
+    snprintf(fdpath, sizeof fdpath, "/proc/%d/fd/%d/files/private", getpid(), old);
+    CHECK(open(fdpath, O_RDONLY) == -1);
     CHECK(!close(stale) && !close(old) && !close(proc));
 
     starts_with("/usr" ELF_FILE, "\177ELF");

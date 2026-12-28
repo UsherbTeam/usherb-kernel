@@ -663,7 +663,33 @@ static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
 static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
 static int render_device(const char *p) { return EQ(p, USHERB_3D_DEVICE); }
 static int urandom(const char *p) { return EQ(p, "/dev/urandom"); }
-static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
+/* realpath(3) expands /proc/self before resolving fd/N. Numeric fd
+ * paths may refer only to this caller's live thread group. In particular,
+ * never look up someone else's number in the current descriptor table. */
+static const char *fd_tail(const char *p)
+{
+    if (!strncmp(p, "/dev/fd/", 8)) return p + 8;
+    if (!strncmp(p, "/proc/self/fd/", 14)) return p + 14;
+#ifdef NATIVE_DESKTOP
+    struct proc_view v;
+    if (!strncmp(p, "/proc/", 6) && p[6] >= '1' && p[6] <= '9' &&
+        proc_lookup(p, &v) && !v.task && proc_own_process(&v) && !strncmp(v.leaf, "/fd/", 4))
+        return v.leaf + 4;
+#endif
+    return NULL;
+}
+
+static int fd_dir(const char *p)
+{
+    if (EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd")) return 1;
+#ifdef NATIVE_DESKTOP
+    struct proc_view v;
+    return !strncmp(p, "/proc/", 6) && p[6] >= '1' && p[6] <= '9' &&
+           proc_lookup(p, &v) && !v.task && proc_own_process(&v) && EQ(v.leaf, "/fd");
+#else
+    return 0;
+#endif
+}
 
 /* Reserve the entire input directory. A missing event device must never
  * turn into an ordinary file on the optional data disk. */
@@ -714,10 +740,8 @@ static struct file *fd_target(const char *p)
     else if (EQ(p, "/dev/stdout")) fd = 1;
     else if (EQ(p, "/dev/stderr")) fd = 2;
     else {
-        if (!strncmp(p, "/dev/fd/", 8)) p += 8;
-        else if (!strncmp(p, "/proc/self/fd/", 14)) p += 14;
-        else return NULL;
-        if (!*p) return NULL;
+        p = fd_tail(p);
+        if (!p || !*p) return NULL;
         while (*p) {
             if (*p < '0' || *p > '9') return NULL;
             fd = fd * 10 + (*p++ - '0');
@@ -910,8 +934,7 @@ static int resolve(int at, const char *p, char *out, int how)
          * out, so the next component would incorrectly be a proc lookup.
          * Keep final links for readlink, lstat and O_NOFOLLOW. Private
          * mount trees use m_walk above and never enter this path. */
-        if (*p && *start >= '0' && *start <= '9' &&
-            (!strncmp(out, "/proc/self/fd/", 14) || !strncmp(out, "/dev/fd/", 8))) {
+        if (*p && *start >= '0' && *start <= '9' && fd_tail(out)) {
             const struct file *dir = fd_target(out);
             if (!dir) return -ENOENT;
             if (dir->kind != DIR_NODE) return -ENOTDIR;

@@ -353,7 +353,11 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
     if (*v.leaf) proc_list(v.pid, emit);
     else {
         if (proc_cwd(&v)) emit("cwd", 0);
+#ifdef NATIVE_DESKTOP
+        if (!v.task && proc_own_process(&v)) emit("fd", 1);
+#else
         if (EQ(p, "/proc/self")) emit("fd", 1);
+#endif
         if (!v.task) emit("task", 1);
         emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
 #ifdef NATIVE_DESKTOP
