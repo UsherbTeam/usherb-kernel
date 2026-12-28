@@ -75,6 +75,11 @@ int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
 int vfs_is_segment(unsigned slot);
 int vfs_shm_anonymous(unsigned long length, unsigned long *physical);
 int vfs_shm_home(int fd, unsigned long needed, unsigned long *physical, unsigned long *bytes);
+int vfs_home_writer(int id, int fd);
+void vfs_home_writer_ref(int id);
+void vfs_home_writer_put(int id, int flushed);
+int vfs_home_flush(int id);
+int vfs_home_sync(void);
 #endif
 /* Store this access restriction with the mapping. It survives close(fd)
  * and is independent of the object-wide seals checked below. */

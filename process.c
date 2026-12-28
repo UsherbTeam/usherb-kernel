@@ -1257,7 +1257,12 @@ static long invoke(struct regs *r)
     case 62: return send_signal((int)a, (unsigned)b);
     case 200: return thread_signal(0, (int)a, (unsigned)b);
     case 234: return (int)a > 0 ? thread_signal((int)a, (int)b, (unsigned)c) : -22;
-    case 162: return 0; /* sync: block writes already flushed */
+    case 162:
+#ifdef NATIVE_DESKTOP
+        return vfs_home_sync();
+#else
+        return 0;
+#endif
     case 169: { /* Linux reboot, including runit's startup CAD_OFF */
         if (process_uid()) return -1;
         if ((unsigned)a != 0xfee1dead || ((unsigned)b != 672274793 &&

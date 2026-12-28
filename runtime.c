@@ -795,12 +795,16 @@ static void sync_shm(void)
 #endif
 }
 
-static void unmap_shm(unsigned i)
+static void unmap_shm(unsigned i, int flushed)
 {
+#ifndef NATIVE_DESKTOP
+    (void)flushed;
+#endif
     struct mapping *m = &maps.shared[i];
     if (!m->length) return;
     int id = m->id;
 #ifdef NATIVE_DESKTOP
+    if (!m->readonly) vfs_home_writer_put(id, flushed);
     resize_shm_tables(i, 0);
 #endif
     *m = (struct mapping){0};
@@ -882,7 +886,7 @@ void runtime_unmap_shared(void)
 #endif
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         if (!maps.shared[i].length) continue;
-        unmap_shm(i);
+        unmap_shm(i, 0);
         changed = 1;
     }
     if (changed) sync_shm();
@@ -1017,7 +1021,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != MAP_SHARED ||
             !length || offset % PAGE || length > WINDOW || offset > WINDOW - length)
             return -EINVAL;
-        if (prot & ~(word)READ) return -13;
+        if (prot & ~(word)(READ | WRITE)) return -13;
         id = vfs_shm_home(fd, offset + length, &physical, &bytes);
         if (id < 0) return id == -ENOSPC ? -ENOMEM : id;
         file_view = 1;
@@ -1032,7 +1036,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
     /* Preserve the original fd's access limit across close, reuse and fork.
        A writable descriptor for the same object cannot grant this map access. */
-    int readonly = file_view || (!anonymous && vfs_shm_readonly(fd));
+    int readonly = file_view ? !(prot & WRITE) : (!anonymous && vfs_shm_readonly(fd));
     if ((prot & WRITE) && readonly) return -13; /* EACCES */
     /* Snapshot the write ceiling when the mapping is created. A later
        F_SEAL_FUTURE_WRITE must not revoke pre-existing writable aliases. */
@@ -1054,6 +1058,13 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     }
 #ifdef NATIVE_DESKTOP
     if (resize_shm_tables(i, length)) return -ENOMEM;
+    if (file_view && !readonly) {
+        int rc = vfs_home_writer(id, fd);
+        if (rc < 0) {
+            resize_shm_tables(i, 0);
+            return rc;
+        }
+    }
 #endif
     vfs_shm_ref(id);
     maps.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
@@ -1101,7 +1112,13 @@ static long change_shm(word addr, word length, word prot, int unmap)
     struct mapping *m = &maps.shared[i];
     if (!full_shm_length(m, length)) return -EINVAL;
     if (unmap) {
-        unmap_shm(i);
+#ifdef NATIVE_DESKTOP
+        if (!m->readonly) {
+            int rc = vfs_home_flush(m->id);
+            if (rc) return rc;
+        }
+#endif
+        unmap_shm(i, 1);
         sync_shm();
     } else {
         if (prot & ~(word)(READ | WRITE)) return -13;
@@ -3080,6 +3097,7 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
         if (!maps.shared[i].length) continue;
         vfs_shm_ref(maps.shared[i].id);
 #ifdef NATIVE_DESKTOP
+        if (!maps.shared[i].readonly) vfs_home_writer_ref(maps.shared[i].id);
         for (unsigned t = 0; t < SHM_TABLES; ++t) {
             word table = parent->shared[i][t] & PHYSICAL;
             if (!table) {
@@ -3231,6 +3249,18 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 #endif
         return remap_shm(a, b, c, d);
 #ifdef NATIVE_DESKTOP
+    case 26: { /* msync, synchronous writeback also satisfies MS_ASYNC */
+        if (a % PAGE || (c & ~7UL) || (c & 5) == 5) return -EINVAL;
+        if (!b) return 0;
+        if (b > ~(word)0 - (PAGE - 1) || a > ~(word)0 - b) return -ENOMEM;
+        word i = shm_slot(a);
+        if (i >= SHM_SLOTS)
+            return user_access(a, b, READ | WRITE | EXEC) ? 0 : -ENOMEM;
+        const struct mapping *m = &maps.shared[i];
+        word off = a % WINDOW, mapped = (m->length + PAGE - 1) & ~(word)(PAGE - 1);
+        if (off >= mapped || b > mapped - off) return -ENOMEM;
+        return vfs_home_flush(m->id);
+    }
     case 28: return advise(a, b, c);
 #endif
     case 10:

@@ -87,6 +87,69 @@ static void shared_reads(int writer)
     CHECK(!ftruncate(writer, 128));
 }
 
+/* The same inode is also reachable through a read-only mount. Check
+ * that write permission, lifetime and coherency follow the right alias. */
+static void shared_writes(void)
+{
+    const char *path = "/state/sub/new";
+    int fd = open(path, O_RDWR);
+    int ro = open("/freeze/sub/new", O_RDONLY);
+    CHECK(fd >= 0 && ro >= 0);
+    volatile unsigned char *rw = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(rw != MAP_FAILED && !close(fd));
+    volatile unsigned char *reader = mmap(NULL, 4096, PROT_READ, MAP_SHARED, ro, 0);
+    CHECK(reader != MAP_FAILED && *reader == 'o');
+    CHECK(mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED && errno == EACCES);
+    CHECK(mprotect((void *)reader, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    CHECK(mprotect((void *)rw, 4096, PROT_EXEC | PROT_READ) == -1 && errno == EACCES);
+    CHECK(mount(NULL, "/state", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == -1 &&
+          errno == EBUSY);
+    CHECK(umount2("/state", MNT_DETACH) == -1 && errno == EBUSY);
+    rw[7] = 'V';
+    rw[4095] = 123; /* above EOF */
+    char c = 0;
+    CHECK(reader[7] == 'V' && pread(ro, &c, 1, 7) == 1 && c == 'V');
+    unsigned char *copy = mmap(NULL, 128, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0);
+    CHECK(copy != MAP_FAILED && copy[7] == 'V');
+    copy[7] = 'P';
+    CHECK(reader[7] == 'V' && !munmap(copy, 128));
+    CHECK(msync((void *)rw, 4096, MS_SYNC | MS_ASYNC) == -1 && errno == EINVAL);
+    CHECK(msync((void *)rw, 8192, MS_SYNC) == -1 && errno == ENOMEM);
+    CHECK(!msync((void *)rw, 128, MS_SYNC));
+    struct stat s;
+    CHECK(!fstat(ro, &s) && s.st_size == 128);
+    fd = open(path, O_RDWR);
+    CHECK(fd >= 0 && !ftruncate(fd, 4096) && !rw[4095]);
+    CHECK(!mprotect((void *)rw, 4096, PROT_READ));
+    CHECK(!mprotect((void *)rw, 4096, PROT_READ | PROT_WRITE));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        rw[118] = 'A';
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status && reader[118] == 'A');
+    CHECK(!fsync(fd) && pwrite(fd, "B", 1, 119) == 1 && rw[119] == 'B');
+    rw[120] = 'C';
+    CHECK(!munmap((void *)rw, 4096) && !munmap((void *)reader, 4096));
+    char buf[3];
+    CHECK(pread(ro, buf, 3, 118) == 3 && !memcmp(buf, "ABC", 3));
+    CHECK(pread(ro, &c, 1, 7) == 1 && c == 'V');
+    /* Only the exiting child owns this writable mapping. */
+    pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        rw = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(rw != MAP_FAILED && !close(fd));
+        rw[12] = 'E';
+        _exit(0);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && !status);
+    CHECK(pread(ro, &c, 1, 12) == 1 && c == 'E');
+    CHECK(!ftruncate(fd, 128) && !close(ro) && !close(fd));
+}
+
 static void starts_with(const char *path, const char *s)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -400,6 +463,7 @@ static void private_tree(int proc, int syncfd)
     handle = open("/state/sub/new", O_RDWR);
     CHECK(handle >= 0 && !fallocate(handle, 0, 0, 4096));
     shared_reads(handle);
+    shared_writes();
     CHECK(!fchmod(handle, 0640) && !futimens(handle, NULL) && !close(handle));
     CHECK(!chmod("/state/sub/new", 0600) && !utimensat(AT_FDCWD, "/state/sub/new", NULL, 0));
     CHECK(chmod("/freeze/data", 0600) == -1 && utimensat(AT_FDCWD, "/freeze/data", NULL, 0) == -1);

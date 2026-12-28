@@ -481,6 +481,7 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
     if (flags & M_REMOUNT) {
         if (!(flags & M_BIND) || !EQ(where, point->dst)) return -EINVAL;
         if (flags & ~(15u | M_BIND | M_REMOUNT | 1024u | 2048u | (1u << 21))) return -EOPNOTSUPP;
+        if ((flags & M_RO) && home_writer_on(process_mnt_serial(), point->id)) return -EBUSY;
         /* Never clear restrictions carried by a bind source. */
         point->flags |= flags & 15;
         return 0;
@@ -604,11 +605,11 @@ static int m_umount(unsigned long addr, unsigned flags)
     char where[PATH], path[PATH];
     TRY(m_operand(addr, where, path, NULL));
     if (EQ(where, "/") || !EQ(where, m_last->dst)) return -EINVAL;
-    if (!(flags & 2)) {
-        for (unsigned i = 0; i < M_CAP; ++i) {
-            struct m_entry *e = &t->mounts[i];
-            if (e->id && e != m_last && m_inside(e->dst, where)) return -EBUSY;
-        }
+    for (unsigned i = 0; i < M_CAP; ++i) {
+        struct m_entry *e = &t->mounts[i];
+        if (!e->id || !m_inside(e->dst, where)) continue;
+        if ((!(flags & 2) && e != m_last) || home_writer_on(process_mnt_serial(), e->id))
+            return -EBUSY;
     }
     for (unsigned i = 0; i < M_CAP; ++i) {
         struct m_entry *e = &t->mounts[i];

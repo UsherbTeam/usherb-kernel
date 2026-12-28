@@ -327,6 +327,15 @@ def steam_issue(line):
                    "Failed to initialize CEF", "Missing X server", "The display server is missing",
                    "GPU process exited unexpectedly", "Failed to move to new namespace",
                    "Failed to unshare", "No usable sandbox", "Check failed:",
+                   "Failed to launch zygote process", "Failed to receive boot message from zygote",
+                   "Received invalid process ID for zygote", "Failed to receive hello message from zygote",
+                   "Zygote process exited prematurely", "Zygote could not fork",
+                   "Kernel refuses to enable no-new-privs", "Kernel refuses to turn on BPF filters",
+                   "Failed to initialize sandbox", "Failed to initialize Vulkan",
+                   "Failed to connect to the socket", "Failed to create shared memory",
+                   "Failed to create a ProcessSingleton", "Failed to load the native module",
+                   "Failed to create a socket", "Failed to create pipe", "Failed to initialize GTK",
+                   "InitializeSandbox() called with multiple threads", "Out of memory",
                    "re-launching steam in SteamRT runtime", "ReexecToLauncher",
                    "Failed to load steamui.so", "Fatal Assertion Failed", "assertion failed",
                    "X Error of failed request", "undefined symbol", "cannot open shared object file",
@@ -377,7 +386,7 @@ def steam_disk_logs(disk):
                     sizes[path] = int(m.group(1))
         print("Steam installed resources (bytes)", sizes)
         for name in ("bootstrap_log.txt", "console-linux.txt", "console_log.txt",
-                     "webhelper-linux.txt", "cef_log.txt"):
+                     "webhelper-linux.txt", "cef_log.txt", "webhelper.txt", "steamwebhelper.log"):
             path = "/home/guest/.local/share/Steam/logs/" + name
             # This disposable VM never accepts input from a real Steam user.
             # Only print a few startup diagnostics, never the entire logs.
@@ -388,7 +397,20 @@ def steam_disk_logs(disk):
                 out = vm.expect(timeout=60, sensitive=True)
             lines = out.splitlines()[1:-1]
             records[name] = steam_start_count("\n".join(lines).encode())
-            print("Steam log", name, "amd64 launches", records[name])
+            print("Steam log", name, "amd64 launches", records[name], "lines", len(lines))
+            # Only fixed subsystem names and a source line number may
+            # leave the diagnostic VM. Never publish raw browser logs.
+            origins = ("zygote_host_impl_linux", "zygote_linux", "zygote_main_linux", "sandbox_linux",
+                       "sandbox_bpf", "credentials", "namespace_sandbox", "thread_helpers",
+                       "gpu_process_host", "ozone_platform_x11", "browser_main_loop",
+                       "process_singleton_posix", "process_linux", "partition_root", "v8_initializer",
+                       "shared_memory_region_posix", "platform_shared_memory_region_posix",
+                       "network_service_instance_impl", "browser_main_runner_impl", "cef_main_runner")
+            site = re.compile(r"(?:FATAL|ERROR):[^\r\n\]]{0,180}?\b(" + "|".join(origins)
+                              + r")\.cc(?:\(|:)([0-9]{1,6})")
+            sites = sorted(set(site.findall(out)))
+            if sites:
+                print("Steam browser source locations", sites[:20])
             hits = [msg for line in lines if (msg := steam_issue(line))]
             for line in hits[-24:]:
                 print("Steam runtime", line)

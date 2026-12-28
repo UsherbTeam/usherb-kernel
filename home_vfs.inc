@@ -103,6 +103,8 @@ static int home_hardlink(long nr, unsigned long a, unsigned long b, unsigned lon
     if (type != FILE_NODE) return -EPERM;
     type = inspect(dst, &bytes);
     if (type != -ENOENT) return type < 0 ? type : -EEXIST;
+    int map = home_mapping(home_ino(src));
+    if (map >= 0 && ipc->shared[map].writer) return -EBUSY;
     TRY(home_link(src, dst));
     notify_created(dst, 0);
     notify_event(src, IN_ATTRIB, 0, 0);
@@ -358,7 +360,8 @@ static long file_allocate(struct file *file, unsigned mode, long offset, long le
     if (!(file->flags & 3)) return -EBADF;
     TRY(m_home_fd_write(file));
     if (len > INT64_MAX - offset) return -EFBIG;
-    return notify_change(file->path, IN_MODIFY, home_allocate(file->path, offset, len));
+    TRY(home_allocate(file->path, offset, len));
+    return notify_change(file->path, IN_MODIFY, home_grown(file->path));
 }
 
 /* POSIX process locks. An open home file cannot be unlinked or replaced

@@ -108,7 +108,10 @@ struct shared_file {
     size_t length;
 #ifdef NATIVE_DESKTOP
     unsigned long sequence;
-    int home_node; /* read-only file-backed shared extent, zero for anonymous */
+    int home_node; /* shared Home extent, zero for anonymous */
+    unsigned home_writers;
+    size_t home_valid; /* bytes in this extent before the real EOF */
+    struct file *writer; /* pin an open description through close and rename */
 #endif
 };
 
@@ -288,6 +291,9 @@ int vfs_shm_writable(int id)
 {
     if ((unsigned)id >= SHM_COUNT) return 0;
     struct shared_file *m = &ipc->shared[id];
+#ifdef NATIVE_DESKTOP
+    if (m->home_node) return m->maps && m->home_writers;
+#endif
     return (m->open || m->maps) && !(m->seals & 8);
 }
 
@@ -561,6 +567,30 @@ static int home_map_busy(const char *path)
     return home_mapped && home_mapping(home_ino(path)) >= 0;
 }
 
+static int m_home_fd_write(const struct file *f);
+static void release_file(struct file *f);
+
+/* The kernel does not have a general page cache. Home mappings share the
+ * same movable RAM object by inode. Reflect fresh writes in that object,
+ * and never expose bytes that an alias dirtied beyond the old EOF. */
+static int home_grown(const char *path)
+{
+    if (!home_mapped) return 0;
+    int id = home_mapping(home_ino(path));
+    if (id < 0) return 0;
+    struct shared_file *m = &ipc->shared[id];
+    size_t bytes;
+    TRY(home_stat(path, &bytes));
+    if (bytes > m->length) bytes = m->length;
+    if (bytes > m->home_valid) {
+        size_t delta = bytes - m->home_valid;
+        if (home_read(path, m->home_valid, (void *)(shm_address(id) + m->home_valid),
+                      delta) != (long)delta) return -EIO;
+        m->home_valid = bytes;
+    }
+    return 0;
+}
+
 static int home_resize_file(const char *path, size_t length)
 {
     if (home_map_busy(path)) {
@@ -568,20 +598,127 @@ static int home_resize_file(const char *path, size_t length)
         TRY(home_stat(path, &bytes));
         if (length < bytes) return -EBUSY;
     }
-    return home_truncate(path, length);
+    TRY(home_truncate(path, length));
+    return home_grown(path);
 }
 
 static int home_refresh(const char *path, size_t offset, size_t length)
 {
     if (!home_mapped) return 0;
     int id = home_mapping(home_ino(path));
-    if (id < 0 || offset >= ipc->shared[id].length) return 0;
+    if (id < 0) return 0;
+    TRY(home_grown(path));
+    if (offset >= ipc->shared[id].length) return 0;
     size_t left = ipc->shared[id].length - offset;
     if (length > left) length = left;
     /* The original write buffer can itself alias this mapping. Read the
        committed interval from the disk cache, not the user pointer. */
     return home_read(path, offset, (void *)(shm_address(id) + offset), length) ==
            (long)length ? 0 : -EIO;
+}
+
+/* Read dirtied pages directly, including for private copies and the
+ * release-digest check. An unsynced mapping must never let a loader
+ * validate one image and copy different bytes. */
+static long home_read_view(const char *path, size_t off, void *target, size_t len)
+{
+    int id = home_mapped ? home_mapping(home_ino(path)) : -1;
+    if (id < 0 || !ipc->shared[id].home_writers || off >= ipc->shared[id].home_valid)
+        return home_read(path, off, target, len);
+    size_t n = ipc->shared[id].home_valid - off;
+    if (n > len) n = len;
+    memmove(target, (const void *)(shm_address(id) + off), n);
+    if (n == len) return (long)n;
+    long rest = home_read(path, off + n, (unsigned char *)target + n, len - n);
+    return rest < 0 ? (long)n : (long)n + rest;
+}
+
+/* Called after all page-table allocations. An object-wide writer never
+ * grants permission to an alias. Validate every new mapping independently
+ * against the exact writable bind and its originating file description. */
+int vfs_home_writer(int id, int fd)
+{
+    struct file *f = get(fd);
+    if (!vfs_is_home(fd) || (f->flags & 3) != 2) return -EACCES;
+    TRY(m_home_fd_write(f));
+    struct shared_file *m = &ipc->shared[id];
+    if (!m->home_node || home_ino(f->path) != m->home_node ||
+        home_nlink(m->home_node) != 1) return -EACCES;
+    if (m->writer && (m->writer->mnt_serial != f->mnt_serial ||
+                      m->writer->mnt_id != f->mnt_id)) return -EBUSY;
+    /* Reserve the backing blocks before allowing the first store.
+       No allocation past EOF and no deferred ENOSPC for sparse files. */
+    TRY(home_allocate(f->path, 0, m->home_valid));
+    if (!m->writer) {
+        ++f->refs;
+        m->writer = f;
+    }
+    ++m->home_writers;
+    return 0;
+}
+
+void vfs_home_writer_ref(int id)
+{
+    struct shared_file *m = &ipc->shared[id];
+    if (m->writer) ++m->home_writers;
+}
+
+static int home_writer_on(unsigned serial, unsigned mount)
+{
+    if (!home_mapped) return 0;
+    for (unsigned i = 0; i < SHM_COUNT; ++i) {
+        const struct file *f = ipc->shared[i].writer;
+        if (f && f->mnt_serial == serial && f->mnt_id == mount) return 1;
+    }
+    return 0;
+}
+
+int vfs_home_flush(int id)
+{
+    if (id < 0) return 0;
+    const struct shared_file *m = &ipc->shared[id];
+    if (!m->writer) return 0;
+    const char *path = m->writer->path;
+    size_t length;
+    if (home_ino(path) != m->home_node || home_nlink(m->home_node) != 1 ||
+        home_stat(path, &length) || length < m->home_valid) return -EIO;
+    /* One CPU, no switches during a syscall. Multiple aliases can have
+       independent PTE dirty bits, so compare against the backing store. */
+    static unsigned char page[SHM_PAGE];
+    const unsigned char *data = (const void *)shm_address(id);
+    for (size_t pos = 0; pos < m->home_valid; pos += SHM_PAGE) {
+        size_t n = m->home_valid - pos;
+        if (n > SHM_PAGE) n = SHM_PAGE;
+        if (home_read(path, pos, page, n) != (long)n) return -EIO;
+        if (!memcmp(data + pos, page, n)) continue;
+        long wrote = home_write(path, pos, data + pos, n);
+        if (wrote < 0) return (int)wrote;
+        if (wrote != (long)n) return -EIO;
+    }
+    return 0;
+}
+
+int vfs_home_sync(void)
+{
+    int result = 0;
+    if (home_mapped)
+        for (unsigned i = 0; i < SHM_COUNT; ++i) {
+            int rc = vfs_home_flush(i);
+            if (rc && !result) result = rc;
+        }
+    return result;
+}
+
+void vfs_home_writer_put(int id, int flushed)
+{
+    struct shared_file *m = &ipc->shared[id];
+    if (!m->writer || --m->home_writers) return;
+    /* exec and exit have no caller to return a writeback error to.
+       Explicit msync, fsync and munmap report errors before detaching. */
+    if (!flushed) (void)vfs_home_flush(id);
+    struct file *f = m->writer;
+    m->writer = NULL;
+    release_file(f);
 }
 
 int vfs_shm_home(int fd, size_t needed, unsigned long *physical, unsigned long *bytes)
@@ -615,6 +752,7 @@ int vfs_shm_home(int fd, size_t needed, unsigned long *physical, unsigned long *
             ipc->shared[id].length = start;
             return -EIO;
         }
+        ipc->shared[id].home_valid = end;
     }
     return id;
 }
@@ -649,7 +787,7 @@ static int home_image(const char *path, const unsigned char **image, unsigned lo
         struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
         TRY(shm_resize_bounded(&temp, *bytes, HOME_SNAPSHOT_MAX));
         unsigned char *copy = (void *)shm_address(id);
-        if (home_read(path, 0, copy, *bytes) != (long)*bytes) return -EIO;
+        if (home_read_view(path, 0, copy, *bytes) != (long)*bytes) return -EIO;
         /* The amd64 Steam Web Helper exceeds 16 MiB. This private extent
          * has no fd or user PTE. Retain the existing i386/script bounds
          * and require the same digest and loader checks at every size. */

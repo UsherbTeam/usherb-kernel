@@ -1484,7 +1484,7 @@ int vfs_is_home(int fd)
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset)
 {
     if (!vfs_is_home(fd)) return -EBADF;
-    return home_read(get(fd)->path, offset, target, bytes);
+    return home_read_view(get(fd)->path, offset, target, bytes);
 }
 #endif
 
@@ -1661,7 +1661,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
         unsigned long pos = f->pos;
         if (writing && (f->flags & APPEND)) TRY(home_stat(f->path, &pos));
         long result = writing ? home_write(f->path, pos, buf, count) :
-                                home_read(f->path, pos, buf, count);
+                                home_read_view(f->path, pos, buf, count);
         if (result > 0) {
             if (writing) TRY(home_refresh(f->path, pos, (size_t)result));
             f->pos = pos + result;
@@ -1949,7 +1949,13 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
 #ifdef NATIVE_DESKTOP
     struct proc_view view;
     if (desktop_tree(p) && home_path(p)) s.uid = s.gid = DESKTOP_UID;
-    else if (proc_lookup(p, &view)) s.uid = s.gid = process_uid_at(view.leader);
+    else if (proc_lookup(p, &view)) {
+        s.uid = s.gid = process_uid_at(view.leader);
+        /* Chromium uses this directory's link count to check the
+           thread count before changing namespaces or capabilities. */
+        if (type == DIR_NODE && !view.task && EQ(view.leaf, "/task"))
+            s.links = 2 + proc_threads(view.pid);
+    }
     else if (*p != '/') s.uid = s.gid = process_uid();
     if (type == FILE_NODE && EQ(p, "/etc/shadow")) s.mode = 0100600;
     if (type == NS_NODE) s.uid = s.gid = 0;
@@ -2773,7 +2779,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 290: return event_open(a, b);
     case 291: return epoll_open(a);
     case 319: return memfd_create(a, b);
-    case 74: case 75: return file ? 0 : -EBADF; /* disk writes are synchronous */
+    case 74: case 75:
+        if (!file || (file->flags & PATH_ONLY)) return -EBADF;
+#ifdef NATIVE_DESKTOP
+        if (home_mapped && file->kind == FILE_NODE && home_path(file->path))
+            return vfs_home_flush(home_mapping(home_ino(file->path)));
+#endif
+        return 0; /* ordinary block writes are synchronous */
     case 79: { /* getcwd */
         if (current.detached_cwd || current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
         size_t n = strlen(current.cwd) + 1;

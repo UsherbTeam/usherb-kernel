@@ -378,6 +378,7 @@ static long invoke32(struct regs *r)
         memcpy((void *)d, &pos, sizeof pos);
         return 0;
     }
+    case 144: return runtime_call(26, a, b, c, 0, 0, 0);
     case 143: return file_result32(a, vfs_call(73, a, b, 0, 0, 0, 0));
     case 183: return vfs_call(79, a, b, 0, 0, 0, 0);
     case 193: return vfs_call(76, a, (c << 32) | b, 0, 0, 0, 0);

@@ -167,8 +167,17 @@ static void *sibling(void *arg)
     return arg;
 }
 
+static void task_links(int count)
+{
+    int fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat s;
+    CHECK(fd >= 0 && !fstatat(fd, "self/task/", &s, 0) && !close(fd));
+    CHECK(S_ISDIR(s.st_mode) && s.st_nlink == (nlink_t)(count + 2));
+}
+
 static void *tree_worker(void *arg)
 {
+    task_links(2);
     CHECK(namespace_id("/proc/thread-self/ns/mnt") == *(ino_t *)arg);
     CHECK(unshare(CLONE_NEWNS) == -1 && errno == EINVAL);
     return NULL;
@@ -253,6 +262,14 @@ static int nested_probe(void *arg)
     /* Admin capabilities in the new user namespace must not change
        the shared mount tree created by the parent user namespace. */
     CHECK(mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) == -1 && errno == EPERM);
+    task_links(1);
+    struct __user_cap_header_struct h = {.version = _LINUX_CAPABILITY_VERSION_3};
+    struct __user_cap_data_struct empty[2] = {0};
+    CHECK(!syscall(SYS_capset, &h, empty));
+    CHECK(!unshare(CLONE_NEWUSER));
+    put(SELF "setgroups", "deny", 0);
+    put(SELF "gid_map", "0 0 1\n", 0);
+    put(SELF "uid_map", "0 0 1\n", EPERM);
     return 0;
 }
 
@@ -595,6 +612,7 @@ int main(int argc, char **argv)
         return 0;
     }
     CHECK(argc == 1);
+    task_links(1);
     reaper_test(argv[0]);
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     root_view();
