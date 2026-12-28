@@ -55,17 +55,23 @@ static void browser_worker(int control)
     CHECK(mmap(NULL, LINK_BYTES, PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED);
     volatile unsigned char *view = mmap(NULL, LINK_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
     volatile unsigned char *tail = mmap(NULL, 4096, PROT_READ, MAP_SHARED, ro, LINK_BYTES - 4096);
-    CHECK(view != MAP_FAILED && tail != MAP_FAILED && !close(rw) && !close(ro));
+    CHECK(view != MAP_FAILED && tail != MAP_FAILED);
+    void *slot = (void *)(2UL << 40);
+    volatile unsigned char *alias = mmap(slot, 4096, PROT_READ,
+        MAP_SHARED | MAP_FIXED_NOREPLACE, ro, LINK_BYTES - 4096);
+    CHECK(alias == slot && !close(rw) && !close(ro));
+    CHECK(mprotect(slot, 4096, PROT_READ | PROT_WRITE) < 0 && errno == EACCES);
     CHECK(view[0] == 17 && tail[4095] == 23);
     for (unsigned i = 0; i < 2; ++i) {
         view[LINK_BYTES - 1] = 24 + i;
-        CHECK(tail[4095] == 24 + i);
+        CHECK(tail[4095] == 24 + i && alias[4095] == tail[4095]);
         eventfd_t one = 1;
         CHECK(write(wake, &one, sizeof one) == sizeof one);
         struct pollfd p = {.fd = stream, .events = POLLIN};
         char ack;
         CHECK(poll(&p, 1, 15000) == 1 && read(stream, &ack, 1) == 1 && ack == 'y');
     }
+    CHECK(!munmap(slot, 4096));
     CHECK(!munmap((void *)tail, 4096) && !munmap((void *)view, LINK_BYTES));
     CHECK(!close(wake) && !close(stream));
 }

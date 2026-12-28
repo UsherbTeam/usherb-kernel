@@ -70,10 +70,24 @@ static volatile word *wide_touch(word addr, unsigned mask)
     return p;
 }
 
+/* The shared pool is disjoint from every frame returned by take_frame.
+   Use one VFS pin per leaf here, so middle holes and overlays do not
+   need to split a separate VMA record. SHM is never a directory. */
+static int wide_alias(word entry)
+{
+    word frame = entry & PHYSICAL;
+    return frame >= SHM_BASE && frame < SHM_END;
+}
+
 static void wide_free(word entry, word unit)
 {
     if (!(entry & PHYSICAL)) return;
     if (unit == PAGE) {
+        if (wide_alias(entry)) {
+            vfs_shm_put(vfs_shm_page_owner(entry & PHYSICAL));
+            --maps.wide_aliases;
+            return;
+        }
         --maps.resident;
     } else {
         const word *table = wide_table(entry);
@@ -84,11 +98,32 @@ static void wide_free(word entry, word unit)
     give_frame(entry & PHYSICAL);
 }
 
+/* The privileged desktop handoff drops every shared object while
+   preserving private pages. No table allocation is needed to revoke an
+   existing leaf. Empty page tables are reclaimed on unmap or exec. */
+static void wide_drop_aliases(word *table, unsigned n, word unit)
+{
+    for (unsigned i = 0; i < n && maps.wide_aliases; ++i) {
+        word e = table[i];
+        if (!(e & PHYSICAL)) continue;
+        if (unit > PAGE) {
+            wide_drop_aliases(wide_table(e), 512, unit / 512);
+        } else if (wide_alias(e)) {
+            wide_free(e, PAGE);
+            table[i] = 0;
+        }
+    }
+}
+
 /* runtime_fork reserves maps.tables + maps.resident frames first.
  * Only real directory pages and resident data are charged and copied. */
 static word wide_copy(word entry, word unit)
 {
     if (!(entry & PHYSICAL)) return entry;
+    if (unit == PAGE && wide_alias(entry)) {
+        vfs_shm_ref(vfs_shm_page_owner(entry & PHYSICAL));
+        return native_entry(entry & PHYSICAL, MODE(entry));
+    }
     word frame = take_frame();
     if (unit == PAGE) {
         copy_bytes(frame_alias(frame), frame_alias(entry & PHYSICAL), PAGE);
@@ -165,7 +200,7 @@ static long wide_change(word addr, word length, enum wide_op op, word value)
     if (!length) return op == WIDE_SET ? -EINVAL : 0;
     if (!wide_address(addr) || length > FAR_END - addr) return -ENOMEM;
     word end = addr + ((length + PAGE - 1) & ~(word)(PAGE - 1));
-    word old_data = 0, new_data = 0;
+    word old_data = 0, new_data = 0, keep_shared = 0;
     if (op != WIDE_DISCARD) {
         /* Count whole compressed ranges. Even a TiB of PROT_NONE isn't
            visited one page at a time for a permission change. */
@@ -174,10 +209,12 @@ static long wide_change(word addr, word length, enum wide_op op, word value)
             word entry = *wide_find(a, &unit);
             word next = a - a % unit + unit;
             if (next > end) next = end;
-            if (MODE(entry) & WRITE) old_data += next - a;
+            if (unit == PAGE && wide_alias(entry)) {
+                if (op == WIDE_PROTECT) keep_shared += next - a;
+            } else if (MODE(entry) & WRITE) old_data += next - a;
             a = next;
         }
-        if (MODE(value) & WRITE) new_data = end - addr;
+        if (MODE(value) & WRITE) new_data = end - addr - keep_shared;
     }
     word need = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -242,6 +279,91 @@ static long wide_map(word hint, word length, word prot, word flags)
     return rc < 0 ? rc : (long)addr;
 }
 
+/* During growth of a memfd, runtime_move_shared first accounts for
+   every pin and only then moves the extent. Visit present tables only.
+   This runs on the one kernel CPU, with no user access between passes. */
+static unsigned wide_relocate(word *table, unsigned n, word unit,
+                              word from, word bytes, word to)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        word e = table[i], frame = e & PHYSICAL;
+        if (!frame) continue;
+        if (unit > PAGE) {
+            count += wide_relocate(wide_table(e), 512, unit / 512, from, bytes, to);
+        } else if (frame - from < bytes) {
+            ++count;
+            if (to) table[i] = (e & ~PHYSICAL) | (to + (frame - from));
+        }
+    }
+    return count;
+}
+
+/* Table allocation bound for fixed private overlays and shared aliases.
+   WIDE_SET splits at most two edges at each level, then each intersected
+   512 GiB, 1 GiB and 2 MiB block costs at most one more table. */
+static word wide_table_bound(word addr, word bytes)
+{
+    word need = 6;
+    if (bytes)
+        for (word u = FAR_UNIT; u > PAGE; u /= 512)
+            need += (addr + bytes - 1) / u - addr / u + 1;
+    return need;
+}
+
+static word *wide_leaf(word addr)
+{
+    word unit;
+    word *p = wide_find(addr, &unit);
+    while (unit > PAGE) {
+        unit /= 512;
+        p = &wide_split(p)[(addr / unit) & 511];
+    }
+    return p;
+}
+
+/* MAP_SHARED | MAP_FIXED inside a large address reservation. Keep the
+   fd's write ceiling (including seals), file offset and non-exec rule
+   on all aliases. Screen devices and writable Home have distinct APIs. */
+static long wide_shared(word addr, word length, word prot, word flags, int fd, word offset)
+{
+    if (!length || offset % PAGE || addr % PAGE || length > WINDOW ||
+        (flags & ~(word)(MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_NORESERVE | MAP_POPULATE))
+        != MAP_SHARED) return -EINVAL;
+    if (!nx || (prot & ~(word)(READ | WRITE))) return -13;
+    long choice = wide_place(addr, length, flags);
+    if (choice < 0) return choice;
+    word physical, size;
+    int id = vfs_shm_get(fd, &physical, &size);
+    if (id < 0) return -EBADF;
+    if (size > WINDOW || offset > size || length > size - offset ||
+        physical % PAGE || physical < SHM_BASE || physical > SHM_END - size)
+        return -EINVAL;
+    unsigned mode = ALLOCATED | DENY_EXEC;
+    if (vfs_shm_readonly(fd)) {
+        if (prot & WRITE) return -13;
+        mode |= SHARED_RO;
+    }
+    if (!vfs_shm_new_writer(id)) {
+        if (prot & WRITE) return -EPERM;
+        mode |= SHARED_RO;
+    }
+    word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
+    if (wide_table_bound(addr, span) > available) return -ENOMEM;
+    /* Use an uncharged mode during replacement. All leaves below are
+       backed by shared storage, including the final partial file page. */
+    long rc = wide_change(addr, span, WIDE_SET, META(mode));
+    if (rc < 0) return rc;
+    for (word i = 0; i < span; i += PAGE) {
+        vfs_shm_ref(id);
+        *wide_leaf(addr + i) = native_entry(physical + offset + i, mode | prot);
+    }
+    maps.wide_aliases += span / PAGE;
+    wide_install();
+    flush();
+    return addr;
+}
+
 /* Wine first chooses a distant address, then replaces portions with
  * PE headers and sections via fixed private file mappings. Stage mutable
  * Home pages exactly as for the ordinary arena. Immutable package data
@@ -249,24 +371,13 @@ static long wide_map(word hint, word length, word prot, word flags)
 static long wide_file(word addr, word span, unsigned mode, const unsigned char *src,
                       word bytes, const word *staged)
 {
-    /* Six boundary splits suffice for any contiguous WIDE_SET. Each
-       intersecting 512 GiB, 1 GiB and 2 MiB block then costs at most
-       one table. This upper bound allows an atomic replacement. */
     word count = (bytes + PAGE - 1) / PAGE;
-    word need = 6 + (staged ? 0 : count);
-    if (bytes)
-        for (word u = FAR_UNIT; u > PAGE; u /= 512)
-            need += (addr + bytes - 1) / u - addr / u + 1;
+    word need = wide_table_bound(addr, bytes) + (staged ? 0 : count);
     if (need > available) return -ENOMEM;
     long rc = wide_change(addr, span, WIDE_SET, META(mode));
     if (rc < 0) return rc;
     for (word i = 0; i < count; ++i) {
-        word unit, a = addr + i * PAGE;
-        word *p = wide_find(a, &unit);
-        while (unit > PAGE) {
-            unit /= 512;
-            p = &wide_split(p)[(a / unit) & 511];
-        }
+        word *p = wide_leaf(addr + i * PAGE);
         word frame = staged ? staged[i] : take_frame();
         if (!staged) {
             word n = bytes - i * PAGE;

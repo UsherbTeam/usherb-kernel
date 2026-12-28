@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Native amd64 synchronous signal frames on the low alternate stack used
-   by Wine's TEB. Fault only on our own protected page and a local UD2. */
+   by Wine's TEB. Exercise a private guard page, UD2 and INT3. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -42,6 +42,14 @@ static void handler(int sig, siginfo_t *info, void *raw)
     REQUIRE((uintptr_t)raw <= STACK + BYTES - sizeof(ucontext_t));
     REQUIRE((uintptr_t)uc->uc_stack.ss_sp == STACK && uc->uc_stack.ss_size == BYTES);
     REQUIRE(!sigaltstack(NULL, &now) && now.ss_flags == SS_ONSTACK);
+    if (sig == SIGTRAP) {
+        REQUIRE(delivered == 2 && info->si_code == SI_KERNEL && !info->si_addr);
+        REQUIRE(g[REG_TRAPNO] == 3 && !g[REG_ERR]);
+        REQUIRE(((const unsigned char *)(uintptr_t)g[REG_RIP])[-1] == 0xcc);
+        g[REG_RAX] = 123;
+        delivered = 3;
+        return;
+    }
     if (sig == SIGSEGV) {
         REQUIRE(!delivered && info->si_code == SEGV_ACCERR && info->si_addr == page);
         REQUIRE(g[REG_TRAPNO] == 14 && (g[REG_ERR] & 7) == 5); /* user read, present */
@@ -74,6 +82,7 @@ int main(void)
     action.sa_sigaction = handler;
     sigemptyset(&action.sa_mask);
     CHECK(!sigaction(SIGSEGV, &action, NULL) && !sigaction(SIGILL, &action, NULL));
+    CHECK(!sigaction(SIGTRAP, &action, NULL));
 
     page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
     CHECK(page != MAP_FAILED);
@@ -87,6 +96,8 @@ int main(void)
     unsigned long returned = 0;
     __asm__ volatile ("ud2" : "+a"(returned) :: "memory");
     CHECK(delivered == 2 && returned == COOKIE);
+    __asm__ volatile ("int3" : "+a"(returned) :: "memory");
+    CHECK(delivered == 3 && returned == 123);
     stack_t disable = { .ss_flags = SS_DISABLE }, old;
     CHECK(!sigaltstack(&disable, &old) && !old.ss_flags && old.ss_sp == alt.ss_sp);
     CHECK(!munmap(page, PAGE) && !munmap(block, 0x10000));

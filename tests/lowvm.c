@@ -209,6 +209,62 @@ static void reduced_data(const char *program)
     puts("guest RLIMIT_DATA, sparse reservations, fork and exec OK");
 }
 
+static void shared_overlay(unsigned char *base)
+{
+    const size_t size = 4 * PAGE;
+    int fd = memfd_create("overlay", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    CHECK(fd >= 0 && !ftruncate(fd, size));
+    int blocker = object();
+    unsigned char *ordinary = mmap(NULL, size, RW, MAP_SHARED, fd, 0);
+    CHECK(ordinary != MAP_FAILED);
+    ordinary[0] = 12;
+    ordinary[PAGE] = 19;
+    ordinary[2*PAGE] = 22;
+    ordinary[3*PAGE] = 23;
+    CHECK(mmap(base, 3 * PAGE, RW, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, PAGE)
+          == MAP_FAILED && errno == EEXIST);
+    CHECK(mmap(base, 3 * PAGE, RW, SHARED, fd, PAGE) == base);
+    CHECK(base[0] == 19 && base[PAGE] == 22 && base[2*PAGE] == 23);
+    CHECK(syscall(SYS_write, sink, base, 3 * PAGE) == 3 * PAGE);
+    CHECK(mmap(base, size, RW, SHARED, fd, PAGE) == MAP_FAILED && base[0] == 19);
+    CHECK(mprotect(base, PAGE, PROT_EXEC | PROT_READ) == -1 && errno == EACCES);
+    CHECK(!mprotect(base + PAGE, PAGE, PROT_NONE));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!ftruncate(fd, 16 * PAGE));
+        CHECK(!close(fd));
+        inaccessible((uintptr_t)base + PAGE);
+        CHECK(!mprotect(base + PAGE, PAGE, RW) && base[PAGE] == 22);
+        base[PAGE] = 41;
+        CHECK(mmap(base + PAGE, PAGE, RW, FIXED, -1, 0) == base + PAGE);
+        CHECK(!base[PAGE] && ordinary[2*PAGE] == 41);
+        base[0]++;
+        base[2*PAGE]++;
+        _exit(0);
+    }
+    wait_ok(pid);
+    CHECK(!close(blocker) && !mprotect(base + PAGE, PAGE, RW));
+    CHECK(base[0] == 20 && base[PAGE] == 41 && base[2*PAGE] == 24);
+    CHECK(ordinary[0] == 12 && ordinary[PAGE] == 20 && ordinary[3*PAGE] == 24);
+    CHECK(!munmap(ordinary, size));
+    CHECK(!munmap(base + PAGE, PAGE));
+    CHECK(ftruncate(fd, 0) == -1 && errno == EBUSY);
+    CHECK(mmap(base + PAGE, PAGE, RW, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0)
+          == base + PAGE && base[PAGE] == 12);
+    CHECK(!fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE));
+    CHECK(mmap(base, PAGE, RW, SHARED, fd, 0) == MAP_FAILED && errno == EPERM);
+    CHECK(base[0] == 20 && base[2*PAGE] == 24);
+    CHECK(mmap(base, PAGE, PROT_READ, SHARED, fd, 0) == base && base[0] == 12);
+    CHECK(!close(fd));
+    CHECK(mprotect(base, PAGE, RW) == -1 && errno == EACCES);
+    ((volatile unsigned char *)base)[PAGE] = 27;
+    CHECK(*(volatile unsigned char *)base == 27);
+    CHECK(mmap(base, 3 * PAGE, PROT_NONE, FIXED, -1, 0) == base);
+    CHECK(!mprotect(base, 3 * PAGE, RW) && !base[0] && !base[PAGE] && !base[2*PAGE]);
+    puts("guest high shared mappings, offsets, relocation and release OK");
+}
+
 /* Reserve the full x64 V8 cage plus both guards and the alignment
  * slop used by its POSIX allocator. Use an unaligned address hint so
  * both trims are observable even when the map starts out empty. */
@@ -289,6 +345,9 @@ static void wide_browser_mapping(const char *program)
     CHECK(mprotect(section, PAGE, PROT_READ | PROT_EXEC) == -1 && errno == EACCES);
     CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
     puts("guest high file overlays and permission preservation OK");
+    shared_overlay(mid);
+    CHECK(!mprotect(mid + PAGE, PAGE, PROT_NONE));
+    CHECK(!madvise(mid - PAGE, PAGE * 5, MADV_DONTNEED));
     /* Ordinary PartitionAlloc-style aligned pool, without NORESERVE. */
     unsigned char *pool = mmap(NULL, 64 * gib - PAGE, PROT_NONE, anon, -1, 0);
     CHECK(pool != MAP_FAILED);

@@ -348,6 +348,24 @@ void vfs_shm_put(int id)
 }
 
 #ifdef NATIVE_DESKTOP
+/* Every pinned shared page belongs to exactly one contiguous extent,
+   even after the last descriptor and pathname have gone. Do not retain
+   a table index across an extent move or reuse without revalidating it. */
+int vfs_shm_page_owner(unsigned long frame)
+{
+    static unsigned hint;
+    if (frame % SHM_PAGE) return -1;
+    for (unsigned i = 0; i < SHM_COUNT; ++i) {
+        unsigned id = (hint + i) % SHM_COUNT;
+        const struct shared_file *m = &ipc->shared[id];
+        if (m->maps && frame - shm_address(id) < m->length) {
+            hint = id;
+            return (int)id;
+        }
+    }
+    return -1;
+}
+
 /* Like the shared inode sequence plus file offset in Linux v6.12
  * kernel/futex/core.c:get_futex_key, keep the key stable across physical
  * moves. The top bit belongs to private keys. The object initializer

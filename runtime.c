@@ -70,6 +70,7 @@ struct vm_state {
     word heap, fb_length, fb_prot;
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
+    word wide_aliases;
     word private_data; /* writable private mmap bytes, including lazy pages */
     int loading32;
     struct { word physical; int id; } fixed; /* one read-only memfd page */
@@ -666,7 +667,7 @@ static int native_access(word addr, word size, unsigned mask)
     word limit = wide ? FAR_END : addr >= HIGH ? TOP : extended32(addr) ? SHM_USER :
                  low64(addr) ? LOW64_END : LAST;
     if (addr < FIRST || addr >= limit || size > limit - addr ||
-        size > (available + maps.resident) * PAGE) return 0;
+        size > (available + maps.resident + maps.wide_aliases) * PAGE) return 0;
     for (word a = addr & ~(word)(PAGE - 1); a < addr + size; a += PAGE) {
         volatile word *p = wide ? wide_touch(a, mask) : leaf(a);
         if (!p || !(MODE(*p) & mask) || !populate(p)) return 0;
@@ -966,6 +967,10 @@ void runtime_unmap_shared(void)
     /* No task switch or user access until every alias has been dropped. */
     int changed = 0;
 #ifdef NATIVE_DESKTOP
+    if (maps.wide_aliases) {
+        wide_drop_aliases(far_root, FAR_ROOTS, FAR_UNIT);
+        changed = 1;
+    }
     if (maps.fixed.physical) {
         unmap_fixed_data();
         changed = 1;
@@ -1038,6 +1043,8 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
     for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
         if (!vm_refs[vm]) continue;
         const struct vm_state *v = &spaces[vm].memory;
+        if (v->wide_aliases)
+            found += wide_relocate(spaces[vm].wide, FAR_ROOTS, FAR_UNIT, from, bytes, 0);
         if (v->fixed.physical && v->fixed.id == id) {
             volatile word *p = fixed_pte(vm);
             if (v->fixed.physical != from || bytes < PAGE ||
@@ -1057,6 +1064,8 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
     for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
         if (!vm_refs[vm]) continue;
         struct vm_state *v = &spaces[vm].memory;
+        if (v->wide_aliases)
+            wide_relocate(spaces[vm].wide, FAR_ROOTS, FAR_UNIT, from, bytes, to);
         if (v->fixed.physical && v->fixed.id == id) {
             volatile word *p = fixed_pte(vm);
             v->fixed.physical = to;
@@ -2317,6 +2326,9 @@ int runtime_trap(word *stack, word cr2)
     unsigned sig;
     switch (fault.vector) {
     case 0: sig = 8; break; /* FPE_INTDIV */
+    /* INT3 saves the PC immediately after the breakpoint. Linux x86
+       delivers SI_KERNEL with an empty address on this signal. */
+    case 3: sig = 5; fault.code = 128; fault.address = 0; break;
     case 6: sig = 4; fault.code = 2; break; /* ILL_ILLOPN */
     case 13: sig = 11; fault.code = 128; fault.address = 0; break; /* SI_KERNEL */
     case 14: {
@@ -2803,6 +2815,14 @@ long runtime_clock32(unsigned nr, word a, word b, word c)
 static word futex_key(word addr, int private)
 {
 #ifdef NATIVE_DESKTOP
+    if (!private && maps.wide_aliases && wide_address(addr)) {
+        word unit, entry = *wide_find(addr, &unit);
+        if (unit == PAGE && wide_alias(entry)) {
+            word frame = entry & PHYSICAL;
+            int id = vfs_shm_page_owner(frame);
+            if (id >= 0) return vfs_shm_key(id, frame + addr % PAGE);
+        }
+    }
     if (!private && maps.fixed.physical && addr >= FIXED_DATA && addr - FIXED_DATA <= PAGE - 4)
         return vfs_shm_key(maps.fixed.id, maps.fixed.physical + (addr - FIXED_DATA));
 #endif
@@ -3551,6 +3571,9 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
         if ((d & (MAP_SHARED | MAP_ANONYMOUS)) == (MAP_SHARED | MAP_ANONYMOUS))
             return map_shared(b, c, d, (int)e, f);
+        if (wide_address(a) && (d & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+            (d & MAP_SHARED) && !vfs_is_package((int)e))
+            return wide_shared(a, b, c, d, (int)e, f);
         if (a == FIXED_DATA && (d & MAP_FIXED) && (d & MAP_SHARED))
             return map_fixed_data(b, c, d, (int)e, f);
 #endif

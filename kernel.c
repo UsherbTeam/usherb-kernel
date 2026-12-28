@@ -61,8 +61,12 @@ static void init_interrupts(void) {
         idt[i] = (struct gate){fn, 8, 0, 0x8e, fn >> 16, fn >> 32, 0};
     }
 #ifdef NATIVE_DESKTOP
-    /* Only the i386 entry is callable with INT from ring 3. The intervening
-       gates remain not present. Processor faults and IRQs retain DPL 0. */
+    /* Linux arch/x86/kernel/idt.c marks #BP user-callable. Without
+       DPL 3, a one-byte INT3 reaches #GP with an IDT error code instead
+       of the SIGTRAP handler. Keep an interrupt gate and the same TSS.
+       No other exception entry or device IRQ changes privilege. */
+    idt[3].flags = 0xee;
+    /* The only other user gate is the i386 syscall ABI. */
     uintptr_t entry = (uintptr_t)int80_entry;
     idt[0x80] = (struct gate){entry, 8, 0, 0xee, entry >> 16, entry >> 32, 0};
 #endif
