@@ -73,7 +73,9 @@ def _totals(stream):
     extra = stream.read(3 * 512)
     if len(pages) != 2 * TOTAL * PAGE or len(extra) != 3 * 512 or zlib.crc32(extra) != extra_crc:
         raise ValueError("invalid M3 metadata or extended bitmap")
-    types = [0] * 4
+    types = [0] * 5
+    regular = set()
+    targets = set()
     allocated = reserved = logical = 0
     for index in range(TOTAL):
         if index < PRIMARY:
@@ -98,12 +100,20 @@ def _totals(stream):
                 raise ValueError("invalid M3 inode type")
             types[kind] += 1
             if kind == 1:
+                # The physical map pages interrupt the sequence of inode pages.
+                number = index if index < PRIMARY else index - (PRIMARY - INODE_PAGES)
+                regular.add(number * 3 + slot + 1)
                 high = struct.unpack_from("<H", page, 810 + 2 * slot)[0]
                 logical += low | (high << 32)
+            elif kind == 4:
+                # Extra names reference a regular inode, not additional data.
+                targets.add(low)
+    if not targets.issubset(regular):
+        raise ValueError("invalid M3 hardlink target")
     if _selector(stream)[0] != generation:
         raise ValueError("M3 generation changed during offline scan")
     return (f"generation={generation} files={types[1]} dirs={types[2]} "
-            f"symlinks={types[3]} free_inodes={types[0]} logical_MiB={logical / 2**20:.1f} "
+            f"symlinks={types[3]} hardlinks={types[4]} free_inodes={types[0]} logical_MiB={logical / 2**20:.1f} "
             f"allocated_blocks={allocated} unwritten_blocks={reserved} "
             f"free_MiB={max(0, 64511 - allocated) / 8:.1f}")
 

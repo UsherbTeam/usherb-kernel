@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Native guest test. Run as desktopuser /usr/bin/mountns. The two
  * pivot_root sequences follow bubblewrap v0.9.0 bubblewrap.c and
- * bind-mount.c. All writes are confined to proc maps and private tmpfs. */
+ * bind-mount.c. The parent creates and removes its own Home fixture. */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <errno.h>
@@ -9,6 +9,7 @@
 #include <linux/capability.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -104,6 +105,8 @@ static void readonly_usr(int proc, const char *procdir, const char *src, const c
     CHECK(mounted(mountinfo(proc), dest, 1));
 }
 
+static char sample[] = DESKTOP_HOME "/mnt-probe-XXXXXX";
+
 static void private_tree(int proc, int syncfd)
 {
     int stale = dir("/etc");
@@ -151,6 +154,11 @@ static void private_tree(int proc, int syncfd)
     starts_with("/oldroot/etc/passwd", "root:");
     CHECK(open("/oldroot/etc/shadow", O_RDONLY) == -1);
     readonly_usr(proc, "/oldroot/proc", "/oldroot/usr", "/newroot/usr");
+    char source[256];
+    snprintf(source, sizeof source, "/oldroot%s", sample);
+    CHECK(!mkdir("/newroot/runtime", 0755));
+    CHECK(!mount(source, "/newroot/runtime", NULL, BIND_FLAGS, NULL));
+    CHECK(!mount("none", "/newroot/runtime", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
     CHECK(!mkdir("/newroot/proc", 0755));
     CHECK(!mount("/oldroot/proc", "/newroot/proc", NULL, BIND_FLAGS, NULL));
     CHECK(!mount("oldroot", "oldroot", NULL, MS_SILENT | MS_PRIVATE | MS_REC, NULL));
@@ -173,6 +181,11 @@ static void private_tree(int proc, int syncfd)
     CHECK(open("/proc/self/root/etc/passwd", O_RDONLY) == -1);
     CHECK(open("/oldroot/etc/passwd", O_RDONLY) == -1);
     CHECK(open("/files/private", O_RDONLY) == -1);
+    starts_with("/runtime/link", "runtime");
+    starts_with("/runtime/elf", "\177ELF");
+    CHECK(open("/runtime/hidden", O_RDONLY) == -1);
+    CHECK(open("/runtime/outside", O_RDONLY) == -1);
+    CHECK(open("/runtime/link", O_WRONLY | O_TRUNC) == -1 && errno == EROFS);
     CHECK(open(DESKTOP_HOME, O_DIRECTORY | O_RDONLY) == -1);
     proc = dir("/proc");
     const char *info = mountinfo(proc);
@@ -208,6 +221,21 @@ int main(void)
     struct stat before;
     CHECK(!stat("/tmp", &before));
     CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    CHECK(mkdtemp(sample));
+    char payload[256], link[256], outside[256], moved[256];
+    snprintf(payload, sizeof payload, "%s/data", sample);
+    snprintf(link, sizeof link, "%s/link", sample);
+    snprintf(outside, sizeof outside, "%s/outside", sample);
+    snprintf(moved, sizeof moved, "%s-moved", sample);
+    write_all(payload, "runtime", O_CREAT | O_EXCL);
+    CHECK(!symlink("data", link));
+    CHECK(!symlink("..", outside));
+    int base = dir(sample);
+    CHECK(!symlinkat("/usr" ELF_FILE, base, "elf"));
+    CHECK(!symlinkat("/etc/passwd", base, "hidden"));
+    CHECK(openat(base, "elf", O_RDONLY) == -1 && errno == EACCES);
+    CHECK(openat(base, "hidden", O_RDONLY) == -1 && errno == EACCES);
+    CHECK(!close(base));
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
@@ -219,10 +247,16 @@ int main(void)
     char ch;
     CHECK(read(pair[0], &ch, 1) == 1 && ch == 'r');
     initial_tree(proc, &before);
+    CHECK(rename(sample, moved) == -1 && errno == EBUSY);
     CHECK(write(pair[0], "x", 1) == 1);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     initial_tree(proc, &before);
+    starts_with(payload, "runtime");
+    base = dir(sample);
+    CHECK(!unlinkat(base, "elf", 0) && !unlinkat(base, "hidden", 0) && !close(base));
+    CHECK(!unlink(outside) && !unlink(link) && !unlink(payload));
+    CHECK(!rename(sample, moved) && !rmdir(moved));
     close(pair[0]);
     close(proc);
     puts("guest mountns OK");

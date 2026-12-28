@@ -223,6 +223,11 @@ def steam_disk_logs(disk):
                      "srt-", "launcher-service", "dbus", "d-bus", "steamwebhelper",
                      "not implemented", "no such file", "cannot", "exit status"))]
             print("Steam log", name, "amd64 launches", records[name])
+            errors = [line for line in lines if any(word in line.lower() for word in
+                      ("fatal:", ": e: ", "reexecsteamlinux", "unable to", "steamwebhelper",
+                       "segmentation fault", "assertion failed", "symbol lookup error"))]
+            for line in errors[-12:]:
+                print("Steam diagnostic", line[:500])
             for line in hits[-24:]:
                 print("Steam runtime", line)
     return records
@@ -244,7 +249,7 @@ def observe_steam(vm, download=False, reuse=False):
     offset = 0
     captured = False
     next_frame = 0
-    deadline = time.monotonic() + (300 if download else 45)
+    deadline = time.monotonic() + (300 if download else (160 if reuse else 45))
     watching = False
     client_started = False
     monitor = HomeProgress(Path("data.raw")) if download else None
@@ -858,6 +863,28 @@ if __name__ == "__main__":
             with session() as vm:
                 vm.run("desktopuser /usr/bin/winepetest --trace", "Valve Wine PE console OK", timeout=120)
                 (MACHINE.parent / "valve-pe-ok").touch()
+        elif sys.argv[1:] == ["wine-game"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/winepetest --game-test", "Valve Wine PE game OK", timeout=140)
+            with session(as_user=True) as vm:
+                vm.process.stdin.write(b"/usr/bin/winepetest --play; echo play-rc=$?\n")
+                vm.process.stdin.flush()
+                for key in "LSRRS":
+                    vm.expect(b"Move > ", timeout=100)
+                    vm.process.stdin.write((key + "\n").encode())
+                    vm.process.stdin.flush()
+                result = vm.expect(b"tester@usherb:~$ ", timeout=90).splitlines()
+                if "BEACON RUN WIN 3/3" not in result or "play-rc=0" not in result:
+                    raise AssertionError("Windows game did not complete in the interactive console")
+                (MACHINE.parent / "valve-game-ok").touch()
+        elif sys.argv[1:] == ["hardlinks"]:
+            disk = Path.cwd() / "data.raw"
+            subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
+            for phase in ("stage", "verify"):
+                with session(disk) as vm:
+                    vm.run("desktopuser /usr/bin/guest_hardlinks " + phase,
+                           "guest hardlinks " + phase + " OK", timeout=90)
+            (MACHINE.parent / "hardlinks-ok").touch()
         elif sys.argv[1:] == ["mountns"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)

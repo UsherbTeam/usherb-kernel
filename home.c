@@ -15,7 +15,7 @@ enum {
     EXTRA = 9 * 1024, TOTAL = PAGES + EXTRA, FILES = (FILE_PAGES + EXTRA) * 3,
     BLOCKS = MAP_PAGES * 126, NONE = 65535,
     V1_BLOCK = 32 << 10, V2_BLOCK = 128 << 10, RESERVED_BLOCKS = 1024,
-    REG = 1, DIR = 2, LINK = 3, NAME_BUCKETS = 32768, MAP_BUCKETS = 65536
+    REG = 1, DIR = 2, LINK = 3, HARD = 4, NAME_BUCKETS = 32768, MAP_BUCKETS = 65536
 };
 
 /* A selector bit identifies the active copy of each metadata page.
@@ -36,6 +36,9 @@ struct prefix {
     uint16_t logical, sectors;
 };
 struct inode {
+    /* M3 HARD is an additional name. Its size holds the REG inode ID,
+       never a path or a chain. All other per-file fields are zero and
+       only the REG inode owns data. Older readers reject unknown types. */
     uint32_t parent, type, size;
     char name[256];
 };
@@ -69,6 +72,9 @@ struct volume {
     uint16_t changed[TOTAL], free[BLOCKS], pending[BLOCKS];
     uint16_t names[NAME_BUCKETS], sibling[FILES + 1];
     uint16_t maps[MAP_BUCKETS], next[BLOCKS], allocated[FILES + 1];
+    /* Additional names form a doubly linked list headed by their REG.
+       These counts and lists are reconstructed from checked disk pages. */
+    uint16_t next_name[FILES + 1], prev_name[FILES + 1], alias_count[FILES + 1];
     struct disk_crc crc_table;
     /* Tags are physical block IDs plus one. Only the initialized prefix
        of a short block is valid. Keep archive input and link resolution
@@ -317,6 +323,58 @@ static int suffix(unsigned id, unsigned ancestor)
     return id == ancestor ? (int)len : -2;
 }
 
+static uint16_t *mode_word(unsigned id)
+{
+    return &metadata(inode_page(id))->u.modes[(id-1)%3];
+}
+
+/* Internal session-directory marker in a previously unused bit. Neither
+   the inode layout nor the nine permissions and special mode bits change.
+   User-supplied modes cannot claim an existing or newly created path. */
+enum { SESSION_DIR = 0x4000 };
+
+/* Never join /home to /tmp or a private session to a different tree.
+   Called only after parent chains have been validated by suffix(). */
+static unsigned link_domain(unsigned dir)
+{
+    while (dir > 2 && (*mode_word(dir) & 0xc000) != (0x8000 | SESSION_DIR))
+        dir = node(dir)->parent;
+    return dir;
+}
+
+static unsigned canonical(unsigned id)
+{
+    return node(id)->type == HARD ? node(id)->size : id;
+}
+
+unsigned home_nlink(unsigned id)
+{
+    if (mounted <= 0 || !id || id > limit || !node(id)->type) return 0;
+    return 1u + vol->alias_count[canonical(id)];
+}
+
+static void add_alias(unsigned id)
+{
+    unsigned owner = node(id)->size, next = vol->next_name[owner];
+    vol->prev_name[id] = owner;
+    vol->next_name[id] = next;
+    if (next) vol->prev_name[next] = id;
+    vol->next_name[owner] = id;
+    ++vol->alias_count[owner];
+}
+
+static void drop_alias(unsigned id)
+{
+    unsigned owner = node(id)->size;
+    unsigned prev = vol->prev_name[id], next = vol->next_name[id];
+    vol->next_name[prev] = next;
+    if (next) vol->prev_name[next] = prev;
+    vol->prev_name[id] = vol->next_name[id] = 0;
+    --vol->alias_count[owner];
+    stamp(owner, 4);
+    touch(owner);
+}
+
 static int build_indexes(void)
 {
     for (unsigned id = limit; id; --id) {
@@ -330,7 +388,7 @@ static int build_indexes(void)
         }
         unsigned long bytes = file_size(id);
         if (n->name[255] || !valid_name(n->name) ||
-            (n->type != REG && n->type != DIR && !(m3 && n->type == LINK)) ||
+            (n->type != REG && n->type != DIR && !(m3 && (n->type == LINK || n->type == HARD))) ||
             bytes > file_limit || (n->type == DIR && bytes)) return -1;
         if (n->type == LINK) {
             if (!bytes || bytes >= 512) return -1;
@@ -355,6 +413,21 @@ static int build_indexes(void)
     }
     for (unsigned id = 1; id <= limit; ++id)
         if (node(id)->type && suffix(id, 0) < 0) return -1;
+
+    /* Check every name before dereferencing any parent chain or trusting
+       a link count. The block scan below also rejects HARD block owners. */
+    for (unsigned id = 3; m3 && id <= limit; ++id) {
+        struct inode *n = node(id);
+        if (n->type != HARD) continue;
+        unsigned owner = n->size;
+        if (owner < 3 || owner > limit || node(owner)->type != REG ||
+            (*mode_word(owner) & SESSION_DIR) || *mode_word(id) || *size_high(id) ||
+            short_block(id)->logical || short_block(id)->sectors ||
+            link_domain(n->parent) != link_domain(node(owner)->parent)) return -1;
+        for (unsigned k = 0; k < 6; ++k)
+            if (timestamps(id)[k]) return -1;
+        add_alias(id);
+    }
 
     memset(vol->maps, 0xff, sizeof vol->maps);
     for (unsigned b = BLOCKS; b--;) {
@@ -472,7 +545,11 @@ static int resolve(const char *p, unsigned *parent, const char **name)
     }
 }
 
-int home_ino(const char *p) { return resolve(p, 0, 0); }
+int home_ino(const char *p)
+{
+    int id = resolve(p, 0, 0);
+    return id > 0 ? (int)canonical(id) : id;
+}
 
 int home_stat(const char *p, unsigned long *size)
 {
@@ -489,7 +566,7 @@ int home_list(const char *p, void (*emit)(const char *, int))
     if (node(dir)->type != DIR) return -20;
     for (unsigned i = vol->child[dir]; i; i = vol->peer[i]) {
         struct inode *n = node(i);
-        listing_id = i;
+        listing_id = canonical(i);
         emit(n->name, n->type == DIR);
     }
     listing_id = 0;
@@ -519,11 +596,6 @@ static void unlink_name(unsigned id)
     touch(id);
 }
 
-static uint16_t *mode_word(unsigned id)
-{
-    return &metadata(inode_page(id))->u.modes[(id-1)%3];
-}
-
 unsigned home_mode(unsigned id)
 {
     if (!id || id > limit) return 0;
@@ -532,11 +604,6 @@ unsigned home_mode(unsigned id)
     if (id == 2) return 01777;
     return node(id)->type == DIR ? 0755 : 0644;
 }
-
-/* Internal session-directory marker in a previously unused bit. Neither
-   the inode layout nor the nine permissions and special mode bits change.
-   User-supplied modes cannot claim an existing or newly created path. */
-enum { SESSION_DIR = 0x4000 };
 
 int home_chmod(const char *p, unsigned mode)
 {
@@ -571,24 +638,30 @@ int home_utimes(const char *p, const unsigned long times[4], unsigned mask)
 }
 
 static int create_node(const char *p, unsigned type, unsigned mode, unsigned marker,
-                       const char *target)
+                       const char *target, unsigned owner)
 {
     unsigned parent = 0;
     const char *name = 0;
     int r = resolve(p, &parent, &name);
     if (r > 0) return -17;
     if (r != -2 || !parent) return r;
+    if (owner && link_domain(parent) != link_domain(node(owner)->parent)) return -18;
     unsigned id = vol->first_free;
     if (!id || (target && vol->available <= 1)) return -28;
     vol->first_free = vol->sibling[id];
     --vol->unused;
     node(id)->type = type;
-    *mode_word(id) = 0x8000 | marker | (mode & 07777);
-    set_size(id, target ? strlen(target) : 0);
+    *mode_word(id) = owner ? 0 : (0x8000 | marker | (mode & 07777));
+    set_size(id, target ? strlen(target) : owner);
     if (m3) {
         *short_block(id) = (struct prefix){0};
         memset(timestamps(id), 0, 6 * sizeof(long));
-        stamp(id, 7);
+        if (!owner) stamp(id, 7);
+        else {
+            add_alias(id);
+            stamp(owner, 4);
+            touch(owner);
+        }
     }
     if (target) {
         ++vol->links;
@@ -603,20 +676,29 @@ static int create_node(const char *p, unsigned type, unsigned mode, unsigned mar
 
 int home_create(const char *p, int directory, unsigned mode)
 {
-    return create_node(p, directory ? DIR : REG, mode, 0, 0);
+    return create_node(p, directory ? DIR : REG, mode, 0, 0, 0);
 }
 
 int home_symlink(const char *p, const char *target)
 {
     if (!m3) return -95;
     if (!*target || strlen(target) >= 512) return -22;
-    return create_node(p, LINK, 0777, 0, target);
+    return create_node(p, LINK, 0777, 0, target, 0);
+}
+
+int home_link(const char *old, const char *to)
+{
+    if (!m3) return -95;
+    int id = home_ino(old);
+    if (id < 0) return id;
+    if (node(id)->type != REG || (*mode_word(id) & SESSION_DIR)) return -1;
+    return create_node(to, HARD, 0, 0, 0, id);
 }
 
 int home_session_dir(const char *p, int create)
 {
     int id = home_ino(p);
-    if (id == -2 && create) return create_node(p, DIR, 0700, SESSION_DIR, 0);
+    if (id == -2 && create) return create_node(p, DIR, 0700, SESSION_DIR, 0, 0);
     if (id < 0) return id;
     return id && node(id)->type == DIR && (*mode_word(id) & 0xc000) == 0xc000 ? 0 : -17;
 }
@@ -667,12 +749,23 @@ static int remove_node(unsigned id, int directory)
     if (n->type == DIR) {
         if (!directory) return -21;
         if (vol->child[id]) return -39;
-    } else {
-        if (directory) return -20;
+    } else if (directory) return -20;
+
+    unlink_name(id);
+    if (n->type == REG && vol->next_name[id]) {
+        /* The REG slot owns all blocks and is the public inode number.
+           Promote one remaining name into it in this same commit. */
+        unsigned alias = vol->next_name[id];
+        unlink_name(alias);
+        link_name(id, node(alias)->parent, node(alias)->name);
+        id = alias;
+        n = node(id);
+    }
+    if (n->type == HARD) drop_alias(id);
+    else if (n->type != DIR) {
+        if (n->type == LINK) --vol->links;
         discard(id, 0);
     }
-    if (n->type == LINK) --vol->links;
-    unlink_name(id);
     vol->sibling[id] = vol->first_free;
     vol->first_free = id;
     ++vol->unused;
@@ -684,7 +777,7 @@ static int remove_node(unsigned id, int directory)
 
 int home_unlink(const char *p, int directory)
 {
-    int id = home_ino(p);
+    int id = resolve(p, 0, 0);
     if (id < 0) return id;
     int r = remove_node(id, directory);
     return r ? r : commit();
@@ -692,23 +785,28 @@ int home_unlink(const char *p, int directory)
 
 int home_rename(const char *old, const char *to)
 {
-    int id = home_ino(old);
+    int id = resolve(old, 0, 0);
     if (id < 0) return id;
     if (id <= 2 || (*mode_word(id) & SESSION_DIR)) return -16;
     unsigned parent = 0;
     const char *name = 0;
     int dst = resolve(to, &parent, &name);
-    if (dst == id) return 0;
+    unsigned owner = canonical(id);
+    if (dst > 0 && canonical(dst) == owner) return 0;
     if (dst < 0 && (dst != -2 || !parent)) return dst;
     if (!parent) return -16;
     int directory = node(id)->type == DIR;
+    int crossing = m3 && link_domain(node(id)->parent) != link_domain(parent);
+    if (crossing && vol->alias_count[owner]) return -18;
     if (directory) {
         if (suffix(parent, id) >= 0) return -22;
         unsigned len = strlen(to);
         for (unsigned i = 3; i <= limit; ++i) {
             if (!node(i)->type) continue;
             int extra = suffix(i, id);
-            if (extra >= 0 && len + (unsigned)extra >= 512) return -36;
+            if (extra < 0) continue;
+            if (len + (unsigned)extra >= 512) return -36;
+            if (crossing && vol->alias_count[canonical(i)]) return -18;
         }
     }
     if (dst > 0) {
@@ -716,7 +814,8 @@ int home_rename(const char *old, const char *to)
         if (r) return r;
     }
     unlink_name(id);
-    stamp(id, 4);
+    stamp(owner, 4);
+    touch(owner);
     link_name(id, parent, name);
     return commit();
 }

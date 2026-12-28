@@ -309,6 +309,8 @@ static long invoke32(struct regs *r)
     case 5: return vfs_call(2, a, b, c, 0, 0, 0);
     case 6: return vfs_call(3, a, 0, 0, 0, 0, 0);
     case 8: return vfs_call(85, a, b, 0, 0, 0, 0);
+    case 9: return vfs_call(86, a, b, 0, 0, 0, 0);
+    case 303: return vfs_call(265, a, b, c, d, e, 0);
     case 10: return vfs_call(87, a, 0, 0, 0, 0, 0);
     case 12: return vfs_call(80, a, 0, 0, 0, 0, 0);
     case 14: return vfs_call(133, a, b, c, 0, 0, 0);

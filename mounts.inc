@@ -22,6 +22,7 @@ struct m_tree {
 _Static_assert(sizeof(struct m_tree) * VFS_MNT_LIMIT <= (MNT_POOL_SIZE_MIB << 20),
                "mount namespace pool overflow");
 static struct m_tree *const m_pool = (void *)(MNT_POOL_MIB * (1UL << 20));
+static unsigned m_active;
 static struct m_tree *m_current(void) { return &m_pool[process_mntns()]; }
 
 int vfs_mount_clone(unsigned dst, unsigned src)
@@ -32,12 +33,31 @@ int vfs_mount_clone(unsigned dst, unsigned src)
     strcpy(t->mounts[0].dst, "/");
     strcpy(t->mounts[0].src, "/");
     t->mounts[0].id = t->next = 1;
+    m_active |= 1u << dst;
     return 0;
 }
 
 void vfs_mount_destroy(unsigned slot)
 {
-    if (slot && slot < VFS_MNT_LIMIT) memset(&m_pool[slot], 0, sizeof *m_pool);
+    if (slot && slot < VFS_MNT_LIMIT) {
+        m_active &= ~(1u << slot);
+        memset(&m_pool[slot], 0, sizeof *m_pool);
+    }
+}
+
+/* Our Home backend has path-based handles. While another process has
+ * a bind mount, pin its path and ancestors against replacement. */
+static int m_busy(const char *path)
+{
+    if (!m_active) return 0;
+    for (unsigned i = 1; i < VFS_MNT_LIMIT; ++i) {
+        if (!(m_active & (1u << i))) continue;
+        for (unsigned j = 0; j < M_CAP; ++j) {
+            const struct m_entry *e = &m_pool[i].mounts[j];
+            if (e->id && beneath(e->src, path)) return 1;
+        }
+    }
+    return 0;
 }
 
 static int m_ram(const char *p) { return p[0] == '\001'; }
@@ -151,7 +171,7 @@ static int m_walk(int at, const char *arg, char *out, int how)
         TRY(m_fd_name(f, logical));
     }
     const char *p = arg;
-    unsigned links = 0;
+    unsigned links = 0, home_bind = 0;
     for (;;) {
         while (*p == '/') ++p;
         if (*p) {
@@ -173,6 +193,7 @@ static int m_walk(int at, const char *arg, char *out, int how)
         m_last = m_match(logical, 0);
         if (!m_last) return -ENOENT;
         TRY(m_replace(out, logical, m_last->dst, m_last->src));
+        if (home_bind && (home_bind != m_last->id || !desktop_tree(out))) return -EACCES;
         if (m_ram(out)) {
             struct m_node *node = m_find(out);
             if (node && node->symlink && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
@@ -193,8 +214,34 @@ static int m_walk(int at, const char *arg, char *out, int how)
             if (process_private_tmp() && beneath(out, "/tmp") && !beneath(out, DESKTOP_TMP))
                 TRY(m_replace(out, out, "/tmp", DESKTOP_TMP));
             if (!desktop_visible(out)) return -EACCES;
-            if (guest_link_find(out) && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW))))
-                return -ELOOP;
+            struct guest_link *link = guest_link_find(out);
+            if (link && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
+                if (!link->ino) return -EIO;
+                if (process_uid() != DESKTOP_UID || !desktop_tree(out)) return -EACCES;
+                if (++links > MAXSYMLINKS) return -ELOOP;
+                if (link->target[0] == '/' && !guest_link_root(link->target)) {
+                    /* Only a private, already-pivoted root can interpret
+                     * an absolute package link. Walk every component again
+                     * through this tree's normal visibility/RO checks. */
+                    struct m_entry *root = m_match("/", 0);
+                    if (!root || !m_ram(root->src)) return -EACCES;
+                    size_t n = strlen(link->target);
+                    if (n + strlen(p) >= PATH) return -ENAMETOOLONG;
+                    memmove(expanded + n, p, strlen(p) + 1);
+                    memcpy(expanded, link->target, n);
+                    p = expanded;
+                    home_bind = 0;
+                    strcpy(logical, "/");
+                    continue;
+                }
+                /* Resolve Home links inside the same bind and ownership
+                 * domain. Absolute names outside this source are hidden. */
+                home_bind = m_last->id;
+                size_t used = strlen(out);
+                TRY(guest_link_expand(link, expanded, &p, out, &used));
+                TRY(m_replace(logical, out, m_last->src, m_last->dst));
+                continue;
+            }
             struct proc_view v;
             if (proc_lookup(out, &v) && proc_root_link(&v)) {
                 if (!*p && (how & (RES_ENTRY | RES_NOFOLLOW))) return 0;

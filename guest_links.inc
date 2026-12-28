@@ -34,7 +34,7 @@ static const char *guest_link_root(const char *target)
     return NULL;
 }
 
-static int guest_link_create(const char *path, unsigned long src)
+static int guest_link_create(const char *path, unsigned long src, int at_dir)
 {
     if (process_uid() != DESKTOP_UID || !may_change(path)) return -EACCES;
     if (!user_str(src, PATH)) return -EFAULT;
@@ -42,7 +42,13 @@ static int guest_link_create(const char *path, unsigned long src)
     if (!*target) return -ENOENT;
     int absolute = *target == '/';
     const char *root = guest_link_root(absolute ? target : path);
-    if (!root || !desktop_tree(root)) return -EACCES;
+    /* Package trees created with symlinkat(dirfd, leaf) may contain
+     * absolute links into their future container. Store the literal
+     * text in M3 only. Outside a pivoted private tree guest_link_expand
+     * continues to refuse those links, even after a rename/reboot. */
+    if (!root && absolute && at_dir && home_extended() && beneath(path, DESKTOP_HOME))
+        root = "/";
+    else if (!root || !desktop_tree(root)) return -EACCES;
     /* Check lexical confinement now, and actual confinement after each
      * substitution during lookup. Preserve the original text for readlink.
      * A missing target is legal. No traversal of other links on creation. */

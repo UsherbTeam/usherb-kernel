@@ -3,7 +3,7 @@
    Never redirect an existing handle to a different file on replacement. */
 static int home_busy(const char *path)
 {
-    if (fifo_below(path) || guest_link_below(path)) return 1;
+    if (m_busy(path) || fifo_below(path) || guest_link_below(path)) return 1;
     for (unsigned i = 0; i < NOPEN; ++i)
         if (files[i].refs && beneath(files[i].path, path)) return 1;
     for (unsigned i = 0; i < VFS_SLOTS; ++i)
@@ -27,6 +27,32 @@ static void home_update_name(char *path, const char *old, const char *dest)
     memcpy(path, dest, after);
 }
 
+static int home_hardlink(long nr, unsigned long a, unsigned long b, unsigned long c,
+                         unsigned long d, unsigned long flags)
+{
+    if (nr == 86) flags = 0;
+    if (flags & ~0x400UL) return -EINVAL; /* AT_SYMLINK_FOLLOW only */
+    char src[PATH], dst[PATH];
+    TRY(user_path(nr == 86 ? CWD : (int)a, nr == 86 ? a : b, 0,
+                  src, flags ? 0 : RES_NOFOLLOW));
+    TRY(user_path(nr == 86 ? CWD : (int)c, nr == 86 ? b : d, 0, dst, RES_ENTRY));
+    if (!home_extended()) return -EOPNOTSUPP;
+    if (!home_path(src) || !home_path(dst)) return -18;
+    if (!may_change(src) || !may_change(dst)) return -EACCES;
+    const char *root = guest_link_root(src);
+    if (!root || !beneath(dst, root)) return -18;
+    size_t bytes;
+    int type = inspect(src, &bytes);
+    if (type < 0) return type;
+    if (type != FILE_NODE) return -EPERM;
+    type = inspect(dst, &bytes);
+    if (type != -ENOENT) return type < 0 ? type : -EEXIST;
+    TRY(home_link(src, dst));
+    notify_created(dst, 0);
+    notify_event(src, IN_ATTRIB, 0, 0);
+    return 0;
+}
+
 static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
                      unsigned long d, unsigned long e)
 {
@@ -36,7 +62,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     TRY(user_path(nr == 82 ? CWD : (int)c, nr == 82 ? b : d, 0, dest, RES_ENTRY));
     if (!may_change(old) || !may_change(dest)) return -EACCES;
     /* Open files follow a rename. Keep their ownership domain stable. */
-    if (fifo_below(old) || fifo_below(dest) ||
+    if (m_busy(old) || fifo_below(old) || fifo_below(dest) ||
         guest_link_below(old) || guest_link_below(dest)) return -EBUSY;
     if (desktop_tree(old) != desktop_tree(dest)) return -18;
     if (!home_path(old) || !home_path(dest)) return -18; /* EXDEV */
@@ -44,7 +70,8 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     int type = home_stat(old, &length);
     if (type < 0) return type;
     if (nr == 316 && e && home_stat(dest, &length) >= 0) return -EEXIST;
-    if (EQ(old, dest)) return 0;
+    if (EQ(old, dest) || home_ino(old) == home_ino(dest)) return 0;
+    /* home_rename also rejects moving linked subtrees across ownership domains. */
     if (bound_name(dest) || home_busy(dest)) return -EBUSY;
     for (unsigned i = 0; i < NSOCK; ++i)
         if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, old)) return -EBUSY;

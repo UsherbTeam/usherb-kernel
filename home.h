@@ -21,7 +21,11 @@ int home_path(const char *p);
 /* All other operations return negative Linux errno on failure.
    stat returns 1 for directories, 0 for regular files. */
 int home_stat(const char *p, unsigned long *size);
+/* home_ino and home_listing_id identify the shared inode, never a hardlink
+   name slot. Only M3 supports new hardlinks to regular files. */
 int home_ino(const char *p);
+unsigned home_nlink(unsigned id);
+int home_link(const char *old, const char *to);
 unsigned home_mode(unsigned id);
 /* 0 for a marked session directory, -EEXIST for any unmarked entry.
    Only create a missing directory on an explicit first session request. */

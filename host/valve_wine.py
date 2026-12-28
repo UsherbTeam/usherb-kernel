@@ -30,7 +30,7 @@ def add_runtime(volume, root):
         if name not in ("wineserver", "wineservertest"):
             volume.dependencies(root / name)
 
-    for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "apisetschema.dll", "hello.exe"):
+    for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "apisetschema.dll", "hello.exe", "beacon.exe"):
         # A fresh prefix has no wineboot-populated C:\\windows\\system32.
         # Wine searches the application's directory first, so keep our
         # test PE alongside its actual Valve-built dependencies.

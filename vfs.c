@@ -1565,6 +1565,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     s.gid = process_map_id(s.gid, 1);
     if (s.dev == 8) {
         s.blksize = home_block_size();
+        if (type == FILE_NODE) s.links = home_nlink(s.ino);
         if (type == FILE_NODE || type == LINK_NODE) s.blocks = home_sectors(s.ino);
         home_times(s.ino, s.times);
         s.mode = (s.mode & ~07777u) | home_mode(s.ino);
@@ -2116,11 +2117,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 65: case 66: return sem_op(nr, a, b, c, d);
     case 220: /* glibc routes semop through semtimedop with NULL timeout. */
         return d ? -EOPNOTSUPP : sem_op(65, a, b, c, 0);
+    case 86: case 265: /* link / linkat */
+        return home_hardlink(nr, a, b, c, d, e);
     case 88: case 266: { /* symlink / symlinkat */
         char path[PATH];
         TRY(user_path(nr == 88 ? CWD : (int)b, nr == 88 ? b : c, 0, path, RES_ENTRY));
         if (m_ram(path)) return m_symlink(path, a);
-        TRY(guest_link_create(path, a));
+        int anchored = nr == 266 && (int)b != CWD && *(const char *)c != '/';
+        TRY(guest_link_create(path, a, anchored));
         notify_created(path, 0);
         return 0;
     }

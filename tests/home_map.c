@@ -85,6 +85,105 @@ static void tree(void)
     assert(!home_stat(SAVED "/1", &size) && !size);
 }
 
+/* Deliberately corrupt a checked name on the private COW image. Recompute
+ * the CRC to exercise structural validation independently of torn writes. */
+static void bad_reference(const char *path, unsigned wrong)
+{
+    int id = resolve(path, 0, 0);
+    assert(id > 0 && node(id)->type == HARD);
+    unsigned index = inode_page(id);
+    struct page *p = (void *)(image + 512UL * page_lba(index));
+    struct page backup = *p;
+    p->u.files[(id - 1) % 3].size = wrong;
+    p->crc = checksum(p, sizeof *p - 4);
+    assert(home_mount() == -1);
+    *p = backup;
+    assert(home_mount() == 1);
+}
+
+static unsigned shared;
+static void check_name(const char *name, int dir)
+{
+    assert(*name && !dir && home_listing_id() == shared);
+    ++seen;
+}
+
+static void hardlinks(void)
+{
+    const char *a = SAVED "/original", *b = STAGE "/second", *c = STAGE "/third";
+    const char *d = STAGE "/renamed", *other = SAVED "/other";
+    unsigned long before = home_free(), size, times[6] = {0};
+    unsigned char buf[8];
+    assert(!home_create(a, 0, 0644));
+    assert(!home_create(STAGE, 1, 0700));
+    assert(!home_session_dir("/home/guest", 1));
+    assert(!home_create("/home/guest/private", 0, 0600));
+    assert(!home_symlink(SAVED "/soft", "original"));
+    assert(home_link(SAVED "/soft", b) == -1 && home_link(STAGE, b) == -1);
+    assert(!home_unlink(SAVED "/soft", 0));
+    assert(home_link(a, "/tmp/outside") == -18 && home_link(a, "/home/guest/outside") == -18);
+    assert(home_link(a, STAGE "/missing/file") == -2 && home_link(b, a) == -2);
+    assert(home_link(a, STAGE "/../alias") == -22);
+    assert(home_write(a, 0, "data", 4) == 4);
+    assert(home_ino(a) > 0);
+    shared = home_ino(a);
+    unsigned slots = home_free_inodes();
+    data_sectors = 0;
+    assert(!home_link(a, b) && !home_link(b, c) && home_link(a, c) == -17);
+    assert(!data_sectors && home_free_inodes() == slots - 2);
+    assert(home_free() == before - V2_BLOCK && home_nlink(shared) == 3);
+    seen = 0;
+    assert(!home_list(STAGE, check_name) && seen == 2);
+    assert(home_rename(a, "/tmp/new") == -18 && home_rename(b, "/home/guest/new") == -18);
+    assert(home_rename(STAGE, "/tmp/moved") == -18);
+    assert(!home_rename(a, b) && !home_rename(c, a));
+    assert(!home_rename(b, d) && home_ino(b) == -2);
+    assert(!home_chmod(d, 0600) && !home_utimes(c, (unsigned long[]){4, 5, 6, 7}, 3));
+    assert(home_mount() == 1 && home_nlink(shared) == 3);
+    assert(home_ino(a) == (int)shared && home_ino(d) == (int)shared && home_ino(c) == (int)shared);
+    assert(home_mode(home_ino(a)) == 0600);
+    home_times(home_ino(d), times);
+    assert(times[0] == 4 && times[1] == 5 && times[2] == 6 && times[3] == 7);
+    bad_reference(c, resolve(c, 0, 0));  /* Self */
+    bad_reference(c, resolve(d, 0, 0));  /* Another HARD */
+    bad_reference(c, home_ino(STAGE));
+    bad_reference(c, home_ino("/home/guest/private"));
+    bad_reference(c, FILES + 1);
+    assert(home_write(c, 1, "X", 1) == 1);
+    assert(home_read(d, 0, buf, sizeof buf) == 4 && !memcmp(buf, "dXta", 4));
+    assert(!home_allocate(d, V2_BLOCK, V2_BLOCK));
+    assert(!home_stat(a, &size) && size == 2 * V2_BLOCK);
+    assert(home_sectors(home_ino(c)) == 2 * V2_BLOCK / 512);
+    assert(!home_truncate(c, 2));
+    stop_before_selector = 1;
+    assert(home_unlink(a, 0) == -5);
+    stop_before_selector = 0;
+    assert(home_mount() == 1 && home_nlink(shared) == 3);
+    assert(home_read(a, 0, buf, sizeof buf) == 2 && !memcmp(buf, "dX", 2));
+    assert(!home_unlink(c, 0) && home_nlink(shared) == 2);
+    assert(!home_unlink(a, 0) && home_ino(a) == -2);
+    assert(home_mount() == 1 && home_ino(d) == (int)shared && home_nlink(shared) == 1);
+    assert(!home_link(d, a) && !home_create(other, 0, 0600));
+    assert(!home_rename(other, d)); /* Replace the primary again. */
+    assert(home_mount() == 1 && home_ino(a) == (int)shared && home_nlink(shared) == 1);
+    assert(home_read(a, 0, buf, sizeof buf) == 2 && !memcmp(buf, "dX", 2));
+    assert(home_ino(d) != (int)shared && !home_stat(d, &size) && !size);
+    assert(!home_unlink(a, 0) && !home_unlink(d, 0) && home_free() == before);
+
+    /* A Steam-sized tree of links incurs no data I/O, even across the two
+       metadata ranges. The interrupted-write test uses one of these files. */
+    data_sectors = read_sectors = 0;
+    for (unsigned i = 1; i < MEMBERS; ++i) {
+        char src[80], dst[80];
+        snprintf(src, sizeof src, SAVED "/%u", i);
+        snprintf(dst, sizeof dst, STAGE "/%u", i);
+        assert(!home_link(src, dst));
+    }
+    assert(home_mount() == 1 && !data_sectors && !read_sectors && home_free() == before);
+    assert(home_ino(STAGE "/14000") == home_ino(SAMPLE) && home_nlink(home_ino(SAMPLE)) == 2);
+    puts("Home M3: 14000 hardlinks, zero data I/O, shared inode and commit recovery OK");
+}
+
 static void allocation(void)
 {
     const char *path = SAVED "/1";
@@ -196,6 +295,7 @@ int main(int argc, char **argv)
     tree();
     allocation();
     extraction();
+    hardlinks();
     tail();
     puts("Home M3: 14001 files, remount, preallocation, short writes and interrupted commit OK");
     return 0;

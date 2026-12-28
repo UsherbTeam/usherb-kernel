@@ -33,8 +33,14 @@ def report():
               + ("PASS" if (BUILD / "lowvm-ok").is_file() else "UNCONFIRMED"),
               "Proton -> Wine loader and server IPC   "
               + ("PASS" if (BUILD / "valve-wine-ok").is_file() else "UNCONFIRMED"),
+              "Windows PE64 output and exit 73         "
+              + ("PASS" if (BUILD / "valve-pe-ok").is_file() else "UNCONFIRMED"),
+              "Beacon Run PE64, moves and exit 74      "
+              + ("PASS" if (BUILD / "valve-game-ok").is_file() else "UNCONFIRMED"),
               "Proton 11 launcher and lock (no game)   "
               + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),
+              "Home hard links across two guest boots  "
+              + ("PASS" if (BUILD / "hardlinks-ok").is_file() else "UNCONFIRMED"),
               "Private tmpfs, remount and pivot_root   "
               + ("PASS" if (BUILD / "mountns-ok").is_file() else "UNCONFIRMED"),
               "Ubuntu Bubblewrap isolated process      "
