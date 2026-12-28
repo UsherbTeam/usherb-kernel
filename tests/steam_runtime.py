@@ -166,6 +166,11 @@ def test(session, runtime_abi):
                                                if nr == 0x7ff6 and k][-32:])
             print("SteamRT private syscall errors", [(p, k, rc) for p, nr, rc, k in events
                                                      if nr == 0x7ff5][-36:])
+        shared_kib = max((units * 64 for p, event, _, units in events if event == 0x7f0e),
+                         default=0)
+        if shared_kib < 24 * 1024:
+            raise AssertionError("Large read-only file was copied eagerly on fork")
+        print("SteamRT large DSO fork retained KiB", shared_kib)
         sequence = iter(k for _, k in stages)
         if not all(want in sequence for want in (10, 4, 2, 3)):
             raise AssertionError("Expected srt-client-container, wrap, bwrap and pv-adverb")

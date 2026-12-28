@@ -87,6 +87,65 @@ static void wait_ok(pid_t pid)
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+/* Fork from a file-backed browser-size mapping. Both parent and
+   descendants change permissions and overlay pages in opposite orders. */
+static void file_fork_mapping(void)
+{
+    const size_t bytes = 8UL << 20;
+    const int private = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
+    struct sysinfo before, after;
+    CHECK(!sysinfo(&before));
+    int fd = memfd_create("file-snapshot", MFD_CLOEXEC);
+    int replacement = object();
+    CHECK(fd >= 0 && !ftruncate(fd, bytes));
+    CHECK(pwrite(fd, "A", 1, 0) == 1 && pwrite(fd, "B", 1, PAGE) == 1 &&
+          pwrite(fd, "Z", 1, bytes - 1) == 1 && pwrite(replacement, "X", 1, 0) == 1);
+    unsigned char *region = (void *)(12UL << 30);
+    int ready[2], done[2];
+    CHECK(!pipe(ready) && !pipe(done));
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(mmap(region, bytes, PROT_READ, private, fd, 0) == region);
+        pid_t child = fork();
+        CHECK(child >= 0);
+        char token;
+        if (!child) {
+            CHECK(write(ready[1], "r", 1) == 1 && read(done[0], &token, 1) == 1);
+            CHECK(region[0] == 'A' && region[PAGE] == 'B' && region[bytes-1] == 'Z');
+            pid_t sub = fork();
+            CHECK(sub >= 0);
+            if (!sub) {
+                CHECK(!mprotect(region, PAGE, PROT_NONE) && !mprotect(region, PAGE, RW));
+                CHECK(region[0] == 'A');
+                region[0] = 'n';
+                CHECK(mmap(region + PAGE, PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED,
+                           replacement, 0) == region + PAGE && region[PAGE] == 'X');
+                CHECK(!munmap(region + 2 * PAGE, bytes - 2 * PAGE));
+                _exit(0);
+            }
+            wait_ok(sub);
+            CHECK(region[0] == 'A' && region[PAGE] == 'B' && region[bytes-1] == 'Z');
+            CHECK(!mprotect(region + bytes - PAGE, PAGE, RW));
+            region[bytes-1] = 'c';
+            _exit(0);
+        }
+        CHECK(read(ready[0], &token, 1) == 1);
+        CHECK(mmap(region, PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED, replacement, 0) == region);
+        CHECK(region[0] == 'X');
+        CHECK(!mprotect(region + PAGE, PAGE, RW));
+        CHECK(region[PAGE] == 'B');
+        region[PAGE] = 'p';
+        CHECK(!munmap(region + 2 * PAGE, PAGE));
+        CHECK(write(done[1], "d", 1) == 1);
+        wait_ok(child);
+        CHECK(region[0] == 'X' && region[PAGE] == 'p' && region[bytes-1] == 'Z');
+        CHECK(!munmap(region, bytes));
+    }
+    CHECK(!close(fd) && !close(replacement));
+    CHECK(!close(ready[0]) && !close(ready[1]) && !close(done[0]) && !close(done[1]));
+    CHECK(!sysinfo(&after) && before.freeram <= after.freeram + (1UL << 20));
+    puts("guest file fork, protection, replacement and release OK");
+}
+
 /* Reserve the full x64 V8 cage plus both guards and the alignment
  * slop used by its POSIX allocator. Use an unaligned address hint so
  * both trims are observable even when the map starts out empty. */
@@ -194,6 +253,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--clean")) return 0;
     CHECK(argc == 1);
     resize_mapping();
+    file_fork_mapping();
     wide_browser_mapping(argv[0]);
     protected_page((uintptr_t)MNT_POOL_MIB << 20);
     protected_page((uintptr_t)NATIVE_SPACES_MIB << 20);

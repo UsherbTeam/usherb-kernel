@@ -290,7 +290,13 @@ static void update(word i, word dirty)
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
 _Static_assert(SPACE_LIMIT <= NATIVE_NET_MIB * (1UL << 20), "network and page tables overlap");
-#define FRAME_FIRST ((MNT_POOL_MIB + MNT_POOL_SIZE_MIB) * (1UL << 20))
+#define FORK_REFS ((MNT_POOL_MIB + MNT_POOL_SIZE_MIB) * (1UL << 20))
+#define EXT_END   (20UL << 30)
+/* One byte per physical page, including holes, in supervisor-only RAM.
+   A zero means unique ownership. Saturated entries fall back to copying. */
+#define FRAME_FIRST (FORK_REFS + EXT_END / PAGE)
+static unsigned char *const fork_refs = (void *)FORK_REFS;
+_Static_assert(FRAME_FIRST % PAGE == 0 && SHM_END <= FORK_REFS, "private frame metadata");
 /* Keep the original one-GiB bank for both ABIs. Additional x86-64
    directories follow the private area without moving any existing mmap. */
 #define SHM_TOP (TOP + (word)(SHM_SLOTS - SHM_BANK) * WINDOW)
@@ -317,7 +323,6 @@ _Static_assert(SHM_END <= FRAME_FIRST && FRAME_FIRST < FRAME_END && FRAME_END % 
 #define EXT_ALIAS (64UL << 30)
 _Static_assert(EXT_ALIAS >= SHM_TOP, "upper RAM alias must stay outside the user range");
 #define EXT_FIRST (4UL << 30)
-#define EXT_END   (20UL << 30)
 #define EXT_BLOCKS ((EXT_END - EXT_FIRST) / BLOCK)
 _Static_assert((NATIVE_DISK_ALIAS_GIB * (1UL << 30)) >= EXT_ALIAS + EXT_END - EXT_FIRST &&
                NATIVE_DISK_ALIAS_GIB < 512 && NATIVE_DISK_END_MIB <= 3072,
@@ -401,18 +406,36 @@ static word take_frame(void)
         virgin += PAGE;
     }
     --available;
+    fork_refs[frame / PAGE] = 0;
     return frame;
 }
 
 static void give_frame(word frame)
 {
+    ++available;
+    if (fork_refs[frame / PAGE]) {
+        --fork_refs[frame / PAGE];
+        return;
+    }
     *(word *)frame_alias(frame) = recycled;
     recycled = frame;
-    ++available;
 }
 
 static void clear_bytes(word dst, word count);
 static void copy_bytes(word dst, word src, word count);
+
+/* A fork retains each read-only file page and reserves the price of
+   one private frame up front. The reservation is released on unmap,
+   exec or exit, or redeemed here before any write. Thus mprotect and
+   MAP_FIXED keep their existing all-or-nothing allocation checks. */
+static word exclusive_frame(word frame, int preserve)
+{
+    if (!frame || !fork_refs[frame / PAGE]) return frame;
+    give_frame(frame); /* another mapping still owns the original */
+    word own = take_frame();
+    if (preserve) copy_bytes(frame_alias(own), frame_alias(frame), PAGE);
+    return own;
+}
 
 static word native_entry(word frame, unsigned mode)
 {
@@ -670,27 +693,41 @@ int runtime_exec_room(word bytes)
     return bytes <= (available + maps.resident + maps.tables) * PAGE;
 }
 
-static void copy_leaves(volatile word *target, const volatile word *source, word count)
+static word copy_leaves(volatile word *target, const volatile word *source, word count,
+                        int file_arena)
 {
+    word retained = 0;
     for (word i = 0; i < count; ++i) {
         word old = source[i], frame = old & PHYSICAL;
         /* The fixed memfd PTE is pinned separately, never a private
            frame. Preserve its physical backing and access mask on fork. */
         if (frame && frame != maps.fixed.physical) {
+            /* Only file snapshots in the normal amd64 mmap arena.
+               Heap, stack, anonymous, device and writable pages keep
+               their established fork semantics and independent RAM. */
+            if (file_arena && (MODE(old) & (ALLOCATED | READ | WRITE | ANONYMOUS)) ==
+                              (ALLOCATED | READ) && fork_refs[frame / PAGE] < 255) {
+                ++fork_refs[frame / PAGE];
+                --available;
+                ++retained;
+                target[i] = native_entry(frame, MODE(old));
+                continue;
+            }
             word copy = take_frame();
             copy_bytes(frame_alias(copy), frame_alias(frame), PAGE);
             target[i] = native_entry(copy, MODE(old));
         } else target[i] = old;
     }
+    return retained;
 }
 
-static void copy_private(unsigned slot)
+static word copy_private(unsigned slot)
 {
     struct space *child = &spaces[slot];
     const struct space *parent = &spaces[VM_SLOT];
     for (unsigned i = 0; i < FAR_ROOTS; ++i)
         child->wide[i] = wide_copy(parent->wide[i], FAR_UNIT);
-    copy_leaves(low_tables[slot], ptes, PAGES);
+    word retained = copy_leaves(low_tables[slot], ptes, PAGES, 0);
     for (word i = 0; i < DIRECTORIES; ++i) {
         word source = parent->directory[i] & PHYSICAL;
         if (!source) {
@@ -698,10 +735,12 @@ static void copy_private(unsigned slot)
             continue;
         }
         word table = take_frame();
-        copy_leaves((volatile word *)frame_alias(table),
-                    (const volatile word *)frame_alias(source), 512);
+        retained += copy_leaves((volatile word *)frame_alias(table),
+                                (const volatile word *)frame_alias(source), 512,
+                                i >= EXT32_COUNT && i < LOW64_INDEX);
         child->directory[i] = table | 7;
     }
+    return retained;
 }
 
 /* Re-expanding brk exposes zeroes even when part of an old page remains.
@@ -1460,7 +1499,7 @@ static long native_map(word addr, word span, unsigned mode, const unsigned char 
             if (!frame) {
                 frame = take_frame();
                 ++maps.resident;
-            }
+            } else frame = exclusive_frame(frame, 0);
             word n = bytes - i < PAGE ? bytes - i : PAGE;
             copy_bytes(frame_alias(frame), (word)(file + i), n);
             if (n < PAGE) clear_bytes(frame_alias(frame) + n, PAGE - n);
@@ -1507,7 +1546,10 @@ static long change_pages(word addr, word length, word prot, int unmap)
                 --maps.resident;
             }
             *p = 0;
-        } else *p = native_entry(frame, (MODE(*p) & ~7u) | prot);
+        } else {
+            if (prot & WRITE) frame = exclusive_frame(frame, 1);
+            *p = native_entry(frame, (MODE(*p) & ~7u) | prot);
+        }
     }
     if (unmap) trim_tables(addr, span);
     flush();
@@ -3218,8 +3260,16 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
 
 #ifdef NATIVE_DESKTOP
     if (maps.fixed.physical) vfs_shm_ref(maps.fixed.id);
-    copy_private(target);
-    word copied = maps.resident;
+    word retained = copy_private(target);
+#ifdef NATIVE_DIAGNOSTICS
+    if (retained) {
+        extern void process_vm_shared(unsigned, unsigned);
+        process_vm_shared(child_pid, retained >> 4); /* complete 64 KiB units */
+    }
+#else
+    (void)retained;
+#endif
+    word copied = maps.resident; /* logical resident set, including shared pages */
 #else
     /* Every initialized private PTE is present, even for supervisor-only
        holes. Scrub a slot once, then only its previous dirty pages need

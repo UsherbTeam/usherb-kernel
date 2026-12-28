@@ -38,6 +38,17 @@ static void shared_library(void)
     CHECK(alias && alias == lib);
     int (*test)(size_t, size_t) = symbol(lib, "usherb_dso_check");
     CHECK(test && test(25U << 20, (2U << 20) - 1) == 42);
+    /* Run actual PIC after fork while retaining the read-only segment,
+       with a different value in the child's private BSS. */
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(test(25U << 20, (2U << 20) - 1) == 0 && test(25U << 20, 1) == 42);
+        CHECK(!close_lib(lib) && !close_lib(alias));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status);
     CHECK(!close_lib(lib));
     CHECK(test(25U << 20, (2U << 20) - 1) == 0 && test(25U << 20, 1) == 42);
     CHECK(!close_lib(alias));
