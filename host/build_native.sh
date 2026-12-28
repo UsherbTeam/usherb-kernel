@@ -94,6 +94,3 @@ if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
         cp build/valve-wine/{AUTHORS,SOURCE,LICENSE,COPYING.LIB} "$vm/valve-wine-notices/"
     done
 fi
-if [[ ${GITHUB_ACTIONS:-} == true && -n ${GITHUB_ENV:-} ]]; then
-    python3 tests/probe_accel.py
-fi

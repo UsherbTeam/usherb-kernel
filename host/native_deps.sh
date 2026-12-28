@@ -60,10 +60,3 @@ sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
   "${runtime[@]}" "${runtime[@]/%/:i386}"
 test -x /usr/lib/firefox/firefox
 dpkg-query -W firefox kate dolphin konsole
-
-# Give only the current job access, only on disposable hosted machines.
-# Creation of a real guest is checked later, immediately before the tests.
-if [[ ${GITHUB_ACTIONS:-} == true && ${USHERB_RUNNER:-} == github-hosted && -c /dev/kvm ]]; then
-  # Limit access to this runner without relying on a session-scoped ACL.
-  sudo chown "$(id -u)" /dev/kvm || echo "KVM access unavailable"
-fi

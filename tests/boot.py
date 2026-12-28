@@ -250,14 +250,10 @@ class Console:
 
 @contextmanager
 def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", network=None, prefer_kvm=False, vmport=False):
-    # The runner can lose device access between Actions steps.
-    # Check permission again even after the job's KVM probe succeeded.
-    accel = os.getenv("USHERB_TEST_ACCEL")
-    if accel not in (None, "kvm", "tcg"):
-        raise ValueError(f"Unknown USHERB_TEST_ACCEL {accel!r}")
-    use_kvm = (accel == "kvm" if accel else prefer_kvm) and os.access("/dev/kvm", os.R_OK | os.W_OK)
-    if accel:
-        print("QEMU accelerator", "kvm" if use_kvm else "tcg", flush=True)
+    # Repeated emulated IDE transfers are much slower with nested KVM
+    # on hosted runners. Local probes keep their own accelerator choice.
+    use_kvm = (prefer_kvm and os.getenv("USHERB_TEST_ACCEL") != "tcg"
+               and os.access("/dev/kvm", os.R_OK | os.W_OK))
     args = [
         "qemu-system-x86_64", "-machine", "pc,vmport=on" if vmport else "pc,vmport=off",
         "-vga", video, "-accel", "kvm" if use_kvm else "tcg",

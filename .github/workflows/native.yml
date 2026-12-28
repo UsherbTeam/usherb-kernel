@@ -10,6 +10,10 @@ on:
         default: false
 permissions:
   contents: read
+env:
+  # Bound the parallel pool to two independent VMs per hosted runner.
+  # Use the measured faster software path for this IDE-heavy workload.
+  USHERB_TEST_ACCEL: tcg
 
 jobs:
   native:
@@ -23,8 +27,6 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
-        env:
-          USHERB_RUNNER: ${{ runner.environment }}
         run: bash host/native_deps.sh
       - name: Assemble a standalone VMware machine
         id: image
@@ -117,8 +119,6 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
-        env:
-          USHERB_RUNNER: ${{ runner.environment }}
         run: bash host/native_deps.sh
       - name: Build the diagnostic image without the installer
         run: USHERB_SRT_AUDIT=1 NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
@@ -140,8 +140,6 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
-        env:
-          USHERB_RUNNER: ${{ runner.environment }}
         run: bash host/native_deps.sh
       - name: Build a fresh standalone system with service diagnostics
         run: NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
@@ -161,8 +159,6 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
-        env:
-          USHERB_RUNNER: ${{ runner.environment }}
         run: bash host/native_deps.sh
       - name: Build the Wine server pinned by Valve Proton 11
         run: |
@@ -217,8 +213,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
         id: deps
-        env:
-          USHERB_RUNNER: ${{ runner.environment }}
         run: bash host/native_deps.sh
       - name: Read signed Steam bootstrap into the disposable VM builder only
         id: valve
@@ -283,17 +277,12 @@ jobs:
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
         id: deps
-        env:
-          USHERB_RUNNER: ${{ runner.environment }}
         run: bash host/native_deps.sh
       - name: Assemble a clean diagnostic machine without preinstalled Valve files
         run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       - name: Follow the Steam window and restart on a persistent test disk
-        # The updater is dominated by IDE transfers, like the CD installer.
-        env:
-          USHERB_TEST_ACCEL: tcg
         run: |
           status=0
           python3 -u tests/native.py steam-start || status=$?
