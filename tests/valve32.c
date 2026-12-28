@@ -230,7 +230,7 @@ static void extraction(void)
 {
     struct statfs64 info;
     CHECK(!statfs64("/home/guest", &info));
-    if (info.f_files != 36864) return; /* older Home layout */
+    if (info.f_files != 36864 && info.f_files != 61440) return; /* older Home layout */
     int base = open("/home/guest", O_RDONLY | O_DIRECTORY);
     char stage[64], moved[64];
     snprintf(stage, sizeof stage, "extract-%d", getpid());

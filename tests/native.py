@@ -86,12 +86,17 @@ def resources():
     subprocess.run([sys.executable, ROOT / "host/home_disk.py", "--gib", "2", legacy], check=True)
     legacy8 = Path.cwd() / "legacy8.raw"
     subprocess.run([sys.executable, ROOT / "host/home_disk.py", "--legacy", legacy8], check=True)
-    for path, gib in ((disk, 8), (legacy, 2), (legacy8, 8)):
+    previous = Path.cwd() / "previous-m3.raw"
+    subprocess.run([sys.executable, ROOT / "host/home_disk.py", "--m3", previous], check=True)
+    for path, gib in ((disk, 8), (legacy, 2), (legacy8, 8), (previous, 8)):
         if path.stat().st_size != gib << 30:
             raise AssertionError(f"Incorrect size for {path.name}")
         for task in ("write", "read"):
             with session(path) as vm:
-                vm.run("hometest " + task, "hometest " + task + " OK", timeout=70)
+                report = vm.run("hometest " + task, "hometest " + task + " OK", timeout=70)
+                entries = 61440 if path == disk else 36864 if path == previous else 9216
+                if f"Home names {entries}" not in report.splitlines():
+                    raise AssertionError(f"Unexpected Home format for {path.name}")
     # Never accept a V1 disk merely padded to V2 capacity.
     with legacy.open("r+b") as image:
         before = image.read(8 << 20)
@@ -892,6 +897,10 @@ if __name__ == "__main__":
                        "else echo readonly; fi", "readonly")
                 vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
                 (MACHINE.parent / "mountns-ok").touch()
+        elif sys.argv[1:] == ["capture"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/guest_hardlinks capture",
+                       "guest Valve capture provider OK", timeout=100)
         elif sys.argv[1:] == ["interp"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/guest_interp", "guest private PT_INTERP OK", timeout=140)

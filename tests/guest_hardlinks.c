@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Native guest. Run under desktopuser on a disposable M3 Home volume.
+/* Native guest. Run under desktopuser on a disposable M3/M4 Home volume.
    Invoke "stage", reboot with the same Home, then invoke "verify". */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include "../desktop.h"
 
@@ -115,6 +117,91 @@ static void boundaries(int dir)
     CHECK(!unlink(SCRATCH "/source") && !rmdir(SCRATCH));
 }
 
+/* pressure-vessel passes an inherited directory handle for the graphics
+   provider's overrides to its multiarch capsule-capture-libs child. */
+static void provider(int dir)
+{
+    int target = dup(dir);
+    CHECK(target >= 0);
+    char path[128], alt[128], handle[64], child[128];
+    snprintf(handle, sizeof handle, "/proc/self/fd/%d", target);
+    snprintf(path, sizeof path, "%s/lib/x86_64-linux-gnu", handle);
+    snprintf(alt, sizeof alt, "/dev/fd/%d/lib/x86_64-linux-gnu", target);
+    snprintf(child, sizeof child, "%s/relative", handle);
+    CHECK(!mkdirat(dir, "lib", 0700));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    struct stat st;
+    if (!pid) {
+        CHECK(!lstat(handle, &st) && S_ISLNK(st.st_mode));
+        CHECK(open(handle, O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+        CHECK(!mkdir(path, 0700));
+        CHECK(!stat(alt, &st) && S_ISDIR(st.st_mode) && st.st_uid == DESKTOP_UID);
+        /* libcapsule opens its destination with this exact flag set. */
+        int overrides = open(path, O_RDWR | O_DIRECTORY | O_CLOEXEC | O_PATH);
+        CHECK(overrides >= 0 && !fstat(overrides, &st) && S_ISDIR(st.st_mode));
+        char buf[128];
+        CHECK(read(overrides, buf, sizeof buf) == -1 && errno == EBADF);
+        CHECK(syscall(SYS_getdents64, overrides, buf, sizeof buf) == -1 && errno == EBADF);
+        const char *target_so = "/run/host/usr/lib/x86_64-linux-gnu/libGL.so.1";
+        CHECK(!symlinkat(target_so, overrides, "libGL.so.1"));
+        ssize_t len = readlinkat(overrides, "libGL.so.1", buf, sizeof buf);
+        CHECK(len == (ssize_t)strlen(target_so) && !memcmp(buf, target_so, (size_t)len));
+        CHECK(openat(overrides, "libGL.so.1", O_RDONLY) == -1 && denied());
+        CHECK(!unlinkat(overrides, "libGL.so.1", 0) && !close(overrides));
+        CHECK(!lstat(child, &st) && S_ISLNK(st.st_mode));
+        CHECK(open(child, O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+        int fd = open(child, O_RDONLY);
+        CHECK(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode));
+        snprintf(child, sizeof child, "/proc/self/fd/%d/sub", fd);
+        CHECK(stat(child, &st) == -1 && errno == ENOTDIR);
+        CHECK(!close(fd));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(!fstatat(dir, "lib/x86_64-linux-gnu", &st, 0) && S_ISDIR(st.st_mode));
+    CHECK(!rmdir(alt) && !unlinkat(dir, "lib", AT_REMOVEDIR));
+    CHECK(!close(target));
+    CHECK(stat(path, &st) == -1 && errno == ENOENT);
+    puts("guest inherited graphics directory OK");
+}
+
+/* Only present on a disposable audit VM. Exercise Valve's actual ELF as
+   UID 1000 with a fresh inherited overrides dir, not a pre-made link. */
+static void capture(void)
+{
+    char root[] = DESKTOP_HOME "/provider-XXXXXX";
+    CHECK(mkdtemp(root));
+    int base = open(root, DIR_FLAGS);
+    CHECK(base >= 0 && !mkdirat(base, "lib", 0700));
+    int target = dup(base);
+    CHECK(target >= 0);
+    char path[128];
+    snprintf(path, sizeof path, "/proc/self/fd/%d/lib/x86_64-linux-gnu", target);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        execl("/opt/audit/capture-amd64", "x86_64-linux-gnu-capsule-capture-libs",
+              "--provider", "/", "--fallback-paths", "/lib/x86_64-linux-gnu:/lib64",
+              "--remap-link-prefix", "/lib=/run/host/lib", "--dest", path,
+              "even-if-older:no-dependencies:path:/lib/x86_64-linux-gnu/libgcc_s.so.1",
+              (char *)NULL);
+        perror("capsule-capture-libs");
+        _exit(125);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    const char *leaf = "lib/x86_64-linux-gnu/libgcc_s.so.1";
+    literal(target, leaf, "/run/host/lib/x86_64-linux-gnu/libgcc_s.so.1");
+    CHECK(openat(target, leaf, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(!unlinkat(target, leaf, 0));
+    CHECK(!unlinkat(base, "lib/x86_64-linux-gnu", AT_REMOVEDIR));
+    CHECK(!unlinkat(base, "lib", AT_REMOVEDIR));
+    CHECK(!close(target) && !close(base) && !rmdir(root));
+    puts("guest Valve capture provider OK");
+}
+
 static void stage(void)
 {
     missing(SCRATCH);
@@ -157,6 +244,7 @@ static void stage(void)
     CHECK(!symlinkat("second", dir, "relative"));
     CHECK(!symlinkat(RGB, dir, "rgb.txt"));
     check_links(dir, &want);
+    provider(dir);
     boundaries(dir);
     check_file(FIRST, &want, 2);
     check_file(SECOND, &want, 2);
@@ -191,8 +279,13 @@ static void verify(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "capture")) {
+        CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID);
+        capture();
+        return 0;
+    }
     if (argc != 2 || (strcmp(argv[1], "stage") && strcmp(argv[1], "verify"))) {
-        fputs("Usage: guest_hardlinks stage|verify\n", stderr);
+        fputs("Usage: guest_hardlinks stage|verify|capture\n", stderr);
         return 2;
     }
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID);

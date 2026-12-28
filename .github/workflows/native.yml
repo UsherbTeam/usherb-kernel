@@ -155,7 +155,7 @@ jobs:
       - name: Probe private filesystems and the distribution Bubblewrap binary
         run: |
           failed=0
-          for probe in hardlinks mountns bwrap srt-current srt-bridge interp lowvm namespaces; do
+          for probe in hardlinks mountns bwrap srt-current srt-bridge capture interp lowvm namespaces; do
             python3 -u tests/native.py "$probe" || failed=1
           done
           exit "$failed"

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Exercise the actual kernel map and commit code with RAM-backed IDE.
- * Pass the pristine M3 image produced by host/home_disk.py. The source
- * is opened read-only. All simulated writes are private COW mappings. */
+ * Pass a pristine M4 image from host/home_disk.py, or append --m3
+ * when testing a volume made with its --m3 option. The source is opened
+ * read-only. All simulated writes are private COW mappings. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
@@ -12,7 +13,7 @@
 #include "../home.c"
 
 static unsigned char *image;
-static unsigned data_sectors, read_sectors, seen;
+static unsigned data_sectors, read_sectors, seen, expected;
 static int stop_before_selector;
 
 unsigned long runtime_realtime_ms(void) { return 1700000000123UL; }
@@ -22,6 +23,11 @@ int ide_home_flush(void) { return 0; }
 int ide_home_transfer(unsigned lba, unsigned count, void *data, int writing)
 {
     assert(lba && count && lba < HOME_V2_SECTORS && count <= HOME_V2_SECTORS - lba);
+    if (lba < data_lba(0)) {
+        /* Neither extension may touch the gap before the first data block.
+           M3 mounts must never read or write any M4-only metadata sector. */
+        assert(lba + count <= (expected == 36864 ? TAIL_LBA : TAIL_MAP_LBA + 4));
+    }
     unsigned char *p = image + 512UL * lba;
     if (writing) {
         if (lba <= 2 && stop_before_selector) return -1;
@@ -54,7 +60,7 @@ static void count_entry(const char *name, int dir)
 static void tree(void)
 {
     unsigned before = home_free_inodes();
-    assert(home_capacity() == 36864 && before == 36861);
+    assert(home_capacity() == expected && before == expected - 3);
     assert(!home_create(STAGE, 1, 0700));
     for (unsigned i = 0; i < MEMBERS; ++i) {
         char name[80];
@@ -181,7 +187,7 @@ static void hardlinks(void)
     }
     assert(home_mount() == 1 && !data_sectors && !read_sectors && home_free() == before);
     assert(home_ino(STAGE "/14000") == home_ino(SAMPLE) && home_nlink(home_ino(SAMPLE)) == 2);
-    puts("Home M3: 14000 hardlinks, zero data I/O, shared inode and commit recovery OK");
+    printf("Home M%u: 14000 hardlinks, zero data I/O, shared inode and commit recovery OK\n", format);
 }
 
 static void allocation(void)
@@ -252,6 +258,85 @@ static void extraction(void)
     for (unsigned i = 551; i < 5123; ++i) assert(!result[i]);
 }
 
+static void full_tree(void)
+{
+    /* home_mount builds the free list in ascending order. Fill through
+       the last slot and exercise the last bit of the final selector. */
+    const char *alias = SAVED "/last", *high = SAVED "/high";
+    unsigned available = home_free_inodes();
+    unsigned long bytes = home_free();
+    assert(available > 2);
+    data_sectors = read_sectors = 0;
+    for (unsigned i = 0; i < available - 2; ++i) {
+        char path[80];
+        snprintf(path, sizeof path, SAVED "/fill%u", i);
+        assert(!home_create(path, 0, 0600));
+    }
+    assert(!data_sectors && !read_sectors && home_free() == bytes);
+    assert(!home_create(high, 0, 0600) && home_ino(high) == (int)expected - 1);
+    assert(home_write(high, 0, "data", 4) == 4);
+    assert(!home_allocate(high, V2_BLOCK, V2_BLOCK));
+    assert(home_mount() == 1 && home_free_inodes() == 1);
+    assert(home_nlink(home_ino(SAMPLE)) == 2);
+    assert(inode_page(home_ino(SAMPLE)) >= PAGES && inode_page(home_ino(SAMPLE)) < M3_PAGES);
+    /* In M4 this updates both banked bitmaps. Neither half of the name
+       transition may become visible before the sector commit. */
+    data_sectors = 0;
+    stop_before_selector = 1;
+    assert(home_link(SAMPLE, alias) == -5);
+    stop_before_selector = 0;
+    assert(home_mount() == 1 && home_free_inodes() == 1 && home_ino(alias) == -2);
+    assert(home_nlink(home_ino(SAMPLE)) == 2 && !home_link(SAMPLE, alias));
+    assert(home_mount() == 1 && !home_free_inodes() && !data_sectors);
+    assert(home_ino(alias) == home_ino(SAMPLE) && home_nlink(home_ino(SAMPLE)) == 3);
+    assert(resolve(alias, 0, 0) == (int)expected);
+    assert(home_create(SAVED "/overflow", 0, 0600) == -28);
+    assert(home_link(SAMPLE, SAVED "/overflow") == -28);
+    assert(!home_unlink(alias, 0) && !home_symlink(alias, "high"));
+    char target[512];
+    assert(home_mount() == 1 && home_readlink(alias, target) == (int)expected);
+    assert(!strcmp(target, "high") && !home_unlink(alias, 0));
+    assert(!home_create(alias, 0, 0600) && home_ino(alias) == (int)expected);
+    assert(home_write(alias, 0, "last", 4) == 4);
+    assert(home_mount() == 1 && !home_free_inodes() && home_free() == bytes - 3UL * V2_BLOCK);
+    assert(home_read(alias, 0, target, 4) == 4 && !memcmp(target, "last", 4));
+    assert(home_read(high, 0, target, 4) == 4 && !memcmp(target, "data", 4));
+    assert(home_read(high, V2_BLOCK, target, 4) == 4 && !memcmp(target, "\0\0\0\0", 4));
+    assert(!home_unlink(alias, 0) && !home_unlink(high, 0));
+    assert(home_mount() == 1 && home_free_inodes() == 2 && home_free() == bytes);
+    printf("Home M%u: %u slots, ENOSPC, reuse and interrupted hardlink commit OK\n",
+           format, expected);
+}
+
+static void rejected_page(unsigned lba)
+{
+    image[512UL * lba] ^= 1;
+    assert(home_mount() == -1);
+    image[512UL * lba] ^= 1;
+    assert(home_mount() == 1 && home_capacity() == expected);
+}
+
+static void reject_geometry(void)
+{
+    struct selector *s = (void *)(image + 512 * (1 + (vol->active.generation & 1)));
+    struct selector backup = *s;
+    /* Even with correct CRCs, two different formats must not be mixed. */
+    strcpy(s->magic, expected == 36864 ? "USHERB-HOME-M4" : "USHERB-HOME-M3");
+    s->crc = checksum(s, sizeof *s - 4);
+    assert(home_mount() == -1);
+    *s = backup;
+    assert(home_mount() == 1);
+    if (expected == 61440) {
+        s->tail_bank = 2;
+        s->crc = checksum(s, sizeof *s - 4);
+        assert(home_mount() == -1);
+        *s = backup;
+        assert(home_mount() == 1);
+        rejected_page(tail_lba(&vol->active));
+        rejected_page(page_lba(TOTAL - 1));
+    }
+}
+
 static void tail(void)
 {
     unsigned char bytes[1536];
@@ -282,7 +367,8 @@ static void tail(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
+    if (argc != 2 && (argc != 3 || strcmp(argv[2], "--m3"))) return 2;
+    expected = argc == 3 ? 36864 : 61440;
     int fd = open(argv[1], O_RDONLY);
     struct stat s;
     assert(fd >= 0 && !fstat(fd, &s) && s.st_size == (8L << 30));
@@ -290,13 +376,18 @@ int main(int argc, char **argv)
     assert(image != MAP_FAILED);
     close(fd);
     scratch(vol, sizeof *vol);
-    scratch(extended, EXTRA * sizeof *extended);
+    scratch(extended, (EXTRA + TAIL) * sizeof *extended);
+    scratch(indices, sizeof *indices);
     assert(home_mount() == 1 && home_extended());
     tree();
     allocation();
     extraction();
     hardlinks();
+    full_tree();
+    reject_geometry();
+    unsigned version = format;
     tail();
-    puts("Home M3: 14001 files, remount, preallocation, short writes and interrupted commit OK");
+    printf("Home M%u: 14001 files, remount, preallocation, short writes and interrupted commit OK\n",
+           version);
     return 0;
 }

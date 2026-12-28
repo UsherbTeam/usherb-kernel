@@ -37,8 +37,9 @@ static unsigned long available(void)
     CHECK(statfs(HOME, &s) == 0);
     CHECK((s.f_bsize == 32768 || s.f_bsize == 131072) && s.f_blocks == 64512);
     CHECK(s.f_frsize == s.f_bsize);
-    CHECK((s.f_files == 9216 || s.f_files == 36864) && s.f_ffree < s.f_files);
-    extended = s.f_files == 36864;
+    CHECK((s.f_files == 9216 || s.f_files == 36864 || s.f_files == 61440) && s.f_ffree < s.f_files);
+    if (!block_size) printf("Home names %lu\n", (unsigned long)s.f_files);
+    extended = s.f_files >= 36864;
     if (!block_size) {
         block_size = s.f_bsize;
         start = block_size - 63;

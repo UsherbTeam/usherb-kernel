@@ -13,11 +13,11 @@ int vfs_mount_clone(unsigned dst, unsigned src);
 void vfs_mount_destroy(unsigned slot);
 /* Supervisor identity map after the E820 and high RAM alias tables.
    IPC queues occupy [512,544), file tables [544,551), the expanded
-   Home inode cache [551,560) MiB. */
+   Home inode pages [551,568) and indexes [568,570) MiB. */
 #define VFS_IPC_START   (512UL << 20)
 #define VFS_FILES_START (544UL << 20)
 #define VFS_HOME_START  (551UL << 20)
-#define VFS_IPC_END     (560UL << 20)
+#define VFS_IPC_END     (570UL << 20)
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
 #define VFS_SHM_END   (VFS_IPC_END + (192UL << 20))
 unsigned long vfs_shm_used_bytes(void);

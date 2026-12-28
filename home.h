@@ -9,7 +9,7 @@ unsigned home_capacity(void);
 unsigned home_free_inodes(void);
 unsigned home_listing_id(void);
 int home_is_link(unsigned id);
-int home_extended(void);
+int home_extended(void); /* M3 and M4 have persisted links, timestamps and short blocks. */
 int home_symlink(const char *p, const char *target);
 int home_readlink(const char *p, char target[512]);
 long home_seek(const char *p, long pos, int whence);
@@ -22,7 +22,7 @@ int home_path(const char *p);
    stat returns 1 for directories, 0 for regular files. */
 int home_stat(const char *p, unsigned long *size);
 /* home_ino and home_listing_id identify the shared inode, never a hardlink
-   name slot. Only M3 supports new hardlinks to regular files. */
+   name slot. M3 and M4 support hardlinks to regular files. */
 int home_ino(const char *p);
 unsigned home_nlink(unsigned id);
 int home_link(const char *old, const char *to);

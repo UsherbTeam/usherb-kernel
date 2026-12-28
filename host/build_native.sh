@@ -84,6 +84,8 @@ python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img
 gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/home_map.c -o build/home-map-test
 ./build/home-map-test build/home.img
+python3 host/home_disk.py --m3 build/home-m3.img
+./build/home-map-test build/home-m3.img --m3
 python3 host/native_vm.py "${NATIVE_RAM_MIB:-8192}"
 if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
     for vm in build/native build/native-setup; do

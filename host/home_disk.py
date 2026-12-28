@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Create a sparse 8 GiB (M3 or M2) or legacy 2 GiB (v1) volume for IDE 1:0."""
+"""Create a sparse 8 GiB (M4, M3 or M2) or 2 GiB (v1) volume for IDE 1:0."""
 
 import argparse
 import os
@@ -11,6 +11,7 @@ import zlib
 SIZE = 8 << 30
 PAGES = 3584
 EXTRA = 9 * 1024
+TAIL = 8 * 1024
 PAGE_SIZE = 1024
 
 
@@ -18,11 +19,15 @@ def _checksum(data):
     return data + struct.pack("<I", zlib.crc32(data))
 
 
-def write_image(path, gib=8, *, legacy=False):
+def write_image(path, gib=8, *, legacy=False, m3=False):
     """Atomically publish a fresh volume, never replacing an existing path."""
+    if m3 and (legacy or gib != 8):
+        raise ValueError("M3 requires an 8 GiB image without --legacy")
     extended = gib == 8 and not legacy
+    large = extended and not m3
     if gib == 8:
-        marker, selector, size = b"USHERB-HOME-2", b"USHERB-HOME-M3" if extended else b"USHERB-HOME-M2", SIZE
+        marker, size = b"USHERB-HOME-2", SIZE
+        selector = b"USHERB-HOME-M4" if large else b"USHERB-HOME-M3" if m3 else b"USHERB-HOME-M2"
     elif gib == 2:
         marker, selector, size = b"USHERB-HOME-1", b"USHERB-HOME-MAP", 2 << 30
     else:
@@ -35,9 +40,12 @@ def write_image(path, gib=8, *, legacy=False):
             disk.write(struct.pack("<512s", marker))
             # Two selectors with generations 0 and 1, both point to bank 0.
             for gen in (0, 1):
-                # M3 adds a second banked bitmap at the end of metadata.
+                # Bank IDs and inline bitmap are initially zero. M4 uses four
+                # bytes of selector padding for an independent bitmap CRC.
                 extra_crc = zlib.crc32(bytes(3 * 512)) if extended else 0
-                disk.write(_checksum(struct.pack("<16sQ448xI32x", selector, gen, extra_crc)))
+                tail_crc = zlib.crc32(bytes(2 * 512)) if large else 0
+                disk.write(_checksum(struct.pack("<16sQ448xI4xI24x", selector, gen,
+                                                 extra_crc, tail_crc)))
             disk.seek(4 * 512)
             for _ in range(2):
                 for i in range(PAGES):
@@ -49,11 +57,16 @@ def write_image(path, gib=8, *, legacy=False):
                             struct.pack_into("<III256s", page, 268 * index, parent, 2, 0, name)
                     struct.pack_into("<I", page, 1008, i)
                     disk.write(_checksum(page))
-            if extended:
-                for _ in range(2):
-                    for i in range(PAGES, PAGES + EXTRA):
-                        disk.write(_checksum(struct.pack("<1008xI8x", i)))
-                disk.write(bytes(2 * 3 * 512))
+            # Keep all M3 offsets. Only M4 adds a second pair of banks.
+            for enabled, first, count, sectors in (
+                (extended, PAGES, EXTRA, 3),
+                (large, PAGES + EXTRA, TAIL, 2),
+            ):
+                if enabled:
+                    for _ in range(2):
+                        for i in range(first, first + count):
+                            disk.write(_checksum(struct.pack("<1008xI8x", i)))
+                    disk.write(bytes(2 * sectors * 512))
             disk.truncate(size)
             disk.flush()
             os.fsync(disk.fileno())
@@ -64,6 +77,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("--gib", type=int, choices=(2, 8), default=8)
-    parser.add_argument("--legacy", action="store_true", help="use M2 layout for 8 GiB")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--legacy", action="store_true", help="use M2 layout for 8 GiB")
+    layout.add_argument("--m3", action="store_true", help="use M3 layout for 8 GiB")
     args = parser.parse_args()
-    write_image(args.path, args.gib, legacy=args.legacy)
+    write_image(args.path, args.gib, legacy=args.legacy, m3=args.m3)

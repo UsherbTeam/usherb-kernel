@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess as sp
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
@@ -86,6 +87,39 @@ class Volume:
         self.files["/usr/share/usherb/native-versions"] = rows.encode()
 
 
+def add_guest_cache(volume):
+    """Build glibc's on-disk cache from guest files only, for libcapsule."""
+    directories = ("/lib/x86_64-linux-gnu", "/lib32", "/lib64")
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        etc = root / "etc"
+        etc.mkdir()
+        for directory in directories:
+            (root / directory[1:]).mkdir(parents=True, exist_ok=True)
+        for name, blob in volume.files.items():
+            parent, _, base = name.rpartition("/")
+            if parent not in directories or ".so" not in base or not blob.startswith(b"\x7fELF"):
+                continue
+            (root / name[1:]).write_bytes(blob)
+        # Native's ELF interpreter comes from the immutable boot archive.
+        loader = "/lib64/ld-linux-x86-64.so.2"
+        if loader not in volume.files:
+            (root / loader[1:]).write_bytes(Path(loader).read_bytes())
+        (etc / "ld.so.conf").write_text("\n".join(directories) + "\n", encoding="ascii")
+        # No symlink updates. No host configuration or auxiliary cache.
+        env = dict(os.environ, LC_ALL="C")
+        ldconfig = "/sbin/ldconfig"
+        sp.run([ldconfig, "-r", root, "-X", "-i", "-c", "new"], check=True, env=env)
+        cache = etc / "ld.so.cache"
+        listing = sp.check_output([ldconfig, "-C", cache, "-p"], text=True, env=env)
+        names = {line.rsplit(" => ", 1)[1] for line in listing.splitlines() if " => " in line}
+        if ("/lib/x86_64-linux-gnu/libgcc_s.so.1" not in names or
+                not names <= set(volume.files) | {loader}):
+            raise ValueError("Invalid guest dynamic library cache")
+        print("Guest ld.so.cache covers", len(names), "library paths")
+        volume.files["/etc/ld.so.cache"] = cache.read_bytes()
+
+
 def collect():
     from xkb import us_keymap
     volume = Volume()
@@ -126,6 +160,9 @@ def collect():
             volume.add(source, "/lib/" + name)
     volume.dependencies(BUILD / "webcheck")
     volume.dependencies(BUILD / "steam-probe")
+    # libcapsule in the signed Steam Runtime uses this provider-side library.
+    volume.add(LIB / "libelf.so.1", "/lib/x86_64-linux-gnu/libelf.so.1")
+    volume.dependencies(LIB / "libelf.so.1")
     volume.dependencies(BUILD / "usherb-login")
     volume.dependencies(BUILD / "desktopbus")
     volume.files["/usr/share/usherb/session.conf"] = (ROOT / "examples/session.conf").read_bytes()
@@ -295,6 +332,7 @@ def collect():
         volume.files["/opt/audit/steam"] = Path(os.environ["USHERB_ELF_AUDIT"]).read_bytes()
         from steam64_audit import add_steam64_audit
         add_steam64_audit(volume)
+    add_guest_cache(volume)
     volume.versions()
     print("Native payload", len(volume.files), "files,",
           sum(map(len, volume.files.values())) >> 20, "MiB")

@@ -846,7 +846,7 @@ static int resolve(int at, const char *p, char *out, int how)
     size_t used = strlen(out);
 #ifdef NATIVE_DESKTOP
     char scratch[PATH];
-    unsigned followed = 0, roots = 0;
+    unsigned followed = 0, jumps = 0;
 #endif
     while (*p) {
         if (*p == '/') { ++p; continue; }
@@ -854,7 +854,8 @@ static int resolve(int at, const char *p, char *out, int how)
         while (*p && *p != '/') ++p;
         size_t n = p - start;
 #ifdef NATIVE_DESKTOP
-        if (followed && (how & RES_ENTRY) && *start == '.' && (n == 1 || (n == 2 && start[1] == '.'))) {
+        if ((followed || jumps) && (how & RES_ENTRY) && *start == '.' &&
+            (n == 1 || (n == 2 && start[1] == '.'))) {
             const char *q = p;
             while (*q == '/') ++q;
             if (!*q) return -EINVAL;
@@ -897,11 +898,32 @@ static int resolve(int at, const char *p, char *out, int how)
                 while (*q == '/') ++q;
                 if (!*q && (how & RES_ENTRY)) return *p ? -ENOTDIR : 0;
                 if (!*p && (how & RES_NOFOLLOW)) return 0;
-                if (++roots + followed > MAXSYMLINKS) return -ELOOP;
+                if (++jumps + followed > MAXSYMLINKS) return -ELOOP;
                 used = 1;
                 out[1] = 0;
                 continue;
             }
+        }
+        /* Linux v6.12 fs/proc/fd.c:proc_fd_link and fs/namei.c:nd_jump_link
+         * (GPL-2.0). An intermediate fd link jumps to the open directory.
+         * Checking only is_directory() would leave "/proc/self/fd/N" in
+         * out, so the next component would incorrectly be a proc lookup.
+         * Keep final links for readlink, lstat and O_NOFOLLOW. Private
+         * mount trees use m_walk above and never enter this path. */
+        if (*p && *start >= '0' && *start <= '9' &&
+            (!strncmp(out, "/proc/self/fd/", 14) || !strncmp(out, "/dev/fd/", 8))) {
+            const struct file *dir = fd_target(out);
+            if (!dir) return -ENOENT;
+            if (dir->kind != DIR_NODE) return -ENOTDIR;
+            if (dir->mnt_serial || dir->path[0] != '/') return -EACCES;
+            const char *q = p;
+            while (*q == '/') ++q;
+            if (!*q && (how & RES_ENTRY)) return (how & RES_MKDIR) ? -EEXIST : -ENOTDIR;
+            if (++jumps + followed > MAXSYMLINKS) return -ELOOP;
+            TRY(is_directory(dir->path));
+            strcpy(out, dir->path);
+            used = strlen(out);
+            continue;
         }
         struct guest_link *link = guest_link_find(out);
         if (link) {
@@ -911,7 +933,7 @@ static int resolve(int at, const char *p, char *out, int how)
             while (*q == '/') ++q;
             if (!*q && (how & RES_ENTRY)) return *p ? -ENOTDIR : 0;
             if (!*p && (how & RES_NOFOLLOW)) return 0;
-            if (++followed + roots > MAXSYMLINKS) return -ELOOP;
+            if (++followed + jumps > MAXSYMLINKS) return -ELOOP;
             TRY(guest_link_expand(link, scratch, &p, out, &used));
             continue;
         }
@@ -1771,7 +1793,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
 }
 
 /* Linux statx for file and plugin discovery. Only advertise fields this
- * filesystem can report. Only M3 Home records timestamps. */
+ * filesystem can report. M3 and newer Home volumes record timestamps. */
 struct linux_statx {
     uint32_t mask, blksize;
     uint64_t attributes;
@@ -2522,6 +2544,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (nr == 83 || nr == 258) how = RES_MKDIR | RES_ENTRY;
     if (nr == 6 || nr == 89 || nr == 267) how = RES_NOFOLLOW;
     if (nr == 2 || nr == 257) {
+#ifdef NATIVE_DESKTOP
+        /* Linux v6.12 fs/open.c:build_open_how (GPL-2.0). For O_PATH
+         * directory handles, ignore access and creation flags before
+         * lookup. A requested O_RDWR must not grant directory I/O. */
+        if ((b & (PATH_ONLY | DIRECTORY)) == (PATH_ONLY | DIRECTORY))
+            b &= PATH_ONLY | DIRECTORY | NOFOLLOW | CLOEXEC;
+#endif
         if ((b & (CREATE | EXCL)) == (CREATE | EXCL)) how = RES_ENTRY;
         else if (b & NOFOLLOW) how = RES_NOFOLLOW;
     }

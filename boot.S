@@ -166,7 +166,7 @@ _start:
 
 #ifdef NATIVE_DESKTOP
     /* .bss [500,504), scheduler and exec [504,510). VFS clears
-       [512,560) separately. Keep the 510 MiB E820 copy untouched. */
+       the IPC and Home caches separately. Keep the 510 MiB E820 copy untouched. */
     movl $(500*1024*1024), %edi
     movl $(10*1024*1024/4), %ecx
     rep stosl
