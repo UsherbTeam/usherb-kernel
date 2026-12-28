@@ -932,6 +932,11 @@ if __name__ == "__main__":
                        " --dev-bind /dev /dev true && echo VALVE-BWRAP-PASSED",
                        "VALVE-BWRAP-PASSED", timeout=80)
                 vm.run("desktopuser /opt/audit/" + sys.argv[1] + " " + args +
+                       " --ro-bind /usr /usr --bind /proc /proc "
+                       "--bind /home /home --bind /home/guest /home/guest "
+                       "-- /usr/bin/test -d /home/guest && echo VALVE-HOME-PASSED",
+                       "VALVE-HOME-PASSED", timeout=80)
+                vm.run("desktopuser /opt/audit/" + sys.argv[1] + " " + args +
                        " --ro-bind /usr /usr --proc /proc --dev-bind /dev /dev --ro-bind /sys /sys"
                        " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)
         elif sys.argv[1:] == ["namespaces"]:

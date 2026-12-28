@@ -161,6 +161,21 @@ static void private_tree(int proc, int syncfd)
     starts_with("/oldroot/etc/passwd", "root:");
     CHECK(open("/oldroot/etc/shadow", O_RDONLY) == -1);
     readonly_usr(proc, "/oldroot/proc", "/oldroot/usr", "/newroot/usr");
+    /* SteamRT's shared-home setup first binds /home and then its child.
+       Repeating mkdirat on a visible target must not grant write rights. */
+    CHECK(!mkdir("/newroot/homes", 0755));
+    CHECK(!mount("/oldroot/home", "/newroot/homes", NULL, BIND_FLAGS, NULL));
+    int rootfd = dir("/newroot");
+    CHECK(mkdirat(rootfd, "homes", 0755) == -1 && errno == EEXIST);
+    int homes = openat(rootfd, "homes", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    CHECK(homes >= 0);
+    CHECK(mkdirat(homes, "guest", 0755) == -1 && errno == EEXIST);
+    CHECK(mkdirat(homes, "unrelated-user", 0700) == -1 && errno == EACCES);
+    CHECK(!close(homes) && !close(rootfd));
+    CHECK(!mount("/oldroot" DESKTOP_HOME, "/newroot/homes/guest", NULL, BIND_FLAGS, NULL));
+    CHECK(mkdir("/newroot/homes/guest/before-detach", 0700) == -1 && errno == EACCES);
+    CHECK(!umount2("/newroot/homes/guest", MNT_DETACH));
+    CHECK(!umount2("/newroot/homes", MNT_DETACH));
     char source[256];
     snprintf(source, sizeof source, "/oldroot%s", sample);
     CHECK(!mkdir("/newroot/runtime", 0755));

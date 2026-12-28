@@ -2714,6 +2714,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 83: case 258: { /* mkdir / mkdirat */
 #ifdef NATIVE_DESKTOP
         if (m_ram(path)) return (m_last->flags & M_RO) ? -EROFS : m_create(path, 1, b & ~runtime_umask());
+        /* srt-bwrap walks existing bind targets with mkdirat before
+           pivot_root. Report visible directories without requiring write
+           authority. All actual creation still passes m_home_change. */
+        if (process_mntns() && home_path(path) && !is_directory(path)) return -EEXIST;
         TRY(m_home_change(direct, path, 0));
 #else
         if (!may_change(path)) return -EACCES;
