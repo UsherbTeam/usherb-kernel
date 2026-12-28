@@ -45,6 +45,50 @@ static int receive_right(int sock)
     return fd;
 }
 
+/* A Chromium zygote receives launch descriptors before the child exists.
+   HistogramSharedMemory takes a writable region and FieldTrial takes an
+   independently opened, strictly read-only file. Keep the creator's mapping
+   but close its fds before the receiver forks. */
+enum { HISTOGRAM = 2 << 20, FIELD_TRIAL = 256 << 10 };
+
+static volatile unsigned char *create_region(int control, int bytes)
+{
+    const char name[] = "/dev/shm/.browser-startup";
+    int writable = open(name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    int readonly = open(name, O_RDONLY | O_CLOEXEC);
+    CHECK(writable >= 0 && readonly >= 0 && !unlink(name));
+    CHECK(!ftruncate(writable, bytes) && !fallocate(writable, 0, 0, bytes));
+    struct stat w, r;
+    CHECK(!syscall(SYS_fstat, writable, &w) && !syscall(SYS_fstat, readonly, &r));
+    CHECK(w.st_dev == r.st_dev && w.st_ino == r.st_ino && r.st_size == bytes);
+    volatile unsigned char *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED, writable, 0);
+    CHECK(p != MAP_FAILED);
+    p[bytes-1] = bytes == HISTOGRAM ? 34 : 8;
+    if (bytes == HISTOGRAM) {
+        CHECK(!close(readonly));
+        send_right(control, writable);
+    } else {
+        CHECK(!close(writable));
+        send_right(control, readonly);
+    }
+    return p;
+}
+
+static void region_worker(int rw, int ro)
+{
+    CHECK((fcntl(rw, F_GETFL) & O_ACCMODE) == O_RDWR);
+    CHECK((fcntl(ro, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    volatile unsigned char *h = mmap(NULL, HISTOGRAM, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+    volatile unsigned char *t = mmap(NULL, FIELD_TRIAL, PROT_READ, MAP_SHARED, ro, 0);
+    CHECK(h != MAP_FAILED && t != MAP_FAILED);
+    CHECK(mmap(NULL, FIELD_TRIAL, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED);
+    CHECK(!close(rw) && !close(ro));
+    CHECK(h[HISTOGRAM-1] == 34 && t[FIELD_TRIAL-1] == 8);
+    h[0] = h[HISTOGRAM-1] + t[FIELD_TRIAL-1];
+    CHECK(!munmap((void *)h, HISTOGRAM) && !munmap((void *)t, FIELD_TRIAL));
+}
+
 static void browser_worker(int control)
 {
     int stream = receive_right(control);

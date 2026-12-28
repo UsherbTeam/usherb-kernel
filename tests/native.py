@@ -323,6 +323,9 @@ def runtime_abi(events):
     print("SteamRT SysV controls (pid, nr, cmd, errno)", list(Counter(
         (p, 66 if opt & 512 else 31, opt & 511, -rc)
         for p, nr, rc, opt in events if nr == 0x7f05).items())[-36:])
+    print("SteamRT helper exec failures (pid, class, errno)", list(Counter(
+        (p, opt & 255, -rc) for p, nr, rc, opt in events if nr == 0x7f03 and opt >> 8 == 1
+    ).items())[-24:])
     print("SteamRT component checks (pid, op, class, errno)", list(Counter(
         (p, opt >> 8, opt & 255, -rc) for p, nr, rc, opt in events if nr == 0x7f03
     ).items())[-36:])
@@ -363,6 +366,8 @@ def steam_issue(line):
                    "Credentials::MoveToNewUserNS", "ChrootToSafeEmptyDir",
                    "Failed to initialize the V8 sandbox", "Failed to reserve",
                    "Check failed:",
+                   "Failed global descriptor lookup", "state_ == State::kValue", "global_allocator",
+                   "Invald memory region passed on command line", "SharedMemoryError::kNoError",
                    "Failed to launch zygote process", "Failed to receive boot message from zygote",
                    "Received invalid process ID for zygote", "Failed to receive hello message from zygote",
                    "Zygote process exited prematurely", "Zygote could not fork",
@@ -453,7 +458,8 @@ def steam_disk_logs(disk):
                        "platform_thread_posix", "platform_thread", "process_posix", "rand_util_posix",
                        "thread_pool_impl", "message_pump_glib", "simple_watch", "scoped_file",
                        "thread", "thread_local_storage", "content_main_runner_impl", "utility_main",
-                       "zygote_utils",
+                       "zygote_utils", "global_descriptors", "histogram_shared_memory", "field_trial",
+                       "shared_buffer", "node_link", "shared_memory_mapper", "field_trial_params",
                        "file_util_posix", "path_service", "base_shared_memory", "content_main")
             site = re.compile(r"(?:FATAL|ERROR):[^\r\n\]]{0,180}?\b(" + "|".join(origins)
                               + r")\.cc(?:\(|:)([0-9]{1,6})")

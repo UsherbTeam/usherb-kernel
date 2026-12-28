@@ -1619,7 +1619,14 @@ static void launch_outcome(unsigned nr, word arg, long rc)
         "console-linux.txt", "logs", "package", "steam_client_steamrt64.installed",
         "steam_client_steamrt64.manifest", "root", "dumps", "steam_client_metrics.bin",
         "steam.token", "steam.pid.lock", "crashhandler.so", "steamrt64", "distro-info",
-        "SingletonLock", "SingletonCookie", "SingletonSocket", "htmlcache", "Local State"
+        "SingletonLock", "SingletonCookie", "SingletonSocket", "htmlcache", "Local State",
+        "steam-runtime-system-info", "steam-runtime-check-requirements", "lsb_release",
+        "xdg-settings", "xdg-mime", "uname", "cat", "which", "id", "gsettings",
+        "systemctl", "zenity", "logger", "ldconfig.real", "x86_64-linux-gnu-exec",
+        "steam-launch-wrapper", "steam-runtime-launcher-interface-0", "steam.sh",
+        "steam-runtime-launcher-service-0", "steam-runtime-input-monitor",
+        "steam-runtime-identify-library-abi", "steam-runtime-steam-remote",
+        "steam-runtime-dialog-ui", "steam-runtime-tools", "x86_64-linux-gnu-wflinfo"
     };
     if (!user_str(arg, 512)) return;
     const char *base = (const char *)arg;
@@ -1655,7 +1662,7 @@ static struct call_tail {
     struct call_sample { uint16_t nr, error; } ring[RECENT_CALLS];
 } call_tails[SLOTS];
 
-static void remember_call(long nr, long rc, word arg)
+static void remember_call(long nr, long rc, const struct regs *r)
 {
     if (nr < 0 || nr >= 1024 || !process_mntns()) return;
     struct call_tail *h = &call_tails[active];
@@ -1665,7 +1672,35 @@ static void remember_call(long nr, long rc, word arg)
     }
     unsigned detail = 0;
     if (nr == 13 || nr == 157 || nr == 228 || nr == 229)
-        detail = arg < 63 ? arg : 63;
+        detail = r->rdi < 63 ? r->rdi : 63;
+    /* Only the ABI fields used to classify startup regions. Keep
+       descriptors, offsets, pointers, filenames and payloads private. */
+    if (nr == 72) detail = r->rsi == 3 && rc >= 0 ? 32 | ((unsigned)rc & 3) :
+                           r->rsi < 32 ? r->rsi : 63;
+    if (nr == 9) {
+        word n = r->rsi;
+        unsigned kind = n == 128 * 1024 ? 1 : n == 256 * 1024 ? 2 :
+                        n == 512 * 1024 ? 3 : n == 2 * 1024 * 1024 ? 4 : 0;
+        detail = (r->rdx & 3) | ((r->r10 & 1) << 2) | (kind << 3);
+    }
+    if (nr == 302) detail = r->rsi < 63 ? r->rsi : 63;
+    if (nr == 257 && vfs_chrooted()) {
+        /* Only classify known Chromium audit lookups after chroot.
+           No raw argument, descriptor, path fragment or content escapes. */
+        static const char *const ops[] = {
+            ".", "./", "/proc", "/proc/", "self", "self/status", "self/task", "self/task/",
+            "self/fd", "self/fd/", "/proc/self/fd", "/proc/self/fd/", "/proc/self/task/",
+            "/proc/self/status", "/proc/self/maps", "/dev/urandom", "/dev/random",
+            "self/maps", "/dev/shm", "/tmp", "/etc/localtime", "/proc/cpuinfo",
+            "/proc/meminfo", "/dev/null", "self/oom_score_adj", "self/stat",
+            "/proc/self/stat", "/proc/self/cmdline", "/proc/self/exe", "/proc/self/auxv"
+        };
+        detail = (int)r->rdi == -100 ? 32 : 0;
+        if (user_str(r->rsi, 64)) {
+            for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; ++i)
+                if (!strcmp((const char *)r->rsi, ops[i])) { detail |= i+1; break; }
+        }
+    }
     if (nr == 39 || nr == 110 || nr == 186)
         detail = rc == 0 ? 1 : rc == 1 ? 2 : 3;
     unsigned err = rc < 0 && rc >= -4096 ? (unsigned)-rc : 0;
@@ -1819,7 +1854,7 @@ void syscall_dispatch(struct regs *r)
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
 #ifdef NATIVE_DESKTOP
-    remember_call(nr, rc, r->rdi);
+    remember_call(nr, rc, r);
     if (process_mntns() && (nr == 272 || nr == 161 || nr == 126 || nr == 317 ||
             (nr == 157 && (r->rdi == 22 || r->rdi == 38)) ||
             (nr == 56 && !(r->rdi & 0x10000) &&
@@ -1878,7 +1913,8 @@ void syscall_dispatch(struct regs *r)
     }
     if ((nr == 59 || nr == 257 || nr == 2 || nr == 21 || nr == 259 || nr == 133 ||
          nr == 87 || nr == 88 || nr == 266 || nr == 90) &&
-        rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && process_mntns())
+        rc < 0 && rc >= -4095 && rc != -11 && rc != -4 &&
+        (process_mntns() || (nr == 59 && process_uid() == DESKTOP_UID)))
         launch_outcome(nr, nr == 266 ? r->rdx :
                        nr == 257 || nr == 259 || nr == 88 ? r->rsi : r->rdi, rc);
     if (nr == 9 && !(r->r10 & 0x20) && process_mntns()) {

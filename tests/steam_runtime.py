@@ -155,6 +155,8 @@ def test(session, runtime_abi):
                     "SteamRT private XDG runtime directory OK",
                     "SteamRT profile lock, cookies and session socket OK",
                     "SteamRT nested PID rendezvous and child IPC OK",
+                    "SteamRT histogram and read-only field trial across fork OK",
+                    "SteamRT nested process descriptor audit OK",
                     "SteamRT 128 KiB shared IPC, descriptor passing and epoll OK",
                     "SteamRT user, PID, network, filesystem and credentials OK")):
                 raise AssertionError("Container display or pixel check missing")
