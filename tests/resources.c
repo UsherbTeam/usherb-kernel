@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
+#include <time.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "resources line %d: %s errno %d\n", __LINE__, #expr, errno); \
@@ -25,6 +26,45 @@
 
 #include "loopback.inc"
 #include "sem_wait.inc"
+
+static long clock_ms(clockid_t id)
+{
+    struct timespec t;
+    CHECK(!clock_gettime(id, &t) && t.tv_sec >= 0 && t.tv_nsec >= 0 &&
+          t.tv_nsec < 1000000000L);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+static void *cpu_worker(void *arg)
+{
+    clockid_t id;
+    CHECK(!pthread_getcpuclockid(pthread_self(), &id));
+    long begin = clock_ms(id), limit = clock_ms(CLOCK_MONOTONIC) + 5000;
+    while (clock_ms(CLOCK_THREAD_CPUTIME_ID) - begin < 18) {
+        for (volatile int n = 0; n < 8000; ++n) {}
+        CHECK(clock_ms(CLOCK_MONOTONIC) < limit);
+    }
+    *(long *)arg = clock_ms(id) - begin;
+    return NULL;
+}
+
+static void cpu_clocks(void)
+{
+    struct timespec res;
+    clockid_t id;
+    CHECK(!clock_getres(CLOCK_THREAD_CPUTIME_ID, &res) && !res.tv_sec && res.tv_nsec > 0);
+    CHECK(!clock_getcpuclockid(getpid(), &id));
+    long start = clock_ms(id);
+    long self = clock_ms(CLOCK_THREAD_CPUTIME_ID), work = 0;
+    pthread_t tid;
+    CHECK(!pthread_create(&tid, NULL, cpu_worker, &work));
+    CHECK(!pthread_join(tid, NULL) && work >= 18);
+    /* The worker is gone but its CPU time must remain in the process. */
+    long parent = clock_ms(CLOCK_THREAD_CPUTIME_ID) - self;
+    CHECK(clock_ms(CLOCK_PROCESS_CPUTIME_ID) - start >= parent + work);
+    CHECK(clock_gettime(-1, &res) == -1 && errno == EINVAL);
+    puts("guest thread and process CPU clocks OK");
+}
 
 static void shared(void)
 {
@@ -190,6 +230,7 @@ static size_t meminfo_total(void)
 
 int main(int argc, char **argv)
 {
+    cpu_clocks();
     desktop_channels();
     shared();
     sem_waiters();

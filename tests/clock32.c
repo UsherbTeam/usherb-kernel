@@ -76,6 +76,16 @@ int main(void)
     int64_t old_ns = (int64_t)old.value.sec * 1000000000 + old.value.sub;
     CHECK(old_ns >= ns(begin) && old_ns <= wide.value.sec * 1000000000 + wide.value.nsec);
 
+    CHECK(syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &old.value) == 0);
+    CHECK(syscall(SYS_clock_gettime64, CLOCK_PROCESS_CPUTIME_ID, &wide.value) == 0);
+    CHECK(old.end[0] == guard && old.end[1] == guard && wide.end == guard && !wide.value.pad);
+    CHECK((uint32_t)old.value.sub < 1000000000 && (uint32_t)wide.value.nsec < 1000000000);
+    CHECK((int64_t)old.value.sec * 1000000000 + old.value.sub <=
+          wide.value.sec * 1000000000 + wide.value.nsec);
+    CHECK(clock_getres(CLOCK_PROCESS_CPUTIME_ID, &resolution) == 0 && ns(resolution) > 0);
+    CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &resolution) == 0);
+    int64_t cpu_before = ns(resolution);
+
     /* Exercise nonzero delays on all three entry points and via libc.
        On success Linux leaves the unused remaining-time buffer alone. */
     struct old_pair request = {0, 2000000}, remaining = {17, 19};
@@ -87,6 +97,8 @@ int main(void)
     CHECK_DELAY(syscall(SYS_clock_nanosleep_time64, CLOCK_MONOTONIC, 0, &padded, NULL), 2000000);
     CHECK_DELAY(nanosleep(&duration, NULL), 2000000);
     CHECK_DELAY(sleep(1), 1000000000);
+    CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &resolution) == 0);
+    CHECK(ns(resolution) >= cpu_before && ns(resolution) - cpu_before < 900000000);
     CHECK(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &begin, NULL) == 0);
     CHECK(syscall(SYS_clock_nanosleep_time64, CLOCK_REALTIME, TIMER_ABSTIME, &padded, NULL) == 0);
 

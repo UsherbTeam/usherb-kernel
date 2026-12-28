@@ -311,6 +311,9 @@ def runtime_abi(events):
             elif nr == 0x7f07:
                 order.append(("ip", opt & 1023, opt >> 12 & 3, rc))
         print("SteamRT trap sequence", pid, order[-48:])
+        print("SteamRT calls before trap (nr, detail, errno)", pid,
+              [(opt & 1023, opt >> 10, -rc) for p, nr, rc, opt in events
+               if nr == 0x7f0f and p == pid][:32])
     print("SteamRT SysV controls (pid, nr, cmd, errno)", list(Counter(
         (p, 66 if opt & 512 else 31, opt & 511, -rc)
         for p, nr, rc, opt in events if nr == 0x7f05).items())[-36:])
@@ -346,6 +349,9 @@ def steam_issue(line):
                    "GPU process exited unexpectedly", "Failed to move to new namespace",
                    "Failed to unshare", "No usable sandbox", "Sending zygote magic failed",
                    "rc >= 0 || errno == EINTR", "process.IsValid()", "boot_pid",
+                   "Failed to synchronise with parent zygote process", "Invalid pid from parent zygote",
+                   "clock_gettime(clk_id, &ts)", "sys_sigaction", "Unable to set OOM score",
+                   "Failed to adjust OOM score", "Check failed: GetCurrentProcId",
                    "SendZygoteChildPing", "ReceiveFixedMessage", "zygote_pid",
                    "ThreadHelpers::IsSingleThreaded", "DropAllCapabilities",
                    "Credentials::MoveToNewUserNS", "ChrootToSafeEmptyDir",
@@ -435,7 +441,13 @@ def steam_disk_logs(disk):
                        "platform-posix", "sandbox_seccomp_bpf_linux", "init_process_reaper",
                        "platform_shared_memory_mapper_posix", "message_pump_epoll", "socket_utils_posix",
                        "channel_posix", "channel_linux", "node_link_memory", "x11_shm_image_pool",
-                       "x11_connection", "render_process_host_impl", "zygote_main", "child_thread_impl")
+                       "x11_connection", "render_process_host_impl", "zygote_main", "child_thread_impl",
+                       "time_now_posix", "process_util_linux", "process_metrics_linux", "platform_thread_linux",
+                       "platform_thread_posix", "platform_thread", "process_posix", "rand_util_posix",
+                       "thread_pool_impl", "message_pump_glib", "simple_watch", "scoped_file",
+                       "thread", "thread_local_storage", "content_main_runner_impl", "utility_main",
+                       "zygote_utils",
+                       "file_util_posix", "path_service", "base_shared_memory", "content_main")
             site = re.compile(r"(?:FATAL|ERROR):[^\r\n\]]{0,180}?\b(" + "|".join(origins)
                               + r")\.cc(?:\(|:)([0-9]{1,6})")
             sites = sorted(set(site.findall(out)))

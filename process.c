@@ -1529,6 +1529,7 @@ static int ready(unsigned slot)
 
 static void schedule(struct regs *r)
 {
+    runtime_cpu_pause();
     unsigned previous = active;
     if (live(active)) {
         current.frame = *r;
@@ -1557,6 +1558,7 @@ static void schedule(struct regs *r)
                 continue;
             }
 #endif
+            runtime_cpu_resume();
             return;
         }
         /* Every process is blocked. An IRQ only wakes this loop in ring 0. */
@@ -1612,8 +1614,48 @@ void process_vm_shared(unsigned child, unsigned units)
     diagnostic(child, 0x7f0e, 0, units > 65535 ? 65535 : units);
 }
 
+/* CEF workers are forked after the updater has consumed the main
+   trace. Keep a numeric history per task and emit it only on a trap.
+   Do not capture paths, addresses, I/O payloads, or arbitrary arguments. */
+enum { RECENT_CALLS = 32 };
+static struct call_tail {
+    int pid;
+    unsigned count;
+    struct call_sample { uint16_t nr, error; } ring[RECENT_CALLS];
+} call_tails[SLOTS];
+
+static void remember_call(long nr, long rc, word arg)
+{
+    if (nr < 0 || nr >= 1024 || !process_mntns()) return;
+    struct call_tail *h = &call_tails[active];
+    if (h->pid != current.pid) {
+        h->pid = current.pid;
+        h->count = 0;
+    }
+    unsigned detail = 0;
+    if (nr == 13 || nr == 157 || nr == 228 || nr == 229)
+        detail = arg < 63 ? arg : 63;
+    if (nr == 39 || nr == 110 || nr == 186)
+        detail = rc == 0 ? 1 : rc == 1 ? 2 : 3;
+    unsigned err = rc < 0 && rc >= -4096 ? (unsigned)-rc : 0;
+    struct call_sample sample = {nr | (detail << 10), err};
+    if (h->count) {
+        struct call_sample prev = h->ring[(h->count - 1) % RECENT_CALLS];
+        if (sample.nr == prev.nr && sample.error == prev.error) return;
+    }
+    h->ring[h->count++ % RECENT_CALLS] = sample;
+}
+
 void process_vm_trap(unsigned vector, unsigned error, unsigned address_class, unsigned library)
 {
+    const struct call_tail *h = &call_tails[active];
+    if (h->pid == current.pid && process_mntns()) {
+        unsigned begin = h->count > RECENT_CALLS ? h->count - RECENT_CALLS : 0;
+        for (unsigned i = begin; i < h->count; ++i) {
+            struct call_sample s = h->ring[i % RECENT_CALLS];
+            diagnostic(current.pid, 0x7f0f, -(long)s.error, s.nr);
+        }
+    }
     diagnostic(current.pid, 0x7f04, -(long)(vector + 1),
                (library << 8) | (address_class << 5) | (error & 31));
 }
@@ -1626,10 +1668,12 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f0e;
+    int extra = nr >= 0x7c01 && nr <= 0x7f0f;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
-    static unsigned shares;
-    if (nr == 0x7f0e) {
+    static unsigned shares, recent;
+    if (nr == 0x7f0f) {
+        if (recent++ >= 512) return;
+    } else if (nr == 0x7f0e) {
         if (shares++ >= 512) return;
     } else if (nr == 0x7f0c || nr == 0x7f0d) {
         if (packets++ >= 128) return;
@@ -1744,6 +1788,7 @@ void syscall_dispatch(struct regs *r)
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
 #ifdef NATIVE_DESKTOP
+    remember_call(nr, rc, r->rdi);
     if (process_mntns() && (nr == 272 || nr == 161 || nr == 126 || nr == 317 ||
             (nr == 157 && (r->rdi == 22 || r->rdi == 38)) ||
             (nr == 56 && !(r->rdi & 0x10000) &&

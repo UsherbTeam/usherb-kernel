@@ -61,7 +61,7 @@ enum {
 #define CANT_MASK ((1UL << (9 - 1)) | (1UL << (19 - 1))) /* KILL, STOP */
 
 struct action { word handler, flags, restorer, mask; };
-struct usage { word peak_pages, switches; };
+struct usage { word peak_pages, switches, cpu_ms; };
 struct mapping { word physical, length, prot; int id, readonly; };
 /* A process has its own signal actions, umask and session even
    when a vfork child temporarily shares its caller's memory. */
@@ -183,7 +183,7 @@ _Static_assert(sizeof(struct altstack) == 24, "x86-64 stack_t");
 /* Scheduler slots carry their own TLS and signal mask. A thread group
    holds one reference to its address space until the last thread exits. */
 static struct thread_state {
-    word fs, gs, mask, clear_tid;
+    word fs, gs, mask, clear_tid, cpu_ms;
 #ifdef NATIVE_DESKTOP
     struct altstack alt;
     word robust64, before_wait;
@@ -1288,12 +1288,13 @@ static void merge_usage(struct usage *total, const struct usage *child)
 {
     if (child->peak_pages > total->peak_pages) total->peak_pages = child->peak_pages;
     total->switches += child->switches;
+    total->cpu_ms += child->cpu_ms;
 }
 
 static long put_usage(word addr, const struct usage *usage)
 {
-    /* x86-64 struct rusage. No CPU accounting: do not bill console waits
-       or time asleep as user CPU time. Unmeasured counters remain zero. */
+    /* A combined CPU clock cannot split user and system time accurately.
+       Keep the two separate rusage fields zero until both are measured. */
     word record[18] = {0};
     record[4] = usage->peak_pages * (PAGE / 1024); /* ru_maxrss in KiB */
     record[16] = usage->switches;                 /* ru_nvcsw */
@@ -1678,9 +1679,15 @@ static long placement(word hint, word count, word flags)
    allocation. Do not inflate the fixed per-process directory slab. */
 enum { DIAGNOSTIC_TEXT = 1024 };
 static struct code_interval {
-    uint32_t owner, first, pages, library;
+    uint32_t owner, pages, library;
+    word first;
 } code_history[DIAGNOSTIC_TEXT];
 static unsigned recent_text, text_generation[RUNTIME_SLOTS], next_generation_id;
+/* A zygote hands its loaded libraries to descendants without a new mmap.
+   Remember the generations and the history boundaries at fork. */
+enum { TEXT_ANCESTORS = 4 };
+struct text_origin { unsigned generation, limit; };
+static struct text_origin originals[RUNTIME_SLOTS][TEXT_ANCESTORS];
 
 static void diagnostic_text(word addr, word bytes, int fd)
 {
@@ -1688,7 +1695,7 @@ static void diagnostic_text(word addr, word bytes, int fd)
     extern unsigned vfs_diag_library(int);
     unsigned index = recent_text++ % DIAGNOSTIC_TEXT;
     code_history[index] = (struct code_interval){
-        text_generation[VM_SLOT], addr / PAGE, (bytes + PAGE - 1) / PAGE, vfs_diag_library(fd)
+        text_generation[VM_SLOT], (bytes + PAGE - 1) / PAGE, vfs_diag_library(fd), addr / PAGE
     };
 }
 
@@ -1698,7 +1705,14 @@ static void diagnostic_trap(word pc, unsigned vector, unsigned error, word addre
     unsigned library = 0;
     for (unsigned i = 0; i < DIAGNOSTIC_TEXT && i < recent_text; ++i) {
         const struct code_interval *r = &code_history[(recent_text - 1 - i) % DIAGNOSTIC_TEXT];
-        if (r->owner == text_generation[VM_SLOT] && pc / PAGE - r->first < r->pages) {
+        if (pc / PAGE - r->first >= r->pages) continue;
+        int owned = r->owner == text_generation[VM_SLOT];
+        for (unsigned k = 0; !owned && k < TEXT_ANCESTORS; ++k) {
+            struct text_origin origin = originals[VM_SLOT][k];
+            owned = origin.generation && origin.generation == r->owner &&
+                    recent_text - 1 - i < origin.limit;
+        }
+        if (owned) {
             library = r->library ? r->library : 254;
             break;
         }
@@ -2550,16 +2564,71 @@ unsigned long runtime_realtime_ms(void)
 }
 #endif
 
+/* This kernel schedules one guest CPU. Account dispatch intervals, not
+   the address space temporarily installed to retry a blocked syscall.
+   The scheduler and its idle HLT loop have no billed task. */
+static unsigned cpu_slot = RUNTIME_SLOTS;
+static word cpu_since;
+
+void runtime_cpu_resume(void)
+{
+    cpu_slot = running;
+    cpu_since = net_millis();
+}
+
+void runtime_cpu_pause(void)
+{
+    if (cpu_slot == RUNTIME_SLOTS) return;
+    struct thread_state *t = &threads[cpu_slot];
+    word elapsed = net_millis() - cpu_since;
+    if (t->tid) {
+        t->cpu_ms += elapsed;
+        spaces[t->owner].state.self.cpu_ms += elapsed;
+    }
+    cpu_slot = RUNTIME_SLOTS;
+}
+
+/* Linux include/linux/posix-timers.h: the CLOCK_SCHED form encodes
+   (~pid << 3) | 2, plus bit 2 for a thread. Scope TIDs to this group. */
+static long cpu_time(int id, word *ms)
+{
+    int thread = id == 3 || (id < 0 && (id & 4));
+    unsigned slot = thread ? running : active;
+    if (id < 0) {
+        if ((id & 3) != 2) return -EINVAL;
+        unsigned name = ~(unsigned)id >> 3;
+        if (name) {
+            int target = process_global_pid(name);
+            if (target <= 0) return -EINVAL;
+            for (slot = 0; slot < RUNTIME_SLOTS; ++slot) {
+                if (thread ? (threads[slot].owner == active && threads[slot].tid == target)
+                           : spaces[slot].state.pid == target) break;
+            }
+            if (slot == RUNTIME_SLOTS) return -EINVAL;
+        }
+    }
+    *ms = thread ? threads[slot].cpu_ms : spaces[slot].state.self.cpu_ms;
+    if (cpu_slot < RUNTIME_SLOTS &&
+        (thread ? slot == cpu_slot : slot == threads[cpu_slot].owner))
+        *ms += net_millis() - cpu_since;
+    return 0;
+}
+
 enum time_format { TS64, TV64, TS32, TV32, TS64_I386 };
 
 static long clock_value(int id, word addr, int resolution, enum time_format format)
 {
-    /* REALTIME, MONOTONIC, MONOTONIC_RAW, both COARSE clocks, BOOTTIME. */
-    if (id != 0 && id != 1 && id != 4 && id != 5 && id != 6 && id != 7)
-        return -EINVAL;
-    if (resolution && !addr) return 0;
     word ms = 1;
-    if (!resolution && read_clock(id, &ms)) return -EIO;
+    if (id == 2 || id == 3 || id < 0) {
+        long rc = cpu_time(id, &ms);
+        if (rc < 0) return rc;
+        if (resolution) ms = 1;
+    } else {
+        /* REALTIME, MONOTONIC, MONOTONIC_RAW, coarse clocks, BOOTTIME. */
+        if (id > 7) return -EINVAL;
+        if (!resolution && read_clock(id, &ms)) return -EIO;
+    }
+    if (resolution && !addr) return 0;
     word fraction = (ms % 1000) * (format == TV32 || format == TV64 ? 1000 : 1000000);
     if (format == TS32 || format == TV32) {
         /* Linux's old i386 ABI returns the low 32 bits of epoch seconds. */
@@ -3012,6 +3081,7 @@ void runtime_init(void)
         timer_start = net_millis();
         wall_origin = rtc() * 1000;
         initialized = 1;
+        runtime_cpu_resume();
     } else {
 #ifdef NATIVE_DESKTOP
         /* Native ELF, i386, sealed descriptors and built-in applets all
@@ -3062,6 +3132,7 @@ void runtime_init(void)
     memset(maps.moz, 0, sizeof maps.moz);
     maps.shared_full = 0;
     text_generation[VM_SLOT] = ++next_generation_id;
+    memset(originals[VM_SLOT], 0, sizeof originals[VM_SLOT]);
 #endif
 #else
     runtime_unmap_shared();
@@ -3236,6 +3307,9 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
     child->memory.shared_full = 0;
     text_generation[target] = ++next_generation_id;
+    originals[target][0] = (struct text_origin){text_generation[VM_SLOT], recent_text};
+    memcpy(&originals[target][1], originals[VM_SLOT],
+           (TEXT_ANCESTORS - 1) * sizeof(struct text_origin));
 #endif
     if (maps.fb_length) memcpy(child->pixels, parent->pixels, sizeof child->pixels);
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
@@ -3307,6 +3381,7 @@ void runtime_clone_thread(unsigned slot, int tid, word tls, word clear_tid)
 
 void runtime_thread_exit(void)
 {
+    if (cpu_slot == running) runtime_cpu_pause();
 #ifdef NATIVE_DESKTOP
     robust_exit(&local);
 #endif
@@ -3339,6 +3414,7 @@ void runtime_switch(unsigned slot)
 
 void runtime_drop(unsigned parent_slot)
 {
+    if (cpu_slot < RUNTIME_SLOTS && threads[cpu_slot].owner == active) runtime_cpu_pause();
     if (parent_slot < RUNTIME_SLOTS && parent_slot != active) {
         struct runtime *parent = &spaces[parent_slot].state;
         if (parent->pid) {

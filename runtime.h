@@ -124,6 +124,8 @@ int runtime_fork(unsigned slot, int child_pid, unsigned long clear_tid, int shar
 void runtime_clone_thread(unsigned slot, int tid, unsigned long tls, unsigned long clear_tid);
 void runtime_thread_exit(void);
 void runtime_switch(unsigned slot);
+void runtime_cpu_pause(void);
+void runtime_cpu_resume(void);
 void runtime_drop(unsigned parent_slot);
 int runtime_no_zombie(unsigned parent);
 int runtime_disposition(unsigned slot, unsigned sig);

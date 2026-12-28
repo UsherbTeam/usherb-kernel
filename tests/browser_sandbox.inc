@@ -4,6 +4,7 @@
  * Covers credentials.cc, namespace_sandbox.cc and proc_util.cc. This
  * checks process isolation. It is not a browser or login test. */
 #include <sched.h>
+#include <time.h>
 #include <poll.h>
 #include <linux/capability.h>
 #include "browser_ipc.inc"
@@ -91,6 +92,10 @@ static int probe_zygote(void *arg)
         if (!nested) {
             caps(0);
             CHECK(getpid() == 1 && !getppid() && access("/usr", F_OK) < 0);
+            struct timespec cpu;
+            CHECK(!syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &cpu));
+            CHECK(!syscall(SYS_clock_gettime, CLOCK_PROCESS_CPUTIME_ID, &cpu));
+            CHECK(!syscall(SYS_clock_gettime, -10, &cpu)); /* PID 1, per-thread */
             _exit(0);
         }
         sandbox_wait(nested);
