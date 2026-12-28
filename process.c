@@ -405,7 +405,8 @@ void process_exec_commit(void)
         "steam-runtime-launcher-service", "ldconfig", "x86_64-linux-gnu-srt-launcher-service",
         "x86_64-linux-gnu-exec", "srt-client-container", "srt-logger", "bash",
         "steamsysinfo", "steam_monitor", "dirname", "steam-window",
-        "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform"
+        "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform",
+        "steam-runtime-launch-client", "pv-locale-gen"
     };
     for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i)
         if (!strcmp(name, classes[i])) diagnostic(current.pid, 0x7ff7, 0, i + 1);
@@ -1147,6 +1148,9 @@ static long invoke(struct regs *r)
     case USHERB_PRIVATE_TMP:
         if (process_uid() != DESKTOP_UID || process_console_user() || process_mntns()) return -1;
         if (has_siblings()) return -16;
+        /* A pre-existing unmarked path cannot become a session root. */
+        rc = home_session_dir(DESKTOP_RUN_STORE, 1);
+        if (rc) return rc;
         desktop_user[current.leader] = 2;
         return 0;
     case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0);

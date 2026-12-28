@@ -509,7 +509,7 @@ static long proc_map_io(struct file *f, unsigned slot, enum userns_field field,
     else if (!serial || value != UINT32_MAX) {
         p = proc_map_column(p, serial ? value : 0);
         *p++ = ' ';
-        p = proc_map_column(p, serial ? DESKTOP_UID : 0);
+        p = proc_map_column(p, serial ? userns_read_parent(slot, field) : 0);
         *p++ = ' ';
         p = proc_map_column(p, serial ? 1 : UINT32_MAX);
         *p++ = '\n';

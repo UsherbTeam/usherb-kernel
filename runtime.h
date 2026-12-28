@@ -15,6 +15,7 @@ unsigned long process_mnt_serial(void);
 unsigned long process_mnt_serial_at(unsigned slot);
 int userns_can_write(unsigned slot);
 unsigned userns_read_field(unsigned slot, enum userns_field field);
+unsigned userns_read_parent(unsigned slot, enum userns_field field);
 int userns_write_field(unsigned slot, enum userns_field field, unsigned inside,
                        unsigned parent, unsigned count);
 void process_userns_exec(void);

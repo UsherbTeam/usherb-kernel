@@ -204,7 +204,7 @@ static int m_bind_access(unsigned id, const char *path, int directory_handle)
     const char *scope = m_write_root(e);
     if (!e->home_dir || !m_home_root() || !home_path(path) || !desktop_tree(path) ||
         !desktop_tree(scope) || !beneath(path, scope) ||
-        (!directory_handle && EQ(path, scope))) return -EACCES;
+        (!directory_handle && (EQ(path, scope) || EQ(path, DESKTOP_RUN_STORE)))) return -EACCES;
     char visible[PATH];
     if (m_replace(visible, path, e->src, e->dst) || m_match(visible, 0) != e)
         return -EACCES;
@@ -366,6 +366,12 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
                 continue;
             }
         } else {
+            /* Resolve only the original session's synthetic runtime
+               name. After pivot it must exist as a real bind or tmpfs. */
+            if (m_last->id == 1 && process_private_tmp() && beneath(out, DESKTOP_RUN)) {
+                if (home_session_dir(DESKTOP_RUN_STORE, 0)) return -EACCES;
+                TRY(m_replace(out, out, DESKTOP_RUN, DESKTOP_RUN_STORE));
+            }
             if (process_private_tmp() && beneath(out, "/tmp") && !beneath(out, DESKTOP_TMP))
                 TRY(m_replace(out, out, "/tmp", DESKTOP_TMP));
             if (!desktop_visible(out)) return -EACCES;

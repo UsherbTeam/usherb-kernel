@@ -87,6 +87,7 @@ CAPTURE_ELFS = {
        for arch, abi in (("x86_64", (2, 62)), ("i386", (1, 3)))
        for token in ("lib", "platform")},
     "steamrt64/steamsysinfo": (2, 62),
+    LIBEXEC + "pv-locale-gen": (2, 62),
 }
 PROGRAMS.update(CAPTURE_ELFS)
 PROGRAMS.update(CONTAINER_ELFS)
@@ -146,9 +147,9 @@ LD_MEMBERS = {
     for abi, triplet in [((2, 62), "x86_64-linux-gnu"), ((1, 3), "i386-linux-gnu")]
     for leaf in ("ld-2.31.so", ABI[abi][1].rsplit("/", 1)[1])
 }
-# These five tools are only available under the matching SteamRT paths in
+# These tools are only available under the matching SteamRT paths in
 # the private mount namespace. Do not mix with the generic ELF policy.
-RT_TOOLS = ("dash", "bash", "env", "dirname", "readlink")
+RT_TOOLS = ("dash", "bash", "env", "dirname", "readlink", "steam-runtime-launch-client")
 RT_MEMBERS = {(pin, root + "bin/" + name): name
               for pin, root in LD_ROOTS.items() for name in RT_TOOLS}
 LD_LIMIT = 2 << 20
@@ -325,6 +326,9 @@ def collect(audit=None):
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
                     tool = RT_MEMBERS.get((pin, name))
+                    if pin in LD_ARCHIVES and name.endswith(("/steam-runtime-launch-client", "/pv-locale-gen")):
+                        print("Runtime launcher inventory", name, member.file_size,
+                              oct(member.external_attr >> 16))
                     linker = (pin, name) in LD_MEMBERS
                     if not linker and not tool and name not in PROGRAMS and name not in SCRIPTS:
                         if (pin in LD_ARCHIVES and name.startswith(RUNTIME)
@@ -366,6 +370,9 @@ def collect(audit=None):
                                 data[:7] != b"\x7fELF\x02\x01\x01" or
                                 int.from_bytes(data[16:18], "little") not in (2, 3) or
                                 int.from_bytes(data[18:20], "little") != 62):
+                            if tool == "steam-runtime-launch-client":
+                                print("Skipping non-executable runtime member", name)
+                                continue
                             raise ValueError(f"Bad SteamRT utility: {name}")
                         inspected = inspect(work, name, data)
                         if not inspected or inspected[0] != "amd64":

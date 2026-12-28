@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <linux/nsfs.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
@@ -231,6 +232,49 @@ static void mount_slots(void)
     wait_ok(p);
 }
 
+/* This is the signal and explicit child stack used by the Chromium
+   namespace capability probe from inside a container. */
+static int nested_probe(void *arg)
+{
+    ino_t outer = *(ino_t *)arg;
+    CHECK(namespace_id(SELF "ns/user") != outer);
+    CHECK(namespace_id(SELF "ns/mnt") != INITIAL_MNT);
+    identity(65534, 65534, 1);
+    CHECK(unshare(CLONE_NEWUSER) == -1 && errno == EPERM);
+    expect(SELF "setgroups", "deny\n");
+    put(SELF "setgroups", "allow", EPERM);
+    put(SELF "uid_map", "0 1000 1", EPERM);
+    put(SELF "gid_map", "0 1000 1", EPERM);
+    put(SELF "uid_map", "0 42 1", 0);
+    put(SELF "gid_map", "0 43 1", 0);
+    expect(SELF "uid_map", "         0         42          1\n");
+    expect(SELF "gid_map", "         0         43          1\n");
+    identity(0, 0, 1);
+    /* Admin capabilities in the new user namespace must not change
+       the shared mount tree created by the parent user namespace. */
+    CHECK(mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) == -1 && errno == EPERM);
+    return 0;
+}
+
+static void nested_limit(void)
+{
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        for (int level = 2; level <= 32; ++level) {
+            ino_t before = namespace_id(SELF "ns/user");
+            CHECK(!unshare(CLONE_NEWUSER));
+            CHECK(namespace_id(SELF "ns/user") != before);
+            put(SELF "uid_map", "0 0 1", 0);
+            put(SELF "gid_map", "0 0 1", 0);
+        }
+        CHECK(unshare(CLONE_NEWUSER) == -1 && errno == ENOSPC);
+        identity(0, 0, 1);
+        _exit(0);
+    }
+    wait_ok(pid);
+}
+
 static void mapped_child(const char *path)
 {
     int pair[2];
@@ -248,6 +292,14 @@ static void mapped_child(const char *path)
         CHECK(!prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
         CHECK(write(pair[1], "r", 1) == 1 && read(pair[1], &ch, 1) == 1);
         identity(42, 43, 1);
+        static unsigned char stack[65536] __attribute__((aligned(16)));
+        ino_t outer = namespace_id(SELF "ns/user");
+        int probe = clone(nested_probe, stack + sizeof stack, CLONE_NEWUSER | SIGCHLD, &outer);
+        CHECK(probe >= 0);
+        wait_ok(probe);
+        CHECK(namespace_id(SELF "ns/user") == outer);
+        identity(42, 43, 1);
+        puts("guest nested user namespace and parent mount isolation OK");
         struct ucred peer;
         socklen_t len = sizeof peer;
         CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_PEERCRED, &peer, &len));
@@ -344,7 +396,7 @@ static void mapped_self(const char *path)
     put(SELF "gid_map", "0 1000 1\n", 0);
     expect(SELF "gid_map", "         0       1000          1\n");
     CHECK(syscall(SYS_setgroups, 0, NULL) == -1 && errno == EPERM);
-    CHECK(unshare(CLONE_NEWUSER) == -1 && errno == ENOSPC);
+    nested_limit();
     CHECK(!setuid(0) && !setgid(0) && setuid(1000) == -1);
     identity(0, 0, 1);
     root_view();
@@ -353,6 +405,11 @@ static void mapped_self(const char *path)
     struct stat tmp;
     CHECK(!stat(DESKTOP_TMP, &tmp) && !stat(SELF "root/tmp", &s));
     CHECK(tmp.st_ino == s.st_ino && tmp.st_dev == s.st_dev);
+    CHECK(!stat(DESKTOP_RUN, &s) && S_ISDIR(s.st_mode) && (s.st_mode & 0777) == 0700);
+    CHECK(!stat(DESKTOP_RUN_STORE, &tmp) && tmp.st_ino == s.st_ino && tmp.st_dev == s.st_dev);
+    CHECK(open("/run/user/0", O_RDONLY | O_DIRECTORY) < 0);
+    CHECK(open("/run/other", O_WRONLY | O_CREAT, 0600) < 0);
+    CHECK(rmdir(DESKTOP_RUN) == -1);
 #endif
 
     CHECK(prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0) == 1);

@@ -9,6 +9,8 @@
 #include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -111,6 +113,14 @@ static void helpers(void)
                     "test \"$(/usr/bin/dirname /usr/bin/env)\" = /usr/bin", NULL};
     CHECK(!posix_spawn(&pid, "/bin/bash", NULL, NULL, bash, env));
     CHECK(waitpid(pid, &status, 0) == pid && !status);
+    const char *path = "/usr/bin/steam-runtime-launch-client";
+    if (!access(path, F_OK)) {
+        char *launch[] = {"steam-runtime-launch-client", "--help", NULL};
+        CHECK(!posix_spawn(&pid, path, NULL, NULL, launch, env));
+        CHECK(waitpid(pid, &status, 0) == pid && !status);
+        static const char launched[] = "SteamRT launch-client OK\n";
+        CHECK(write(1, launched, sizeof launched - 1) > 0);
+    }
     static const char ok[] = "SteamRT sh, bash and dirname OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }
@@ -178,5 +188,13 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     static const char link[] = "SteamRT aliases readable\n";
     CHECK(write(1, link, sizeof link - 1) > 0);
     shared_library();
+    struct stat runtime;
+    CHECK(run && !strcmp(run, "/run/user/1000"));
+    CHECK(!syscall(SYS_newfstatat, AT_FDCWD, run, &runtime, 0));
+    CHECK(S_ISDIR(runtime.st_mode) && runtime.st_uid == getuid() && (runtime.st_mode & 0777) == 0700);
+    CHECK(!access(run, W_OK) && write_test("/run/user/1000/.window-probe"));
+    CHECK(access("/run/user/0", F_OK) == -1);
+    static const char ok[] = "SteamRT private XDG runtime directory OK\n";
+    CHECK(write(1, ok, sizeof ok - 1) > 0);
     _exit(0);
 }

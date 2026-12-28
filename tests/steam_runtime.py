@@ -150,7 +150,8 @@ def test(session, runtime_abi):
             if not all(s in result.splitlines() for s in (
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
                     "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
-                    "SteamRT 25 MiB dlopen, alias and private BSS OK")):
+                    "SteamRT 25 MiB dlopen, alias and private BSS OK",
+                    "SteamRT private XDG runtime directory OK")):
                 raise AssertionError("Container display or pixel check missing")
         finally:
             trace = Path("trace.bin").read_bytes()

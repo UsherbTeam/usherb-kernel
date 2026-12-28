@@ -284,9 +284,10 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
         "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=/tmp",
         account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
-        /* The desktop-private /tmp alias is mode 0700 and exported at
-         * /tmp in SteamRT. Its backing name need not exist in there. */
-        "XDG_RUNTIME_DIR=/tmp", "XDG_SESSION_TYPE=x11", bus_env,
+        /* Pressure Vessel sets XDG_RUNTIME_DIR to /run/user/<uid>.
+           Export exactly this desktop's 0700 directory into its tree. */
+        "XDG_RUNTIME_DIR=" DESKTOP_RUN, "PRESSURE_VESSEL_FILESYSTEMS_RW=" DESKTOP_RUN,
+        "XDG_SESSION_TYPE=x11", bus_env,
         "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT,
         /* The first amd64 transition release shares CEF with ubuntu12_64. */
         amd64 ? "LD_LIBRARY_PATH=" ROOT "/steamrt64:" ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32" :

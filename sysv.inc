@@ -291,18 +291,40 @@ static void sem_exit(void)
     }
 }
 
+/* A BSD lock is attached to one open description, but contention is
+   on the underlying inode. A named pipe can be unlinked and re-created
+   while the old channel still has readers. */
+static int lock_target(const struct file *a, const struct file *b)
+{
+    if (a->kind != b->kind) return 0;
+    if (a->kind == PIPE_NODE) return a->pipe == b->pipe;
+    if (a->kind == SHM_NODE) return a->shm == b->shm;
+    if (removed_dir(a) || removed_dir(b))
+        return removed_dir(a) && removed_dir(b) && a->removed_ino == b->removed_ino;
+    if (m_ram(a->path) && a->mnt_serial != b->mnt_serial) return 0;
+    if (EQ(a->path, b->path)) return 1;
+    if (a->kind != FILE_NODE || !home_path(a->path) || !home_path(b->path)) return 0;
+    int ino = home_ino(a->path);
+    return ino > 0 && ino == home_ino(b->path);
+}
+
 /* BSD flock belongs to the open file description, shared by dup and fork. */
 static long file_lock(struct file *file, int op)
 {
-    if (!file) return -EBADF;
-    if (file->kind != FILE_NODE && file->kind != PACKAGE_NODE) return -EOPNOTSUPP;
+    if (!file || (file->flags & PATH_ONLY)) return -EBADF;
+    if (file->kind != FILE_NODE && file->kind != PACKAGE_NODE &&
+        file->kind != DIR_NODE && file->kind != PIPE_NODE &&
+        file->kind != SHM_NODE) return -EOPNOTSUPP;
     unsigned wanted = op & ~4;
     if (wanted == 8) { file->lock = 0; return 0; }
     if (wanted != 1 && wanted != 2) return -EINVAL;
+    if (file->lock == wanted) return 0;
+    /* Linux lock conversion drops the old lock before waiting. */
+    file->lock = 0;
     for (unsigned i = 0; i < NOPEN; ++i) {
         struct file *other = &files[i];
         if (other != file && other->refs && other->lock && (wanted == 2 || other->lock == 2) &&
-            EQ(other->path, file->path)) return op & 4 ? -EAGAIN : VFS_RETRY;
+            lock_target(other, file)) return op & 4 ? -EAGAIN : VFS_RETRY;
     }
     file->lock = wanted;
     return 0;

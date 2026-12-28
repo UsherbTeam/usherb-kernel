@@ -620,7 +620,8 @@ static int runtime_window(int client)
     if (!pid) {
         const char *root = DESKTOP_HOME "/.local/share/Steam";
         if (chdir(root) || setenv("TMPDIR", "/tmp", 1) ||
-            setenv("XDG_RUNTIME_DIR", "/tmp", 1) ||
+            setenv("XDG_RUNTIME_DIR", DESKTOP_RUN, 1) ||
+            setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1) ||
             setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
             setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
             setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);

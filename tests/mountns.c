@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -28,6 +29,20 @@
 #define ELF_FILE "/bin/userns64"
 #define BIND_FLAGS (MS_SILENT | MS_BIND | MS_REC)
 #define RESTRICTED (MS_NOSUID | MS_NODEV)
+
+static void verify_flock(const char *one, const char *two)
+{
+    int a = open(one, O_RDONLY | O_NONBLOCK);
+    int b = open(two, O_RDONLY | O_NONBLOCK);
+    int alias = dup(a);
+    CHECK(a >= 0 && b >= 0 && alias >= 0);
+    CHECK(!flock(a, LOCK_SH | LOCK_NB) && !flock(b, LOCK_SH | LOCK_NB));
+    CHECK(flock(a, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN);
+    CHECK(!flock(b, LOCK_EX | LOCK_NB) && !flock(b, LOCK_UN));
+    CHECK(!flock(a, LOCK_EX | LOCK_NB) && !close(a));
+    CHECK(flock(b, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN);
+    CHECK(!close(alias) && !flock(b, LOCK_EX | LOCK_NB) && !close(b));
+}
 
 static int dir(const char *path)
 {
@@ -392,6 +407,9 @@ static void private_tree(int proc, int syncfd)
     CHECK(mkfifo("/freeze/test-pipe", 0600) == -1);
     CHECK(!mkfifo("/state/test-pipe", 0600));
     CHECK(!access("/state/test-pipe", W_OK));
+    verify_flock("/state/test-pipe", "/freeze/test-pipe");
+    verify_flock("/state/sub", "/freeze/sub");
+    verify_flock("/runtime/data", "/state/alias");
     handle = open("/freeze/test-pipe", O_RDONLY | O_NONBLOCK);
     CHECK(handle >= 0 && fchmod(handle, 0700) == -1 && !close(handle));
     handle = open("/state/test-pipe", O_RDWR);
@@ -717,6 +735,7 @@ int main(int argc, char **argv)
     CHECK(!symlink("data", linkpath));
     CHECK(!symlink("..", outside));
     int base = dir(sample);
+    CHECK(flock(base, LOCK_EX | LOCK_NB) == -1 && errno == EBADF);
     CHECK(!symlinkat("/usr" ELF_FILE, base, "elf"));
     CHECK(!symlinkat("/etc/passwd", base, "hidden"));
     CHECK(openat(base, "elf", O_RDONLY) == -1 && errno == EACCES);

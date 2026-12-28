@@ -14,4 +14,6 @@
 #define DESKTOP_UID 1000
 #define DESKTOP_HOME "/home/guest"
 #define DESKTOP_TMP "/tmp/guest"
+#define DESKTOP_RUN "/run/user/1000"
+#define DESKTOP_RUN_STORE DESKTOP_TMP "/.xdg-runtime"
 #endif

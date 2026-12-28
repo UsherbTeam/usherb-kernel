@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-level unprivileged user and mount namespaces. Adapted from
+/* Nested user namespaces and one private mount layer. Adapted from
  * Linux v6.12 kernel/user_namespace.c (set_cred_user_ns, new_idmap_permitted
  * and proc_setgroups_write), kernel/nsproxy.c (copy_namespaces), kernel/fork.c,
  * fs/namespace.c (copy_mnt_ns) and include/uapi/linux/{sched,capability}.h.
@@ -7,7 +7,7 @@
  * for device, signal, file and process authorization. */
 enum {
     CLONE_NEWNS = 0x00020000, CLONE_NEWUSER = 0x10000000,
-    CAP_SETPCAP = 8, CAP_SYS_ADMIN = 21,
+    CAP_SETPCAP = 8, CAP_SYS_ADMIN = 21, CAP_SETFCAP = 31, MAX_USER_DEPTH = 32,
     CAP_LAST_CAP = 40, OVERFLOW_ID = 65534
 };
 #define NS_FULL_CAPS ((1UL << (CAP_LAST_CAP + 1)) - 1)
@@ -15,7 +15,11 @@ enum {
 struct user_namespace {
     word serial, creator;
     uint32_t inside[2]; /* UID, GID. Each maps exactly one kernel ID. */
-    unsigned deny_groups;
+    /* Immutable parent snapshot. An exited parent may lose its slot,
+       but no later creator inherits the authority of its serial. */
+    word parent_serial;
+    uint32_t outside[2];
+    unsigned deny_groups, depth, parent_setfcap;
 };
 struct ns_cred {
     word group_serial;
@@ -93,7 +97,12 @@ static void release_mount_namespace(unsigned leader)
 static int unused_namespace(void)
 {
     if (process_uid() != DESKTOP_UID) return -1;
-    if (credentials[active].ns) return -28;
+    unsigned parent = credentials[active].ns;
+    if (parent) {
+        const struct user_namespace *p = &user_spaces[parent];
+        if (p->depth >= MAX_USER_DEPTH) return -28;
+        if (p->inside[0] == UINT32_MAX || p->inside[1] == UINT32_MAX) return -1;
+    }
     unsigned char used[SLOTS] = {0};
     for (unsigned i = 0; i < task_end; ++i)
         if (tasks[i].state != FREE) used[credentials[i].ns] = 1;
@@ -104,9 +113,16 @@ static int unused_namespace(void)
 
 static void install_namespace(unsigned slot, unsigned ns)
 {
+    const struct ns_cred *cred = &credentials[active];
+    const struct user_namespace *parent = &user_spaces[cred->ns];
     user_spaces[ns] = (struct user_namespace){
-        .serial = next_ns_ino++, .creator = credentials[active].group_serial,
-        .inside = {UINT32_MAX, UINT32_MAX}
+        .serial = next_ns_ino++, .creator = cred->group_serial,
+        .inside = {UINT32_MAX, UINT32_MAX},
+        .outside = {cred->ns ? parent->inside[0] : DESKTOP_UID,
+                    cred->ns ? parent->inside[1] : DESKTOP_UID},
+        .parent_serial = parent->serial, .depth = parent->depth + 1,
+        .parent_setfcap = !!(cred->effective & (1UL << CAP_SETFCAP)),
+        .deny_groups = parent->deny_groups
     };
     credentials[slot] = (struct ns_cred){
         .group_serial = credentials[slot].group_serial, .ns = ns,
@@ -202,13 +218,22 @@ int userns_can_write(unsigned slot)
     if (caller->ns == ns) return !!(caller->effective & (1UL << CAP_SYS_ADMIN));
     /* Only the creating process in the parent namespace. A reused PID
        or unrelated task with the same global UID is insufficient. */
-    return !caller->ns && caller->group_serial == user_spaces[ns].creator;
+    return user_spaces[caller->ns].serial == user_spaces[ns].parent_serial &&
+           caller->group_serial == user_spaces[ns].creator;
 }
 
 unsigned userns_read_field(unsigned slot, enum userns_field field)
 {
     const struct user_namespace *ns = &user_spaces[credentials[slot].ns];
     return field == NS_SETGROUPS ? ns->deny_groups : ns->inside[field == NS_GID_MAP];
+}
+
+unsigned userns_read_parent(unsigned slot, enum userns_field field)
+{
+    unsigned target = credentials[slot].ns;
+    int group = field == NS_GID_MAP;
+    if (target == credentials[active].ns) return user_spaces[target].outside[group];
+    return process_map_id(DESKTOP_UID, group);
 }
 
 int userns_write_field(unsigned slot, enum userns_field field, unsigned inside,
@@ -224,7 +249,8 @@ int userns_write_field(unsigned slot, enum userns_field field, unsigned inside,
     }
     unsigned group = field == NS_GID_MAP;
     if (inside == UINT32_MAX || parent == UINT32_MAX || !count) return -22;
-    if (parent != DESKTOP_UID || count != 1 || ns->inside[group] != UINT32_MAX ||
+    if (!group && !parent && !ns->parent_setfcap) return -1;
+    if (parent != ns->outside[group] || count != 1 || ns->inside[group] != UINT32_MAX ||
         (group && !ns->deny_groups)) return -1;
     ns->inside[group] = inside;
     return 0;

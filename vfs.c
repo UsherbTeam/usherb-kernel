@@ -279,6 +279,7 @@ static int desktop_visible(const char *p)
     if (!process_uid()) return 1;
     if (desktop_tree(p)) return home_path(p);
     if (EQ(p, "/home") || EQ(p, "/tmp")) return 1;
+    if (process_private_tmp() && (EQ(p, "/run") || EQ(p, "/run/user"))) return 1;
     return !beneath(p, "/home") && !beneath(p, "/tmp") && !beneath(p, "/root") &&
            !beneath(p, "/run") && !beneath(p, "/var") && !beneath(p, "/boot") &&
            !beneath(p, "/etc/shadow") && !beneath(p, "/etc/gshadow");
@@ -302,7 +303,8 @@ static int may_change(const char *p)
     if (process_mntns()) return 0; /* opt in per operation via m_home_change */
     if (sysfs_tree(p)) return 0;
     if (!process_uid()) return 1;
-    return home_path(p) && desktop_tree(p) && !EQ(p, DESKTOP_HOME) && !EQ(p, DESKTOP_TMP);
+    return home_path(p) && desktop_tree(p) && !EQ(p, DESKTOP_HOME) &&
+           !EQ(p, DESKTOP_TMP) && !EQ(p, DESKTOP_RUN_STORE);
 }
 #else
 static int may_change(const char *p) { (void)p; return 1; }
@@ -800,6 +802,7 @@ static int base_dir(const char *p)
 #ifdef NATIVE_DESKTOP
     if (sysfs_tree(p)) return sysfs_kind(p) == DIR_NODE;
     if (EQ(p, PTS_DIR) || EQ(p, "/dev/shm")) return 1;
+    if (process_private_tmp() && EQ(p, "/run/user")) return 1;
 #endif
     return proc_dir(p) || fd_dir(p) || EQ(p, INPUT_DIR) || EQ(p, "/dev") || EQ(p, "/proc") ||
            (archive_only && EQ(p, "/tmp")) ||
@@ -936,6 +939,13 @@ static int resolve(int at, const char *p, char *out, int how)
         }
         out[used] = 0;
 #ifdef NATIVE_DESKTOP
+        /* A session-specific XDG directory, kept separate from /tmp.
+           No host /run entries or sibling users are exposed. */
+        if (process_private_tmp() && EQ(out, DESKTOP_RUN)) {
+            if (home_session_dir(DESKTOP_RUN_STORE, 0)) return -EACCES;
+            strcpy(out, DESKTOP_RUN_STORE);
+            used = sizeof(DESKTOP_RUN_STORE) - 1;
+        }
         /* A proc root is a jump to the process root, including when
            followed by more components. Resolve the remainder normally:
            home-link confinement, private /tmp and device policy still
@@ -1192,7 +1202,8 @@ static const char *runtime_tool(const char *path)
     const char *tool = m_logical + 9;
     if (EQ(tool, "sh")) return "dash";
     if (EQ(tool, "dash") || EQ(tool, "bash") || EQ(tool, "env") ||
-        EQ(tool, "dirname") || EQ(tool, "readlink")) return tool;
+        EQ(tool, "dirname") || EQ(tool, "readlink") ||
+        EQ(tool, "steam-runtime-launch-client")) return tool;
     return NULL;
 }
 
@@ -2035,6 +2046,10 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         return 0;
     }
     if (!desktop_visible(p)) return -EACCES;
+    if (process_private_tmp() && (EQ(p, "/run") || EQ(p, "/run/user"))) {
+        emit(EQ(p, "/run") ? "user" : "1000", 1);
+        return 0;
+    }
     if (process_uid() && (EQ(p, "/tmp") || EQ(p, "/home"))) {
         emit("guest", 1);
         return 0;
