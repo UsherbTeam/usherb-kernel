@@ -319,6 +319,7 @@ static long invoke32(struct regs *r)
         long pos = vfs_call(8, a, (int)b, c, 0, 0, 0);
         return pos > INT32_MAX ? -75 : pos;
     }
+    case 442: return vfs_call(442, a, b, c, d, e, 0);
     case 21: return vfs_call(165, a, b, c, d, e, 0);
     case 52: return vfs_call(166, a, b, 0, 0, 0, 0);
     case 217: return vfs_call(155, a, b, 0, 0, 0, 0);

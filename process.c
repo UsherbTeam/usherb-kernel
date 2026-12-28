@@ -749,17 +749,25 @@ static long select_read(word n, word rd, word wr, word ex, word time, int nano)
 
 /* Match only the two installed interpreters, never an arbitrary path
  * supplied in an archive or a script. */
-static const char *script_shell(const unsigned char *file, unsigned long bytes)
+static const char *script_shell(const unsigned char *file, unsigned long bytes,
+                                const char **declared)
 {
-    static const char *const lines[] = {
-        "#!/bin/bash\n", "#!/usr/bin/bash\n", "#!/usr/bin/env bash\n",
-        "#!/bin/sh\n", "#!/usr/bin/sh\n", "#!/usr/bin/env sh\n"
+    static const struct { const char *line, *program, *shell; } lines[] = {
+        {"#!/bin/bash\n", "/bin/bash", "/bin/bash"},
+        {"#!/usr/bin/bash\n", "/usr/bin/bash", "/bin/bash"},
+        {"#!/usr/bin/env bash\n", "/usr/bin/env", "/bin/bash"},
+        {"#!/bin/sh\n", "/bin/sh", "/bin/sh"},
+        {"#!/usr/bin/sh\n", "/usr/bin/sh", "/bin/sh"},
+        {"#!/usr/bin/env sh\n", "/usr/bin/env", "/bin/sh"}
     };
     if (!file || bytes < 2 || bytes > (1UL << 20) || file[0] != '#' || file[1] != '!')
         return NULL;
     for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; ++i) {
-        unsigned n = strlen(lines[i]);
-        if (bytes >= n && !memcmp(file, lines[i], n)) return i < 3 ? "/bin/bash" : "/bin/sh";
+        unsigned n = strlen(lines[i].line);
+        if (bytes >= n && !memcmp(file, lines[i].line, n)) {
+            *declared = lines[i].program;
+            return lines[i].shell;
+        }
     }
     return NULL;
 }
@@ -808,7 +816,7 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
         }
     }
     if (!argc || (fd >= 0 && !*vec[0][0])) return -22;
-    const char *interpreter = NULL, *snapshot = NULL;
+    const char *interpreter = NULL, *declared = NULL, *snapshot = NULL;
     if (!shell && fd < 0) {
         unsigned long bytes = 0;
         const unsigned char *file;
@@ -824,7 +832,7 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
             int id = vfs_snapshot32(path, &file, &bytes);
             if (id < 0) return id;
             if (bytes > 64 * 1024) return -7;
-            interpreter = script_shell(file, bytes);
+            interpreter = script_shell(file, bytes, &declared);
             if (!interpreter) return -13;
             /* Keep argument and environment storage disjoint. Also check
              * launch_bash's complete stack string budget before exec. */
@@ -842,10 +850,21 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
 #endif
         {
             file = pkg_lookup(path, &bytes);
-            interpreter = script_shell(file, bytes);
+            interpreter = script_shell(file, bytes, &declared);
         }
     }
     if (interpreter) {
+#ifdef NATIVE_DESKTOP
+        /* launch_bash uses a boot module. The executable selected for the
+           shebang and its normalized shell must both remain reachable in
+           this mount view, without substituting a hidden backing object. */
+        if (process_mntns()) {
+            char backing[512];
+            if (vfs_resolve(declared, backing) || strcmp(backing, declared)) return -2;
+            if (strcmp(declared, interpreter) &&
+                (vfs_resolve(interpreter, backing) || strcmp(backing, interpreter))) return -2;
+        }
+#endif
         /* Immutable packages retain normal script argv insertion. For
          * a guest snapshot use exactly its verified bytes as one argument,
          * followed by the original path ($0) and separate positional args.

@@ -31,6 +31,10 @@ def report():
               + ("PASS" if (BUILD / "valve-wine-ok").is_file() else "UNCONFIRMED"),
               "Proton 11 launcher and lock (no game)   "
               + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),
+              "Private tmpfs, remount and pivot_root   "
+              + ("PASS" if (BUILD / "mountns-ok").is_file() else "UNCONFIRMED"),
+              "Ubuntu Bubblewrap isolated process      "
+              + ("PASS" if (BUILD / "bwrap-ok").is_file() else "UNCONFIRMED"),
               "User namespace ID maps and restrictions "
               + ("PASS" if (BUILD / "userns-ok").is_file() else "UNCONFIRMED"),
               "i386 dynamic PIE and ET_EXEC with glibc  "

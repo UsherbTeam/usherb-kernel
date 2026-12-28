@@ -41,7 +41,8 @@ static int linux_open(int i)
 {
     struct native_window *w = &native[i];
     /* MFD_NOEXEC_SEAL for all channels crossing the UID 1000 boundary. */
-    int guest = i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SVGA;
+    int svga_client = i == NATIVE_SVGA || i == NATIVE_GAME;
+    int guest = i == NATIVE_STEAM || i == NATIVE_X || svga_client;
     int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING | (guest ? 8 : 0));
     size_t bytes = sizeof(struct desktop_surface);
     int input[2] = {-1, -1};
@@ -57,14 +58,14 @@ static int linux_open(int i)
     if (pid < 0) goto fail;
     if (!pid) {
         close(input[1]);
-        if (i == NATIVE_SVGA) {
+        if (svga_client) {
             /* The kernel validates the seals and pipe, drops privileges
                and reassigns only these descriptors to 3 and 4. */
             if (syscall(USHERB_ENTER_WINDOW, fd, input[0])) _exit(126);
             char *env[] = {DESKTOP_SURFACE_FD "=3", DESKTOP_INPUT_FD "=4",
                            "HOME=" DESKTOP_HOME, "PATH=/usr/bin:/bin", NULL};
-            char *argv[] = {"svga-window", NULL};
-            execve("/usr/bin/svga-window", argv, env);
+            char *argv[] = {i == NATIVE_GAME ? "svga-game" : "svga-window", NULL};
+            execve(i == NATIVE_GAME ? "/usr/bin/svga-game" : "/usr/bin/svga-window", argv, env);
             _exit(127);
         }
         if (inherit_channel(fd, DESKTOP_SURFACE_FD) ||
@@ -202,7 +203,8 @@ static int linux_tick(int i)
         w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
-        w->status = i == NATIVE_SVGA && WIFEXITED(status) && WEXITSTATUS(status) == 77
+        w->status = (i == NATIVE_SVGA || i == NATIVE_GAME) &&
+                    WIFEXITED(status) && WEXITSTATUS(status) == 77
                   ? "SVGA3D unavailable. Check VMware 3D settings."
                   : "Application exited unexpectedly.";
         return -1;

@@ -5,12 +5,12 @@
 #define USHERB_LINUXAPPS_H
 #ifdef NATIVE_DESKTOP
 /* Keep the original application slots. The F3 catalog appends the SVGA
- * window after X11, while the original plot still launches through wlrun. */
-enum { NATIVE_STEAM = 4, NATIVE_X = 5, NATIVE_PLOT = 6, NATIVE_SVGA = 7,
-       LINUX_BUILTINS = NATIVE_SVGA + 1, LINUX_APPS = 32, LINUX_NAME = 24 };
+ * windows after X11, while the original plot still launches through wlrun. */
+enum { NATIVE_STEAM = 4, NATIVE_X = 5, NATIVE_PLOT = 6, NATIVE_SVGA = 7, NATIVE_GAME = 8,
+       LINUX_BUILTINS = NATIVE_GAME + 1, LINUX_APPS = 32, LINUX_NAME = 24 };
 static int qt_available(const char *name);
 static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
-    "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot", "svga-window"
+    "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot", "svga-window", "svga-game"
 };
 #else
 enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20 };

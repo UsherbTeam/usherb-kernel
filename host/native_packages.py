@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("usherb-login", "desktopbus", "mountns", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+    for binary in ("usherb-login", "desktopbus", "mountns", "lowvm", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "svga-game", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32", "inotifytest", "inotify32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
@@ -168,7 +168,7 @@ def collect():
                  "install", "find", "xargs", "flock", "sort", "tr", "uniq", "wc",
                  "cp", "ln", "mv", "chmod", "sha256sum", "cmp", "tar", "xz",
                  "gzip", "bzip2", "zstd", "timeout", "date", "diff", "rmdir", "file",
-                 "mkfifo", "du", "getconf", "nproc", "sleep", "true", "false", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
+                 "mkfifo", "du", "getconf", "nproc", "sleep", "true", "false", "test", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
         path = Path("/usr/bin") / name
         blob = volume.add(path)
         if not blob.startswith(b"\x7fELF\x02\x01"):

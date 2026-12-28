@@ -327,7 +327,8 @@ unsigned long vfs_shm_key(int id, unsigned long physical)
     return (m->sequence << 24) | (physical - shm_address(id));
 }
 
-enum { MFD_NOEXEC_SEAL = 8, F_SEAL_EXEC = 32 };
+/* Linux v6.12 include/uapi/linux/memfd.h and mm/memfd.c. */
+enum { MFD_NOEXEC_SEAL = 8, MFD_EXEC = 16, F_SEAL_EXEC = 32 };
 
 static int memfd_noexec(const struct file *f)
 {
@@ -362,7 +363,11 @@ static int memfd_create(unsigned long name, unsigned flags)
 {
     unsigned seals = (flags & 2) ? 0u : 1u; /* MFD_ALLOW_SEALING or F_SEAL_SEAL */
 #ifdef NATIVE_DESKTOP
-    if (flags & ~(3u | MFD_NOEXEC_SEAL)) return -EINVAL;
+    /* MFD_EXEC explicitly selects our existing executable inode default,
+     * including the normal sealing policy. It never grants executable
+     * shared mappings or removes the independent execveat checks. */
+    if (flags & ~(3u | MFD_NOEXEC_SEAL | MFD_EXEC)) return -EINVAL;
+    if ((flags & MFD_EXEC) && (flags & MFD_NOEXEC_SEAL)) return -EINVAL;
     if (flags & MFD_NOEXEC_SEAL) {
         if (!runtime_has_nx()) return -EINVAL;
         /* MFD_NOEXEC_SEAL implies MFD_ALLOW_SEALING. */

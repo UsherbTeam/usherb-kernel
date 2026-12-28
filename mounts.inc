@@ -11,7 +11,7 @@ struct m_entry {
 };
 struct m_node {
     char name[PATH];
-    unsigned dir, mode, size;
+    unsigned dir, mode, size, symlink;
     unsigned char data[4096];
 };
 struct m_tree {
@@ -56,7 +56,7 @@ static int m_inspect(const char *p, size_t *size)
     struct m_node *n = m_find(p);
     if (!n) return -ENOENT;
     *size = n->size;
-    return n->dir ? DIR_NODE : FILE_NODE;
+    return n->symlink ? LINK_NODE : n->dir ? DIR_NODE : FILE_NODE;
 }
 
 static int m_create(const char *p, int dir, unsigned mode)
@@ -138,6 +138,7 @@ static struct m_entry *m_last;
 static int m_walk(int at, const char *arg, char *out, int how)
 {
     char *logical = m_logical;
+    char expanded[PATH];
     if (*arg == '/') strcpy(logical, "/");
     else if (at == CWD) {
         if (current.detached_cwd) return -ENOENT;
@@ -172,7 +173,23 @@ static int m_walk(int at, const char *arg, char *out, int how)
         m_last = m_match(logical, 0);
         if (!m_last) return -ENOENT;
         TRY(m_replace(out, logical, m_last->dst, m_last->src));
-        if (!m_ram(out)) {
+        if (m_ram(out)) {
+            struct m_node *node = m_find(out);
+            if (node && node->symlink && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
+                if (++links > MAXSYMLINKS) return -ELOOP;
+                const char *to = (const char *)node->data;
+                size_t n = node->size;
+                if (n + strlen(p) >= PATH) return -ENAMETOOLONG;
+                memmove(expanded + n, p, strlen(p) + 1);
+                memcpy(expanded, to, n);
+                p = expanded;
+                size_t base = strlen(logical);
+                if (*to == '/') base = 1;
+                while (base > 1 && logical[base - 1] != '/') --base;
+                logical[base > 1 ? base - 1 : 1] = 0;
+                continue;
+            }
+        } else {
             if (process_private_tmp() && beneath(out, "/tmp") && !beneath(out, DESKTOP_TMP))
                 TRY(m_replace(out, out, "/tmp", DESKTOP_TMP));
             if (!desktop_visible(out)) return -EACCES;
@@ -186,7 +203,7 @@ static int m_walk(int at, const char *arg, char *out, int how)
                 continue;
             }
             const char *target = link_target(out);
-            if (target && *target == '/' && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
+            if (target && (*target == '/' || m_ram(target)) && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
                 struct file *f = fd_target(out);
                 if (!f || ++links > MAXSYMLINKS) return -EACCES;
                 TRY(m_fd_name(f, logical));
@@ -263,13 +280,23 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
         if (type != DIR_NODE) return -ENOTDIR;
         if (!fs || !user_str(fs, 32)) return -EFAULT;
         if (options && !user_str(options, PATH)) return -EFAULT;
-        if (!EQ((const char *)fs, "tmpfs") || (options && *(const char *)options))
-            return -EOPNOTSUPP;
+        if (!EQ((const char *)fs, "tmpfs")) return -EOPNOTSUPP;
+        unsigned perms = 01777;
+        if (options && *(const char *)options) {
+            const char *opt = (const char *)options;
+            if (strncmp(opt, "mode=", 5) || !opt[5]) return -EOPNOTSUPP;
+            perms = 0;
+            for (opt += 5; *opt; ++opt) {
+                if (*opt < '0' || *opt > '7') return -EOPNOTSUPP;
+                perms = perms * 8 + *opt - '0';
+                if (perms > 01777) return -EINVAL;
+            }
+        }
         source[0] = '\001';
         char *end = proc_number(source + 1, process_mnt_serial());
         *end++ = ':';
         proc_number(end, t->next + 1);
-        TRY(m_create(source, 1, 01777));
+        TRY(m_create(source, 1, perms));
         mode |= M_NOSUID | M_NODEV;
     }
     e->id = ++t->next;
@@ -417,10 +444,11 @@ static int m_open(const char *p, unsigned flags, unsigned mode, int fd, struct f
         n = m_find(p);
         if (!n) return -EIO;
     } else if ((flags & (CREATE | EXCL)) == (CREATE | EXCL)) return -EEXIST;
+    if (n->symlink && !(flags & PATH_ONLY)) return -ELOOP;
     if (n->dir && (flags & (3 | TRUNC))) return -EISDIR;
     if (!n->dir && (flags & DIRECTORY)) return -ENOTDIR;
     if ((flags & TRUNC) && (flags & 3)) n->size = 0;
-    *f = (struct file){ .kind = n->dir ? DIR_NODE : FILE_NODE,
+    *f = (struct file){ .kind = n->symlink ? LINK_NODE : n->dir ? DIR_NODE : FILE_NODE,
         .refs = 1, .flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC),
         .mnt_serial = process_mnt_serial(), .mnt_id = m_last->id };
     strcpy(f->path, p);
@@ -434,6 +462,7 @@ static long m_io(struct file *f, char *buf, size_t count, int writing)
     struct m_node *n = m_find(f->path);
     if (!n) return -ENOENT;
     if (n->dir) return -EISDIR;
+    if (n->symlink) return -EBADF;
     if (writing) {
         struct m_entry *e = m_from_fd(f);
         if (!e || (e->flags & M_RO)) return -EROFS;
@@ -495,5 +524,56 @@ static int m_chdir_fd(const struct file *f)
     TRY(m_fd_name(f, path));
     strcpy(current.cwd, path);
     current.cwd_tag = current.detached_cwd = 0;
+    return 0;
+}
+
+static int m_symlink(const char *path, unsigned long target)
+{
+    if (m_last->flags & M_RO) return -EROFS;
+    if (!user_str(target, PATH)) return -EFAULT;
+    const char *text = (const char *)target;
+    if (!*text) return -ENOENT;
+    TRY(m_create(path, 0, 0777));
+    struct m_node *n = m_find(path);
+    if (!n) return -EIO;
+    n->size = strlen(text);
+    memcpy(n->data, text, n->size + 1);
+    n->symlink = 1;
+    return 0;
+}
+
+/* Linux mount_setattr(2), version 0. Only additive restrictions on
+ * existing private mounts. Never reinterpret a user pointer as a kernel
+ * path or silently drop a request to change propagation or ownership. */
+static int m_setattr(int fd, unsigned long name, unsigned flags,
+                     unsigned long data, size_t size)
+{
+    if (!process_mnt_admin()) return -EPERM;
+    if (flags & ~(0x8000u | EMPTY_PATH)) return -EINVAL;
+    uint64_t attr[4];
+    if (size != sizeof attr) return -EINVAL;
+    if (!user_ok(data, size) || !user_str(name, PATH)) return -EFAULT;
+    memcpy(attr, (const void *)data, size);
+    if ((attr[0] & ~15UL) || attr[1] || attr[2] || attr[3]) return -EOPNOTSUPP;
+    char logical[PATH];
+    if (!*(const char *)name) {
+        if (!(flags & EMPTY_PATH)) return -ENOENT;
+        struct file *f = get(fd);
+        if (!f) return -EBADF;
+        TRY(m_fd_name(f, logical));
+    } else {
+        char path[PATH];
+        TRY(m_walk(fd, (const char *)name, path, 0));
+        strcpy(logical, m_logical);
+    }
+    struct m_entry *e = m_match(logical, 0);
+    if (!e || !EQ(e->dst, logical)) return -EINVAL;
+    e->flags |= attr[0];
+    if (flags & 0x8000u) {
+        struct m_tree *t = m_current();
+        for (unsigned i = 0; i < M_CAP; ++i)
+            if (t->mounts[i].id && m_inside(t->mounts[i].dst, logical))
+                t->mounts[i].flags |= attr[0];
+    }
     return 0;
 }

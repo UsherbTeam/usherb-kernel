@@ -16,6 +16,9 @@
 #ifndef MFD_NOEXEC_SEAL
 #define MFD_NOEXEC_SEAL 8u
 #endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 16u
+#endif
 #ifndef F_SEAL_EXEC
 #define F_SEAL_EXEC 32
 #endif
@@ -161,9 +164,42 @@ static void noexec(void)
     CHECK(close(fd) == 0);
 }
 
+/* Valve Wine creates its shared-data section using MFD_EXEC. The mapping
+ * itself has data permissions, and the receiving process gets an fd via
+ * SCM_RIGHTS. Neither operation grants permission to run an unsealed fd. */
+static void explicit_exec(void)
+{
+    CHECK(memfd_create("conflict", MFD_EXEC | MFD_NOEXEC_SEAL) == -1 && errno == EINVAL);
+    CHECK(memfd_create("unknown", MFD_EXEC | 0x20u) == -1 && errno == EINVAL);
+    int fd = memfd_create("wine-mapping", MFD_EXEC);
+    struct stat st;
+    CHECK(fd >= 0 && !fstat(fd, &st) && (st.st_mode & 0111) == 0111);
+    CHECK(fcntl(fd, F_GETFD) == 0 && fcntl(fd, F_GET_SEALS) == F_SEAL_SEAL);
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == -1 && errno == EPERM);
+    CHECK(!ftruncate(fd, PAGE));
+    char *write_view = mmap(NULL, PAGE, PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(write_view != MAP_FAILED);
+    fd = pass(fd);
+    char *read_view = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(read_view != MAP_FAILED);
+    memcpy(write_view, text, sizeof text);
+    CHECK(!memcmp(read_view, text, sizeof text));
+    CHECK(mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) == MAP_FAILED &&
+          errno == EACCES);
+    char *const args[] = {"test", NULL};
+    char *const env[] = {NULL};
+    CHECK(execveat(fd, "", args, env, AT_EMPTY_PATH) == -1 &&
+          (errno == EACCES || errno == EPERM));
+    CHECK(!munmap(read_view, PAGE) && !munmap(write_view, PAGE) && !close(fd));
+    fd = memfd_create("sealable", MFD_EXEC | MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC && !fcntl(fd, F_GET_SEALS));
+    CHECK(!fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) && !close(fd));
+}
+
 int main(void)
 {
     noexec();
+    explicit_exec();
     int rw = create();
     CHECK(write(rw, text, sizeof text) == (ssize_t)sizeof text);
     int ro = reader(rw);

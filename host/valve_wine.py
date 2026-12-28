@@ -31,8 +31,10 @@ def add_runtime(volume, root):
             volume.dependencies(root / name)
 
     for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "apisetschema.dll", "hello.exe"):
-        dest = "/usr/share/usherb/" if name == "hello.exe" else "/usr/lib/wine/x86_64-windows/"
-        data = add(name, dest + name)
+        # A fresh prefix has no wineboot-populated C:\\windows\\system32.
+        # Wine searches the application's directory first, so keep our
+        # test PE alongside its actual Valve-built dependencies.
+        data = add(name, "/usr/lib/wine/x86_64-windows/" + name)
         pe = int.from_bytes(data[60:64], "little")
         if (data[:2] != b"MZ" or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\x86"
                 or data[pe + 24:pe + 26] != b"\x0b\x02"):

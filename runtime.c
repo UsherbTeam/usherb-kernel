@@ -47,6 +47,15 @@ enum {
     READ = 1, WRITE = 2, EXEC = 4, ALLOCATED = 8, SHARED_RO = 16
 };
 
+/* Linux v6.12 include/uapi/{linux,asm-generic}/mman*.h and
+   arch/x86/include/uapi/asm/mman.h (GPL-2.0 WITH Linux-syscall-note). */
+enum {
+    MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
+    MAP_32BIT = 0x40, MAP_DENYWRITE = 0x800, MAP_EXECUTABLE = 0x1000,
+    MAP_NORESERVE = 0x4000, MAP_POPULATE = 0x8000, MAP_STACK = 0x20000,
+    MAP_FIXED_NOREPLACE = 0x100000
+};
+
 #define FS_BASE 0xc0000100u
 #define GS_BASE 0xc0000101u
 #define CANT_MASK ((1UL << (9 - 1)) | (1UL << (19 - 1))) /* KILL, STOP */
@@ -61,6 +70,7 @@ struct vm_state {
     word heap, fb_length, fb_prot;
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
+    struct { word physical; int id; } fixed; /* one read-only memfd page */
     word heap32_start;
     int compat, direct_loader, dumpable;
 #ifdef NATIVE_DIAGNOSTICS
@@ -102,7 +112,19 @@ struct runtime {
    PDPT slot 2 is now private to each VM and used only by i386. */
 #define EXT32_START (2UL << 30)
 #define EXT32_COUNT ((SHM_USER - EXT32_START) >> 21)
-#define DIRECTORIES (EXT32_COUNT + ((TOP - HIGH) >> 21))
+/* Valve Wine (957ac7cf, dlls/ntdll/unix/virtual.c) reserves this bounded
+   amd64 interval for thread blocks and shared user data. The old supervisor
+   framebuffer alias now uses its own PDPT slot, never a user directory. */
+#define LOW64_START 0x7f000000UL
+#define LOW64_END   0x7fff0000UL
+#define FIXED_DATA  0x7ffe0000UL
+#define LOW64_INDEX (EXT32_COUNT + ((TOP - HIGH) >> 21))
+#define LOW64_COUNT ((EXT32_START - LOW64_START) >> 21)
+#define DIRECTORIES (LOW64_INDEX + LOW64_COUNT)
+_Static_assert(FB_USER + FB_WINDOW == LOW64_START && LOW64_COUNT == 8 &&
+               LOW64_START % (2UL << 20) == 0 && LOW64_END <= EXT32_START &&
+               FIXED_DATA >= LOW64_START && FIXED_DATA + PAGE <= LOW64_END &&
+               FIXED_DATA % PAGE == 0, "private amd64 low window");
 #endif
 
 /* boot.S clears this supervisor-only region. Each address space owns
@@ -271,7 +293,8 @@ _Static_assert(SHM_USER + SHM_BANK * WINDOW == HIGH && TOP % (1UL << 30) == 0 &&
                sizeof(spaces[0].shared) == PAGE * (SHM_SLOTS / SHM_BANK),
                "one private directory per shared GiB");
 #define FRAME_END   LOW_PTES_START
-_Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame pool");
+_Static_assert(SHM_END <= FRAME_FIRST && FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0,
+               "private frames do not overlap shared objects");
 #define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
 #define BLOCK (512UL * PAGE)
 #define ANONYMOUS 32u
@@ -395,18 +418,45 @@ static int extended32(word addr)
     return maps.compat && addr >= EXT32_START && addr < SHM_USER;
 }
 
-/* Caller has checked that addr lies in one of the two private arenas. */
+static int low64(word addr)
+{
+    return !maps.compat && nx && addr >= LOW64_START && addr < LOW64_END;
+}
+
+static int sparse(word addr)
+{
+    return (addr >= HIGH && addr < TOP) || extended32(addr) || low64(addr);
+}
+
+/* Caller has checked that addr belongs to a sparse arena. */
 static word *directory_entry(word addr)
 {
-    word i = addr < HIGH ? (addr - EXT32_START) / BLOCK :
-                         EXT32_COUNT + (addr - HIGH) / BLOCK;
+    word i = addr >= HIGH ? EXT32_COUNT + (addr - HIGH) / BLOCK :
+             addr >= EXT32_START ? (addr - EXT32_START) / BLOCK :
+             LOW64_INDEX + (addr - LOW64_START) / BLOCK;
     return &spaces[VM_SLOT].directory[i];
+}
+
+/* Only these eight entries in boot.S's second directory are replaced.
+   The rest (including the low frame pool and its PTEs) stays untouched.
+   Callers reload CR3 before returning to userspace. */
+static void set_low64(word *video)
+{
+    for (unsigned i = 0; i < LOW64_COUNT; ++i)
+        video[((LOW64_START >> 21) & 511) + i] = spaces[VM_SLOT].directory[LOW64_INDEX + i];
+}
+
+static void install_low64(void)
+{
+    word *l4 = (word *)(cr3() & PHYSICAL);
+    word *l3 = (word *)(l4[0] & PHYSICAL);
+    set_low64((word *)(l3[LOW64_START >> 30] & PHYSICAL));
 }
 
 static volatile word *leaf(word addr)
 {
     if (addr >= FIRST && addr < LAST) return &ptes[(addr - FIRST) / PAGE];
-    if ((addr < HIGH && !extended32(addr)) || addr >= TOP) return NULL;
+    if (!sparse(addr)) return NULL;
     word dir = *directory_entry(addr);
     if (!dir) return NULL;
     volatile word *table = (volatile word *)frame_alias(dir & PHYSICAL);
@@ -551,7 +601,8 @@ int runtime_fault(word addr, word error)
    to the caller instead of faulting halfway through a kernel memcpy. */
 static int native_access(word addr, word size, unsigned mask)
 {
-    word limit = addr >= HIGH ? TOP : extended32(addr) ? SHM_USER : LAST;
+    word limit = addr >= HIGH ? TOP : extended32(addr) ? SHM_USER :
+                 low64(addr) ? LOW64_END : LAST;
     if (addr < FIRST || addr >= limit || size > limit - addr ||
         size > (available + maps.resident) * PAGE) return 0;
     for (word a = addr & ~(word)(PAGE - 1); a < addr + size; a += PAGE) {
@@ -582,6 +633,7 @@ static void release_private(void)
     }
     maps.tables = maps.resident = 0;
     maps.hint = HIGH;
+    install_low64();
     flush();
 }
 
@@ -602,7 +654,9 @@ static void copy_leaves(volatile word *target, const volatile word *source, word
 {
     for (word i = 0; i < count; ++i) {
         word old = source[i], frame = old & PHYSICAL;
-        if (frame) {
+        /* The fixed memfd PTE is pinned separately, never a private
+           frame. Preserve its physical backing and access mask on fork. */
+        if (frame && frame != maps.fixed.physical) {
             word copy = take_frame();
             copy_bytes(frame_alias(copy), frame_alias(frame), PAGE);
             target[i] = native_entry(copy, MODE(old));
@@ -655,7 +709,8 @@ static void install_space(void)
     struct space *s = &spaces[VM_SLOT];
 #ifdef NATIVE_DESKTOP
     l3[EXT32_START >> 30] = (word)s->directory | 7;
-    for (word i = EXT32_COUNT; i < DIRECTORIES; i += 512)
+    set_low64(video);
+    for (word i = EXT32_COUNT; i < LOW64_INDEX; i += 512)
         l3[(HIGH >> 30) + (i - EXT32_COUNT) / 512] = (word)&s->directory[i] | 7;
 #endif
     for (word i = 0; i < PAGES; i += 512)
@@ -764,6 +819,53 @@ int runtime_dumpable(unsigned leader)
 }
 
 void runtime_set_dumpable(int enabled) { maps.dumpable = !!enabled; }
+
+static volatile word *fixed_pte(unsigned vm)
+{
+    word i = LOW64_INDEX + (FIXED_DATA - LOW64_START) / BLOCK;
+    word frame = spaces[vm].directory[i] & PHYSICAL;
+    if (!frame) return NULL;
+    return (volatile word *)frame_alias(frame) + ((FIXED_DATA / PAGE) & 511);
+}
+
+/* Only a pre-existing, private anonymous reservation can be replaced.
+   Wine maps a single read-only page from the wineserver memfd. Never
+   accept device mappings, arbitrary offsets, write or execute upgrades. */
+static long map_fixed_data(word length, word prot, word flags, int fd, word offset)
+{
+    if (!low64(FIXED_DATA) || length != PAGE || offset ||
+        flags != (MAP_SHARED | MAP_FIXED)) return -EINVAL;
+    if (prot != READ) return -13;
+    word physical, bytes;
+    int id = vfs_shm_get(fd, &physical, &bytes);
+    if (id < 0) return -EBADF;
+    if (bytes < PAGE || bytes > WINDOW || physical % PAGE ||
+        physical < SHM_BASE || physical > SHM_END - bytes) return -EINVAL;
+    volatile word *p = fixed_pte(VM_SLOT);
+    if (!p || maps.fixed.physical || !(MODE(*p) & ANONYMOUS)) return -EINVAL;
+
+    word old = *p & PHYSICAL;
+    vfs_shm_ref(id);
+    maps.fixed.id = id;
+    maps.fixed.physical = physical;
+    *p = native_entry(physical, ALLOCATED | READ | DENY_EXEC | SHARED_RO);
+    flush();
+    if (old) {
+        give_frame(old);
+        --maps.resident;
+    }
+    return FIXED_DATA;
+}
+
+/* Called before releasing the corresponding private leaf table. The
+   backing belongs to the SHM allocator, never to the private frame pool. */
+static void unmap_fixed_data(void)
+{
+    if (!maps.fixed.physical) return;
+    *fixed_pte(VM_SLOT) = 0;
+    vfs_shm_put(maps.fixed.id);
+    maps.fixed.physical = 0;
+}
 #endif
 
 void runtime_unmap_shared(void)
@@ -771,6 +873,12 @@ void runtime_unmap_shared(void)
     runtime_unmap_fb();
     /* No task switch or user access until every alias has been dropped. */
     int changed = 0;
+#ifdef NATIVE_DESKTOP
+    if (maps.fixed.physical) {
+        unmap_fixed_data();
+        changed = 1;
+    }
+#endif
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         if (!maps.shared[i].length) continue;
         unmap_shm(i);
@@ -837,6 +945,13 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
     unsigned found = 0;
     for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
         if (!vm_refs[vm]) continue;
+        const struct vm_state *v = &spaces[vm].memory;
+        if (v->fixed.physical && v->fixed.id == id) {
+            volatile word *p = fixed_pte(vm);
+            if (v->fixed.physical != from || bytes < PAGE ||
+                !p || (*p & PHYSICAL) != from) return -EIO;
+            ++found;
+        }
         for (unsigned i = 0; i < SHM_SLOTS; ++i) {
             const struct mapping *m = &spaces[vm].memory.shared[i];
             if (!m->length || m->id != id) continue;
@@ -849,6 +964,12 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
     memmove((void *)to, (void *)from, bytes);
     for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
         if (!vm_refs[vm]) continue;
+        struct vm_state *v = &spaces[vm].memory;
+        if (v->fixed.physical && v->fixed.id == id) {
+            volatile word *p = fixed_pte(vm);
+            v->fixed.physical = to;
+            *p = (*p & ~PHYSICAL) | to;
+        }
         for (unsigned i = 0; i < SHM_SLOTS; ++i) {
             struct mapping *m = &spaces[vm].memory.shared[i];
             if (!m->length || m->id != id) continue;
@@ -980,7 +1101,7 @@ static const struct mapping *shared_range(word addr, word size)
 static int user_access(word addr, word size, unsigned mask)
 {
 #ifdef NATIVE_DESKTOP
-    if ((addr >= HIGH && addr < TOP) || addr < LAST || extended32(addr))
+    if (addr < LAST || sparse(addr))
         return native_access(addr, size, mask);
 #endif
     if (addr >= FB_USER && addr - FB_USER < FB_WINDOW) {
@@ -1016,7 +1137,7 @@ int user_str(word addr, word max)
            Only shared objects and the framebuffer can end mid-page. */
         word n = PAGE - addr % PAGE;
 #ifdef NATIVE_DESKTOP
-        if (addr >= LAST && (addr < HIGH || addr >= TOP) && !extended32(addr)) n = 1;
+        if (addr >= LAST && !sparse(addr)) n = 1;
 #else
         if (addr >= LAST) n = 1;
 #endif
@@ -1087,13 +1208,6 @@ static void clear_bytes(word dst, word count)
     memset((void *)dst, 0, count);
 }
 
-enum {
-    MAP_PRIVATE = 0x02, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
-    MAP_32BIT = 0x40, MAP_DENYWRITE = 0x800, MAP_EXECUTABLE = 0x1000,
-    MAP_NORESERVE = 0x4000, MAP_POPULATE = 0x8000, MAP_STACK = 0x20000,
-    MAP_FIXED_NOREPLACE = 0x100000
-};
-
 #ifdef NATIVE_DESKTOP
 static int native_range(word addr, word bytes)
 {
@@ -1108,6 +1222,7 @@ static int native_range(word addr, word bytes)
                addr < ELF32_APP_END && bytes <= ELF32_APP_END - addr;
     }
     return (addr >= MAP_START && addr < MAP_END && bytes <= MAP_END - addr) ||
+           (low64(addr) && bytes <= LOW64_END - addr) ||
            (addr >= HIGH && addr < TOP && bytes <= TOP - addr);
 }
 
@@ -1162,7 +1277,7 @@ static long placement(word hint, word count, word flags)
 static word table_cost(word addr, word span)
 {
     word needed = 0;
-    if (addr >= HIGH || extended32(addr))
+    if (sparse(addr))
         for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK)
             if (!leaf(a)) ++needed;
     return needed;
@@ -1170,7 +1285,7 @@ static word table_cost(word addr, word span)
 
 static void install_tables(word addr, word span)
 {
-    if (addr < HIGH && !extended32(addr)) return;
+    if (!sparse(addr)) return;
     for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK) {
         word *dir = directory_entry(a);
         if (*dir) continue;
@@ -1179,11 +1294,12 @@ static void install_tables(word addr, word span)
         *dir = page | 7;
         ++maps.tables;
     }
+    if (low64(addr)) install_low64();
 }
 
 static void trim_tables(word addr, word span)
 {
-    if (addr < HIGH && !extended32(addr)) return;
+    if (!sparse(addr)) return;
     if (addr >= HIGH && addr < maps.hint) maps.hint = addr;
     for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK) {
         word *dir = directory_entry(a);
@@ -1197,6 +1313,7 @@ static void trim_tables(word addr, word span)
         give_frame(frame);
         --maps.tables;
     }
+    if (low64(addr)) install_low64();
 }
 
 /* Mutable files must be read successfully before a MAP_FIXED replacement.
@@ -1297,6 +1414,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
     if (unmap && (!length || !native_range(addr, length))) return -EINVAL;
     if (!(addr >= FIRST && addr < LAST && length <= LAST - addr) &&
         !(extended32(addr) && length <= SHM_USER - addr) &&
+        !(low64(addr) && length <= LOW64_END - addr) &&
         !(addr >= HIGH && addr < TOP && length <= TOP - addr)) return -ENOMEM;
     if (!length) return 0;
     word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
@@ -1309,6 +1427,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
         }
     }
     record_peak(maps.resident);
+    if (unmap && addr <= FIXED_DATA && FIXED_DATA < addr + span) unmap_fixed_data();
     for (word a = addr; a < addr + span; a += PAGE) {
         volatile word *p = leaf(a);
         if (!p) continue;
@@ -1410,6 +1529,13 @@ static long map_private(word hint, word length, word prot, word flags,
 
     word addr = (word)result, bytes = 0, size = 0;
     const unsigned char *file = NULL;
+#ifdef NATIVE_DESKTOP
+    if (low64(addr)) {
+        if (!(flags & MAP_ANONYMOUS) || (prot & EXEC)) return -13;
+        if (maps.fixed.physical && addr <= FIXED_DATA && FIXED_DATA < addr + span)
+            return -16; /* Explicit munmap must release the memfd pin first. */
+    }
+#endif
     if (flags & MAP_FIXED) record_peak(private_pages());
     if (!(flags & MAP_ANONYMOUS)) {
 #ifdef NATIVE_DESKTOP
@@ -1423,6 +1549,7 @@ static long map_private(word hint, word length, word prot, word flags,
     }
 #ifdef NATIVE_DESKTOP
     unsigned mode = ALLOCATED | shared | prot;
+    if (low64(addr)) mode |= DENY_EXEC;
     if (flags & MAP_ANONYMOUS) mode |= ANONYMOUS;
     else if (vfs_memfd_noexec(fd)) {
         /* Validate before native_map can replace a MAP_FIXED target. */
@@ -2155,6 +2282,10 @@ long runtime_clock32(unsigned nr, word a, word b, word c)
    aliases rendezvous on the same backing word across address spaces. */
 static word futex_key(word addr, int private)
 {
+#ifdef NATIVE_DESKTOP
+    if (!private && maps.fixed.physical && addr >= FIXED_DATA && addr - FIXED_DATA <= PAGE - 4)
+        return vfs_shm_key(maps.fixed.id, maps.fixed.physical + (addr - FIXED_DATA));
+#endif
     const struct mapping *m = private ? NULL : shared_range(addr, 4);
     if (m) {
         word physical = m->physical + addr % WINDOW;
@@ -2707,6 +2838,7 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
     }
 
 #ifdef NATIVE_DESKTOP
+    if (maps.fixed.physical) vfs_shm_ref(maps.fixed.id);
     copy_private(target);
     word copied = maps.resident;
 #else
@@ -2818,6 +2950,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 9:
 #ifdef NATIVE_DESKTOP
         if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
+        if (a == FIXED_DATA && (d & MAP_FIXED) && (d & MAP_SHARED))
+            return map_fixed_data(b, c, d, (int)e, f);
 #endif
         if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);

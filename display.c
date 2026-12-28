@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "display.h"
+#ifdef NATIVE_DESKTOP
+#include "arch.h"
+#endif
 #include "runtime.h"
 #include "svga.h"
 #include "rtl8139.h"  /* monotonic net_millis() also works without a NIC */
@@ -20,8 +23,18 @@ enum {
 };
 
 _Static_assert(FB_BYTES <= LARGE_PAGE && FB_MAX_BYTES <= FB_WINDOW &&
-               FB_KERNEL % LARGE_PAGE == 0 && FB_KERNEL + FB_WINDOW <= (2UL << 30),
+               FB_KERNEL % LARGE_PAGE == 0 && FB_WINDOW % LARGE_PAGE == 0,
                "framebuffer layout exceeds the reserved VRAM window");
+#ifdef NATIVE_DESKTOP
+_Static_assert(FB_KERNEL % (1UL << 30) == 0 &&
+               (FB_KERNEL >> 30) > NATIVE_DISK_ALIAS_GIB &&
+               FB_KERNEL + FB_WINDOW <= (512UL << 30), "dedicated VRAM directory");
+/* Like fifo_pt, this is in the cleared supervisor-only globals region.
+   The directory and each 2 MiB VRAM page deny user access. */
+static _Alignas(4096) uint64_t vram_directory[512];
+#else
+_Static_assert(FB_KERNEL + FB_WINDOW <= (2UL << 30), "legacy VRAM window");
+#endif
 
 static volatile uint32_t *const vram = (volatile uint32_t *)FB_KERNEL;
 static volatile uint32_t *const fifo = (volatile uint32_t *)FIFO_WINDOW;
@@ -145,9 +158,15 @@ int display_init(void) {
     uint64_t *pml4 = table(cr3);
     if (!pml4 || !(pml4[0] & 1)) return -1;
     uint64_t *pdpt = table(pml4[0]);
-    if (!pdpt || (pdpt[0] & 0x81) != 1 || (pdpt[FB_KERNEL >> 30] & 0x87) != 7)
-        return -1;
-    uint64_t *dir = table(pdpt[0]), *video = table(pdpt[FB_KERNEL >> 30]);
+    if (!pdpt || (pdpt[0] & 0x81) != 1) return -1;
+    uint64_t *dir = table(pdpt[0]);
+#ifdef NATIVE_DESKTOP
+    if (pdpt[FB_KERNEL >> 30]) return -1;
+    uint64_t *video = vram_directory;
+#else
+    if ((pdpt[FB_KERNEL >> 30] & 0x87) != 7) return -1;
+    uint64_t *video = table(pdpt[FB_KERNEL >> 30]);
+#endif
     unsigned slot = (FB_KERNEL / LARGE_PAGE) & 511;
     unsigned pages = info.vram_bytes / LARGE_PAGE;
     if (pages > FB_WINDOW / LARGE_PAGE) pages = FB_WINDOW / LARGE_PAGE;
@@ -169,6 +188,9 @@ int display_init(void) {
         __asm__ volatile ("invlpg (%0)" :: "r"((uintptr_t)FIFO_WINDOW) : "memory");
         vmware = 1;
     }
+#ifdef NATIVE_DESKTOP
+    pdpt[FB_KERNEL >> 30] = (uintptr_t)vram_directory | 3;
+#endif
     /* Present, writable, PWT+PCD (uncached), 2 MiB page. U/S stays clear. */
     for (unsigned i = 0; i < pages; ++i) {
         uintptr_t offset = i * LARGE_PAGE;

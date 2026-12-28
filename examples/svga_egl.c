@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Opt-in adapter for untextured triangles on a pbuffer or an Usherb
+/* Opt-in adapter for colored or textured triangles on a pbuffer or an Usherb
  * desktop surface. One thread, one context. Do not install as libEGL/libGLES.
  * Only the application translation unit and this file need the Khronos headers. */
 #ifndef _GNU_SOURCE
@@ -14,8 +14,9 @@
 #include <unistd.h>
 #include "../fb3d.h"
 #include "desktop_surface.h"
+#include "svga_texture.h"
 
-enum { POSITION = 0, COLOR = 1, BUFFER_LIMIT = 16 };
+enum { POSITION = 0, COLOR = 1, UV = 2, BUFFER_LIMIT = 16 };
 static EGLint width, height;
 static struct desktop_surface *window;
 static int display_fd = -1;
@@ -46,7 +47,14 @@ static struct {
     GLuint array_buffer, element_buffer;
     struct buffer { int live; unsigned char *data; size_t size; } buffers[BUFFER_LIMIT + 1];
     unsigned attached;
-    struct attribute attrs[2];
+    struct attribute attrs[3];
+    int textured, frame_textured, atlas_changed;
+    struct {
+        unsigned live, bound, valid, params;
+        uint32_t texels[FB3D_TEX_BYTES / 4];
+    } texture;
+    uint32_t frame_texels[FB3D_TEX_BYTES / 4];
+    struct fb3d_tex_vertex mapped[3 * FB3D_TEX_TRIANGLES];
     struct fb3d_frame frame;
     struct fb3d_clip_vertex vertices[3 * FB3D_MAX_TRIANGLES];
     uint32_t pixels[FB3D_MAX_WIDTH * FB3D_MAX_HEIGHT];
@@ -269,7 +277,7 @@ GLenum glGetError(void)
     return ret;
 }
 
-/* The kernel owns the corresponding two SM 2.0 programs. Match the exact
+/* The kernel owns the corresponding SM 2.0 programs. Match the exact
  * supported GLSL tokens. Whitespace can vary but cannot split identifiers,
  * join adjacent tokens, or conceal trailing operations. */
 static const char vertex_shader[] =
@@ -353,10 +361,11 @@ void glCompileShader(GLuint id)
 {
     struct shader *s = get_shader(id);
     if (s) s->compiled = shader_matches(s->text, id == 1 ? vertex_shader : fragment_shader) ||
-                         (id == 1 && shader_matches(s->text, matrix_shader));
+                         (id == 1 && shader_matches(s->text, matrix_shader)) ||
+                         shader_matches(s->text, id == 1 ? svga_texture_vs : svga_texture_ps);
 }
 
-static const char unsupported[] = "Usherb SVGA3D supports position/color with an optional mvp matrix";
+static const char unsupported[] = "Usherb SVGA3D supports position/color with optional mvp and one 64x64 atlas";
 
 void glGetShaderiv(GLuint id, GLenum pname, GLint *out)
 {
@@ -396,8 +405,15 @@ void glLinkProgram(GLuint prog)
 {
     if (prog != 3 || !g.program || !current) gl_fail(GL_INVALID_VALUE);
     else {
-        g.linked = g.attached == 3 && g.vs.compiled && g.ps.compiled;
-        g.matrix = g.linked && shader_matches(g.vs.text, matrix_shader);
+        int textured = shader_matches(g.vs.text, svga_texture_vs);
+        g.linked = g.attached == 3 && g.vs.compiled && g.ps.compiled &&
+                   textured == shader_matches(g.ps.text, svga_texture_ps);
+        if (g.linked && textured) {
+            struct fb3d_texture caps = {0};
+            g.linked = ioctl(display_fd, USHERB_FB_3D_TEX, &caps) == 0;
+        }
+        g.textured = g.linked && textured;
+        g.matrix = g.linked && (textured || shader_matches(g.vs.text, matrix_shader));
         memset(g.mvp, 0, sizeof g.mvp);
     }
 }
@@ -418,13 +434,22 @@ void glUseProgram(GLuint prog)
 GLint glGetAttribLocation(GLuint prog, const GLchar *name)
 {
     if (!current || prog != 3 || !g.linked) { gl_fail(GL_INVALID_OPERATION); return -1; }
-    return !strcmp(name, "position") ? POSITION : !strcmp(name, "color") ? COLOR : -1;
+    return !strcmp(name, "position") ? POSITION : !strcmp(name, "color") ? COLOR :
+           g.textured && !strcmp(name, "uv") ? UV : -1;
 }
 
 GLint glGetUniformLocation(GLuint prog, const GLchar *name)
 {
     if (!current || prog != 3 || !g.linked) { gl_fail(GL_INVALID_OPERATION); return -1; }
-    return g.matrix && !strcmp(name, "mvp") ? 0 : -1;
+    return g.matrix && !strcmp(name, "mvp") ? 0 :
+           g.textured && !strcmp(name, "atlas") ? 1 : -1;
+}
+
+void glUniform1i(GLint loc, GLint value)
+{
+    if (loc == -1) return;
+    if (!current || !g.active || !g.textured || loc != 1) gl_fail(GL_INVALID_OPERATION);
+    else if (value) gl_fail(GL_INVALID_VALUE);
 }
 
 void glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *v)
@@ -457,6 +482,7 @@ void glClear(GLbitfield mask)
         gl_fail(GL_INVALID_OPERATION);
         return;
     }
+    g.frame_textured = 0;
     g.frame = (struct fb3d_frame){.background = g.clear_color,
                                   .vertices = (uintptr_t)g.vertices,
                                   .pixels = (uintptr_t)g.pixels};
@@ -474,6 +500,80 @@ void glDepthFunc(GLenum func)
 {
     if (!current || func != GL_LEQUAL) gl_fail(GL_INVALID_OPERATION);
     else g.depth_func = func;
+}
+
+/* A single explicitly configured 2D texture. Client memory is copied at
+   upload. The first draw snapshots the atlas for its frame, so deleting or
+   replacing a texture before glFinish does not alter pending triangles. */
+void glActiveTexture(GLenum unit)
+{
+    if (!current) gl_fail(GL_INVALID_OPERATION);
+    else if (unit != GL_TEXTURE0) gl_fail(GL_INVALID_ENUM);
+}
+
+void glGenTextures(GLsizei n, GLuint *ids)
+{
+    if (!current) { gl_fail(GL_INVALID_OPERATION); return; }
+    if (n < 0 || (n && !ids)) { gl_fail(GL_INVALID_VALUE); return; }
+    if (!n) return;
+    if (n != 1 || g.texture.live) { gl_fail(GL_OUT_OF_MEMORY); return; }
+    g.texture.live = 1;
+    *ids = 1;
+}
+
+void glDeleteTextures(GLsizei n, const GLuint *ids)
+{
+    if (!current) { gl_fail(GL_INVALID_OPERATION); return; }
+    if (n < 0 || (n && !ids)) { gl_fail(GL_INVALID_VALUE); return; }
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] == 1 && g.texture.live) {
+            memset(&g.texture, 0, sizeof g.texture);
+            g.atlas_changed = 1;
+        }
+    }
+}
+
+void glBindTexture(GLenum target, GLuint id)
+{
+    if (target != GL_TEXTURE_2D) gl_fail(GL_INVALID_ENUM);
+    else if (!current || id > 1 || (id && !g.texture.live)) gl_fail(GL_INVALID_OPERATION);
+    else g.texture.bound = id;
+}
+
+void glTexParameteri(GLenum target, GLenum pname, GLint value)
+{
+    if (target != GL_TEXTURE_2D) { gl_fail(GL_INVALID_ENUM); return; }
+    if (!current || !g.texture.bound) { gl_fail(GL_INVALID_OPERATION); return; }
+    unsigned bit;
+    switch (pname) {
+    case GL_TEXTURE_MIN_FILTER: bit = 1; break;
+    case GL_TEXTURE_MAG_FILTER: bit = 2; break;
+    case GL_TEXTURE_WRAP_S: bit = 4; break;
+    case GL_TEXTURE_WRAP_T: bit = 8; break;
+    default: gl_fail(GL_INVALID_ENUM); return;
+    }
+    if (value != (bit < 4 ? GL_NEAREST : GL_CLAMP_TO_EDGE)) gl_fail(GL_INVALID_ENUM);
+    else g.texture.params |= bit;
+}
+
+void glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h,
+                  GLint border, GLenum format, GLenum type, const void *pixels)
+{
+    if (!current || !g.texture.bound) { gl_fail(GL_INVALID_OPERATION); return; }
+    if (target != GL_TEXTURE_2D || internal != GL_RGBA || format != GL_RGBA ||
+        type != GL_UNSIGNED_BYTE) { gl_fail(GL_INVALID_ENUM); return; }
+    if (level || border || w != (int)FB3D_TEX_EDGE || h != (int)FB3D_TEX_EDGE || !pixels) {
+        gl_fail(GL_INVALID_VALUE);
+        return;
+    }
+    const GLubyte *src = pixels;
+    for (unsigned i = 3; i < FB3D_TEX_BYTES; i += 4) {
+        if (src[i] != 255) { gl_fail(GL_INVALID_VALUE); return; }
+    }
+    for (unsigned i = 0; i < FB3D_TEX_BYTES; i += 4)
+        g.texture.texels[i / 4] = src[i] * 65536u + src[i + 1] * 256u + src[i + 2];
+    g.texture.valid = 1;
+    g.atlas_changed = 1;
 }
 
 /* Small, bounded client-side buffer objects. No buffer ID or offset is
@@ -539,7 +639,7 @@ void glDeleteBuffers(GLsizei n, const GLuint *ids)
         if (!id || id > BUFFER_LIMIT || !g.buffers[id].live) continue;
         if (g.array_buffer == id) g.array_buffer = 0;
         if (g.element_buffer == id) g.element_buffer = 0;
-        for (unsigned j = 0; j < 2; ++j)
+        for (unsigned j = 0; j <= UV; ++j)
             if (g.attrs[j].buffer == id) g.attrs[j] = (struct attribute){0};
         free(g.buffers[id].data);
         g.buffers[id] = (struct buffer){0};
@@ -548,14 +648,14 @@ void glDeleteBuffers(GLsizei n, const GLuint *ids)
 
 void glEnableVertexAttribArray(GLuint index)
 {
-    if (!current || index > COLOR) gl_fail(GL_INVALID_VALUE);
+    if (!current || index > UV) gl_fail(GL_INVALID_VALUE);
     else g.attrs[index].enabled = 1;
 }
 
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized,
                            GLsizei stride, const void *ptr)
 {
-    if (!current || index > COLOR || size != 3 || stride < 0 || (!ptr && !g.array_buffer)) {
+    if (!current || index > UV || size != (index == UV ? 2 : 3) || stride < 0 || (!ptr && !g.array_buffer)) {
         gl_fail(GL_INVALID_VALUE);
         return;
     }
@@ -566,7 +666,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     g.attrs[index].buffer = g.array_buffer;
     g.attrs[index].type = type;
     g.attrs[index].ptr = ptr;
-    g.attrs[index].stride = stride ? (unsigned)stride : type == GL_FLOAT ? 12 : 3;
+    g.attrs[index].stride = stride ? (unsigned)stride : type == GL_FLOAT ? (unsigned)size * 4 : 3;
 }
 
 static const unsigned char *source(GLuint id, uintptr_t offset, size_t bytes)
@@ -582,13 +682,14 @@ static int read_vec(unsigned attr, unsigned index, float out[3])
     const struct attribute *a = &g.attrs[attr];
     if (!a->enabled || !a->stride || index > (UINTPTR_MAX - (uintptr_t)a->ptr) / a->stride)
         return 0;
+    unsigned components = attr == UV ? 2 : 3;
     const unsigned char *src = source(a->buffer, (uintptr_t)a->ptr + index * (uintptr_t)a->stride,
-                                      a->type == GL_FLOAT ? 12 : 3);
+                                      a->type == GL_FLOAT ? components * 4 : 3);
     if (!src) return 0;
-    if (a->type == GL_FLOAT) memcpy(out, src, 3 * sizeof(float));
+    if (a->type == GL_FLOAT) memcpy(out, src, components * sizeof(float));
     else for (unsigned i = 0; i < 3; ++i) out[i] = src[i] / 255.0f;
     float min = attr == POSITION ? -128 : 0, max = attr == POSITION ? 128 : 1;
-    for (unsigned i = 0; i < 3; ++i)
+    for (unsigned i = 0; i < components; ++i)
         if (!(out[i] >= min && out[i] <= max)) return 0;
     return 1;
 }
@@ -609,7 +710,13 @@ static void draw(GLenum mode, GLint first, GLsizei count, GLenum type, const voi
     }
     unsigned triangles = (unsigned)count / 3;
     if (!triangles) return;
-    if (triangles > FB3D_MAX_TRIANGLES - g.frame.count) { gl_fail(GL_OUT_OF_MEMORY); return; }
+    if ((g.frame.count && (g.textured != g.frame_textured || (g.textured && g.atlas_changed))) ||
+        (g.textured && (!g.texture.bound || !g.texture.valid || g.texture.params != 15))) {
+        gl_fail(GL_INVALID_OPERATION);
+        return;
+    }
+    unsigned limit = g.textured ? FB3D_TEX_TRIANGLES : FB3D_MAX_TRIANGLES;
+    if (triangles > limit - g.frame.count) { gl_fail(GL_OUT_OF_MEMORY); return; }
     const unsigned char *idx = NULL;
     if (type) {
         unsigned bytes = type == GL_UNSIGNED_SHORT ? 2 : 1;
@@ -644,10 +751,21 @@ static void draw(GLenum mode, GLint first, GLsizei count, GLenum type, const voi
         if (v[3] < 1.0f/65536) { gl_fail(GL_INVALID_VALUE); return; }
         uint32_t rgb = 0;
         for (unsigned k = 0; k < 3; ++k) rgb = (rgb << 8) | (unsigned)(c[k] * 255 + 0.5f);
-        g.vertices[3 * g.frame.count + i] = (struct fb3d_clip_vertex){
+        unsigned slot = 3 * g.frame.count + i;
+        struct fb3d_clip_vertex vertex = {
             clip_fixed(v[0]), clip_fixed(v[1]), clip_fixed(v[2]), clip_fixed(v[3]), rgb
         };
+        if (g.textured) {
+            float uv[3];
+            if (!read_vec(UV, j, uv)) { gl_fail(GL_INVALID_OPERATION); return; }
+            g.mapped[slot] = (struct fb3d_tex_vertex){vertex, clip_fixed(uv[0]), clip_fixed(uv[1])};
+        } else g.vertices[slot] = vertex;
     }
+    if (!g.frame.count && g.textured) {
+        memcpy(g.frame_texels, g.texture.texels, sizeof g.frame_texels);
+        g.atlas_changed = 0;
+    }
+    g.frame_textured = g.textured;
     g.frame.count += triangles;
     g.dirty = 1;
 }
@@ -679,7 +797,15 @@ static int submit(void)
         for (int i = 0; i < 3; ++i) g.vertices[i].w = 65536;
         request.frame.count = 1;
     }
-    if (ioctl(display_fd, USHERB_FB_3D_SIZE, &request) || !request.frame.fence) {
+    int result;
+    if (g.frame_textured) {
+        struct fb3d_texture tex = {.view = request, .texels = (uintptr_t)g.frame_texels,
+                                   .tex_width = FB3D_TEX_EDGE, .tex_height = FB3D_TEX_EDGE};
+        tex.view.frame.vertices = (uintptr_t)g.mapped;
+        result = ioctl(display_fd, USHERB_FB_3D_TEX, &tex);
+        request.frame.fence = tex.view.frame.fence;
+    } else result = ioctl(display_fd, USHERB_FB_3D_SIZE, &request);
+    if (result || !request.frame.fence) {
         gl_fail(GL_INVALID_OPERATION);
         return 0;
     }

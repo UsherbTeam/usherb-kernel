@@ -54,6 +54,9 @@ jobs:
           failed=0
           python3 -u tests/native.py bus || failed=1
           python3 -u tests/native.py namespaces || failed=1
+          python3 -u tests/native.py mountns || failed=1
+          python3 -u tests/native.py bwrap || failed=1
+          python3 -u tests/native.py lowvm || failed=1
           python3 -u tests/native.py valve-wine || failed=1
           exit "$failed"
       - name: Check the X server, real X11 desktop client and both Linux ABIs
@@ -144,11 +147,11 @@ jobs:
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
       - name: Build the diagnostic image without the installer
-        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+        run: USHERB_SRT_AUDIT=1 NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Probe private filesystems and the distribution Bubblewrap binary
         run: |
           failed=0
-          for probe in mountns bwrap namespaces; do
+          for probe in mountns bwrap srt-current srt-bridge lowvm namespaces; do
             python3 -u tests/native.py "$probe" || failed=1
           done
           exit "$failed"
@@ -173,7 +176,7 @@ jobs:
         run: |
           failed=0
           python3 -u tests/native_install.py || failed=1
-          for probe in accounts bus namespaces valve-wine; do
+          for probe in accounts bus namespaces mountns bwrap lowvm valve-wine; do
             python3 -u tests/native.py "$probe" || failed=1
           done
           exit "$failed"

@@ -209,7 +209,7 @@ def inspect_dependencies(work, archive, member, name, needed):
     obj.unlink()
 
 
-def collect():
+def collect(audit=None):
     records = set()
     needed = {"i386": set(), "amd64": set()}
     with tempfile.TemporaryDirectory() as temp:
@@ -241,7 +241,12 @@ def collect():
                     if not low <= member.file_size <= high:
                         print("Skipping unsupported program size", name, member.file_size)
                         continue
-                    record = inspect(work, name, archive.read(member))
+                    data = archive.read(member)
+                    record = inspect(work, name, data)
+                    if (audit is not None and record and record[0] == "amd64" and
+                            name == LIBEXEC + "srt-bwrap" and pin[0].startswith("runtime_steamrt_")):
+                        branch = "bridge" if "_ubuntu12." in pin[0] else "current"
+                        audit["/opt/audit/srt-" + branch] = data
                     if record:
                         if member.file_size > 16 << 20 and record[0] != "amd64":
                             raise ValueError(f"Oversized non-amd64 helper: {name}")
@@ -253,7 +258,12 @@ def collect():
 
 
 def add_client(volume):
-    records = collect()
+    if os.getenv("USHERB_SRT_AUDIT") == "1":
+        if os.getenv("NATIVE_DIAGNOSTICS") != "1" or os.getenv("NATIVE_INSTALL_TARGET"):
+            raise ValueError("Steam Runtime probes require disposable diagnostic disks")
+        records = collect(volume.files)
+    else:
+        records = collect()
     volume.files[SHARE + "test-script"] = TEST_SCRIPT
     volume.files[SHARE + "approved-shell"] = hashlib.sha256(TEST_SCRIPT).digest()
     for arch in ("i386", "amd64", "shell"):

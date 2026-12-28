@@ -10,6 +10,7 @@
 #include "../fb3d.h"
 
 static int enabled, draws, complete, render_open = 1, raw_opens;
+static int sample_enabled, sample_corrupt, sample_draws;
 static uid_t mock_geteuid(void) { return 1000; }
 static int mock_open(const char *path, int flags)
 {
@@ -21,9 +22,37 @@ static int mock_open(const char *path, int flags)
 
 static int mock_close(int fd) { assert(fd == 17); return 0; }
 
-static int mock_ioctl(int fd, unsigned long op, struct fb3d_frame_size *r)
+static int mock_ioctl(int fd, unsigned long op, void *arg)
 {
-    assert(fd == 17 && op == USHERB_FB_3D_SIZE);
+    assert(fd == 17);
+    if (op == USHERB_FB_3D_TEX) {
+        struct fb3d_texture *tex = arg;
+        struct fb3d_frame *f = &tex->view.frame;
+        if (!f->count) return sample_enabled ? 0 : -1;
+        const struct fb3d_tex_vertex *v = (const void *)(uintptr_t)f->vertices;
+        const uint32_t *atlas = (const void *)(uintptr_t)tex->texels;
+        uint32_t *p = (void *)(uintptr_t)f->pixels;
+        assert(sample_enabled && !f->fence && tex->tex_width == 64 && tex->tex_height == 64);
+        assert(f->count <= FB3D_TEX_TRIANGLES && f->count > 300);
+        assert(tex->view.width == 800 && tex->view.height == 600);
+        assert(atlas[64 + 33] == 0x2d2d2d && atlas[64 + 37] == 0xffffff);
+        int perspective = 0, overlay = 0;
+        for (unsigned i = 0; i < 3 * f->count; ++i) {
+            assert(v[i].clip.w > 0 && v[i].clip.rgb);
+            assert(v[i].u >= 0 && v[i].u <= 65536 && v[i].v >= 0 && v[i].v <= 65536);
+            if (v[i].clip.w > 65536 && v[i].clip.z > 0) ++perspective;
+            if (v[i].clip.w == 65536 && !v[i].clip.z && v[i].v > 16384) ++overlay;
+        }
+        assert(perspective >= 600 && overlay >= 120);
+        /* Known HUD samples only. No software rendering or GPU result. */
+        p[22 * 800 + 27] = 0xff000000u | atlas[64 + 33];
+        p[22 * 800 + 35] = sample_corrupt ? 0 : 0xff000000u | atlas[64 + 37];
+        ++sample_draws;
+        f->fence = complete ? 100 : 0;
+        return 0;
+    }
+    assert(op == USHERB_FB_3D_SIZE);
+    struct fb3d_frame_size *r = arg;
     struct fb3d_frame *f = &r->frame;
     if (!f->count) return enabled ? 0 : -1;
     struct fb3d_clip_vertex *v = (struct fb3d_clip_vertex *)(uintptr_t)f->vertices;
@@ -68,6 +97,42 @@ static int mock_ioctl(int fd, unsigned long op, struct fb3d_frame_size *r)
 #define main window_main
 #include "../examples/svga-window.c"
 #undef main
+#define main game_main
+#include "../examples/svga-game.c"
+#undef main
+
+static int key_event(unsigned code)
+{
+    struct input_event e = {.type = EV_KEY, .code = code, .value = 1};
+    return game_event(&e);
+}
+
+static void test_game(void)
+{
+    game_reset(GAME_TITLE);
+    assert(key_event(KEY_SPACE) && race.mode == GAME_RUN);
+    for (int i = 0; i < 160; ++i) game_step();
+    assert(race.mode == GAME_CRASH && !race.score);
+    assert(key_event(KEY_SPACE) && race.mode == GAME_RUN);
+    key_event(KEY_LEFT);
+    key_event(KEY_LEFT);
+    for (int i = 0; i < 180; ++i) game_step();
+    assert(race.mode == GAME_RUN && race.x == -2 && race.score == 1 && race.best == 1);
+    assert(key_event(KEY_SPACE) && race.mode == GAME_PAUSE);
+    float before = race.shift;
+    game_step();
+    assert(before == race.shift);
+    assert(key_event(BTN_LEFT) && race.mode == GAME_RUN);
+    struct input_event move = {.type = EV_ABS, .code = ABS_X, .value = 690};
+    game_event(&move);
+    assert(key_event(BTN_LEFT) && race.lane == 1);
+    key_event(KEY_A);
+    assert(!race.lane);
+    key_event(KEY_RIGHT);
+    assert(race.lane == 1);
+    struct input_event close_window = {.type = EV_SYN, .code = SYN_CONFIG};
+    assert(game_event(&close_window) < 0 && key_event(KEY_ESC) < 0);
+}
 
 int main(void)
 {
@@ -174,6 +239,58 @@ int main(void)
     assert(!glGetError());
     assert(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     assert(eglDestroyContext(d, c) && eglDestroySurface(d, s) && eglTerminate(d));
+    assert(eglInitialize(d, NULL, NULL));
+    s = eglCreateWindowSurface(d, cfg, native, NULL);
+    c = eglCreateContext(d, cfg, EGL_NO_CONTEXT, api);
+    assert(s && c && eglMakeCurrent(d, s, s, c));
+    assert(!game_init() && !sample_draws); /* texture capability denied */
+    assert(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    assert(eglDestroyContext(d, c));
+    c = eglCreateContext(d, cfg, EGL_NO_CONTEXT, api);
+    assert(c && eglMakeCurrent(d, s, s, c));
+    sample_enabled = 1;
+    assert(game_init());
+    game_reset(GAME_TITLE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    assert(glGetError() == GL_INVALID_ENUM);
+    glUniform1i(1, 2);
+    assert(glGetError() == GL_INVALID_VALUE);
+    static GLubyte rgba[FB3D_TEX_BYTES];
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 63, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    assert(glGetError() == GL_INVALID_VALUE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    assert(glGetError() == GL_INVALID_VALUE); /* nonopaque */
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3 * (FB3D_TEX_TRIANGLES + 1));
+    assert(glGetError() == GL_OUT_OF_MEMORY);
+    const GLfloat identity[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    glUniformMatrix4fv(game_matrix, 1, GL_FALSE, identity);
+    game_mesh[0].uv[0] = 1.01f;
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    assert(glGetError() == GL_INVALID_OPERATION && !sample_draws);
+    sample_corrupt = 1;
+    assert(!game_paint(d, s, 1) && sample_draws == 1 && desktop.sequence == 4);
+    sample_corrupt = 0;
+    complete = 0;
+    assert(!game_paint(d, s, 1) && sample_draws == 2 && desktop.sequence == 4);
+    complete = 1;
+    assert(game_paint(d, s, 1) && sample_draws == 3 && desktop.sequence == 6);
+    assert(desktop.pixels[22 * 800 + 27] == 0xff2d2d2d);
+    test_game();
+    assert(game_paint(d, s, 0) && sample_draws == 4 && desktop.sequence == 8);
+    /* Pending geometry retains its copied atlas after application deletion. */
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    game_count = 0;
+    game_scene();
+    game_hud();
+    glDeleteTextures(1, &game_texture);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    assert(glGetError() == GL_INVALID_OPERATION);
+    assert(eglSwapBuffers(d, s) && sample_draws == 5 && desktop.sequence == 10);
+    assert(!glGetError() && !raw_opens);
+    assert(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    assert(eglDestroyContext(d, c) && eglDestroySurface(d, s) && eglTerminate(d));
+    puts("Shift Lane textures, controls, collision and presentation checked with a mock ioctl");
     puts("EGL/GLES adapter and indexed SVGA window checks passed with a mock ioctl");
     return 0;
 }

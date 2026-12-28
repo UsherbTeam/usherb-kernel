@@ -1,0 +1,157 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Native x86-64 guest. Exercise the low reservations used by Wine, a
+   process-private thread block and one live read-only memfd alias. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifndef NATIVE_DESKTOP
+#define NATIVE_DESKTOP 1
+#endif
+#include "../arch.h"
+#include "../desktop.h"
+#include "../display.h"
+
+#define CHECK(x) do { if (!(x)) { \
+    fprintf(stderr, "lowvm line %d failed (%s), errno %d\n", __LINE__, #x, errno); \
+    _exit(1); } } while (0)
+#define PAGE 4096UL
+#define START 0x7f000000UL
+#define END   0x7fff0000UL
+#define DATA  0x7ffe0000UL
+#define RW (PROT_READ | PROT_WRITE)
+#define FIXED (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED)
+#define RESERVE (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE)
+#define SHARED (MAP_SHARED | MAP_FIXED)
+
+static int sink;
+
+/* The guest validates both syscall buffer directions even for /dev/null.
+   No access to the contents of a protected page is needed. */
+static void inaccessible(uintptr_t addr)
+{
+    CHECK(syscall(SYS_write, sink, addr, 1) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_read, sink, addr, 1) == -1 && errno == EFAULT);
+}
+
+static void protected_page(uintptr_t addr)
+{
+    inaccessible(addr);
+    CHECK(mmap((void *)addr, PAGE, RW, FIXED, -1, 0) == MAP_FAILED);
+    CHECK(mprotect((void *)addr, PAGE, RW) == -1);
+}
+
+static int object(void)
+{
+    int fd = memfd_create("lowvm", MFD_CLOEXEC);
+    CHECK(fd >= 0 && !ftruncate(fd, PAGE));
+    return fd;
+}
+
+static void wait_ok(pid_t pid)
+{
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(getuid() == DESKTOP_UID && sizeof(void *) == 8);
+    sink = open("/dev/null", O_RDWR | O_CLOEXEC);
+    CHECK(sink >= 0);
+    inaccessible(DATA);
+    inaccessible(START);
+    if (argc == 2 && !strcmp(argv[1], "--clean")) return 0;
+    CHECK(argc == 1);
+    protected_page((uintptr_t)MNT_POOL_MIB << 20);
+    protected_page((uintptr_t)NATIVE_SPACES_MIB << 20);
+    protected_page((uintptr_t)NATIVE_DISK_ALIAS_GIB << 30);
+    protected_page(64UL << 30); /* upper RAM supervisor alias */
+    protected_page(FB_KERNEL);
+    protected_page(FB_KERNEL + FB_WINDOW - PAGE);
+    protected_page(FB_USER);
+    protected_page(START - PAGE);
+    protected_page(END);
+    protected_page(2UL << 30); /* i386's private window */
+    CHECK(mmap((void *)(START - PAGE), 2 * PAGE, RW, FIXED, -1, 0) == MAP_FAILED);
+    CHECK(mmap((void *)(END - PAGE), 2 * PAGE, RW, FIXED, -1, 0) == MAP_FAILED);
+
+    void *base = (void *)START;
+    void *data = (void *)DATA;
+    int fd = object(), blocker = object();
+    CHECK(mmap(data, PAGE, PROT_READ, SHARED, fd, 0) == MAP_FAILED);
+    CHECK(mmap(base, END - START, PROT_NONE, RESERVE, -1, 0) == base);
+    CHECK(mmap(data, PAGE, PROT_NONE, RESERVE, -1, 0) == MAP_FAILED && errno == EEXIST);
+    inaccessible(DATA);
+    for (unsigned i = 0; i < 8; ++i) {
+        void *first = (void *)(START + i * (2UL << 20));
+        CHECK(!mprotect(first, PAGE, RW));
+        CHECK(!*(volatile uint32_t *)first);
+        *(volatile uint32_t *)first = i + 1;
+    }
+    void *teb = (void *)(DATA - 0x20000);
+    CHECK(mmap(teb, 0x20000, RW, FIXED, -1, 0) == teb);
+    CHECK(!*(volatile uint32_t *)teb);
+    *(volatile uint32_t *)teb = 41;
+    CHECK(mprotect(teb, PAGE, PROT_EXEC) == -1);
+    CHECK(mmap(data, PAGE, PROT_EXEC, FIXED, -1, 0) == MAP_FAILED);
+    CHECK(mmap(data, PAGE, PROT_READ, FIXED, -1, 0) == data);
+    volatile const uint32_t *reader = data;
+    CHECK(!*reader);
+    CHECK(mmap(data, PAGE, RW, SHARED, fd, 0) == MAP_FAILED);
+    CHECK(mmap(data, PAGE, PROT_EXEC, SHARED, fd, 0) == MAP_FAILED);
+    CHECK(mmap(data, 2 * PAGE, PROT_READ, SHARED, fd, 0) == MAP_FAILED);
+    CHECK(mmap(data, PAGE, PROT_READ, SHARED, fd, PAGE) == MAP_FAILED);
+    CHECK(mmap(data, PAGE, PROT_READ, SHARED, sink, 0) == MAP_FAILED);
+    CHECK(mmap(teb, PAGE, PROT_READ, SHARED, fd, 0) == MAP_FAILED);
+    CHECK(!*reader && *(volatile uint32_t *)teb == 41);
+    volatile uint32_t *writer = mmap(NULL, PAGE, RW, MAP_SHARED, fd, 0);
+    CHECK(writer != MAP_FAILED);
+    *writer = 42;
+    CHECK(mmap(data, PAGE, PROT_READ, SHARED, fd, 0) == data && *reader == 42);
+    CHECK(mprotect(data, PAGE, RW) == -1);
+    CHECK(mprotect(data, PAGE, PROT_EXEC) == -1);
+    CHECK(syscall(SYS_read, sink, DATA, 1) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_write, sink, DATA, 1) == 1);
+    CHECK(madvise(data, PAGE, MADV_DONTNEED) == -1);
+    CHECK(mmap(teb, 0x21000, RW, FIXED, -1, 0) == MAP_FAILED && *reader == 42);
+
+    /* A neighboring object blocks in-place growth on a clean SHM pool.
+       Both the sleeping parent and child must follow any relocation. */
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(*reader == 42 && *(volatile uint32_t *)teb == 41);
+        *(volatile uint32_t *)teb = 99;
+        CHECK(!mprotect(data, PAGE, PROT_NONE));
+        CHECK(!ftruncate(fd, 16 * PAGE));
+        inaccessible(DATA);
+        CHECK(!mprotect(data, PAGE, PROT_READ));
+        CHECK(!close(fd));
+        *writer = 43;
+        CHECK(*reader == 43);
+        execl(argv[0], argv[0], "--clean", (char *)NULL);
+        CHECK(0);
+    }
+    wait_ok(pid);
+    CHECK(*reader == 43 && *writer == 43 && *(volatile uint32_t *)teb == 41);
+    for (unsigned i = 0; i < 8; ++i)
+        CHECK(*(volatile uint32_t *)(START + i * (2UL << 20)) == i + 1);
+    CHECK(!munmap((void *)writer, PAGE));
+    CHECK(ftruncate(fd, 0) == -1 && errno == EBUSY);
+    CHECK(!munmap(base, END - START));
+    inaccessible(DATA);
+    inaccessible(START);
+    CHECK(!ftruncate(fd, 0));
+    CHECK(!close(fd) && !close(blocker));
+    CHECK(mmap(data, PAGE, RW, RESERVE, -1, 0) == data);
+    CHECK(!*reader && !munmap(data, PAGE));
+    puts("guest lowvm OK");
+    return 0;
+}

@@ -446,7 +446,8 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
 static int render_memory(unsigned long addr, unsigned long bytes, int writing)
 {
     if (!addr || bytes > UINTPTR_MAX - addr ||
-        (addr < FB_KERNEL + FB_WINDOW && addr + bytes > FB_USER)) return 0;
+        (addr < FB_USER + FB_WINDOW && addr + bytes > FB_USER) ||
+        (addr < FB_KERNEL + FB_WINDOW && addr + bytes > FB_KERNEL)) return 0;
     return writing ? user_writable(addr, bytes) : user_ok(addr, bytes);
 }
 

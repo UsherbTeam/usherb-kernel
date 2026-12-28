@@ -835,6 +835,10 @@ if __name__ == "__main__":
             import accounts
             accounts.test(session, MACHINE)
             (MACHINE.parent / "accounts-ok").touch()
+        elif sys.argv[1:] == ["lowvm"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/lowvm", "guest lowvm OK", timeout=70)
+                (MACHINE.parent / "lowvm-ok").touch()
         elif sys.argv[1:] == ["valve-wine"]:
             with session() as vm:
                 out = vm.run("desktopuser /usr/bin/wineservertest",
@@ -858,7 +862,22 @@ if __name__ == "__main__":
                 vm.run("desktopuser /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib "
                        "--ro-bind /lib64 /lib64 --bind /proc /proc -- /usr/bin/true "
                        "&& echo BWRAP-TRUE-PASSED", "BWRAP-TRUE-PASSED", timeout=70)
+                vm.run("desktopuser /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib "
+                       "--ro-bind /lib64 /lib64 --bind /proc /proc "
+                       "-- /usr/bin/test ! -e /proc/self/root/etc/passwd "
+                       "&& echo BWRAP-HIDDEN-PASSED", "BWRAP-HIDDEN-PASSED", timeout=70)
                 (MACHINE.parent / "bwrap-ok").touch()
+        elif sys.argv[1:] in (["srt-current"], ["srt-bridge"]):
+            # Exercise each pinned steam-runtime-tools helper with its
+            # test_bwrap_executable() arguments on a disposable disk.
+            with session() as vm:
+                dirs = "/bin /lib /lib32 /lib64 /sbin".split()
+                args = " ".join("--ro-bind-try " + x + " " + x for x in dirs)
+                vm.run("desktopuser /opt/audit/" + sys.argv[1] + " --ro-bind /etc /etc " + args +
+                       " --ro-bind /usr /usr --ro-bind-try /gnu/store /gnu/store"
+                       " --ro-bind-try /nix/store /nix/store --bind /proc /proc"
+                       " --dev-bind /dev /dev true && echo VALVE-BWRAP-PASSED",
+                       "VALVE-BWRAP-PASSED", timeout=80)
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)

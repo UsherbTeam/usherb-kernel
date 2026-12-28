@@ -1421,7 +1421,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     if (m_ram(p) && !(target && nofollow)) {
         struct m_node *n = m_find(p);
         if (!n) return -ENOENT;
-        s.mode = (n->dir ? 0040000 : 0100000) | n->mode;
+        s.mode = (n->symlink ? 0120000 : n->dir ? 0040000 : 0100000) | n->mode;
         s.dev = 10;
         s.size = n->size;
         s.blocks = (s.size + 511) / 512;
@@ -2068,6 +2068,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #endif
         return control(fd, b, c);
 #ifdef NATIVE_DESKTOP
+    case 442: return m_setattr(fd, b, c, d, e);
     case 155: return m_pivot(a, b);
     case 165: return m_mount(a, b, c, d, e);
     case 166: return m_umount(a, b);
@@ -2080,6 +2081,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 88: case 266: { /* symlink / symlinkat */
         char path[PATH];
         TRY(user_path(nr == 88 ? CWD : (int)b, nr == 88 ? b : c, 0, path, RES_ENTRY));
+        if (m_ram(path)) return m_symlink(path, a);
         TRY(guest_link_create(path, a));
         notify_created(path, 0);
         return 0;
@@ -2099,6 +2101,15 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                 fifo_meta(file->pipe)->mode = b & 0777;
                 return 0;
             }
+            if (m_ram(file->path)) {
+                struct m_node *n = m_find(file->path);
+                struct m_entry *e = m_from_fd(file);
+                if (!n || !e) return -ENOENT;
+                if (e->flags & M_RO) return -EROFS;
+                if (file->flags & PATH_ONLY) return -EBADF;
+                n->mode = b & 01777;
+                return 0;
+            }
             if (!may_change(file->path)) return -EACCES;
             if (pt_fd(file) && file->device < 0) {
                 pt_get(file)->mode = b & 07777;
@@ -2111,6 +2122,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (nr == 452 && (d & ~0x1100UL)) return -EINVAL;
         TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
                       nr == 452 ? d : 0, path, 0));
+        if (m_ram(path)) {
+            if (nr == 452 && (d & EMPTY_PATH)) return -EOPNOTSUPP;
+            struct m_node *n = m_find(path);
+            if (!n) return -ENOENT;
+            if (m_last->flags & M_RO) return -EROFS;
+            n->mode = (nr == 90 ? b : c) & 01777;
+            return 0;
+        }
         if (guest_link_find(path)) return -EOPNOTSUPP;
         if (!may_change(path)) return -EACCES;
         struct channel *q = fifo_find(path);
@@ -2373,6 +2392,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         }
         const struct guest_link *link = guest_link_find(path);
         if (link) target = link->target;
+        struct m_node *node = m_find(path);
+        if (node && node->symlink) target = (const char *)node->data;
 #endif
         char self[32];
         if (!target) target = proc_self_link(path, self);

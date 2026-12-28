@@ -13,7 +13,13 @@
    of pixel PTEs per process. FB_KERNEL is uncached and supervisor-only. */
 #define FB_USER   (2016UL << 20)
 #define FB_WINDOW (16UL << 20)
+#ifdef NATIVE_DESKTOP
+/* Dedicated supervisor PDPT slot above the memory and Desktop aliases.
+   Leave the last 16 MiB below 2 GiB free for per-process page tables. */
+#define FB_KERNEL (81UL << 30)
+#else
 #define FB_KERNEL (FB_USER + FB_WINDOW)
+#endif
 
 /* The first open selects 800x600. A mode change requires a single open
    file description with no live mappings. A probe never switches modes. */
