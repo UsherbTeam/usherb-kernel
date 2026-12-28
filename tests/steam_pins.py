@@ -166,7 +166,7 @@ class SteamPins(unittest.TestCase):
             ("i386-linux-gnu", "i386", "--32", "elf_i386", "/lib/ld-linux.so.2"),
         )
         self.assertEqual(len(client.LD_ARCHIVES), 2)
-        pin = sorted(client.LD_ARCHIVES)[0]
+        pin = next(pin for pin in client.LD_ARCHIVES if "_steamrt64." in pin[0])
         members = []
         expected = []
         packaged = {}
@@ -200,8 +200,15 @@ class SteamPins(unittest.TestCase):
         self.assertEqual(self.collect(members, (pin[0], pin[1], "0" * 64)), [])
         self.assertEqual(self.collect([(members[0][0], members[1][1]),
                                        (members[1][0], members[0][1])], pin), [])
-        for trusted in client.LD_ARCHIVES:
-            self.assertEqual(self.collect(members, trusted), sorted(expected))
+        self.assertEqual(self.collect(members, pin), sorted(expected))
+        bridge = next(p for p in client.LD_ARCHIVES if "_ubuntu12." in p[0])
+        def bridge_name(name):
+            return name.replace("20261110.268876", "20260824.257593").rsplit("/", 1)[0] + "/ld-2.31.so"
+        older = [(bridge_name(name), data) for name, data in members]
+        self.assertEqual(self.collect(older, bridge),
+                         sorted((k, bridge_name(n), s, d) for k, n, s, d in expected))
+        self.assertEqual(self.collect(older, pin), [])
+        self.assertEqual(self.collect(members, bridge), [])
 
         def add(extra, records):
             volume = SimpleNamespace(files={**extra, "/usr/bin/steam-probe": b"launcher"})

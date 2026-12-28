@@ -7,7 +7,7 @@ enum { M_CAP = 96, M_NODES = 384, M_RO = 1, M_NOSUID = 2, M_NODEV = 4,
        M_PRIVATE = 1 << 18, M_SLAVE = 1 << 19 };
 struct m_entry {
     char dst[PATH], src[PATH];
-    unsigned flags, id;
+    unsigned flags, id, home_dir;
 };
 struct m_node {
     char name[PATH];
@@ -125,15 +125,20 @@ static struct m_entry *m_match(const char *path, int strict)
 
 /* A dirfd names a particular mount. Do not silently attach an old fd to
  * a newly mounted object after pivot, umount or namespace slot reuse. */
-static struct m_entry *m_from_fd(const struct file *f)
+static struct m_entry *m_by_id(unsigned id)
 {
     struct m_tree *t = m_current();
-    if (f->mnt_serial && f->mnt_serial != process_mnt_serial()) return NULL;
     for (unsigned i = 0; i < M_CAP; ++i) {
         struct m_entry *e = &t->mounts[i];
-        if (e->id && e->id == (f->mnt_id ? f->mnt_id : 1)) return e;
+        if (e->id && e->id == id) return e;
     }
     return NULL;
+}
+
+static struct m_entry *m_from_fd(const struct file *f)
+{
+    if (f->mnt_serial && f->mnt_serial != process_mnt_serial()) return NULL;
+    return m_by_id(f->mnt_id ? f->mnt_id : 1);
 }
 
 static int m_fd_name(const struct file *f, char *out)
@@ -150,25 +155,83 @@ static int m_fd_name(const struct file *f, char *out)
     return m_match(out, 0) == e ? 0 : -ENOENT;
 }
 
+/* Home writes require a private RAM root with the initial tree detached.
+ * An fd additionally remembers the root it was opened under. Like the
+ * namespace serial and mount ID, root IDs cannot be recycled. */
+static unsigned m_home_root(void)
+{
+    if (!process_mntns() || m_current()->detached || m_by_id(1)) return 0;
+    struct m_entry *root = m_match("/", 0);
+    return root && m_ram(root->src) ? root->id : 0;
+}
+
+/* Revalidate the exact mount on every mutation. No m_last, path-prefix
+ * fallback to another bind, or namespace-local capability grants access.
+ * Home cannot expose an alias set read-only per name, so multi-link files
+ * remain immutable here, even when a link was added after open. */
+static int m_home_change(unsigned id, const char *path, int directory_handle)
+{
+    if (!process_mntns()) return may_change(path) ? 0 : -EACCES;
+    if (!id || process_uid() != DESKTOP_UID) return -EACCES;
+    struct m_entry *e = m_by_id(id);
+    if (!e) return -EACCES;
+    if (e->flags & M_RO) return -EROFS;
+    if (!e->home_dir || !m_home_root() || !home_path(path) || !desktop_tree(path) ||
+        !desktop_tree(e->src) || !beneath(path, e->src) ||
+        (!directory_handle && EQ(path, e->src))) return -EACCES;
+    char visible[PATH];
+    if (m_replace(visible, path, e->src, e->dst) || m_match(visible, 0) != e)
+        return -EACCES;
+    if (bound_name(path) || fifo_find(path) || guest_link_find(path)) return -EACCES;
+    int ino = home_ino(path);
+    if (ino < 0 && ino != -ENOENT) return ino;
+    if (ino > 0 && (home_is_link(ino) || home_nlink(ino) != 1)) return -EACCES;
+    return 0;
+}
+
+static int m_home_fd_write(const struct file *f)
+{
+    if (f->mnt_serial != process_mnt_serial()) return -EACCES;
+    if (process_mntns()) {
+        if (!f->home_root || f->home_root != m_home_root()) return -EACCES;
+        if (f->flags & PATH_ONLY) return -EBADF;
+    }
+    return m_home_change(f->mnt_id, f->path, 0);
+}
+
 /* Single CPU, non-preemptible syscall path. Copy the result before the
  * next resolution (notably for the two operands of mount and pivot). */
 static char m_logical[PATH];
 static struct m_entry *m_last;
 
-static int m_walk(int at, const char *arg, char *out, int how)
+static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *direct)
 {
+    /* A direct path can supply a mount ID for this one operand. Traversal
+       through symlinks, magic links, .. or a different Home bind cannot. */
+    unsigned entered = 0;
+    int unsafe = 0;
+    if (direct) *direct = 0;
     char *logical = m_logical;
     char expanded[PATH];
     if (*arg == '/') strcpy(logical, "/");
     else if (at == CWD) {
         if (current.detached_cwd) return -ENOENT;
         strcpy(logical, current.cwd);
+        if (direct) {
+            entered = current.home_cwd;
+            unsafe = !entered || !current.home_root || current.home_root != m_home_root();
+        }
     } else {
         struct file *f = get(at);
         if (!f) return -EBADF;
         if (f->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(f)) return -ENOENT;
         TRY(m_fd_name(f, logical));
+        if (direct) {
+            entered = f->mnt_id;
+            unsafe = f->mnt_serial != process_mnt_serial() ||
+                     !f->home_root || f->home_root != m_home_root();
+        }
     }
     const char *p = arg;
     unsigned links = 0, home_bind = 0;
@@ -179,6 +242,7 @@ static int m_walk(int at, const char *arg, char *out, int how)
             while (*p && *p != '/') ++p;
             size_t len = p - name, used = strlen(logical);
             if (len == 2 && !memcmp(name, "..", 2)) {
+                unsafe = 1;
                 while (used > 1 && logical[used - 1] != '/') --used;
                 if (used > 1) --used;
             } else if (len != 1 || *name != '.') {
@@ -192,6 +256,8 @@ static int m_walk(int at, const char *arg, char *out, int how)
         }
         m_last = m_match(logical, 0);
         if (!m_last) return -ENOENT;
+        if (entered && entered != m_last->id) unsafe = 1;
+        if (m_last->home_dir) entered = m_last->id;
         TRY(m_replace(out, logical, m_last->dst, m_last->src));
         if (home_bind && (home_bind != m_last->id || !desktop_tree(out))) return -EACCES;
         if (m_ram(out)) {
@@ -269,14 +335,20 @@ static int m_walk(int at, const char *arg, char *out, int how)
         if (rc < 0 && !((how & RES_MKDIR) && !*q && rc == -ENOENT)) return rc;
         if (!*q) break;
     }
+    if (direct && !unsafe && !links) *direct = m_last->id;
     return 0;
 }
 
-static int m_operand(unsigned long addr, char *logical, char *path)
+static int m_walk(int at, const char *arg, char *out, int how)
+{
+    return m_walk_view(at, arg, out, how, NULL);
+}
+
+static int m_operand(unsigned long addr, char *logical, char *path, unsigned *direct)
 {
     if (!user_str(addr, PATH)) return -EFAULT;
     if (!*(const char *)addr) return -ENOENT;
-    TRY(m_walk(CWD, (const char *)addr, path, 0));
+    TRY(m_walk_view(CWD, (const char *)addr, path, 0, direct));
     strcpy(logical, m_logical);
     size_t unused;
     return inspect(path, &unused);
@@ -289,7 +361,7 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
     if ((flags & 0xffff0000u) == 0xc0ed0000u) flags &= 0xffffu;
     flags &= ~32768u; /* MS_SILENT */
     char where[PATH], dest[PATH], from[PATH], source[PATH];
-    int type = m_operand(dst, where, dest);
+    int type = m_operand(dst, where, dest, NULL);
     if (type < 0) return type;
     struct m_tree *t = m_current();
     struct m_entry *point = m_last;
@@ -311,9 +383,10 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
     }
     if (slot == M_CAP || t->next >= 0x7fffffffu) return -ENOSPC;
     struct m_entry *e = &t->mounts[slot];
-    unsigned mode = flags & 15;
+    unsigned mode = flags & 15, home_dir = 0;
     if (flags & M_BIND) {
-        int kind = m_operand(src, from, source);
+        unsigned direct;
+        int kind = m_operand(src, from, source, &direct);
         if (kind < 0) return kind;
         if ((type == DIR_NODE) != (kind == DIR_NODE)) return -ENOTDIR;
         if (kind == LINK_NODE || kind == NS_NODE || kind == SHM_NODE) return -EOPNOTSUPP;
@@ -323,6 +396,11 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
                 return -EOPNOTSUPP; /* no flattening nested mount protections */
         }
         mode |= m_last->flags;
+        /* Only a directly named, marked guest directory from the original
+           tree or another such bind can carry Home write authority. */
+        home_dir = kind == DIR_NODE && direct == m_last->id &&
+                   (direct == 1 || m_last->home_dir) && process_uid() == DESKTOP_UID &&
+                   home_path(source) && desktop_tree(source);
         if (sysfs_tree(source)) mode |= M_RO | M_NOSUID | M_NODEV | M_NOEXEC;
     } else {
         if (type != DIR_NODE) return -ENOTDIR;
@@ -349,6 +427,7 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
     }
     e->id = ++t->next;
     e->flags = mode;
+    e->home_dir = home_dir;
     strcpy(e->src, source);
     strcpy(e->dst, where);
     return 0;
@@ -361,12 +440,12 @@ static int m_pivot(unsigned long addr, unsigned long put)
 {
     if (!process_mnt_admin()) return -EPERM;
     char root[PATH], old[PATH], path[PATH], tmp[PATH], prefix[PATH];
-    int type = m_operand(addr, root, path);
+    int type = m_operand(addr, root, path, NULL);
     if (type < 0) return type;
     if (type != DIR_NODE) return -ENOTDIR;
     struct m_entry *fresh = m_last;
     if (!EQ(root, fresh->dst) || EQ(root, "/") || !m_ram(path)) return -EINVAL;
-    type = m_operand(put, old, path);
+    type = m_operand(put, old, path, NULL);
     if (type < 0) return type;
     if (type != DIR_NODE) return -ENOTDIR;
     if (fresh != m_last || !m_inside(old, root)) return -EINVAL;
@@ -393,6 +472,7 @@ static int m_pivot(unsigned long addr, unsigned long put)
     }
     strcpy(current.cwd, "/");
     current.cwd_tag = current.detached_cwd = 0;
+    current.home_cwd = current.home_root = 0;
     return 0;
 }
 
@@ -408,7 +488,7 @@ static int m_umount(unsigned long addr, unsigned flags)
         return 0;
     }
     char where[PATH], path[PATH];
-    TRY(m_operand(addr, where, path));
+    TRY(m_operand(addr, where, path, NULL));
     if (EQ(where, "/") || !EQ(where, m_last->dst)) return -EINVAL;
     if (!(flags & 2)) {
         for (unsigned i = 0; i < M_CAP; ++i) {
@@ -574,6 +654,8 @@ static int m_chdir_fd(const struct file *f)
     TRY(m_fd_name(f, path));
     strcpy(current.cwd, path);
     current.cwd_tag = current.detached_cwd = 0;
+    current.home_cwd = f->mnt_id;
+    current.home_root = f->home_root;
     return 0;
 }
 

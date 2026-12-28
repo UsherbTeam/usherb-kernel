@@ -277,7 +277,7 @@ static long file_allocate(struct file *file, unsigned mode, long offset, long le
     if (offset < 0 || len <= 0) return -EINVAL;
     if (mode) return -EOPNOTSUPP;
     if (!(file->flags & 3)) return -EBADF;
-    if (!may_change(file->path)) return -EACCES;
+    if (foreign_home_fd(file) || !may_change(file->path)) return -EACCES;
     if (len > INT64_MAX - offset) return -EFBIG;
     return notify_change(file->path, IN_MODIFY, home_allocate(file->path, offset, len));
 }

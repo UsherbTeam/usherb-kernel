@@ -129,12 +129,16 @@ LD_ARCHIVES = frozenset(pin for pin in ARCHIVES if pin[0] in {
     "runtime_steamrt_ubuntu12.zip.e9edd7325258d74533681f158780da72e5c1c333",
     "runtime_steamrt_steamrt64.zip.6d3a9d5ab19741123efdda62ca54c9e2d75eacab",
 })
-LD_ROOT = RUNTIME + "steamrt3c_platform_3c.0.20261110.268876/files/"
+LD_ROOTS = {
+    pin: RUNTIME + "steamrt3c_platform_3c.0." +
+    ("20260824.257593" if "_ubuntu12." in pin[0] else "20261110.268876") + "/files/"
+    for pin in LD_ARCHIVES
+}
 LD_MEMBERS = {
-    LD_ROOT + "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": (2, 62),
-    LD_ROOT + "lib/x86_64-linux-gnu/ld-2.31.so": (2, 62),
-    LD_ROOT + "lib/i386-linux-gnu/ld-linux.so.2": (1, 3),
-    LD_ROOT + "lib/i386-linux-gnu/ld-2.31.so": (1, 3),
+    (pin, root + "lib/" + triplet + "/" + leaf): abi
+    for pin, root in LD_ROOTS.items()
+    for abi, triplet in [((2, 62), "x86_64-linux-gnu"), ((1, 3), "i386-linux-gnu")]
+    for leaf in ("ld-2.31.so", ABI[abi][1].rsplit("/", 1)[1])
 }
 LD_LIMIT = 2 << 20
 SHARE = "/usr/share/usherb/"
@@ -302,7 +306,7 @@ def collect(audit=None):
                 seen = set()
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
-                    linker = pin in LD_ARCHIVES and name in LD_MEMBERS
+                    linker = (pin, name) in LD_MEMBERS
                     if not linker and name not in PROGRAMS and name not in SCRIPTS:
                         if (pin in LD_ARCHIVES and name.startswith(RUNTIME)
                                 and re.fullmatch(r"ld-(?:linux[^/]*|[0-9.]+)\.so(?:\.[0-9]+)?",
@@ -319,7 +323,7 @@ def collect(audit=None):
                         print("Skipping non-regular Steam member", name)
                         continue
                     if linker:
-                        abi = LD_MEMBERS[name]
+                        abi = LD_MEMBERS[pin, name]
                         data = archive.read(member) if 52 <= member.file_size <= LD_LIMIT else b""
                         if not valid_linker(work, abi, data):
                             print("Skipping unsupported runtime linker", name, member.file_size)

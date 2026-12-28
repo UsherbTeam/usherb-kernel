@@ -76,7 +76,7 @@ static int status(int fs_result)
 struct file {
     unsigned refs, flags, lock;
 #ifdef NATIVE_DESKTOP
-    unsigned fifo_epoch, mnt_id, mnt_serial;
+    unsigned fifo_epoch, mnt_id, mnt_serial, home_root;
     uint64_t userns_serial; /* namespace observed at proc open */
 #endif
     uint64_t proc_tag;
@@ -97,7 +97,15 @@ struct file {
     char path[PATH];
 };
 struct descriptor { struct file *file; int cloexec; };
-struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; unsigned detached_cwd; };
+struct context {
+    struct descriptor fd[NFD];
+    char cwd[PATH];
+    uint64_t cwd_tag;
+    unsigned detached_cwd;
+#ifdef NATIVE_DESKTOP
+    unsigned home_cwd, home_root;
+#endif
+};
 static uint64_t generation[VFS_SLOTS], next_generation;
 #ifdef NATIVE_DESKTOP
 /* Half-open byte ranges, keyed by home inode and owning process.
@@ -270,9 +278,16 @@ static int desktop_visible(const char *p)
            !beneath(p, "/etc/shadow") && !beneath(p, "/etc/gshadow");
 }
 
+/* SCM_RIGHTS may transport a private open description to another tree.
+   Its backing path must never become a writable dirfd or proc alias there. */
+static int foreign_home_fd(const struct file *f)
+{
+    return f && f->mnt_serial && f->mnt_serial != process_mnt_serial() && home_path(f->path);
+}
+
 static int may_change(const char *p)
 {
-    if (process_mntns()) return 0; /* private writes use m_create/m_io */
+    if (process_mntns()) return 0; /* opt in per operation via m_home_change */
     if (sysfs_tree(p)) return 0;
     if (!process_uid()) return 1;
     return home_path(p) && desktop_tree(p) && !EQ(p, DESKTOP_HOME) && !EQ(p, DESKTOP_TMP);
@@ -293,6 +308,7 @@ static int may_change(const char *p) { (void)p; return 1; }
 #ifdef NATIVE_DESKTOP
 static long m_report(struct file *, char *, size_t, int);
 static int m_walk(int, const char *, char *, int);
+static int m_walk_view(int, const char *, char *, int, unsigned *);
 static int m_ram(const char *);
 static int m_inspect(const char *, size_t *);
 #endif
@@ -709,6 +725,9 @@ static struct file *fd_target(const char *p)
         }
     }
     struct file *f = get(fd);
+#ifdef NATIVE_DESKTOP
+    if (foreign_home_fd(f)) return NULL;
+#endif
     return f && !proc_stale(f) ? f : NULL;
 }
 
@@ -818,6 +837,9 @@ static int resolve(int at, const char *p, char *out, int how)
         if (!f) return -EBADF;
         if (f->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(f)) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+        if (foreign_home_fd(f)) return -EACCES;
+#endif
         base = f->path;
     } else if (current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
     strcpy(out, base);
@@ -911,12 +933,17 @@ static int resolve(int at, const char *p, char *out, int how)
 
 
 
-static int user_path(int at, unsigned long addr, int flags, char *path, int how)
+static int user_path_view(int at, unsigned long addr, int flags, char *path, int how,
+                          unsigned *direct)
 {
+    if (direct) *direct = 0;
     if (!addr && !(flags & EMPTY_PATH)) return -EFAULT;
     if (addr && !user_str(addr, PATH)) return -EFAULT;
     const char *p = addr ? (const char *)addr : "";
     if (flags & 0x100) how |= RES_NOFOLLOW; /* AT_SYMLINK_NOFOLLOW */
+#ifdef NATIVE_DESKTOP
+    if (*p && direct && process_mntns()) return m_walk_view(at, p, path, how, direct);
+#endif
     if (*p) return resolve(at, p, path, how);
     if (!(flags & EMPTY_PATH)) return -ENOENT;
 #ifdef NATIVE_DESKTOP
@@ -927,9 +954,19 @@ static int user_path(int at, unsigned long addr, int flags, char *path, int how)
     if (at != CWD && !get(at)) return -EBADF;
     if (at == CWD ? current.cwd_tag != proc_tag(current.cwd) : proc_stale(get(at)))
         return -ENOENT;
+#ifdef NATIVE_DESKTOP
+    if (at != CWD && foreign_home_fd(get(at))) return -EACCES;
+#endif
     strcpy(path, at == CWD ? current.cwd : get(at)->path);
     return 0;
 }
+
+#ifdef NATIVE_DESKTOP
+static int user_path(int at, unsigned long addr, int flags, char *path, int how)
+{
+    return user_path_view(at, addr, flags, path, how, NULL);
+}
+#endif
 
 /* Internal names used by fstat and /proc/self/fd links. Reopened
    aliases of the same memfd keep the object's unique name and seals. */
@@ -1063,10 +1100,11 @@ int vfs_interp_snapshot(const char *requested, unsigned elf_class, int *slot,
 }
 #endif
 
-static int open_file(const char *p, unsigned flags, unsigned mode)
+static int open_file(const char *p, unsigned flags, unsigned mode, unsigned direct)
 {
 #ifndef NATIVE_DESKTOP
     (void)mode;
+    (void)direct;
 #else
     struct fifo_wait *wait = &table->fifo_waits[process_slot()];
     if (wait->file) return fifo_resume(wait);
@@ -1098,14 +1136,19 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
 #ifdef NATIVE_DESKTOP
     if (sysfs_tree(p) && (flags & (3 | TRUNC | CREATE))) return -EROFS;
     if (type == LINK_NODE) return (flags & CREATE) && (flags & EXCL) ? -EEXIST : -ELOOP;
-    if (process_uid()) {
+    if (process_uid() || process_mntns()) {
         if (!process_console_user() && (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE))
             return -EACCES;
         if (type == FILE_NODE && !desktop_tree(p) && !EQ(p, "/etc/os-release") &&
             !EQ(p, "/etc/passwd") && !EQ(p, "/etc/group") && !EQ(p, "/etc/hosts") &&
             !EQ(p, "/etc/machine-id") && !EQ(p, "/etc/resolv.conf")) return -EACCES;
-        if (((type == -ENOENT && (flags & CREATE)) ||
-             (type == FILE_NODE && (flags & (3 | TRUNC)))) && !may_change(p)) return -EACCES;
+        if (process_mntns() && home_path(p) && (flags & (3 | TRUNC | CREATE)) &&
+            type >= 0 && type != FILE_NODE && type != DIR_NODE) return -EACCES;
+        if ((type == -ENOENT && (flags & CREATE)) ||
+            (type == FILE_NODE && (flags & (3 | TRUNC)))) {
+            if (process_mntns() && (flags & PATH_ONLY)) return -EACCES;
+            TRY(m_home_change(direct, p, 0));
+        }
     }
 #endif
     if (type == -ENOENT && (flags & CREATE) && !(flags & DIRECTORY)) {
@@ -1195,6 +1238,10 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
 #ifdef NATIVE_DESKTOP
     f->mnt_serial = process_mnt_serial();
     f->mnt_id = f->mnt_serial ? m_last->id : 0;
+    f->home_root = 0;
+    if (direct && f->mnt_id == direct && home_path(p) &&
+        (type == FILE_NODE || type == DIR_NODE) && !m_home_change(direct, p, 1))
+        f->home_root = m_home_root();
 #endif
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
 #ifdef NATIVE_DESKTOP
@@ -1220,7 +1267,7 @@ int vfs_init(void)
 #endif
     strcpy(current.cwd, "/");
     /* A shell can still use its terminal when no data disk is mounted. */
-    for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2, 0));
+    for (int i = 0; i < 3; ++i) TRY(open_file("/dev/tty", 2, 0, 0));
     int rc = fs_mount();
     archive_only = rc < 0;
     return rc;
@@ -1404,7 +1451,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
 
 #ifdef NATIVE_DESKTOP
     if (f->kind == FILE_NODE && home_path(f->path)) {
-        if (writing && !may_change(f->path)) return -EACCES;
+        if (writing) TRY(m_home_fd_write(f));
         unsigned long pos = f->pos;
         if (writing && (f->flags & APPEND)) TRY(home_stat(f->path, &pos));
         long result = writing ? home_write(f->path, pos, buf, count) :
@@ -2296,7 +2343,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                 n->mode = b & 01777;
                 return 0;
             }
-            if (!may_change(file->path)) return -EACCES;
+            if (foreign_home_fd(file) || !may_change(file->path)) return -EACCES;
             if (pt_fd(file) && file->device < 0) {
                 pt_get(file)->mode = b & 07777;
                 return 0;
@@ -2342,7 +2389,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return home_stats(nr == 138, a, b, 0);
     case 84: case 263: case 87: {
         char path[PATH];
-        TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, RES_ENTRY));
+        unsigned direct;
+        TRY(user_path_view(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, RES_ENTRY, &direct));
         if (posix_child(path)) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
@@ -2352,6 +2400,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (m_ram(path)) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             return m_remove(path, nr == 84 || (nr == 263 && c));
+        }
+        if (process_mntns()) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            TRY(m_home_change(direct, path, 0));
+            return home_remove(path, nr == 84 || (nr == 263 && c));
         }
         if (!may_change(path)) return -EACCES;
         struct guest_link *link = guest_link_find(path);
@@ -2383,17 +2436,20 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     }
     case 76: { /* truncate */
         char path[PATH];
-        TRY(user_path(CWD, a, 0, path, 0));
-        if (!may_change(path)) return -EACCES;
+        unsigned direct;
+        TRY(user_path_view(CWD, a, 0, path, 0, &direct));
+        TRY(m_home_change(direct, path, 0));
         return home_path(path) ? notify_change(path, IN_MODIFY, home_truncate(path, b)) : -EOPNOTSUPP;
     }
 #endif
     case 77: /* ftruncate */
 #ifdef NATIVE_DESKTOP
-        if (file && file->kind == FILE_NODE && !may_change(file->path)) return -EACCES;
-        if (file && file->kind == FILE_NODE && home_path(file->path))
+        if (file && file->kind == FILE_NODE && home_path(file->path)) {
+            TRY(m_home_fd_write(file));
             return (file->flags & 3) ?
                 notify_change(file->path, IN_MODIFY, home_truncate(file->path, b)) : -EINVAL;
+        }
+        if (file && file->kind == FILE_NODE && !may_change(file->path)) return -EACCES;
 #endif
         return shm_resize(file, b);
     case 157: return proc_prctl(a, b); /* per-thread name */
@@ -2431,6 +2487,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (file->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(file)) return -ENOENT;
 #ifdef NATIVE_DESKTOP
+        if (foreign_home_fd(file)) return -EACCES;
         if (process_mntns()) return m_chdir_fd(file);
 #endif
         strcpy(current.cwd, file->path);
@@ -2468,12 +2525,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if ((b & (CREATE | EXCL)) == (CREATE | EXCL)) how = RES_ENTRY;
         else if (b & NOFOLLOW) how = RES_NOFOLLOW;
     }
-    TRY(user_path(at, a, flags, path, how));
+    unsigned direct;
+    TRY(user_path_view(at, a, flags, path, how, &direct));
     if (nr == 332) return stat_extended(path, b, c, e);
     const char *target = link_target(path);
     switch (nr) {
-    case 2: case 257: return open_file(path, b, c); /* open / openat */
-    case 85: return open_file(path, CREATE | TRUNC | 1, b); /* creat */
+    case 2: case 257: return open_file(path, b, c, direct); /* open / openat */
+    case 85: return open_file(path, CREATE | TRUNC | 1, b, direct); /* creat */
     case 4: case 6: case 262: /* stat / lstat / newfstatat */
         return attributes(path, b, nr == 6 || (nr == 262 && (c & 0x100)));
     case 21: case 269: case 439: { /* access / faccessat / faccessat2 */
@@ -2483,6 +2541,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (kind < 0) return kind;
 #ifdef NATIVE_DESKTOP
         if ((b & 2) && sysfs_tree(p)) return -EROFS;
+        if ((b & 2) && process_mntns() && home_path(p))
+            TRY(m_home_change(direct, p, kind == DIR_NODE));
         struct channel *fifo = fifo_find(p);
         if (fifo && b && (process_uid() != DESKTOP_UID ||
                           (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;
@@ -2518,6 +2578,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (process_mntns()) {
             strcpy(current.cwd, m_logical);
             current.cwd_tag = current.detached_cwd = 0;
+            current.home_cwd = direct;
+            current.home_root = direct && home_path(path) && !m_home_change(direct, path, 1) ?
+                                m_home_root() : 0;
             return 0;
         }
 #endif
@@ -2527,8 +2590,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 83: case 258: { /* mkdir / mkdirat */
 #ifdef NATIVE_DESKTOP
         if (m_ram(path)) return (m_last->flags & M_RO) ? -EROFS : m_create(path, 1, b & ~runtime_umask());
-#endif
+        TRY(m_home_change(direct, path, 0));
+#else
         if (!may_change(path)) return -EACCES;
+#endif
         size_t unused;
         if (proc_tree(path)) return (target || inspect(path, &unused) >= 0) ? -EEXIST : -EROFS;
         if (bound_name(path)) return -EEXIST;

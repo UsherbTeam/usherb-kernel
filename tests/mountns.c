@@ -105,16 +105,23 @@ static void readonly_usr(int proc, const char *procdir, const char *src, const c
     CHECK(mounted(mountinfo(proc), dest, 1));
 }
 
+static char scratch[] = DESKTOP_HOME "/mnt-write-XXXXXX";
+static char state[256];
+
 static char sample[] = DESKTOP_HOME "/mnt-probe-XXXXXX";
 
 static void private_tree(int proc, int syncfd)
 {
     int stale = dir("/etc");
+    int inherited = open(state, O_WRONLY);
+    CHECK(inherited >= 0);
     CHECK(!unshare(CLONE_NEWUSER | CLONE_NEWNS));
     write_all("/proc/self/uid_map", "0 1000 1\n", 0);
     write_all("/proc/self/setgroups", "deny\n", 0);
     write_all("/proc/self/gid_map", "0 1000 1\n", 0);
     CHECK(!getuid() && !getgid());
+    CHECK(write(inherited, "X", 1) == -1);
+    CHECK(open(state, O_WRONLY | O_TRUNC) == -1);
     CHECK(open("/etc/shadow", O_RDONLY) == -1);
     CHECK(!mount(NULL, "/", NULL, MS_SILENT | MS_SLAVE | MS_REC, NULL));
     CHECK(!mount("tmpfs", "/tmp", "tmpfs", RESTRICTED, NULL));
@@ -159,6 +166,13 @@ static void private_tree(int proc, int syncfd)
     CHECK(!mkdir("/newroot/runtime", 0755));
     CHECK(!mount(source, "/newroot/runtime", NULL, BIND_FLAGS, NULL));
     CHECK(!mount("none", "/newroot/runtime", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
+    snprintf(source, sizeof source, "/oldroot%s", scratch);
+    CHECK(!mkdir("/newroot/state", 0700));
+    CHECK(!mount(source, "/newroot/state", NULL, BIND_FLAGS, NULL));
+    CHECK(!mkdir("/newroot/detach", 0700));
+    CHECK(!mount(source, "/newroot/detach", NULL, BIND_FLAGS, NULL));
+    CHECK(!mkdir("/newroot/freeze", 0700));
+    CHECK(!mount(source, "/newroot/freeze", NULL, BIND_FLAGS, NULL));
     CHECK(!mkdir("/newroot/proc", 0755));
     CHECK(!mount("/oldroot/proc", "/newroot/proc", NULL, BIND_FLAGS, NULL));
     CHECK(!mount("oldroot", "oldroot", NULL, MS_SILENT | MS_PRIVATE | MS_REC, NULL));
@@ -188,6 +202,19 @@ static void private_tree(int proc, int syncfd)
     CHECK(open("/runtime/outside", O_RDONLY) == -1);
     CHECK(open("/runtime/link", O_WRONLY | O_TRUNC) == -1 && errno == EROFS);
     CHECK(open(DESKTOP_HOME, O_DIRECTORY | O_RDONLY) == -1);
+    CHECK(write(inherited, "X", 1) == -1 && !close(inherited));
+    int handle = open("/detach/data", O_WRONLY);
+    CHECK(handle >= 0 && !umount2("/detach", MNT_DETACH));
+    CHECK(write(handle, "X", 1) == -1 && !close(handle));
+    handle = open("/freeze/data", O_WRONLY);
+    CHECK(handle >= 0 && !mount("none", "/freeze", NULL,
+                                MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
+    CHECK(write(handle, "X", 1) == -1 && ftruncate(handle, 0) == -1 && !close(handle));
+    CHECK(open("/freeze/data", O_WRONLY | O_TRUNC) == -1);
+    CHECK(open("/state/../runtime/data", O_WRONLY | O_TRUNC) == -1);
+    CHECK(open("/state/alias", O_WRONLY | O_TRUNC) == -1);
+    CHECK(open("/state/escape", O_WRONLY | O_TRUNC) == -1);
+    starts_with("/state/data", "before");
     proc = dir("/proc");
     const char *info = mountinfo(proc);
     CHECK(mounted(info, "/usr", 1));
@@ -199,6 +226,14 @@ static void private_tree(int proc, int syncfd)
     CHECK(!syscall(SYS_capset, &h, caps));
     CHECK(mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == -1 && errno == EPERM);
     CHECK(umount2("/usr", MNT_DETACH) == -1 && errno == EPERM);
+    /* An explicit writable user bind remains useful after the sandbox
+       drops CAP_SYS_ADMIN. Writes must reach the original directory. */
+    CHECK(!mkdir("/state/sub", 0700));
+    write_all("/state/sub/new", "ok", O_CREAT | O_EXCL);
+    starts_with("/state/sub/new", "ok");
+    CHECK(!unlink("/state/sub/new") && !rmdir("/state/sub"));
+    write_all("/state/data", "after", O_TRUNC);
+    starts_with("/freeze/data", "after");
     starts_with("/usr" ELF_FILE, "\177ELF");
     char ch;
     CHECK(write(syncfd, "r", 1) == 1 && read(syncfd, &ch, 1) == 1);
@@ -222,13 +257,19 @@ int main(void)
     struct stat before;
     CHECK(!stat("/tmp", &before));
     CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
-    CHECK(mkdtemp(sample));
+    CHECK(mkdtemp(sample) && mkdtemp(scratch));
+    snprintf(state, sizeof state, "%s/data", scratch);
+    write_all(state, "before", O_CREAT | O_EXCL);
+    char escape[256], alias[256];
+    snprintf(alias, sizeof alias, "%s/alias", scratch);
+    snprintf(escape, sizeof escape, "%s/escape", scratch);
     char payload[256], link[256], outside[256], moved[256];
     snprintf(payload, sizeof payload, "%s/data", sample);
     snprintf(link, sizeof link, "%s/link", sample);
     snprintf(outside, sizeof outside, "%s/outside", sample);
     snprintf(moved, sizeof moved, "%s-moved", sample);
     write_all(payload, "runtime", O_CREAT | O_EXCL);
+    CHECK(!symlink(payload, escape) && !link(payload, alias));
     CHECK(!symlink("data", link));
     CHECK(!symlink("..", outside));
     int base = dir(sample);
@@ -254,6 +295,8 @@ int main(void)
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     initial_tree(proc, &before);
     starts_with(payload, "runtime");
+    starts_with(state, "after");
+    CHECK(!unlink(alias) && !unlink(escape) && !unlink(state) && !rmdir(scratch));
     base = dir(sample);
     CHECK(!unlinkat(base, "elf", 0) && !unlinkat(base, "hidden", 0) && !close(base));
     CHECK(!unlink(outside) && !unlink(link) && !unlink(payload));
