@@ -9,7 +9,8 @@ static uint32_t registers[64], ring[4096], vram[FB_WINDOW / 4];
 static uint32_t pixels[FB3D_BYTES / 4];
 static struct fb3d_vertex vertices[3 * FB3D_TRIANGLES];
 static struct fb3d_frame frame;
-static unsigned selected, devcap, batches, updates;
+static unsigned selected, devcap, batches, updates, kicks;
+static uint32_t last_update[4];
 enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE };
 static enum behavior behavior;
 
@@ -47,9 +48,9 @@ static void consume(void)
     while (ring[2] != ring[3]) {
         unsigned cmd = pop_word();
         if (cmd == 1) {
-            for (unsigned i = 0; i < 4; ++i) pop_word();
+            for (unsigned i = 0; i < 4; ++i) last_update[i] = pop_word();
             ++updates;
-            return;
+            continue;
         }
         if (cmd == 30) {
             assert(draws == 2 && surfaces == 3 && upload && readback &&
@@ -138,7 +139,7 @@ static void out32(uint16_t p, uint32_t value)
     if (p == port) { assert(value < 64); selected = value; return; }
     assert(p == port + 1);
     registers[selected] = value;
-    if (selected == 21 && value) consume();
+    if (selected == 21 && value) { ++kicks; consume(); }
 }
 
 static int request(void) { return svga_render_ioctl((uintptr_t)&frame); }
@@ -218,6 +219,22 @@ int main(void)
         assert(svga_update(0,0,800,600));
     }
     assert(updates == 4 && batches == 6);
-    puts("SVGA3D mocked FIFO packet, fence, readback and 2D fallback checks passed");
+    mode_width = 2560;
+    mode_height = 1440;
+    next = ring[2] = ring[3] = sizeof ring - 12;
+    struct damage_box clips[] = {{0, 0, 1024, 1}, {1536, 1439, 2560, 1440}};
+    unsigned before = kicks;
+    assert(!svga_update_many(clips, SVGA_MAX_RECTS + 1));
+    assert(!svga_update(UINT32_MAX, 0, 2, 1));
+    ++clips[1].right;
+    assert(!svga_update_many(clips, 2) && empty() && updates == 4);
+    --clips[1].right;
+    registers[BUSY] = 1;
+    assert(!svga_update_many(clips, 2) && kicks == before);
+    registers[BUSY] = 0;
+    assert(svga_update_many(clips, 2) && kicks == before + 1 && updates == 6);
+    assert(empty() && last_update[0] == 1536 && last_update[1] == 1439 &&
+           last_update[2] == 1024 && last_update[3] == 1);
+    puts("SVGA3D mocked FIFO packet, fence, readback and 2D batch checks passed");
     return 0;
 }

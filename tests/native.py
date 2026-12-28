@@ -158,6 +158,9 @@ def multilib():
         vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 socket32", "socket32 OK", timeout=40)
         (MACHINE.parent / "socket32-ok").touch()
         vm.run("crossmsg", "crossmsg OK", timeout=60)
+        vm.run("desktopuser /usr/bin/signalfdtest", "signalfd OK", timeout=60)
+        vm.run("desktopuser --lib32 /usr/bin/signalfd32", "signalfd OK", timeout=60)
+        (MACHINE.parent / "signalfd-ok").touch()
         vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 signals32", "signals32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/valve32", "valve32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/inet32 --offline", "inet32 offline OK", timeout=60)
@@ -696,7 +699,7 @@ def application(name, direct=False, online=False):
                 vm.run(f"echo 'user_pref({pref});' >> {profile}/user.js && echo configured",
                        "configured")
             if os.environ.get("WAYLAND_TEST_TRACE"):
-                vm.run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5")
+                vm.run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5,SharedMemory:2")
                 vm.run("export MOZ_SANDBOX_LOGGING=1")
                 if not direct and not online:
                     vm.run("export WAYLAND_DEBUG=server")
@@ -813,6 +816,7 @@ if __name__ == "__main__":
         os.chdir(work)
         if sys.argv[1:] == ["resources"]:
             resources()
+            (MACHINE.parent / "native-ram-ok").touch()
         elif sys.argv[1:] == ["multilib"]:
             multilib()
         elif sys.argv[1:] == ["windows"]:
@@ -840,6 +844,12 @@ if __name__ == "__main__":
                     run_qt_windows(vm)
                 except (AssertionError, TimeoutError, RuntimeError):
                     save_frame(vm, "native-qt-failed")
+                    raise
+            with session(video="std", vmport=True) as vm:
+                try:
+                    run_qt_windows(vm, absolute=True)
+                except (AssertionError, TimeoutError, RuntimeError):
+                    save_frame(vm, "native-qt-qhd-failed")
                     raise
             (MACHINE.parent / "qt-window-ok").touch()
         elif sys.argv[1:] == ["network"]:
@@ -926,6 +936,7 @@ if __name__ == "__main__":
                 run_absolute(vm, [(2560, 1440), (1280, 720)])
             with session(video="vmware", vmport=True) as vm:
                 run_absolute(vm, [(1920, 1080)])
+            (MACHINE.parent / "mouse-ok").touch()
         elif sys.argv[1:] == ["counter"]:
             from qt6 import run_counter
             with session() as vm:

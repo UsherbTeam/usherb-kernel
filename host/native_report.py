@@ -9,7 +9,9 @@ from native_packages import BUILD, PROGRAMS
 def report():
     lines = ["Usherb Native " + Path("VERSION").read_text().strip(),
              "Revision " + os.getenv("GITHUB_SHA", "local"),
-             "QEMU with VMware SVGA, four IDE volumes. E1000 NAT for network tests only", "",
+             "QEMU with VMware SVGA at up to 1080p and standard VGA at 1440p",
+             "VMMouse tests use QEMU vmport. Physical VMware Workstation and GPU remain unverified.",
+             "Configured RAM in MiB " + (BUILD / "native/RAM").read_text().strip(), "",
              "Application   --version    First frame   Input test"]
     for name in PROGRAMS:
         results = ["PASS" if (BUILD / (name + "." + step + "-ok")).is_file()
@@ -23,6 +25,8 @@ def report():
               + ("PASS" if (BUILD / "socket32-ok").is_file() else "UNCONFIRMED"),
               "Descriptor transfer amd64 <-> i386     "
               + ("PASS" if (BUILD / "crossmsg-ok").is_file() else "UNCONFIRMED"),
+              "Linux signalfd on amd64 and i386        "
+              + ("PASS" if (BUILD / "signalfd-ok").is_file() else "UNCONFIRMED"),
               "i386 SysV semaphores, FIFO and epoll    "
               + ("PASS" if (BUILD / "ipc32-ok").is_file() else "UNCONFIRMED"),
               "glibc cancellation of worker in ppoll  "
@@ -43,7 +47,11 @@ def report():
               + ("PASS" if (BUILD / "firefox.history-ok").is_file() else "UNCONFIRMED"),
               "Two native windows, drag and activation "
               + ("PASS" if (BUILD / "windows-ok").is_file() else "UNCONFIRMED"),
-              "Windowed Qt 6, keyboard, mouse and exit "
+              "High RAM readback, sysinfo and meminfo  "
+              + ("PASS" if (BUILD / "native-ram-ok").is_file() else "UNCONFIRMED"),
+              "VMMouse and PS/2 cursor targets at QHD  "
+              + ("PASS" if (BUILD / "mouse-ok").is_file() else "UNCONFIRMED"),
+              "Qt 6 input and exit at 720p and 1440p  "
               + ("PASS" if (BUILD / "qt-window-ok").is_file() else "UNCONFIRMED"),
               "Early close and unsaved editor data     "
               + ("PASS" if (BUILD / "window-exit-ok").is_file() else "UNCONFIRMED"),
@@ -70,6 +78,8 @@ def report():
                     break
     if (BUILD / "qt6pad.png").exists():
         shutil.copyfile(BUILD / "qt6pad.png", BUILD / "native/qt6pad.png")
+    for item in BUILD.glob("native-qt-window-qhd*.png"):
+        shutil.copyfile(item, BUILD / "native" / item.name)
     for item in BUILD.glob("ushell2*.p*"):
         shutil.copyfile(item, BUILD / "native" / item.name)
     text = "\n".join(lines) + "\n"

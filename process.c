@@ -539,6 +539,12 @@ static long send_signal(int target, unsigned sig)
             continue;
         }
         if (!sig) return 0;
+#ifdef NATIVE_DESKTOP
+        /* Permission and target checks above apply equally to signalfd. */
+        int queued = runtime_queue_blocked(i, SLOTS, sig);
+        if (queued < 0) { failure = queued; continue; }
+        if (queued) { ++hits; continue; }
+#endif
         if (sig != 9 && sig != 19 && sig != 18 && sig != 15) return -38;
         if (sig == 15) {
             int disposition = runtime_disposition(i, sig);
@@ -921,6 +927,8 @@ static long thread_signal(int pid, int tid, unsigned sig)
 #ifdef NATIVE_DESKTOP
         /* NPTL's reserved SIGCANCEL must never become a group kill. */
         if (pid && sig == 32) return runtime_queue_cancel(i);
+        int queued = runtime_queue_blocked(tasks[i].leader, i, sig);
+        if (queued) return queued < 0 ? queued : 0;
 #endif
         return sig ? send_signal(tgid, sig) : 0;
     }
@@ -1165,8 +1173,9 @@ static void schedule(struct regs *r)
             *r = current.frame;
             __asm__ volatile ("fxrstor64 %0" :: "m"(current.fx) : "memory");
 #ifdef NATIVE_DESKTOP
-            if (runtime_deliver_signal(r) < 0) {
-                finish(11); /* no valid handler, restorer or writable user stack */
+            int delivered = runtime_deliver_signal(r);
+            if (delivered < 0) {
+                finish(-delivered);
                 continue;
             }
 #endif
@@ -1243,7 +1252,8 @@ void int80_dispatch(struct regs *r)
         r->rax = (uint32_t)rc;
         current.timed = 0;
     }
-    if (current.state != RUN || owner.stopped || owner.fatal || nr == 158 || nr == 37)
+    if (current.state != RUN || owner.stopped || owner.fatal || nr == 158 || nr == 37 ||
+        (nr == 175 && runtime_signal_ready(active)))
         schedule(r);
 }
 #endif
@@ -1258,8 +1268,9 @@ void syscall_dispatch(struct regs *r)
        the internal BLOCKED sentinel, so bypass the normal syscall epilogue. */
     if (nr == 15) {
         if (runtime_sigreturn(r) < 0) r->rax = (word)-22;
-        if (runtime_deliver_signal(r) < 0) {
-            finish(11);
+        int delivered = runtime_deliver_signal(r);
+        if (delivered < 0) {
+            finish(-delivered);
             schedule(r);
         }
         return;
@@ -1282,9 +1293,12 @@ void syscall_dispatch(struct regs *r)
     if (current.state != RUN || owner.stopped || owner.fatal || nr == 24 || nr == 62)
         schedule(r);
 #ifdef NATIVE_DESKTOP
-    else if (runtime_deliver_signal(r) < 0) {
-        finish(11);
-        schedule(r);
+    else {
+        int delivered = runtime_deliver_signal(r);
+        if (delivered < 0) {
+            finish(-delivered);
+            schedule(r);
+        }
     }
 #endif
 }

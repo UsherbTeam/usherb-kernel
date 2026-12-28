@@ -240,19 +240,35 @@ static void restore_text(void) {
     attribute_index(text.attr);
 }
 
-/* A single half-open bounding box fits the FIFO's one outstanding command.
+/* Keep distant bands distinct, especially the old and new cursor rows.
+   Coalesce adjacent writes and cap the number of UPDATE commands per kick.
    Only touch this state in the serialized kernel, never in the IRQ handler. */
-static struct damage_box { unsigned left, top, right, bottom; } damage;
+static struct damage_box damage[SVGA_MAX_RECTS];
+static unsigned damage_count;
 
 void display_damage(unsigned x, unsigned y, unsigned w, unsigned h) {
     if (!vmware || !w || !h || x >= (unsigned)mode_width || y >= (unsigned)mode_height)
         return;
     if (w > mode_width - x) w = mode_width - x;
     if (h > mode_height - y) h = mode_height - y;
-    if (!damage.bottom || x < damage.left) damage.left = x;
-    if (!damage.bottom || y < damage.top) damage.top = y;
-    if (x + w > damage.right) damage.right = x + w;
-    if (y + h > damage.bottom) damage.bottom = y + h;
+    struct damage_box box = {x, y, x + w, y + h};
+    /* At capacity fall back to a covering rectangle. No writes are lost
+       if the FIFO stays busy over several refresh intervals. */
+    int cover = damage_count == SVGA_MAX_RECTS;
+    for (unsigned i = 0; i < damage_count; ) {
+        struct damage_box old = damage[i];
+        if (!cover && (old.bottom + 4 < box.top || box.bottom + 4 < old.top)) {
+            ++i;
+            continue;
+        }
+        if (old.left < box.left) box.left = old.left;
+        if (old.top < box.top) box.top = old.top;
+        if (old.right > box.right) box.right = old.right;
+        if (old.bottom > box.bottom) box.bottom = old.bottom;
+        damage[i] = damage[--damage_count];
+        i = 0; /* The enlarged box may now touch a previous band. */
+    }
+    damage[damage_count++] = box;
 }
 
 /* Clamp partial last pages to scanout. A contiguous byte range spanning
@@ -269,9 +285,7 @@ void display_written(unsigned offset, unsigned bytes) {
 }
 
 static void submit_damage(void) {
-    if (damage.bottom && svga_update(damage.left, damage.top, damage.right - damage.left,
-                                     damage.bottom - damage.top))
-        damage = (struct damage_box){0};
+    if (damage_count && svga_update_many(damage, damage_count)) damage_count = 0;
 }
 
 /* Only pass validated dimensions here. A failed switch leaves the saved
@@ -301,7 +315,8 @@ static int program_mode(unsigned width, unsigned height, int clear) {
         for (unsigned i = 0; i < bytes / 4; ++i) vram[i] = 0;
     }
     if (vmware) {
-        damage = (struct damage_box){0, 0, width, height};
+        damage[0] = (struct damage_box){0, 0, width, height};
+        damage_count = 1;
         submit_damage();
         last_update = net_millis();
     } else {
@@ -350,7 +365,7 @@ int display_acquire(void) {
 
 void display_release(void) {
     if (!references || --references) return;
-    damage = (struct damage_box){0};
+    damage_count = 0;
     if (!lost) {
         if (vmware) svga_leave();
         restore_text();

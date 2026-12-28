@@ -100,7 +100,7 @@ def collect():
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
     for binary in ("caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
-                   "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
+                   "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
                    "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "inet32", "valve32", "signals32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "pthreadcancel", "sockscale",

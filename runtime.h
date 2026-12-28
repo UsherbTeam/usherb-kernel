@@ -38,6 +38,8 @@ struct child_info {
 _Static_assert(sizeof(struct child_info) == 128, "x86-64 siginfo");
 void runtime_queue_child(unsigned parent, const struct child_info *info);
 int runtime_queue_cancel(unsigned slot);
+int runtime_queue_blocked(unsigned group, unsigned thread, unsigned sig);
+int runtime_signalfd(unsigned long mask, struct child_info *out);
 int runtime_signal_ready(unsigned slot);
 int runtime_deliver_signal(struct regs *frame);
 int runtime_sigreturn(struct regs *frame);

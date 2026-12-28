@@ -69,6 +69,16 @@ struct vm_state {
 #endif
 #endif
 };
+#ifdef NATIVE_DESKTOP
+/* Standard kill/tgkill signals coalesce per destination. Keep the sender
+ * that made the signal pending. Realtime instances retain FIFO order. */
+struct notice { int pid; uint16_t uid; uint8_t signo, directed; };
+struct signal_queue {
+    word bits;
+    unsigned count;
+    struct notice entries[32];
+};
+#endif
 struct runtime {
     struct usage self, children;
     word umask;
@@ -77,6 +87,7 @@ struct runtime {
 #ifdef NATIVE_DESKTOP
     unsigned vm;
     struct child_info pending;
+    struct signal_queue signals;
 #else
     unsigned char pages[PAGES];
 #endif
@@ -153,6 +164,7 @@ static struct thread_state {
     struct altstack alt;
     uint32_t robust32;
     uint16_t cancels, cancel_uid;
+    struct signal_queue signals;
 #endif
     unsigned owner;
     int tid;
@@ -1456,7 +1468,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
 #endif
 
 #ifdef NATIVE_DESKTOP
-/* One non-nesting SIGCHLD or SIGCANCEL frame per thread. The user copy gives libc its
+/* One non-nesting signal frame per thread. The user copy gives libc its
    usual handler ABI. Never use writable user memory as an iret or fxrstor
    source. In particular a forged rt_sigreturn cannot set CS or RFLAGS. */
 #define CHLD_BIT (1UL << 16)
@@ -1525,6 +1537,112 @@ long runtime_sigaltstack(word set, word get, word sp)
     return get ? put(get, &old, sizeof old) : 0;
 }
 
+/* Included in the non-preemptible native signal path. A shared pending
+ * queue belongs to the thread group, a private queue to its target task.
+ * There are no references to files, signal handlers, or sender slots. */
+static int group_blocks(unsigned group, word bit)
+{
+    int live = 0;
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i) {
+        const struct thread_state *t = &threads[i];
+        if (!t->tid || t->owner != group) continue;
+        if (!(t->mask & bit)) return 0;
+        live = 1;
+    }
+    return live;
+}
+
+/* Return 1 when handled, 0 to use the normal process disposition. Keep
+ * stop/continue, child reports and NPTL cancellation on their own paths.
+ * Signals with unusual default actions need explicit process semantics. */
+int runtime_queue_blocked(unsigned group, unsigned thread, unsigned sig)
+{
+    if (!group || group >= RUNTIME_SLOTS || !sig || sig > 64) return 0;
+    switch (sig) {
+    case 9: case 17: case 18: case 19: case 20: case 21: case 22:
+    case 23: case 28: case 32: case 33: return 0;
+    }
+    word bit = 1UL << (sig - 1);
+    struct runtime *p = &spaces[group].state;
+    struct signal_queue *q = &p->signals;
+    if (thread < RUNTIME_SLOTS) {
+        struct thread_state *t = &threads[thread];
+        if (!t->tid || t->owner != group) return -ESRCH;
+        if (!(t->mask & bit)) return 0;
+        q = &t->signals;
+    } else if (!group_blocks(group, bit)) return 0;
+    if (p->actions[sig-1].handler == 1) return 1;
+    if (sig < 32 && (q->bits & bit)) return 1;
+    unsigned uid = process_uid();
+    if (q->count == sizeof q->entries / sizeof q->entries[0] || uid > UINT16_MAX)
+        return -EAGAIN;
+    q->entries[q->count++] = (struct notice){
+        current.pid, uid, sig, thread < RUNTIME_SLOTS
+    };
+    q->bits |= bit;
+    return 1;
+}
+
+static void remove_notice(struct signal_queue *q, unsigned sig, struct child_info *out)
+{
+    word bit = 1UL << (sig - 1);
+    if (!(q->bits & bit)) return;
+    unsigned retained = 0;
+    int taken = 0;
+    q->bits &= ~bit;
+    for (unsigned i = 0; i < q->count; ++i) {
+        struct notice n = q->entries[i];
+        if (n.signo == sig && !taken) {
+            if (out) {
+                *out = (struct child_info){
+                    .signo = sig, .pid = n.pid, .uid = n.uid,
+                    .code = n.directed ? -6 : 0 /* SI_TKILL or SI_USER */
+                };
+                taken = 1;
+            }
+            continue; /* NULL discards all instances on SIG_IGN */
+        }
+        if (n.signo == sig) q->bits |= bit;
+        q->entries[retained++] = n;
+    }
+    q->count = retained;
+}
+
+static void discard_notices(unsigned sig)
+{
+    remove_notice(&current.signals, sig, NULL);
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (threads[i].tid && threads[i].owner == active)
+            remove_notice(&threads[i].signals, sig, NULL);
+}
+
+/* Readers see their own pending set first, then process signals.
+ * Observing readiness never consumes a signal, including through epoll. */
+int runtime_signalfd(word mask, struct child_info *out)
+{
+    mask &= local.mask;
+    word bits = mask & (local.signals.bits | (local.cancels ? CANCEL_BIT : 0));
+    if (!bits)
+        bits = mask & (current.signals.bits | (current.pending.signo ? CHLD_BIT : 0));
+    if (!bits) return 0;
+    if (!out) return 1;
+    unsigned sig = (unsigned)__builtin_ctzl(bits) + 1;
+    if (sig == 17) {
+        *out = current.pending;
+        current.pending.signo = 0;
+    } else if (sig == 32) {
+        *out = (struct child_info){
+            .signo = 32, .pid = current.pid, .uid = local.cancel_uid, .code = -6
+        };
+        --local.cancels;
+    } else {
+        struct signal_queue *q = local.signals.bits & (1UL << (sig - 1))
+            ? &local.signals : &current.signals;
+        remove_notice(q, sig, out);
+    }
+    return 1;
+}
+
 void runtime_queue_child(unsigned parent, const struct child_info *info)
 {
     /* PID 1 already uses the stage supervisor's wait/poll path. Like other
@@ -1532,7 +1650,8 @@ void runtime_queue_child(unsigned parent, const struct child_info *info)
     if (!parent || parent >= RUNTIME_SLOTS) return;
     struct runtime *p = &spaces[parent].state;
     const struct action *a = &p->actions[16];
-    if (!p->pid || a->handler <= 1 || p->pending.signo) return;
+    if (!p->pid || a->handler == 1 || p->pending.signo) return;
+    if (!a->handler && !group_blocks(parent, CHLD_BIT)) return;
     if (info->code >= 5 && (a->flags & 1)) return; /* SA_NOCLDSTOP */
     p->pending = *info;
 }
@@ -1577,7 +1696,9 @@ static unsigned pending_signal(unsigned slot)
         return 32;
     if (p->pending.signo && !(t->mask & CHLD_BIT) && p->actions[16].handler > 1)
         return 17;
-    return 0;
+    word bits = t->signals.bits & ~t->mask;
+    if (!bits) bits = p->signals.bits & ~t->mask;
+    return bits ? (unsigned)__builtin_ctzl(bits) + 1 : 0;
 }
 
 /* Return 2 if interrupted blocking I/O should restart after the handler. */
@@ -1594,20 +1715,23 @@ int runtime_deliver_signal(struct regs *r)
     unsigned sig = pending_signal(running);
     if (!sig) return 0;
     const struct action a = current.actions[sig - 1];
+    /* A blocked termination signal regains its default effect when
+       unblocked. Negative results name the terminating signal. */
+    if (!a.handler) return -(int)sig;
     if (!(a.flags & 0x04000000UL) || !native_access(a.handler, 1, EXEC) ||
         !native_access(a.restorer, 1, EXEC) || r->rsp > TOP ||
-        r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b) return -1;
+        r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b) return -11;
 
     /* Only the interrupted stack has a SysV red zone to preserve. Keep
        handler RSP at 16n+8 with a 64-byte aligned floating-point image. */
     int already = on_altstack(r->rsp);
     int enter = (a.flags & SA_ONSTACK) && local.alt.size && !already;
-    if (!enter && r->rsp < sizeof(struct signal_frame) + 192) return -1;
+    if (!enter && r->rsp < sizeof(struct signal_frame) + 192) return -11;
     word top = enter ? local.alt.base + local.alt.size : r->rsp - 128;
     word fp = (top - 512) & ~63UL;
     word sp = fp - offsetof(struct signal_frame, fpstate);
     if (((enter || already) && sp <= local.alt.base) ||
-        !native_access(sp, sizeof(struct signal_frame), WRITE)) return -1;
+        !native_access(sp, sizeof(struct signal_frame), WRITE)) return -11;
 
     struct saved_signal *save = &saved_signals[running];
     save->stack = sp;
@@ -1624,9 +1748,13 @@ int runtime_deliver_signal(struct regs *r)
             .pid = current.pid, .uid = local.cancel_uid
         };
         --local.cancels;
-    } else {
+    } else if (sig == 17) {
         sf->info = current.pending;
         current.pending.signo = 0;
+    } else {
+        struct signal_queue *q = local.signals.bits & (1UL << (sig - 1))
+            ? &local.signals : &current.signals;
+        remove_notice(q, sig, &sf->info);
     }
     sf->context = (struct signal_context){
         .flags = 2, .alt = local.alt, /* UC_SIGCONTEXT_SS */
@@ -1685,7 +1813,9 @@ static long signal_action(word sig, word action, word old, word size)
     if (action) {
         *slot = next;
 #ifdef NATIVE_DESKTOP
-        if (sig == 17 && next.handler <= 1) current.pending.signo = 0;
+        if (next.handler == 1) discard_notices(sig);
+        if (sig == 17 && (next.handler == 1 || (!next.handler && !(local.mask & CHLD_BIT))))
+            current.pending.signo = 0;
         if (sig == 32 && next.handler <= 1) clear_cancels();
 #endif
     }
@@ -1718,7 +1848,8 @@ long runtime_sigaction32(word sig, word action, word old, word size)
     if (action) {
         word mask = ((word)in.high << 32) | in.low;
         *slot = (struct action){in.handler, in.flags, in.restorer, mask & ~CANT_MASK};
-        if (sig == 17) current.pending.signo = 0;
+        if (in.handler == 1) discard_notices(sig);
+        if (sig == 17 && (in.handler == 1 || !(local.mask & CHLD_BIT))) current.pending.signo = 0;
     }
     return 0;
 }
@@ -1738,6 +1869,9 @@ static long signal_mask(word how, word set, word old, word size)
     }
     if (old && put(old, &local.mask, 8)) return -EFAULT;
     local.mask = mask & ~CANT_MASK;
+#ifdef NATIVE_DESKTOP
+    if (!(local.mask & CHLD_BIT) && !current.actions[16].handler) current.pending.signo = 0;
+#endif
     return 0;
 }
 
@@ -2356,7 +2490,8 @@ void runtime_init(void)
     compat_reset();
     maps.compat = maps.direct_loader = 0;
     maps.heap32_start = 0;
-    current.pending.signo = 0;
+    /* Blocked signals survive exec, unlike caught dispositions. */
+    if (!(local.mask & CHLD_BIT)) current.pending.signo = 0;
     local.cancels = 0;
     saved_signals[running].stack = 0;
     local.alt = (struct altstack){0};
@@ -2518,6 +2653,7 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
     proc->vm = target;
     ++vm_refs[target];
     proc->pending.signo = 0;
+    proc->signals = (struct signal_queue){0};
     /* A fork issued inside a handler can return through the same restorer
        in each independent copy. A new pthread has no such frame. */
     saved_signals[slot] = saved_signals[running];
@@ -2637,6 +2773,8 @@ void runtime_drop(unsigned parent_slot)
         }
     }
 #ifdef NATIVE_DESKTOP
+    current.signals = (struct signal_queue){0};
+    current.pending.signo = 0;
     /* The whole group still has one installed VM at this point. */
     for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
         if (threads[i].owner == active && threads[i].robust32)
@@ -2782,7 +2920,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 127: { /* rt_sigpending */
         word pending = 0;
 #ifdef NATIVE_DESKTOP
-        if (current.pending.signo) pending = local.mask & CHLD_BIT;
+        pending = local.mask & (local.signals.bits | current.signals.bits);
+        if (current.pending.signo) pending |= local.mask & CHLD_BIT;
         if (local.cancels) pending |= local.mask & CANCEL_BIT;
 #endif
         return b == 8 ? put(a, &pending, 8) : -EINVAL;

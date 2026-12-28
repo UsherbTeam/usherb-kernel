@@ -224,10 +224,24 @@ static void publish(const uint32_t *words, unsigned count) {
     pending = 1;
 }
 
-int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
-    if (!running || !width || !height || x >= mode_width || y >= mode_height ||
-        width > mode_width - x || height > mode_height - y) return 0;
-    const uint32_t update[] = { CMD_UPDATE, x, y, width, height };
+/* Clip list to UPDATE batch adapted from vmw_kms_ldu_do_bo_dirty in Linux
+   v6.8 drivers/gpu/drm/vmwgfx/vmwgfx_ldu.c (GPL-2.0 OR MIT, GPL option).
+   Copyright 2009-2023 VMware, Inc., Palo Alto, CA., USA.
+   Check the entire list before publishing even its first command. */
+int svga_update_many(const struct damage_box *boxes, unsigned count) {
+    if (!running || !boxes || !count || count > SVGA_MAX_RECTS) return 0;
+    uint32_t update[5 * SVGA_MAX_RECTS];
+    for (unsigned i = 0; i < count; ++i) {
+        const struct damage_box *b = boxes + i;
+        if (b->left >= b->right || b->top >= b->bottom ||
+            b->right > mode_width || b->bottom > mode_height) return 0;
+        uint32_t *cmd = update + 5 * i;
+        cmd[0] = CMD_UPDATE;
+        cmd[1] = b->left;
+        cmd[2] = b->top;
+        cmd[3] = b->right - b->left;
+        cmd[4] = b->bottom - b->top;
+    }
     /* The VMware renderer can consume commands asynchronously. Never wait
        in the scheduler or submit twice when a frame is still in flight. */
     if (pending && reg(BUSY)) return 0;
@@ -236,8 +250,14 @@ int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
         running = 0;
         return 0;
     }
-    publish(update, sizeof update / sizeof update[0]);
+    publish(update, 5 * count);
     return 1;
+}
+
+int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
+    const struct damage_box box = {x, y, x + width, y + height};
+    /* Any unsigned wrap makes the corresponding half-open range invalid. */
+    return svga_update_many(&box, 1);
 }
 
 #include "svga3d.inc"

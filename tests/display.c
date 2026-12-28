@@ -26,7 +26,8 @@ static void flush(void) { ++flushes; }
 static unsigned long clock_ms;
 static unsigned attempts, sent;
 static int busy;
-static struct damage_box last;
+static struct damage_box last, batch[SVGA_MAX_RECTS];
+static unsigned submitted;
 
 unsigned long net_millis(void) { return clock_ms; }
 void svga_leave(void) {}
@@ -37,12 +38,15 @@ int svga_enter(volatile uint32_t *p, unsigned w, unsigned h)
     assert(p == fifo && w && h);
     return 0;
 }
-int svga_update(unsigned x, unsigned y, unsigned w, unsigned h)
+int svga_update_many(const struct damage_box *boxes, unsigned count)
 {
     ++attempts;
+    assert(count && count <= SVGA_MAX_RECTS);
     if (busy) return 0;
     ++sent;
-    last = (struct damage_box){x, y, x + w, y + h};
+    submitted = count;
+    for (unsigned i = 0; i < count; ++i) batch[i] = boxes[i];
+    last = batch[0];
     return 1;
 }
 
@@ -56,7 +60,7 @@ static void expect_frame(unsigned x, unsigned y, unsigned w, unsigned h)
 {
     unsigned before = sent;
     tick();
-    assert(sent == before + 1);
+    assert(sent == before + 1 && submitted == 1);
     assert(last.left == x && last.top == y && last.right == x + w && last.bottom == y + h);
     unsigned submissions = attempts;
     tick();
@@ -134,6 +138,42 @@ int main(void)
     vmware = 1;
     tick();
     assert(attempts == previous);
-    puts("display: idle, partial updates, retry, shared VRAM and unmap OK");
+    /* A QHD jump between opposite corners used to include all 3,600
+       pages. Keep both bands on a busy FIFO, then send them together. */
+    assert(!program_mode(2560, 1440, 0));
+    spaces[1].memory.fb_length = FB_MAX_BYTES;
+    spaces[1].pixels[0] = PTE_DIRTY;
+    spaces[1].pixels[FB_MAX_BYTES / PAGE - 1] = PTE_DIRTY;
+    previous = sent;
+    busy = 1;
+    tick();
+    assert(sent == previous);
+    busy = 0;
+    tick();
+    assert(sent == previous + 1 && submitted == 2);
+    assert(!batch[0].left && !batch[0].top &&
+           batch[0].right == 1024 && batch[0].bottom == 1);
+    assert(batch[1].left == 1536 && batch[1].top == 1439 &&
+           batch[1].right == 2560 && batch[1].bottom == 1440);
+
+    /* A narrow 24-row cursor at two distant positions. Each dirty run
+       spans multiple pages per row. The clean middle must stay clean. */
+    for (unsigned row = 0; row < 24; ++row) {
+        spaces[1].pixels[(row + 20) * 2560 * 4 / PAGE] |= PTE_DIRTY;
+        spaces[1].pixels[(row + 1200) * 2560 * 4 / PAGE] |= PTE_DIRTY;
+    }
+    tick();
+    assert(submitted == 2 && batch[0].top == 20 && batch[0].bottom == 44 &&
+           batch[1].top == 1200 && batch[1].bottom == 1224);
+    for (unsigned i = 0; i <= SVGA_MAX_RECTS; ++i)
+        display_damage(i, i * 50, 1, 1);
+    expect_frame(0, 0, SVGA_MAX_RECTS + 1, SVGA_MAX_RECTS * 50 + 1);
+    display_damage(0, 1000, 10, 10);
+    assert(!program_mode(800, 600, 0));
+    assert(submitted == 1 && last.right == 800 && last.bottom == 600);
+    previous = attempts;
+    tick();
+    assert(previous == attempts);
+    puts("display: idle, partial updates, retry, shared VRAM, QHD cursor and unmap OK");
     return 0;
 }

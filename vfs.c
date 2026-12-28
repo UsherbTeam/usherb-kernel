@@ -41,7 +41,7 @@ enum {
 enum kind {
     FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, URANDOM_NODE, COMMAND, LINK_NODE, PIPE_NODE,
     PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE, INET_NODE,
-    RENDER_NODE
+    RENDER_NODE, SIGNAL_NODE
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
        RDHUP = 0x2000 };
@@ -79,7 +79,7 @@ struct file {
     enum kind kind;
     union { unsigned shm; int semaphore; };
     union {
-        uint64_t counter;
+        uint64_t counter, signal_mask;
         size_t pos;
         struct channel *pipe;
         struct endpoint *socket;
@@ -187,6 +187,7 @@ static int may_change(const char *p) { (void)p; return 1; }
 
 #include "ipc.inc"
 #ifdef NATIVE_DESKTOP
+#include "signalfd.inc"
 #include "inet_vfs.inc"
 #include "pty.inc"
 #include "fifo.inc"
@@ -199,6 +200,7 @@ static int file_readable(struct file *f)
     if (!f) return -EBADF;
     if ((f->flags & 3) == 1) return 0;
 #ifdef NATIVE_DESKTOP
+    if (f->kind == SIGNAL_NODE) return runtime_signalfd(f->signal_mask, NULL);
     if (f->kind == INET_NODE) return ip_poll(f, IN) != 0;
     if (pt_fd(f)) return pt_readable(f);
 #endif
@@ -236,6 +238,7 @@ static short file_poll(struct file *f, short events)
         return ready;
     }
 #ifdef NATIVE_DESKTOP
+    if (f->kind == SIGNAL_NODE) return file_readable(f) ? events & (IN | RDNORM) : 0;
     if (f->kind == INET_NODE) return ip_poll(f, events);
     if (pt_fd(f)) return pt_poll(f, events);
 #endif
@@ -915,7 +918,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     }
 #endif
     if (type == COMMAND || type == SHM_NODE || type == SOCKET_NODE || type == INET_NODE ||
-        type == EPOLL_NODE || type == EVENT_NODE)
+        type == EPOLL_NODE || type == EVENT_NODE || type == SIGNAL_NODE)
         return -EACCES;
     if ((flags & (3 | TRUNC)) &&
         (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_name(p)))) return -EROFS;
@@ -1074,6 +1077,10 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
 #ifdef NATIVE_DESKTOP
+    if (f->kind == SIGNAL_NODE) {
+        struct vector v = {(unsigned long)buf, count};
+        return signal_io(f, &v, 1, count, writing);
+    }
     if (f->kind == INET_NODE) {
         struct vector v = {(unsigned long)buf, count};
         return ip_vectors(f, &v, 1, count, writing, 0, NULL);
@@ -1178,6 +1185,8 @@ void vfs_output(int fd, const char *text)
 static long transfer_vectors(int fd, struct file *f, size_t count, size_t bytes, int writing)
 {
 #ifdef NATIVE_DESKTOP
+    if (f->kind == SIGNAL_NODE)
+        return signal_io(f, ipc->vectors, count, bytes, writing);
     if (f->kind == INET_NODE)
         return ip_vectors(f, ipc->vectors, count, bytes, writing, 0, NULL);
 #endif
@@ -1208,7 +1217,7 @@ static long vectored(int fd, unsigned long p, size_t count, int writing)
 
 static int unseekable(const struct file *f)
 {
-    return f->kind == RENDER_NODE || f->kind == TTY_NODE ||
+    return f->kind == SIGNAL_NODE || f->kind == RENDER_NODE || f->kind == TTY_NODE ||
            f->kind == PIPE_NODE || f->kind == INPUT_NODE ||
            f->kind == SOCKET_NODE || f->kind == INET_NODE || f->kind == EPOLL_NODE || f->kind == EVENT_NODE;
 }
@@ -1327,7 +1336,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
 #endif
         s.dev = 5; s.links = 0; s.blksize = 4096; break;
     case INET_NODE: case SOCKET_NODE: s.mode = 0140777; s.dev = 6; s.blksize = 4096; break;
-    case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
+    case SIGNAL_NODE: case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
     case COMMAND: s.mode = 0100755; break;
     case PACKAGE_NODE:
         s.dev = 4;
@@ -1959,6 +1968,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return shm_allocate(file, b, c, d);
     case 213: return (int)a > 0 ? epoll_open(0) : -EINVAL;
     case 233: return epoll_control(fd, b, c, d);
+#ifdef NATIVE_DESKTOP
+    case 282: return signal_fd(fd, b, c, 0);
+    case 289: return signal_fd(fd, b, c, (unsigned)d);
+#endif
     case 284: return event_open(a, 0);
     case 290: return event_open(a, b);
     case 291: return epoll_open(a);

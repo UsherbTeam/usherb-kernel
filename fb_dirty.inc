@@ -13,14 +13,19 @@ static void collect_fb_damage(unsigned slot, int removing)
     volatile word *table = spaces[slot].pixels;
     unsigned pages = (length + PAGE - 1) / PAGE;
     unsigned first = pages, end = 0, count = 0;
-    enum { LOCAL_LIMIT = 32 };
+    enum { LOCAL_LIMIT = 32, MERGE_GAP = 8 };
     unsigned short changed[LOCAL_LIMIT];
     int installed = !removing && slot == VM_SLOT;
     for (unsigned i = 0; i < pages; ++i) {
         word entry = table[i];
         if (!(entry & PTE_DIRTY)) continue;
         table[i] = entry & ~(word)PTE_DIRTY;
-        if (first == pages) first = i;
+        /* Skip a clean gap larger than 32 KiB. Consecutive rows of a
+           narrow cursor still share one range at every supported pitch. */
+        if (!end || i > end + MERGE_GAP) {
+            if (end) display_written(first * PAGE, (end - first) * PAGE);
+            first = i;
+        }
         end = i + 1;
         if (installed && count < LOCAL_LIMIT) changed[count++] = i;
     }

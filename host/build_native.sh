@@ -20,7 +20,7 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/epollet.c -o build/epollet
 gcc -O2 -Wall -Wextra -m32 -fPIE -pie tests/epollet.c -o build/epollet32
 ./build/epollet
 ./build/epollet32
-for test in pty home guest_script resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
+for test in pty home guest_script resources lock memfd pair wake urandom fdcookie sigchld signalfd spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \
@@ -29,6 +29,7 @@ gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/stackattrs.c -o build/stack
 for test in clock32 socket32 valve32 signals32 inet32; do
     gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/$test.c -o build/$test
 done
+gcc -m32 -O2 -Wall -Wextra -fPIE -pie -pthread tests/signalfd.c -o build/signalfd32
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/crossmsg.c -o build/crossmsg32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/crossmsg.c -o build/crossmsg
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow

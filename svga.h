@@ -18,6 +18,9 @@ int svga_probe(struct svga_info *out);
 int svga_supports(unsigned width, unsigned height);
 int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height);
 /* A busy FIFO returns zero. Retain all damage until a later submission. */
+enum { SVGA_MAX_RECTS = 8 };
+struct damage_box { unsigned left, top, right, bottom; }; /* half-open */
+int svga_update_many(const struct damage_box *boxes, unsigned count);
 int svga_update(unsigned x, unsigned y, unsigned width, unsigned height);
 void svga_leave(void);
 /* USHERB_FB_3D on a writable framebuffer. User memory is checked inside. */

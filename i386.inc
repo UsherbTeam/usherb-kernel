@@ -238,6 +238,8 @@ static long invoke32(struct regs *r)
         }
         return file_result32(a, poll_result(vfs_epoll((int)a, b, (int)c), timeout));
     }
+    case 321: return vfs_call(282, a, b, c, 0, 0, 0); /* signalfd */
+    case 327: return vfs_call(289, a, b, c, d, 0, 0); /* signalfd4 */
     case 323: return vfs_call(284, a, 0, 0, 0, 0, 0);
     case 328: return vfs_call(290, a, b, 0, 0, 0, 0);
     case 329: return vfs_call(291, a, 0, 0, 0, 0, 0);

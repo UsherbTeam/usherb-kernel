@@ -7,16 +7,19 @@
 
 enum {
     SHM_PAGE = 4096,
+    SCM_MAX_FD = 253, /* Linux v6.12 include/net/scm.h (GPL-2.0) */
 #ifdef NATIVE_DESKTOP
+    MAX_RIGHTS = SCM_MAX_FD,
     SHM_COUNT = 512, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
     HOME_SNAPSHOT_MAX = 24 << 20,
     SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 320,
 #else
+    MAX_RIGHTS = 28,
     SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
     SHM_BYTES = 16 << 20, NSOCK = 24,
 #endif
     SHM_PAGES = SHM_BYTES / SHM_PAGE,
-    BACKLOG = 8, MAX_RIGHTS = 28, MAX_BATCH = 32,
+    BACKLOG = 8, MAX_BATCH = 32,
     IOV_MAX = 1024, UNIX_PATH = UNIX_PATH_MAX
 };
 _Static_assert(SHM_BASE % SHM_PAGE == 0 && SHM_BYTES % SHM_PAGE == 0 &&
@@ -66,8 +69,15 @@ struct rights {
     unsigned count;
     int sender; /* sending TGID, independent of the connection's SO_PEERCRED */
     int sender_uid;
-    struct file *files[MAX_RIGHTS];
+    /* Indices into the global open-file table, independent of the sender's
+       descriptor numbers. Each queued or pending occurrence owns one pin,
+       including duplicates, so its slot cannot be recycled. */
+    uint16_t index[MAX_RIGHTS];
 };
+_Static_assert(NOPEN <= UINT16_MAX && sizeof(struct rights) <= 528,
+               "bounded SCM_RIGHTS batch");
+_Static_assert(MAX_RIGHTS * sizeof(int) + sizeof(struct control_header) <= 4096,
+               "one complete native SCM_RIGHTS message fits the control limit");
 /* Blocking sendmsg holds one immutable ancillary batch per thread,
  * including an empty one. A sibling may reuse the original fd numbers. */
 struct pending_send { int saved; struct rights batch; };
@@ -165,14 +175,19 @@ static int special(const char *path);
 extern int process_id(void);
 extern unsigned process_slot(void);
 
+static struct file *right_file(const struct rights *r, unsigned i)
+{
+    return &files[r->index[i]];
+}
+
 static void retain_rights(const struct rights *r)
 {
-    for (unsigned i = 0; i < r->count; ++i) ++r->files[i]->refs;
+    for (unsigned i = 0; i < r->count; ++i) ++right_file(r, i)->refs;
 }
 
 static void release_rights(const struct rights *r)
 {
-    for (unsigned i = 0; i < r->count; ++i) release_file(r->files[i]);
+    for (unsigned i = 0; i < r->count; ++i) release_file(right_file(r, i));
 }
 
 void vfs_release_send(unsigned slot)
@@ -1063,7 +1078,11 @@ static int collect_rights(const struct message_io *io, struct rights *r)
                 creds[2] != process_uid()) return -EPERM;
         } else if (h.type == 1) { /* SCM_RIGHTS */
             if (bytes % sizeof(int)) return -EINVAL;
-            if (bytes / sizeof(int) > MAX_RIGHTS - r->count) return -EMSGSIZE;
+            /* Linux v6.12 net/core/scm.c:scm_fp_copy (Alexey Kuznetsov,
+               GPL-2.0-or-later) bounds the sum across all SCM_RIGHTS headers.
+               Delay pinning until every header and descriptor is valid. */
+            if (bytes / sizeof(int) > MAX_RIGHTS - r->count)
+                return MAX_RIGHTS == SCM_MAX_FD ? -EINVAL : -EMSGSIZE;
             for (size_t i = 0; i < bytes; i += sizeof(int)) {
                 int fd;
                 memcpy(&fd, p + header + i, sizeof fd);
@@ -1072,7 +1091,7 @@ static int collect_rights(const struct message_io *io, struct rights *r)
                 if (f->kind == EPOLL_NODE ||
                     (f->kind == SOCKET_NODE && f->socket->state != CONNECTED))
                     return -EOPNOTSUPP;
-                r->files[r->count++] = f;
+                r->index[r->count++] = (uint16_t)(f - files);
             }
         } else return -EOPNOTSUPP;
         size_t space = control_space(h.length, io->compat);
@@ -1088,7 +1107,7 @@ static int collect_rights(const struct message_io *io, struct rights *r)
 static void queue_sockets(const struct rights *r, unsigned *count)
 {
     for (unsigned i = 0; i < r->count; ++i) {
-        const struct file *f = r->files[i];
+        const struct file *f = right_file(r, i);
         if (f->kind != SOCKET_NODE) continue;
         const struct endpoint *s = f->socket;
         unsigned index = s - ipc->endpoints;
@@ -1155,9 +1174,10 @@ static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigne
     int ids[MAX_RIGHTS];
     unsigned count = 0;
     while (count < r->count && header + (count + 1) * sizeof(int) <= space) {
-        int fd = free_fd(0);
+        /* No earlier slot can become free during this syscall. */
+        int fd = free_fd(count ? ids[count - 1] + 1 : 0);
         if (fd < 0) break;
-        struct file *file = r->files[count];
+        struct file *file = right_file(r, count);
         ++file->refs;
         current.fd[fd] = (struct descriptor){ file, !!(flags & MSG_CMSG_CLOEXEC) };
         ids[count++] = fd;
@@ -1510,7 +1530,7 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
     if (e->kind != EPOLL_NODE || e == f || op < 1 || op > 3) return -EINVAL;
     if (f->kind == EPOLL_NODE) return -EOPNOTSUPP;
     if (f->kind != SOCKET_NODE && f->kind != INET_NODE && f->kind != PIPE_NODE && f->kind != TTY_NODE &&
-        f->kind != INPUT_NODE && f->kind != EVENT_NODE) return -EPERM;
+        f->kind != INPUT_NODE && f->kind != EVENT_NODE && f->kind != SIGNAL_NODE) return -EPERM;
     struct poll_event event = {0};
     if (op != 2) {
         if (!user_ok(addr, sizeof event)) return -EFAULT;

@@ -15,21 +15,21 @@ EXIT = b"native exit /usr/bin/"
 CLOSED = EXIT + b"dolphin status=0"
 
 
-def pixel(frame, x, y):
-    pos = (y * W + x) * 3
+def pixel(frame, x, y, stride=W):
+    pos = (y * stride + x) * 3
     return int.from_bytes(frame[pos:pos + 3], "big")
 
 
-def crop(frame, x, y, width, height):
+def crop(frame, x, y, width, height, stride=W):
     return b"".join(frame[pos:pos + width * 3]
-                    for pos in range((y * W + x) * 3, ((y + height) * W + x) * 3, W * 3))
+                    for pos in range((y * stride + x) * 3, ((y + height) * stride + x) * 3, stride * 3))
 
 
-def controls(frame, origin, active):
+def controls(frame, origin, active, stride=W):
     # Client coordinates exclude YDE's 36px title and one-pixel border.
     x, y = origin
-    return (pixel(frame, x + 779, y - 19) == (0xff6b81 if active else 0x4a4d5e)
-            and pixel(frame, x + 745, y - 19) == (0xe8eaf2 if active else 0x8b90a5))
+    return (pixel(frame, x + 779, y - 19, stride) == (0xff6b81 if active else 0x4a4d5e)
+            and pixel(frame, x + 745, y - 19, stride) == (0xe8eaf2 if active else 0x8b90a5))
 
 
 def title(frame, origin):

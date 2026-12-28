@@ -54,6 +54,12 @@ def glass(rgb):
                for n in (16, 8, 0))
 
 
+def absolute_axes(px, py, w, h):
+    # QMP uses [0,32767], VMMouse [0,65535]. Target framebuffer pixels.
+    return [{"type": "abs", "data": {"axis": name, "value": round(pos*32767/(size-1))}}
+            for name, pos, size in (("x", px, w), ("y", py, h))]
+
+
 def run_absolute(vm, modes):
     """Use QEMU's real VMware backdoor interface and PS/2 notification path."""
     old_mode = vm.screenshot()[:2]
@@ -87,15 +93,10 @@ def check_large_pointer(vm, w, h, absolute=False):
             save_frame(vm, f"ushell2-pointer-failure-{h}p")
             raise
 
-    def axes(px, py):
-        # QMP uses [0,32767], VMMouse [0,65535]. Target framebuffer pixels.
-        return [{"type": "abs", "data": {"axis": name, "value": round(pos*32767/(size-1))}}
-                for name, pos, size in (("x", px, w), ("y", py, h))]
-
     def move(tx, ty):
         nonlocal x, y
         if absolute:
-            vm.qmp("input-send-event", events=axes(tx, ty))
+            vm.qmp("input-send-event", events=absolute_axes(tx, ty, w, h))
             x, y = tx, ty
             if (tx, ty) == (w-1, h-1):
                 return verify("clipped last pixel", lambda f: rgb(f, tx, ty) == 0x0b0c12)
@@ -110,7 +111,7 @@ def check_large_pointer(vm, w, h, absolute=False):
         return verify(f"visible pointer at {x},{y}", lambda frame: tip(frame, x, y))
 
     def button(down):
-        vm.qmp("input-send-event", events=(axes(x, y) if absolute else []) + [
+        vm.qmp("input-send-event", events=(absolute_axes(x, y, w, h) if absolute else []) + [
             {"type": "btn", "data": {"button": "left", "down": down}}])
         time.sleep(.18)
 
