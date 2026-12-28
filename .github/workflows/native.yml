@@ -152,6 +152,9 @@ jobs:
           python3 tests/native.py valve || failed=1
           python3 tests/native.py multilib || failed=1
           exit "$failed"
+      - name: Verify the original Valve amd64 client entrypoints offline
+        if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' && steps.valve.outcome == 'success' }}
+        run: python3 tests/steam64.py
       - name: Capture application startup and input with guest diagnostics
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         env:
@@ -160,7 +163,7 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(steam-start firefox-web windows firefox-browse qt-window kpty firefox firefox-url window-exit)
+          tests=(firefox-web windows firefox-browse qt-window kpty firefox firefox-url window-exit)
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
           # Lossless frames from fresh disposable profiles.
@@ -180,6 +183,25 @@ jobs:
           done
           exit "$failed"
 
+  steam-update:
+    # Let the updater run independently. Its clean VM never gets the audit
+    # executables, so both OTA runs must use the guest's own installation.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install distribution binaries on the disposable image builder
+        id: deps
+        run: bash host/native_deps.sh
+      - name: Assemble a clean diagnostic machine without preinstalled Valve files
+        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Follow the Steam window and restart on a persistent test disk
+        run: python3 -u tests/native.py steam-start
       - name: Save disposable Steam display diagnostics
         if: always()
         uses: actions/upload-artifact@v7

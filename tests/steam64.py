@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Isolated Steam amd64 startup. No NAT, login input or UI success claim."""
+import os
+import re
+import select
+import sys
+import tempfile
+import time
+
+from native import PROMPT, scheduler_snapshot, session
+
+VERSIONS = ("1792618285", "1797911173")
+VALVE_START = re.compile(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)")
+
+
+def launch(vm, version):
+    cmd = f"desktopuser /opt/audit/prepare-steam64 {version}; echo loader-rc=$?"
+    out = vm.run(cmd, f"Steam amd64 {version} staged on empty Home, UID 1000", timeout=90)
+    if "loader-rc=0" not in out.splitlines() or "not found" in out or "User fault" in out:
+        raise AssertionError("Steam amd64 dependency trace failed")
+    for lib in ("libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0"):
+        if not any(row.strip().startswith(lib + " => /lib/x86_64-linux-gnu/") for row in out.splitlines()):
+            raise AssertionError("Unresolved distribution dependency " + lib)
+
+    # New process and a clean environment. A loader listing alone cannot
+    # satisfy the Steam-owned startup marker below.
+    vm.process.stdin.write(b"xsession --steam; echo steam64-rc=$?\n")
+    vm.process.stdin.flush()
+    log = bytearray()
+    started = time.monotonic()
+    limit = started + 150
+    observed = None
+    try:
+        while time.monotonic() < limit:
+            if not select.select([vm.process.stdout], [], [], .25)[0]:
+                continue
+            data = os.read(vm.process.stdout.fileno(), 8192)
+            if not data:
+                raise RuntimeError("VM stopped in the amd64 client")
+            log.extend(data)
+            if len(log) > 1024 * 1024:
+                raise AssertionError("Excessive Steam output")
+            if any(s in log for s in (b"CPU fault", b"User fault", b"Halted.",
+                                      b"steam: child terminated by signal", b"steam: execve:",
+                                      b"The futex facility returned an unexpected error code")):
+                raise AssertionError("Fault or failed Steam process")
+            if observed is None and VALVE_START.search(log):
+                observed = time.monotonic()
+                # Allow time to collect the updater's network error on this
+                # intentionally disconnected VM. It may show a modal dialog.
+                limit = min(limit, observed + 12)
+            if log.endswith(PROMPT):
+                break
+        for marker in (b"X11 server and pixel readback OK",
+                       b"Steam updated client reused from Home, SHA256 OK",
+                       b"Starting Valve client on Usherb (steamrt64/steam, DISPLAY=:0)"):
+            if marker not in log:
+                raise AssertionError(f"Missing startup marker {marker!r}")
+        if observed is None:
+            raise AssertionError("No amd64 Valve client startup message")
+        if b"Starting Valve bootstrap" in log or b"Valve package SHA256 OK" in log:
+            raise AssertionError("The amd64 smoke test unexpectedly used the installer")
+        print("Valve amd64 ELF reached startup", version,
+              "after", round(observed - started, 2), "seconds. No login or game test.")
+    finally:
+        print(log[:5000].decode("ascii", "replace"), flush=True)
+        if len(log) > 5000:
+            print(log[max(5000, len(log) - 3000):].decode("ascii", "replace"), flush=True)
+        if observed is None and not log.endswith(PROMPT):
+            scheduler_snapshot(vm)
+
+
+def main():
+    versions = sys.argv[1:] or VERSIONS
+    failed = []
+    for version in versions:
+        if version not in VERSIONS:
+            raise SystemExit("Expected a pinned Valve client build number")
+        print("Testing Valve amd64 startup on fresh offline VM", version, flush=True)
+        try:
+            # session() defaults to snapshot disks. Each run discards its
+            # installation and uses a separate trace file on the builder.
+            with tempfile.TemporaryDirectory() as work:
+                previous = os.getcwd()
+                try:
+                    os.chdir(work)
+                    with session(nat=False, prefer_kvm=True) as vm:
+                        launch(vm, version)
+                finally:
+                    os.chdir(previous)
+        except (AssertionError, TimeoutError, RuntimeError) as error:
+            print(version, repr(error), flush=True)
+            failed.append(version)
+    if failed:
+        raise AssertionError("Steam amd64 startup failed for " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()

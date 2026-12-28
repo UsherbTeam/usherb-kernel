@@ -240,6 +240,8 @@ def collect():
         # Only the disposable diagnostic VM has the signed i386 bootstrap.
         # It is outside PATH. desktopuser drops privileges before exec.
         volume.files["/opt/audit/steam"] = Path(os.environ["USHERB_ELF_AUDIT"]).read_bytes()
+        from steam64_audit import add_steam64_audit
+        add_steam64_audit(volume)
     volume.versions()
     print("Native payload", len(volume.files), "files,",
           sum(map(len, volume.files.values())) >> 20, "MiB")
