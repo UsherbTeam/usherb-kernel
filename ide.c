@@ -122,14 +122,19 @@ static unsigned drive_sectors(int slave)
    READ MULTIPLE block size when enabled, otherwise plain READ SECTORS. */
 static unsigned native_limit, native_block;
 
+static unsigned multiple_count(const uint16_t id[256])
+{
+    unsigned n = id[59] & 255;
+    return (id[59] & 0x100) && n && n <= 128 &&
+           n <= (id[47] & 255) && !(n & (n - 1)) ? n : 1;
+}
+
 unsigned ide_native_sectors(void)
 {
     uint16_t id[256];
     native_limit = identify(SECONDARY, 1, id);
     if (!native_limit || native_limit > (1u << 24)) return native_limit = 0;
-    unsigned n = id[59] & 255;
-    native_block = (id[59] & 0x100) && n && n <= 128 &&
-                   n <= (id[47] & 255) && !(n & (n - 1)) ? n : 1;
+    native_block = multiple_count(id);
     return native_limit;
 }
 
@@ -168,8 +173,44 @@ int ide_native_read(unsigned lba, unsigned count, void *data)
    LBA 0xffffff is the final sector of v2. Bits 27:24 in the low nibble
    of the drive/head register stay zero even for the last transfer. */
 _Static_assert(HOME_V2_SECTORS <= (1u << 24), "IDE 1:0 LBA range");
-static unsigned home_limit;
-static int home_writable;
+static unsigned home_limit, home_block;
+static int home_writable, home_pio32;
+
+/* 32-bit PIO is a controller feature. Linux v6.12 drivers/ata/ata_piix.c
+   assigns the PIIX3 and PIIX4 (including VMware) the BMDMA32 port ops.
+   Probe only bus 0, function 1, with the secondary channel in legacy mode.
+   Other controllers retain the original 16-bit transfers. */
+static uint32_t pci_in(uint16_t port)
+{
+    uint32_t value;
+    __asm__ volatile ("inl %1,%0" : "=a"(value) : "d"(port));
+    return value;
+}
+
+static void pci_address(uint32_t value)
+{
+    __asm__ volatile ("outl %0,%1" :: "a"(value), "d"((uint16_t)0xcf8));
+}
+
+static int piix_secondary(void)
+{
+    uint32_t saved = pci_in(0xcf8);
+    int found = 0;
+    for (unsigned slot = 0; slot < 32; ++slot) {
+        uint32_t device = 0x80000100u | (slot << 11);
+        pci_address(device);
+        uint32_t id = pci_in(0xcfc);
+        if (id != 0x70108086 && id != 0x71118086) continue;
+        pci_address(device | 4);
+        if (!(pci_in(0xcfc) & 1)) continue;
+        pci_address(device | 8);
+        if ((pci_in(0xcfc) & 0xffff0400u) != 0x01010000u) continue;
+        found = 1;
+        break;
+    }
+    pci_address(saved);
+    return found;
+}
 
 static int home_select(void)
 {
@@ -177,6 +218,13 @@ static int home_select(void)
     return wait_device(SECONDARY, 0) || (in8(SECONDARY + 6) & 0x10);
 }
 
+/* PIO32 selection and DRQ grouping adapted from ata_sff_data_xfer32 and
+ * ata_pio_sectors in Linux v6.12 drivers/ata/libata-sff.c, GPL-2.0-or-later.
+ * Copyright 2003-2006 Red Hat, Inc.  All rights reserved.
+ * Copyright 2003-2006 Jeff Garzik
+ * https://github.com/torvalds/linux/blob/v6.12/drivers/ata/libata-sff.c
+ * Transfer only whole sectors. Never change the negotiated multiple count
+ * or replay a command that might already have written data. */
 int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
 {
     if (!data || !count || lba >= home_limit || count > home_limit - lba ||
@@ -190,11 +238,20 @@ int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
         out8(SECONDARY + 3, lba);
         out8(SECONDARY + 4, lba >> 8);
         out8(SECONDARY + 5, lba >> 16);
-        out8(SECONDARY + 7, write ? 0x30 : 0x20);
-        for (unsigned i = 0; i < batch; ++i) {
+        /* Small metadata writes (including each one-sector selector) keep
+           their ordinary commands. Group complete data DRQs when enabled. */
+        unsigned group = batch >= home_block && !(batch % home_block) ? home_block : 1;
+        out8(SECONDARY + 7, group > 1 ? (write ? 0xc5 : 0xc4) : (write ? 0x30 : 0x20));
+        for (unsigned left = batch; left; left -= group) {
             if (wait_device(SECONDARY, 1)) return -1;
-            size_t words = SECTOR / 2;
-            if (write)
+            size_t words = group * (SECTOR / (home_pio32 ? 4 : 2));
+            if (home_pio32 && write)
+                __asm__ volatile ("cld; rep outsl" : "+S"(p), "+c"(words)
+                                  : "d"((uint16_t)SECONDARY) : "memory");
+            else if (home_pio32)
+                __asm__ volatile ("cld; rep insl" : "+D"(p), "+c"(words)
+                                  : "d"((uint16_t)SECONDARY) : "memory");
+            else if (write)
                 __asm__ volatile ("cld; rep outsw" : "+S"(p), "+c"(words)
                                   : "d"((uint16_t)SECONDARY) : "memory");
             else
@@ -214,7 +271,8 @@ int ide_home_probe(void)
     static const uint8_t v2[SECTOR] = "USHERB-HOME-2";
     uint16_t id[256];
     uint8_t tag[SECTOR];
-    home_writable = 0;
+    home_writable = home_pio32 = 0;
+    home_block = 1;
     home_limit = identify(SECONDARY, 0, id);
     if (home_limit != HOME_V1_SECTORS && home_limit != HOME_V2_SECTORS) {
         home_limit = 0;
@@ -224,6 +282,17 @@ int ide_home_probe(void)
     if (ide_home_transfer(0, 1, tag, 0) || memcmp(tag, expected, SECTOR)) {
         home_limit = 0;
         return -1;
+    }
+    if (piix_secondary()) {
+        home_pio32 = 1;
+        home_block = multiple_count(id);
+        /* Require the wide data port to reproduce the complete marker
+           before enabling a single write. */
+        memset(tag, 0xff, sizeof tag);
+        if (ide_home_transfer(0, 1, tag, 0) || memcmp(tag, expected, SECTOR)) {
+            home_limit = 0;
+            return -1;
+        }
     }
     home_writable = 1;
     return home_limit;

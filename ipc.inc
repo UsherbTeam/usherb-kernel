@@ -71,7 +71,12 @@ struct rights {
  * including an empty one. A sibling may reuse the original fd numbers. */
 struct pending_send { int saved; struct rights batch; };
 
+/* Wake counters live on the object, not the descriptor number. A complete
+ * drain and refill can occur between two scans, including via another fd. */
+struct ep_wakes { uint64_t input, output; };
+
 struct endpoint {
+    struct ep_wakes wakes;
     enum { UNUSED, FRESH, LISTENER, CONNECTED, CLOSING } state;
     unsigned type;
     struct endpoint *peer, *pending[BACKLOG];
@@ -98,10 +103,18 @@ struct sem_set {
 enum { NSETS = 8, NWATCH = 64 };
 #endif
 struct poll_event { unsigned events; uint64_t data; } __attribute__((packed));
-_Static_assert(sizeof(struct poll_event) == 12, "x86-64 epoll_event");
-/* EPOLLET remains unsupported, so the high bit is available internally. */
-enum { WATCH_ONESHOT = 1u << 30, WATCH_DISARMED = 1u << 31 };
-struct watch { struct file *file; int fd; struct poll_event event; };
+/* Linux v6.8 include/uapi/linux/eventpoll.h. i386 aligns the 64-bit data
+ * member at four bytes naturally. x86-64 packs it to the same wire format. */
+_Static_assert(sizeof(struct poll_event) == 12 && offsetof(struct poll_event, data) == 4,
+               "Linux i386 and x86-64 epoll_event");
+_Static_assert(NFD <= UINT16_MAX && NSETS <= 64, "epoll watch index widths");
+enum { WATCH_ONESHOT = 1u << 30, WATCH_EDGE = 1u << 31, WATCH_DISARMED = 0x8000 };
+struct watch {
+    struct file *file;
+    struct poll_event event;
+    uint16_t fd, delivered; /* low poll bits, or WATCH_DISARMED after ONESHOT */
+    struct ep_wakes seen;
+};
 struct pollset { unsigned used, cursor, count; struct watch watch[NWATCH]; };
 
 /* Identity mapped, supervisor-only. No scheduler switch occurs during a
@@ -113,6 +126,8 @@ struct ipc_pool {
     unsigned char ip_scratch[65536]; /* scatter/gather, only during a VFS call */
 #endif
     struct pollset sets[NSETS];
+    uint64_t subscribers[NOPEN]; /* bitmap of sets, not of descriptor numbers */
+    struct ep_wakes file_wakes[NOPEN], pipe_wakes[NPIPE];
     struct channel pipes[NPIPE];
     struct endpoint endpoints[NSOCK];
     struct binding bindings[NSOCK];
@@ -194,10 +209,12 @@ static long event_io(struct file *f, char *buf, size_t count, int writing)
         if (value == UINT64_MAX) return -EINVAL;
         if (value >= UINT64_MAX - f->counter) return would_block(f, 0);
         f->counter += value;
+        ++ipc->file_wakes[f - files].input;
     } else {
         if (!f->counter) return would_block(f, 0);
         value = f->semaphore ? 1 : f->counter;
         f->counter -= value;
+        ++ipc->file_wakes[f - files].output;
         memcpy(buf, &value, sizeof value);
     }
     return sizeof value;
@@ -808,6 +825,8 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     accepted->name = listener->name;
     link_endpoints(s, accepted, listener->listener_pid);
     listener->pending[listener->waiting++] = accepted;
+    ++listener->wakes.input;
+    ++s->wakes.output;
     return 0;
 }
 
@@ -887,8 +906,16 @@ static int socket_shutdown(struct endpoint *s, unsigned how)
 {
     if (how > 2) return -EINVAL;
     if (s->state != CONNECTED) return -ENOTCONN;
-    if (how != 1) { s->no_read = 1; clear_rx(s); }
-    if (how != 0) s->no_write = 1;
+    if (how != 1 && !s->no_read) {
+        s->no_read = 1;
+        clear_rx(s);
+        ++s->wakes.input;
+        if (s->peer) ++s->peer->wakes.output;
+    }
+    if (how != 0 && !s->no_write) {
+        s->no_write = 1;
+        if (s->peer) ++s->peer->wakes.input;
+    }
     return 0;
 }
 
@@ -1081,6 +1108,7 @@ static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigne
 
 static void consume_socket(struct endpoint *s, size_t n, int delivered)
 {
+    int full = s->rx.length == PIPE_SIZE || s->batches == MAX_BATCH;
     if (delivered) {
         struct rights *r = s->rights;
         release_rights(r);
@@ -1096,6 +1124,8 @@ static void consume_socket(struct endpoint *s, size_t n, int delivered)
         for (unsigned i = 0; i < s->batches; ++i)
             if (s->rights[i].skip) s->rights[i].skip -= n;
     queue_consume(&s->rx, n);
+    if (full && s->peer && s->rx.length < PIPE_SIZE && s->batches < MAX_BATCH)
+        ++s->peer->wakes.output;
 }
 
 /* Shared path for read[v], write[v], recv[from|msg] and send[to|msg].
@@ -1179,6 +1209,7 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
             dest->rights[dest->batches++] = outgoing;
         }
         q->length += total;
+        ++dest->wakes.input; /* includes a zero-length packet */
     } else {
         if (m) m->controllen = deliver ? deliver_control(s, io, flags) : 0;
         if (!(flags & MSG_PEEK)) consume_socket(s, consumed, deliver);
@@ -1326,10 +1357,40 @@ static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsig
     }
 }
 
-/* Level-triggered epoll. Each subscription is identified by the original
- * fd number AND the open description. A final release removes all its
- * subscriptions. Watches neither own references nor allow nesting. */
+/* Semantics follow Linux v6.8 fs/eventpoll.c (ep_poll_callback, ep_modify,
+ * ep_send_events), fs/eventfd.c and fs/pipe.c. The kernel is serialized.
+ * Producers record wakeups in O(1). Only poll/wait scans a requested set.
+ * A watch is identified by (open description, original descriptor number).
+ * Watches neither pin open descriptions nor permit nesting. */
 static short file_poll(struct file *f, short events);
+
+static struct ep_wakes ep_wakes_for(struct file *f)
+{
+    if (f->kind == SOCKET_NODE) return f->socket->wakes;
+    if (f->kind == PIPE_NODE) return ipc->pipe_wakes[f->pipe - ipc->pipes];
+    return ipc->file_wakes[f - files];
+}
+
+/* Non-IPC input can arrive on a later timer or network tick. Remember a
+ * successful drain or a would-block result before the next epoll scan.
+ * An ordinary partial read, peek or permanently readable EOF is not an edge. */
+static long ep_after_io(struct file *f, long result, int writing)
+{
+    if (!ipc->subscribers[f - files]) return result;
+    if (result < 0 && result != -EAGAIN && result != VFS_RETRY) return result;
+    short bit = writing ? OUT : IN;
+    if (!(file_poll(f, bit) & bit)) {
+        struct ep_wakes *wakes = &ipc->file_wakes[f - files];
+        if (writing) ++wakes->output;
+        else ++wakes->input;
+    }
+    return result;
+}
+
+static uint64_t ep_bit(const struct pollset *set)
+{
+    return UINT64_C(1) << (set - ipc->sets);
+}
 
 /* Store a dense prefix. Browser workers typically watch only a handful of
  * fds. Preserve the next ready position when a watch disappears. */
@@ -1345,9 +1406,18 @@ static void remove_watch(struct pollset *set, unsigned slot)
 
 static void unwatch(struct file *f)
 {
-    for (unsigned i = 0; i < NSETS; ++i) {
-        struct pollset *set = &ipc->sets[i];
-        if (!set->used) continue;
+    if (f->kind == EPOLL_NODE) {
+        struct pollset *set = f->set;
+        uint64_t keep = ~ep_bit(set);
+        for (unsigned i = 0; i < set->count; ++i)
+            ipc->subscribers[set->watch[i].file - files] &= keep;
+        return;
+    }
+    uint64_t mask = ipc->subscribers[f - files];
+    ipc->subscribers[f - files] = 0;
+    while (mask) {
+        struct pollset *set = &ipc->sets[__builtin_ctzll(mask)];
+        mask &= mask - 1;
         for (unsigned j = set->count; j; --j)
             if (set->watch[j - 1].file == f) remove_watch(set, j - 1);
     }
@@ -1384,7 +1454,8 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
     if (op != 2) {
         if (!user_ok(addr, sizeof event)) return -EFAULT;
         memcpy(&event, (const void *)addr, sizeof event);
-        if (event.events & ~(IN | OUT | ERR | HUP | RDNORM | WRNORM | RDHUP | 2u | WATCH_ONESHOT))
+        if (event.events & ~(IN | OUT | ERR | HUP | RDNORM | WRNORM | RDHUP | 2u |
+                             WATCH_ONESHOT | WATCH_EDGE))
             return -EOPNOTSUPP;
     }
     struct pollset *set = e->set;
@@ -1392,13 +1463,22 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
         struct watch *w = &set->watch[i];
         if (w->file != f || w->fd != fd) continue;
         if (op == 1) return -EEXIST;
-        if (op == 2) remove_watch(set, i);
-        else w->event = event;
+        if (op == 2) {
+            remove_watch(set, i);
+            /* A duplicated fd may still name the same open description. */
+            for (unsigned j = 0; j < set->count; ++j)
+                if (set->watch[j].file == f) return 0;
+            ipc->subscribers[f - files] &= ~ep_bit(set);
+        } else {
+            /* MOD rearms even when the file is continuously ready. */
+            *w = (struct watch){ .file = f, .fd = fd, .event = event };
+        }
         return 0;
     }
     if (op != 1) return -ENOENT;
     if (set->count == NWATCH) return -ENOSPC;
-    set->watch[set->count++] = (struct watch){ f, fd, event };
+    set->watch[set->count++] = (struct watch){ .file = f, .fd = fd, .event = event };
+    ipc->subscribers[f - files] |= ep_bit(set);
     return 0;
 }
 
@@ -1409,13 +1489,31 @@ static int epoll_scan(struct pollset *set, unsigned long dst, int limit)
     for (unsigned i = 0; i < set->count; ++i) {
         struct watch *w = &set->watch[index];
         if (++index == set->count) index = 0;
-        if (w->event.events & WATCH_DISARMED) continue;
+        if (w->delivered == WATCH_DISARMED) continue;
         struct poll_event out = w->event;
-        out.events = file_poll(w->file, out.events);
-        if (!out.events) continue;
-        if (!limit) return 1; /* polling the epoll descriptor itself */
-        if (w->event.events & WATCH_ONESHOT) w->event.events = WATCH_DISARMED;
+        uint16_t ready = (uint16_t)file_poll(w->file, (short)out.events);
+        unsigned flags = w->event.events;
+        struct ep_wakes now = {0};
+        if (flags & WATCH_EDGE) {
+            /* Withdrawn readiness is no longer latched. New arrivals can
+               also wake a queue which was never observed to be empty. */
+            w->delivered &= ready;
+            if (!ready) continue;
+            now = ep_wakes_for(w->file);
+            if (!(ready & ~w->delivered) &&
+                !((ready & (IN | RDNORM | HUP)) && now.input != w->seen.input) &&
+                !((ready & (OUT | WRNORM | ERR)) && now.output != w->seen.output))
+                continue;
+        }
+        if (!ready) continue;
+        if (!limit) return 1; /* poll(epfd) never consumes or disarms */
+        out.events = ready;
         memcpy((void *)dst, &out, sizeof out);
+        if (flags & WATCH_ONESHOT) w->delivered = WATCH_DISARMED;
+        else if (flags & WATCH_EDGE) {
+            w->delivered = ready;
+            w->seen = now;
+        }
         dst += sizeof out;
         set->cursor = index;
         if (++count == limit) break;

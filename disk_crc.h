@@ -23,11 +23,14 @@ static void disk_crc_init(struct disk_crc *t)
         }
 }
 
-static uint32_t disk_crc32(const struct disk_crc *t, const void *data, unsigned length)
+/* A short Home block may gain initialized sectors by append. Continue
+   from the finalized checksum of the verified prefix without rescanning. */
+static inline uint32_t disk_crc32_extend(const struct disk_crc *t, uint32_t previous,
+                                        const void *data, unsigned length)
 {
     const unsigned char *p = data;
     const uint32_t (*s)[256] = t->slice;
-    uint32_t c = ~0u;
+    uint32_t c = ~previous;
     while (length >= 8) {
         uint32_t a, b;
         /* Unaligned little-endian reads, with no aliasing assumptions. */
@@ -43,5 +46,10 @@ static uint32_t disk_crc32(const struct disk_crc *t, const void *data, unsigned 
     }
     while (length--) c = s[0][(c ^ *p++) & 255] ^ (c >> 8);
     return ~c;
+}
+
+static uint32_t disk_crc32(const struct disk_crc *t, const void *data, unsigned length)
+{
+    return disk_crc32_extend(t, 0, data, length);
 }
 #endif

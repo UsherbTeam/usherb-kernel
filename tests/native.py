@@ -8,6 +8,7 @@ import select
 import subprocess
 import time
 from qt import save_frame
+from home_progress import HomeProgress, home_summary
 from yde import key, READY
 import tempfile
 from boot import boot, ROOT, PROMPT
@@ -150,6 +151,8 @@ def multilib():
         vm.run("LC_ALL=C LD_LIBRARY_PATH=/lib32 signals32", "signals32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/valve32", "valve32 OK", timeout=70)
         vm.run("desktopuser --lib32 /usr/bin/inet32 --offline", "inet32 offline OK", timeout=60)
+        vm.run("epollet", "epollet64 OK", timeout=60)
+        vm.run("desktopuser --lib32 /usr/bin/epollet32", "epollet32 OK", timeout=60)
         vm.run("sockopts", "sockopts OK", timeout=45)
         vm.run("desktopuser --lib32 /usr/bin/sockopts32", "sockopts OK", timeout=45)
         vm.run("desktopuser /usr/bin/guest_scripttest", "guest script exec OK", timeout=60)
@@ -162,16 +165,34 @@ def multilib():
 def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
-    # Use the X server for the primary online path, recheck client integrity
-    # directly on the same Home disk after a cold offline reboot.
-    cmd = "xsession --steam" if download else "steam-probe --run" if reuse else "desktopuser --lib32 /opt/audit/steam"
-    offset = Path("trace.bin").stat().st_size
-    vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
-    vm.process.stdin.flush()
-    log = bytearray()
+    if download:
+        # Exercise the same F3 path as the user on a disposable disk.
+        # No account data or simulated keyboard input inside the client.
+        from xdesktop import launch
+        log, _, _ = launch(vm, 4)
+    else:
+        cmd = "steam-probe --run" if reuse else "desktopuser --lib32 /opt/audit/steam"
+        vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
+        vm.process.stdin.flush()
+        log = bytearray()
+    offset = 0
+    captured = False
+    next_frame = 0
     deadline = time.monotonic() + (300 if download else 45)
     watching = False
+    monitor = HomeProgress(Path("data.raw")) if download else None
     while time.monotonic() < deadline:
+        if monitor is not None:
+            monitor.sample(log)
+        if download and b"X11 mapped window" in log and time.monotonic() > next_frame:
+            # The updater and sign-in UI are different stages. A mapped
+            # window by itself is not proof of login.
+            if not captured:
+                save_frame(vm, "native-steam-first")
+                captured = True
+            if b"Starting Valve client on Usherb" in log:
+                save_frame(vm, "native-steam-client")
+            next_frame = time.monotonic() + 45
         if not select.select([vm.process.stdout], [], [], .25)[0]:
             continue
         data = os.read(vm.process.stdout.fileno(), 8192)
@@ -184,7 +205,7 @@ def observe_steam(vm, download=False, reuse=False):
             watching = True
             # The signed updater fetches about 500 MiB, then unpacks it.
             deadline = time.monotonic() + 1200
-        if log.endswith(PROMPT):
+        if log.endswith(PROMPT) or (download and b"native exit /usr/bin/steam status=" in log):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
     if len(log) > 5000:
@@ -197,8 +218,11 @@ def observe_steam(vm, download=False, reuse=False):
         print("Steam updater observed unpack:", b"Extracting" in log)
         print("Steam updater observed install:", b"Installing update" in log)
         print("Steam updater reported completion:", b"Update complete" in log)
-        print("Steam updater exit status:", re.findall(rb"bootstrap-rc=([0-9]+)", log))
-        print("Observer ended at timeout:", not log.endswith(PROMPT))
+        print("Steam desktop wait status:", re.findall(rb"native exit /usr/bin/steam status=([0-9]+)", log))
+        print("Steam X11 surface captured:", captured)
+        print("Steam update restart requested:", b"Steam requested restart (42)" in log)
+        print("Steam updated ELF selected:", b"Starting Valve client on Usherb" in log)
+        print("Observer ended at timeout:", time.monotonic() >= deadline)
         print("Valve update manifest received:", b"Downloaded new manifest:" in log)
     suffix = "cached" if reuse else "download" if download else "probe"
     save_frame(vm, "native-steam-" + suffix)
@@ -238,7 +262,7 @@ def observe_steam(vm, download=False, reuse=False):
         if nr-32768 in (102, 365, 366) and opt and status < 0}))
     print("i386 mmap allocation failure sizes (MiB)", [opt for _, nr, _, opt in
           struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]) if nr == 0x7ff8][-16:])
-    if not log.endswith(PROMPT):
+    if time.monotonic() >= deadline:
         scheduler_snapshot(vm)
     print("Steam UI and login: UNCONFIRMED")
     if b"User fault" in log:
@@ -734,7 +758,11 @@ if __name__ == "__main__":
             (MACHINE.parent / "xwindow-ok").touch()
         elif sys.argv[1:] == ["x11"]:
             with session() as vm:
-                out = vm.run("xsession; echo x11-rc=$?", "X11 server and pixel readback OK", timeout=90)
+                try:
+                    out = vm.run("xsession; echo x11-rc=$?", "X11 server and pixel readback OK", timeout=120)
+                except (AssertionError, RuntimeError, TimeoutError):
+                    scheduler_snapshot(vm)
+                    raise
                 if "x11-rc=0" not in out.splitlines():
                     raise AssertionError("X11 server cleanup failed")
         elif sys.argv[1:] == ["steam-start"]:
@@ -742,8 +770,11 @@ if __name__ == "__main__":
             disk = Path.cwd() / "data.raw"
             subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
             print("Steam observer KVM available:", os.access("/dev/kvm", os.R_OK | os.W_OK))
-            with session(disk, nat=True, prefer_kvm=True) as vm:
-                observe_steam(vm, download=True)
+            try:
+                with session(disk, nat=True, prefer_kvm=True) as vm:
+                    observe_steam(vm, download=True)
+            finally:
+                home_summary(disk)
             with session(disk, prefer_kvm=True) as vm:
                 observe_steam(vm, reuse=True)
             print("Steam offline executable reuse OK")

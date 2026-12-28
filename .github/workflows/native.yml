@@ -159,7 +159,7 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(firefox-web steam-start windows firefox-browse qt-window kpty firefox firefox-url window-exit)
+          tests=(steam-start firefox-web windows firefox-browse qt-window kpty firefox firefox-url window-exit)
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
           # Lossless frames from fresh disposable profiles.
@@ -178,3 +178,12 @@ jobs:
             fi
           done
           exit "$failed"
+
+      - name: Save disposable Steam display diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: steam-window-diagnostics
+          path: build/native-steam-*.png
+          retention-days: 7
+          if-no-files-found: ignore

@@ -13,7 +13,11 @@ gcc -O2 -Wall -Wextra tests/svga_gl.c -o build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
-gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
+gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/epollet.c -o build/epollet
+gcc -O2 -Wall -Wextra -m32 -fPIE -pie tests/epollet.c -o build/epollet32
+./build/epollet
+./build/epollet32
 for test in pty home guest_script resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done

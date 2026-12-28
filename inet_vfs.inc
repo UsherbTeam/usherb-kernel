@@ -133,6 +133,7 @@ static long ip_vectors(struct file *f, const struct vector *v, size_t count,
     int rc = writing ? inet_send(f->inet.id, data, bytes, ip, ip_port(&address)) :
                        inet_recv(f->inet.id, data, bytes, address.ip, &port,
                                  (flags & (MSG_PEEK | MSG_TRUNC)) | (udp ? MSG_TRUNC : 0));
+    ep_after_io(f, rc, writing);
     if (rc == -EAGAIN) return ip_retry(f, writing, flags, rc);
     if (rc < 0 || writing) return rc;
     size_t take = bytes < (unsigned)rc ? bytes : (unsigned)rc;
@@ -325,6 +326,7 @@ static long ip_call(long nr, struct file *f, unsigned long b, unsigned long c,
         TRY(ip_in(b, c, &a));
         if (nr == 49) return inet_bind(id, a.ip, ip_port(&a));
         int rc = inet_connect(id, a.ip, ip_port(&a));
+        if (rc == -115) ++ipc->file_wakes[f - files].output;
         return rc == -115 || rc == -114 ? ip_retry(f, 1, 0, rc) : rc;
     }
     case 44: case 45: {

@@ -70,9 +70,11 @@ struct volume {
     uint16_t names[NAME_BUCKETS], sibling[FILES + 1];
     uint16_t maps[MAP_BUCKETS], next[BLOCKS], allocated[FILES + 1];
     struct disk_crc crc_table;
-    /* Last verified data block, shared by successive 4 KiB mmap reads. */
-    unsigned cached;
-    uint8_t buf[V2_BLOCK];
+    /* Tags are physical block IDs plus one. Only the initialized prefix
+       of a short block is valid. Keep archive input and link resolution
+       independent from the output buffer, even for alternating 4 KiB I/O. */
+    unsigned cached, input[2], victim;
+    uint8_t buf[V2_BLOCK], read_buf[2][V2_BLOCK];
 };
 _Static_assert(sizeof(struct selector) == 512 && sizeof(struct page) == 1024 &&
                sizeof(struct inode) == 268 && sizeof(struct block) == 8,
@@ -591,7 +593,7 @@ static int create_node(const char *p, unsigned type, unsigned mode, unsigned mar
     if (target) {
         ++vol->links;
         vol->cached = 0;
-        memset(vol->buf, 0, block_bytes);
+        memset(vol->buf, 0, 512);
         strcpy((char *)vol->buf, target);
         if (write_block(id, 0, NONE, 512)) return failed();
     }
@@ -619,6 +621,12 @@ int home_session_dir(const char *p, int create)
     return id && node(id)->type == DIR && (*mode_word(id) & 0xc000) == 0xc000 ? 0 : -17;
 }
 
+static void invalidate_input(unsigned b)
+{
+    for (unsigned i = 0; i < 2; ++i)
+        if (vol->input[i] == b + 1) vol->input[i] = 0;
+}
+
 static void retire(unsigned b)
 {
     struct block *m = block(b);
@@ -631,6 +639,7 @@ static void retire(unsigned b)
     touch_block(b);
     vol->pending[vol->retired++] = b;
     if (vol->cached == b + 1) vol->cached = 0;
+    invalidate_input(b);
 }
 
 static void discard(unsigned id, unsigned first)
@@ -723,18 +732,37 @@ static unsigned stored_bytes(unsigned b)
     return block_bytes;
 }
 
+static int load_verified(unsigned b, uint8_t *buf)
+{
+    unsigned bytes = stored_bytes(b);
+    if (!bytes || ide_home_transfer(data_lba(b), bytes / 512, buf, 0) ||
+        checksum(buf, bytes) != block(b)->crc) return failed();
+    return 0;
+}
+
+/* Return only the stored prefix. Callers synthesize zeros for any portion
+   of a sparse read beyond it. Invalidate the tag before starting I/O. */
+static const uint8_t *read_input(unsigned b)
+{
+    if (vol->cached == b + 1) return vol->buf;
+    for (unsigned i = 0; i < 2; ++i)
+        if (vol->input[i] == b + 1) {
+            vol->victim = i ^ 1;
+            return vol->read_buf[i];
+        }
+    unsigned i = vol->victim;
+    vol->input[i] = 0;
+    if (load_verified(b, vol->read_buf[i])) return NULL;
+    vol->input[i] = b + 1;
+    vol->victim ^= 1;
+    return vol->read_buf[i];
+}
+
 static int read_block(unsigned b)
 {
     if (vol->cached == b + 1) return 0;
     vol->cached = 0;
-    if (hole(b)) {
-        memset(vol->buf, 0, block_bytes);
-        return 0;
-    }
-    unsigned bytes = stored_bytes(b);
-    if (ide_home_transfer(data_lba(b), bytes / 512, vol->buf, 0) ||
-        checksum(vol->buf, bytes) != block(b)->crc) return failed();
-    if (bytes < block_bytes) memset(vol->buf + bytes, 0, block_bytes - bytes);
+    if (load_verified(b, vol->buf)) return -5;
     vol->cached = b + 1;
     return 0;
 }
@@ -747,11 +775,20 @@ int home_readlink(const char *p, char target[512])
     int id = home_ino(p);
     if (id < 0 || !home_is_link(id)) return 0;
     unsigned b = *find_block(id, 0);
-    if (b == NONE || read_block(b)) return -5;
+    const uint8_t *input = read_input(b);
+    if (!input) return -5;
     unsigned n = file_size(id);
-    memcpy(target, vol->buf, n);
+    memcpy(target, input, n);
     target[n] = 0;
     return strlen(target) == n ? id : -5;
+}
+
+static unsigned output_bytes(unsigned id, unsigned logical, unsigned end)
+{
+    struct prefix *p = short_block(id);
+    if (m3 && (!p->sectors || p->logical == logical))
+        return (end + 511u) & ~511u;
+    return block_bytes;
 }
 
 /* Data is never overwritten in place. A replacement keeps one spare
@@ -761,10 +798,8 @@ static int write_block(unsigned id, unsigned logical, unsigned old, unsigned end
 {
     if (!vol->available || (old == NONE && vol->available == 1)) return -28;
     unsigned b = vol->free[--vol->available];
-    unsigned bytes = block_bytes;
+    unsigned bytes = output_bytes(id, logical, end);
     struct prefix *p = short_block(id);
-    if (m3 && (!p->sectors || p->logical == logical))
-        bytes = (end + 511u) & ~511u;
     if (ide_home_transfer(data_lba(b), bytes / 512, vol->buf, 1))
         return failed();
     if (old != NONE) retire(old);
@@ -833,8 +868,11 @@ int home_truncate(const char *p, unsigned long size)
             if (!hole(old)) {
                 if (read_block(old)) return -5;
                 vol->cached = 0;
-                memset(vol->buf + size % block_bytes, 0, block_bytes - size % block_bytes);
-                int r = write_block(id, logical, old, size % block_bytes);
+                unsigned end = size % block_bytes;
+                unsigned keep = stored_bytes(old);
+                if (keep > end) keep = end;
+                memset(vol->buf + keep, 0, output_bytes(id, logical, end) - keep);
+                int r = write_block(id, logical, old, end);
                 if (r) return r;
             }
         }
@@ -880,11 +918,16 @@ long home_read(const char *p, unsigned long offset, void *data, unsigned long by
         unsigned pos = offset % block_bytes, len = block_bytes - pos;
         if (len > bytes - done) len = bytes - done;
         unsigned b = *find_block(id, offset / block_bytes);
-        if (hole(b)) memset((uint8_t *)data + done, 0, len);
-        else {
-            if (read_block(b)) return done ? (long)done : -5;
-            memcpy((uint8_t *)data + done, vol->buf + pos, len);
+        unsigned stored = stored_bytes(b), part = 0;
+        uint8_t *dest = (uint8_t *)data + done;
+        if (pos < stored) {
+            const uint8_t *input = read_input(b);
+            if (!input) return done ? (long)done : -5;
+            part = stored - pos;
+            if (part > len) part = len;
+            memcpy(dest, input + pos, part);
         }
+        if (part < len) memset(dest + part, 0, len - part);
         offset += len;
         done += len;
     }
@@ -909,24 +952,30 @@ long home_write(const char *p, unsigned long offset, const void *data, unsigned 
             durable = done;
         }
         if (old == NONE && vol->available <= 1) break;
-        if (len != block_bytes && read_block(old)) return durable ? (long)durable : -5;
+        unsigned start = stored_bytes(old);
+        if (start && len != block_bytes && read_block(old)) return durable ? (long)durable : -5;
         vol->cached = 0;
+        if (pos > start) memset(vol->buf + start, 0, pos - start);
         memcpy(vol->buf + pos, (const uint8_t *)data + done, len);
         unsigned end = pos + len;
-        /* An overwrite cannot discard still-live bytes after the write. */
-        if (end < stored_bytes(old)) end = stored_bytes(old);
+        /* An overwrite cannot discard still-live bytes after the write.
+           Clear only the padding that will actually reach the disk. */
+        if (end < start) end = start;
+        unsigned rounded = output_bytes(id, logical, end);
+        if (rounded > end) memset(vol->buf + end, 0, rounded - end);
         int r = 0;
-        if (!hole(old) && pos >= stored_bytes(old)) {
+        if (start && pos >= start) {
             /* The previous selector cannot address sectors past the
                stored prefix. Append there without recopying existing
                sectors. A torn append leaves the old prefix intact. */
-            unsigned start = stored_bytes(old), rounded = (end + 511u) & ~511u;
+            invalidate_input(old);
             if (ide_home_transfer(data_lba(old) + start / 512, (rounded - start) / 512,
                                   vol->buf + start, 1)) {
                 failed();
                 return durable ? (long)durable : -5;
             }
-            block(old)->crc = checksum(vol->buf, rounded);
+            block(old)->crc = disk_crc32_extend(&vol->crc_table, block(old)->crc,
+                                              vol->buf + start, rounded - start);
             short_block(id)->sectors = rounded == block_bytes ? 0 : rounded / 512;
             touch_block(old);
             vol->cached = old + 1;

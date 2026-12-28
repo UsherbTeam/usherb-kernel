@@ -8,7 +8,7 @@ from windows import pixel, controls, crop
 from yde import READY, key
 
 
-def run_xclock(vm):
+def launch(vm, slot):
     vm.process.stdin.write(b"ushell2 1280x720\n")
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
@@ -36,11 +36,16 @@ def run_xclock(vm):
 
     base = wait("desktop", lambda f: pixel(f, 395, 180) == 0x66e4d4)
     key(vm, "f3")
-    for row in range(6):
+    for row in range(slot + 1):
         if row:
             key(vm, "down")
-        wait("F3 xclock", lambda f: pixel(f, 519, 245 + row*44) == 0x7c9cff)
+        wait("F3 selection", lambda f: pixel(f, 519, 245 + row*44) == 0x7c9cff)
     key(vm, "ret")
+    return data, base, wait
+
+
+def run_xclock(vm):
+    data, base, wait = launch(vm, 5)
     wall = crop(base, 4, 80, 16, 512)
 
     def shown(f):

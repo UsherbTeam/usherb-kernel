@@ -216,12 +216,26 @@ int vfs_readable(int fd) { return file_readable(get(fd)); }
 static short file_poll(struct file *f, short events)
 {
     if (!f) return NVAL;
+    /* Adapted from Linux v6.8 fs/pipe.c, pipe_poll (GPL-2.0-only).
+       An empty pipe with no writers signals HUP, not readable data. */
+    if (f->kind == PIPE_NODE) {
+        struct channel *q = f->pipe;
+        short ready = 0;
+        if ((f->flags & 3) != 1) {
+            if (q->length) ready |= events & (IN | RDNORM);
+            int hung = !q->writers;
 #ifdef NATIVE_DESKTOP
-    if (f->kind == PIPE_NODE && !f->pipe->writers && fifo_meta(f->pipe)->ino) {
-        short ready = f->pipe->length ? events & (IN | RDNORM) : 0;
-        if (f->fifo_epoch != fifo_meta(f->pipe)->writers) ready |= HUP;
+            if (hung && fifo_meta(q)->ino && f->fifo_epoch == fifo_meta(q)->writers) hung = 0;
+#endif
+            if (hung) ready |= HUP;
+        }
+        if (f->flags & 3) {
+            if (q->length < PIPE_SIZE) ready |= events & (OUT | WRNORM);
+            if (!q->readers) ready |= ERR;
+        }
         return ready;
     }
+#ifdef NATIVE_DESKTOP
     if (f->kind == INET_NODE) return ip_poll(f, events);
     if (pt_fd(f)) return pt_poll(f, events);
 #endif
@@ -232,14 +246,9 @@ static short file_poll(struct file *f, short events)
         if (ready < 0) return ERR;
         if (ready) result |= events & (IN | RDNORM);
     }
-    if (f->kind == PIPE_NODE && (f->flags & 3) != 1 && !f->pipe->writers)
-        result |= HUP;
     if (f->kind == EVENT_NODE && f->counter == UINT64_MAX - 1) return result;
-    if ((f->flags & 3) && f->kind != EPOLL_NODE) {
-        if (f->kind == PIPE_NODE && !f->pipe->readers) result |= ERR;
-        else if (f->kind != PIPE_NODE || f->pipe->length < PIPE_SIZE)
-            result |= events & (OUT | WRNORM);
-    }
+    if ((f->flags & 3) && f->kind != EPOLL_NODE)
+        result |= events & (OUT | WRNORM);
     return result;
 }
 
@@ -268,8 +277,10 @@ static void release_file(struct file *f)
     if (f->kind == FB_NODE) display_release();
     if (f->kind == INPUT_NODE) input_close(f->device);
     if (f->kind == PIPE_NODE) {
-        if ((f->flags & 3) != 1) --f->pipe->readers;
-        if (f->flags & 3) --f->pipe->writers;
+        if ((f->flags & 3) != 1 && !--f->pipe->readers)
+            ++ipc->pipe_wakes[f->pipe - ipc->pipes].output;
+        if ((f->flags & 3) && !--f->pipe->writers)
+            ++ipc->pipe_wakes[f->pipe - ipc->pipes].input;
 #ifdef NATIVE_DESKTOP
         fifo_idle(f->pipe);
 #endif
@@ -469,10 +480,12 @@ static long pipe_io(struct file *f, const struct vector *iov, size_t iovlen,
         if (count > room) count = room;
         queue_vectors(q, iov, iovlen, count, 1);
         q->length += count;
+        ++ipc->pipe_wakes[q - ipc->pipes].input;
     } else {
         if (!q->length) return q->writers ? would_block(f, 0) : 0;
         if (count > q->length) count = q->length;
         queue_vectors(q, iov, iovlen, count, 0);
+        if (q->length == PIPE_SIZE) ++ipc->pipe_wakes[q - ipc->pipes].output;
         queue_consume(q, count);
     }
     return count;
@@ -1070,10 +1083,10 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (f->kind == RENDER_NODE) return -EINVAL;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
 #ifdef NATIVE_DESKTOP
-    if (pt_fd(f)) return pt_io(f, buf, count, writing);
+    if (pt_fd(f)) return ep_after_io(f, pt_io(f, buf, count, writing), writing);
 #endif
     if (f->kind == INPUT_NODE) {
-        long n = input_read(f->device, buf, count, 1);
+        long n = ep_after_io(f, input_read(f->device, buf, count, 1), 0);
         return n == -EAGAIN ? would_block(f, 0) : n;
     }
     if (f->kind == EVENT_NODE) return event_io(f, buf, count, writing);
@@ -1091,7 +1104,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (f->kind == TTY_NODE) {
         if (!writing) {
             if (!tty_ready()) return would_block(f, 0);
-            return tty_read(buf, count);
+            return ep_after_io(f, tty_read(buf, count), 0);
         }
 #ifdef NATIVE_DESKTOP
         if (process_uid()) {

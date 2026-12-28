@@ -4,6 +4,8 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
+#include <X11/extensions/Xdamage.h>
+#include <time.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -185,7 +187,17 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         stop(pid);
         return 1;
     }
+    /* Subscribe to changed areas so a still 800x600 image doesn't
+       saturate the local X socket. Refresh occasionally for servers
+       which redirect child windows without reporting root damage. */
+    int base, damage_error;
+    Damage damage = None;
+    if (s && XDamageQueryExtension(d, &base, &damage_error)) {
+        damage = XDamageCreate(d, DefaultRootWindow(d), XDamageReportNonEmpty);
+        XFlush(d);
+    }
     int result = 0;
+    unsigned idle = 18;
     for (;;) {
         int status;
         pid_t rc = waitpid(pid, &status, WNOHANG);
@@ -194,7 +206,19 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
             return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         }
         if (rc < 0 && errno != EINTR) return 1;
-        if (s && mirror(d, s)) { result = 1; break; }
+        if (s) {
+            int dirty = !damage || idle++ >= 18;
+            while (XPending(d)) {
+                XEvent event;
+                XNextEvent(d, &event);
+                if (damage && event.type == base + XDamageNotify) dirty = 1;
+            }
+            if (dirty) {
+                idle = 0;
+                if (damage) XDamageSubtract(d, damage, None, None);
+                if (mirror(d, s)) { result = 1; break; }
+            }
+        }
         struct pollfd p = {fd, POLLIN, 0};
         if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 && input(d, fd)) break;
     }
@@ -249,12 +273,13 @@ int main(int argc, char **argv)
         if (fcntl(ready[1], F_SETFD, 0)) _exit(126);
         /* X.Org -displayfd notifies us once the local sockets and
            keyboard are ready. Unlike -nolock this also works as uid 1000. */
-        execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-displayfd", notify,
+        execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
     close(ready[1]);
+    fprintf(stderr, "X11 display %s starting (server pid %d)\n", display, pid);
     int result = 1, status;
     char line[2] = {0};
     unsigned bytes = 0;
@@ -274,6 +299,7 @@ int main(int argc, char **argv)
         bytes += (unsigned)got;
         if (bytes < sizeof line) continue;
         if (line[0] != display[1] || line[1] != '\n') break;
+        fputs("X11 server ready, opening local display\n", stderr);
         Display *d = XOpenDisplay(display);
         if (!d) { fputs("XOpenDisplay failed after server readiness\n", stderr); break; }
         struct ucred peer;
@@ -286,6 +312,7 @@ int main(int argc, char **argv)
             XCloseDisplay(d);
             break;
         }
+        fputs("X11 local peer verified\n", stderr);
         result = check(d);
         if (!result && (steam || window))
             result = application(d, surface, fd, steam);
@@ -293,6 +320,7 @@ int main(int argc, char **argv)
         break;
     }
     close(ready[0]);
+    fputs("Stopping X11 display\n", stderr);
     stop(pid);
     return result;
 }
