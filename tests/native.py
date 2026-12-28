@@ -17,7 +17,8 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False):
+def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False,
+            system=None, credentials=None, first=True, as_user=False, negative=False):
     args = (["-netdev", "user,id=nat0", "-device", "e1000,netdev=nat0,id=nic0"]
             if nat else ["-nic", "none"])
     args += ["-debugcon", "file:trace.bin"]
@@ -26,12 +27,15 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
         if name == "Home" and not path.exists():
             continue
         mode = "snapshot=on"
+        if system and name == "Usherb":
+            path, mode = system, "cache=writeback"
         if home and name == "Home":
             path, mode = home, "cache=writeback"
         args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
     with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm, vmport=vmport,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
-        banner = vm.expect(timeout=70)
+        import accounts
+        banner = accounts.start(vm, credentials, first=first, as_user=as_user, negative=negative)
         if "recovery console" in banner or "Package archive is invalid" in banner:
             raise AssertionError("Guest could not start runit and Bash")
         if "Native desktop disk mounted." not in banner:
@@ -814,7 +818,34 @@ def versions():
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
-        if sys.argv[1:] == ["resources"]:
+        if sys.argv[1:] == ["accounts"]:
+            import accounts
+            accounts.test(session, MACHINE)
+            (MACHINE.parent / "accounts-ok").touch()
+        elif sys.argv[1:] == ["valve-wine"]:
+            with session() as vm:
+                out = vm.run("desktopuser /usr/bin/wineservertest",
+                             "Valve Wine server OK (UID 1000, socket, exit)", timeout=75)
+                if "Wine 11.0" not in out or "Valve Wine protocol " not in out:
+                    raise AssertionError("Missing version or protocol report from the Valve Wine server")
+        elif sys.argv[1:] == ["namespaces"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)
+                vm.run("desktopuser --lib32 /usr/bin/userns32", "guest userns 32 OK", timeout=70)
+                vm.run("desktopuser /usr/bin/unshare --user --map-root-user /usr/bin/userns64 --mapped",
+                       "guest userns mapped OK", timeout=40)
+                (MACHINE.parent / "userns-ok").touch()
+        elif sys.argv[1:] == ["bus"]:
+            with session() as vm:
+                out = vm.run("desktopuser /usr/bin/desktopbus --check",
+                             "D-Bus session OK (UID 1000, ListNames)", timeout=50)
+                if "D-Bus session stopped" not in out.splitlines():
+                    raise AssertionError("D-Bus did not shut down")
+                (MACHINE.parent / "dbus-ok").touch()
+                vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/proton-check",
+                       "Valve Proton 11 launcher, prefix lock and Wine environment OK", timeout=100)
+                (MACHINE.parent / "proton-launcher-ok").touch()
+        elif sys.argv[1:] == ["resources"]:
             resources()
             (MACHINE.parent / "native-ram-ok").touch()
         elif sys.argv[1:] == ["multilib"]:

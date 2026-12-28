@@ -14,7 +14,7 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 48
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -40,7 +40,19 @@ jobs:
             case "$drive" in *-flat.vmdk) continue ;; esac
             qemu-img info -f vmdk "$drive"
           done
+      - name: Verify the interactive installer, login and unprivileged user after reboot
+        id: accounts
+        run: python3 -u tests/native.py accounts
+      - name: Verify the session bus, Proton launcher and user namespaces
+        id: services
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: |
+          failed=0
+          python3 -u tests/native.py bus || failed=1
+          python3 -u tests/native.py namespaces || failed=1
+          exit "$failed"
       - name: Check the X server, real X11 desktop client and both Linux ABIs
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         id: smoke
         run: |
           failed=0
@@ -101,6 +113,51 @@ jobs:
           compression-level: 4
           if-no-files-found: error
           retention-days: 14
+
+  session-checks:
+    # Exercise account installation and guest services independently of
+    # large network downloads and long-running graphical applications.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install distribution binaries on the disposable image builder
+        run: bash host/native_deps.sh
+      - name: Build a fresh standalone system with service diagnostics
+        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Check first boot, session bus and namespace isolation
+        run: |
+          failed=0
+          for probe in accounts bus namespaces; do
+            python3 -u tests/native.py "$probe" || failed=1
+          done
+          exit "$failed"
+
+  valve-wine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install distribution binaries on the disposable image builder
+        run: bash host/native_deps.sh
+      - name: Build the Wine server pinned by Valve Proton 11
+        run: |
+          sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config
+          timeout 8m bash host/valve_wineserver.sh
+      - name: Boot the disposable image and verify Wine server IPC as UID 1000
+        run: |
+          NATIVE_DIAGNOSTICS=1 USHERB_WINE_TEST=1 bash host/build_native.sh
+          python3 -u tests/native.py valve-wine
 
   steam-installer-audit:
     runs-on: ubuntu-24.04

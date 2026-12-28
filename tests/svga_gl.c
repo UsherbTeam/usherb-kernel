@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Host-side translation and failure paths. No GPU or rendering expected. */
+#define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -20,18 +21,35 @@ static int mock_open(const char *path, int flags)
 
 static int mock_close(int fd) { assert(fd == 17); return 0; }
 
-static int mock_ioctl(int fd, unsigned long op, struct fb3d_frame *f)
+static int mock_ioctl(int fd, unsigned long op, struct fb3d_frame_size *r)
 {
-    assert(fd == 17 && op == USHERB_FB_3D);
+    assert(fd == 17 && op == USHERB_FB_3D_SIZE);
+    struct fb3d_frame *f = &r->frame;
     if (!f->count) return enabled ? 0 : -1;
-    assert(f->count == 1 && f->background == 0x0080ff);
-    struct fb3d_vertex *v = (struct fb3d_vertex *)(uintptr_t)f->vertices;
-    assert(v[0].x == -512 && v[0].y == 0 && v[0].z == 256 && v[0].rgb == 0x102030);
-    assert(v[1].x == 512 && v[1].y == 0 && v[1].z == 512 && v[1].rgb == 0xffffff);
-    assert(v[2].x == 0 && v[2].y == 1024 && v[2].z == 1024 && v[2].rgb == 0);
+    struct fb3d_clip_vertex *v = (struct fb3d_clip_vertex *)(uintptr_t)f->vertices;
     uint32_t *p = (uint32_t *)(uintptr_t)f->pixels;
-    p[255*256+3] = 0xff012345;
-    p[3] = 0xff987654;
+    assert(!f->fence);
+    if (r->width == 800 && r->height == 600) {
+        assert(f->count == 896 && f->background == 0x060a17);
+        assert(v[0].w > 0 && v[0].w != v[1].w);
+        for (unsigned i = 0; i < 3 * f->count; ++i)
+            assert(v[i].z > 0 && v[i].z < v[i].w && v[i].rgb);
+        /* Sentinel pattern checks packed BGRX presentation and the client's
+           empty-viewport rejection. This mock does not rasterize geometry. */
+        for (int i = 0; i < 800 * 600; ++i) p[i] = 0xff060a17;
+        for (int i = 80; i < 160; ++i) p[299 * 800 + i] = 0xffee5511;
+        p[0] = 0xff112233;
+        p[800 * 600 - 1] = 0xff456789;
+    } else {
+        assert(r->width == 256 && r->height == 256);
+        assert(f->count == 1 && f->background == 0x0080ff);
+        assert(v[0].x == -32768 && !v[0].y && v[0].z == 16384 && v[0].rgb == 0x102030);
+        assert(v[1].x == 32768 && !v[1].y && v[1].z == 32768 && v[1].rgb == 0xffffff);
+        assert(!v[2].x && v[2].y == 65536 && v[2].z == 65536 && !v[2].rgb);
+        assert(v[0].w == 65536 && v[1].w == 65536 && v[2].w == 65536);
+        p[255*256+3] = 0xff012345;
+        p[3] = 0xff987654;
+    }
     ++draws;
     f->fence = complete ? 99 : 0;
     return 0;
@@ -47,6 +65,10 @@ static int mock_ioctl(int fd, unsigned long op, struct fb3d_frame *f)
 #undef close
 #undef ioctl
 
+#define main window_main
+#include "../examples/svga-window.c"
+#undef main
+
 int main(void)
 {
     EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -60,7 +82,7 @@ int main(void)
     assert(eglInitialize(d, NULL, NULL));
     EGLConfig cfg;
     EGLint n;
-    EGLint requirements[] = {EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_NONE};
+    EGLint requirements[] = {EGL_SURFACE_TYPE,EGL_PIXMAP_BIT,EGL_NONE};
     assert(eglChooseConfig(d, requirements, &cfg, 1, &n) && !n);
     requirements[1] = EGL_PBUFFER_BIT;
     assert(eglChooseConfig(d, requirements, &cfg, 1, &n) && n == 1);
@@ -105,7 +127,7 @@ int main(void)
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     assert(!glGetError());
-    glDrawArrays(GL_TRIANGLES, 0, 3 * (FB3D_TRIANGLES + 1));
+    glDrawArrays(GL_TRIANGLES, 0, 3 * (FB3D_MAX_TRIANGLES + 1));
     assert(glGetError() == GL_OUT_OF_MEMORY && !draws);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glFinish();
@@ -120,6 +142,38 @@ int main(void)
     assert(!memcmp(pixel, (unsigned char[]){152,118,84,255}, 4));
     assert(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     assert(eglDestroyContext(d, c) && eglDestroySurface(d, s) && eglTerminate(d));
-    puts("EGL/GLES adapter checks passed with a mock ioctl");
+    /* A real client builds the mesh, indexed buffers and a perspective
+       matrix. Verify that only completed submissions reach the window. */
+    assert(eglInitialize(d, NULL, NULL));
+    requirements[1] = EGL_WINDOW_BIT;
+    assert(eglChooseConfig(d, requirements, &cfg, 1, &n) && n == 1);
+    static struct desktop_surface desktop;
+    EGLNativeWindowType native = (EGLNativeWindowType)(uintptr_t)&desktop;
+    assert(!eglCreateWindowSurface(d, cfg, native, NULL));
+    assert(eglGetError() == EGL_BAD_NATIVE_WINDOW);
+    desktop.magic = DESKTOP_MAGIC;
+    s = eglCreateWindowSurface(d, cfg, native, NULL);
+    assert(s && eglQuerySurface(d, s, EGL_WIDTH, &n) && n == 800);
+    assert(eglQuerySurface(d, s, EGL_HEIGHT, &n) && n == 600);
+    c = eglCreateContext(d, cfg, EGL_NO_CONTEXT, api);
+    assert(c && eglMakeCurrent(d, s, s, c));
+    assert(init_scene());
+    assert(paint(d, s, 0, 1) && draws == 3 && desktop.sequence == 2);
+    assert(desktop.pixels[0] == 0xff112233 && desktop.pixels[800*600-1] == 0xff456789);
+    complete = 0;
+    assert(!paint(d, s, .1f, 0) && draws == 4 && desktop.sequence == 2);
+    assert(eglGetError() == EGL_BAD_ACCESS && glGetError() == GL_INVALID_OPERATION);
+    complete = 1;
+    assert(paint(d, s, .5f, 0) && draws == 5 && desktop.sequence == 4);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+    assert(glGetError() == GL_INVALID_ENUM);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1, indices, GL_DYNAMIC_DRAW);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, NULL);
+    assert(glGetError() == GL_INVALID_OPERATION && draws == 5);
+    glDeleteBuffers(2, buffers);
+    assert(!glGetError());
+    assert(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    assert(eglDestroyContext(d, c) && eglDestroySurface(d, s) && eglTerminate(d));
+    puts("EGL/GLES adapter and indexed SVGA window checks passed with a mock ioctl");
     return 0;
 }

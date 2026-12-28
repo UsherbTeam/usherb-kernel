@@ -6,14 +6,19 @@ make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
     test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
 readelf -Wl build/usherb.elf
 python3 tests/steam_pins.py
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/usherb-login.c -o build/usherb-login -lcrypt
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/desktopbus.c -o build/desktopbus
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/svga_guest.c -o build/svga-guest
-gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -o build/svga-gl
-gcc -O2 -Wall -Wextra tests/svga_gl.c -o build/svga-gl-test
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -lm -o build/svga-gl
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-window.c examples/svga_egl.c -lm -o build/svga-window
+gcc -O2 -Wall -Wextra tests/svga_gl.c -lm -o build/svga-gl-test
 ./build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
+gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/userns.c -o build/userns64
+gcc -O2 -Wall -Wextra -pthread -m32 -fPIE -pie tests/userns.c -o build/userns32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/capabilities.c -o build/caps64
 gcc -O2 -Wall -Wextra -m32 -fPIE -pie tests/capabilities.c -o build/caps32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/epollet.c -o build/epollet

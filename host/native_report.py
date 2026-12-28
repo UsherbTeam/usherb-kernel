@@ -19,6 +19,14 @@ def report():
         lines.append(f"{name:13} {results[0]:12} {results[1]:12} {results[2]}")
     lines += ["", "Firefox local HTML on direct launch     "
               + ("PASS" if (BUILD / "firefox.url-ok").is_file() else "UNCONFIRMED"),
+              "Native accounts and second login        "
+              + ("PASS" if (BUILD / "accounts-ok").is_file() else "UNCONFIRMED"),
+              "D-Bus session ListNames and shutdown    "
+              + ("PASS" if (BUILD / "dbus-ok").is_file() else "UNCONFIRMED"),
+              "Proton 11 launcher and lock (no game)   "
+              + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),
+              "User namespace ID maps and restrictions "
+              + ("PASS" if (BUILD / "userns-ok").is_file() else "UNCONFIRMED"),
               "i386 dynamic PIE and ET_EXEC with glibc  "
               + ("PASS" if (BUILD / "glibc32-ok").is_file() else "UNCONFIRMED"),
               "i386 local sockets and socketcall       "

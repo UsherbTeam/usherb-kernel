@@ -1021,7 +1021,8 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     case 17: /* SO_PEERCRED */
         if (s->state != CONNECTED) return -ENOTCONN;
         out[0] = s->peer_pid;
-        out[1] = out[2] = s->peer_uid;
+        out[1] = process_map_id(s->peer_uid, 0);
+        out[2] = process_map_id(s->peer_uid, 1);
         bytes = sizeof out;
         break;
     case 30: out[0] = s->state == LISTENER; break;
@@ -1074,8 +1075,8 @@ static int collect_rights(const struct message_io *io, struct rights *r)
             int creds[3];
             if (bytes != sizeof creds) return -EINVAL;
             memcpy(creds, p + header, bytes);
-            if (creds[0] != process_id() || creds[1] != process_uid() ||
-                creds[2] != process_uid()) return -EPERM;
+            if (creds[0] != process_id() || !process_id_matches(creds[1], 0) ||
+                !process_id_matches(creds[2], 1)) return -EPERM;
         } else if (h.type == 1) { /* SCM_RIGHTS */
             if (bytes % sizeof(int)) return -EINVAL;
             /* Linux v6.12 net/core/scm.c:scm_fp_copy (Alexey Kuznetsov,
@@ -1164,7 +1165,8 @@ static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigne
     size_t space = m->controllen, prefix = 0;
     char *dst = (char *)m->control;
     if (s->passcred) {
-        int creds[3] = {r->sender, r->sender_uid, r->sender_uid};
+        int creds[3] = {r->sender, process_map_id(r->sender_uid, 0),
+                        process_map_id(r->sender_uid, 1)};
         if (space < header + sizeof creds) m->flags |= MSG_CTRUNC;
         if (space < header) return 0;
         prefix = put_control(dst, space, io->compat, 2, creds, sizeof creds);
@@ -1178,6 +1180,13 @@ static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigne
         int fd = free_fd(count ? ids[count - 1] + 1 : 0);
         if (fd < 0) break;
         struct file *file = right_file(r, count);
+#ifdef NATIVE_DESKTOP
+        /* A console process cannot lend a device to a restricted client
+           through a same-UID socket, even via a nested queued endpoint. */
+        if (process_uid() && !process_console_user() &&
+            (file->kind == FB_NODE || file->kind == INPUT_NODE || file->kind == TTY_NODE))
+            break;
+#endif
         ++file->refs;
         current.fd[fd] = (struct descriptor){ file, !!(flags & MSG_CMSG_CLOEXEC) };
         ids[count++] = fd;

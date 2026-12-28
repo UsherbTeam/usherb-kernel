@@ -29,4 +29,26 @@ struct fb3d_frame {
 
 _Static_assert(sizeof(struct fb3d_frame) == 40 && sizeof(struct fb3d_vertex) == 16,
                "Usherb 3D request");
+/* _IOWR('U', 3, struct fb3d_frame_size). Kept separate from the original
+ * 256x256 ABI. The vertex buffer holds 3*count homogeneous clip vertices.
+ * Output is width*height tightly packed BGRX pixels, top row first. */
+#define USHERB_FB_3D_SIZE 0xc0305503u
+#define FB3D_MAX_WIDTH 800u
+#define FB3D_MAX_HEIGHT 600u
+#define FB3D_MAX_TRIANGLES 1024u
+#define FB3D_CLIP_LIMIT (128 * 65536)
+
+struct fb3d_clip_vertex {
+    /* Signed 16.16 clip coordinates, positive w. SVGA clips z to [0,w]. */
+    int32_t x, y, z, w;
+    uint32_t rgb;
+};
+
+struct fb3d_frame_size {
+    struct fb3d_frame frame;
+    uint32_t width, height; /* each at least 64 for a nonempty frame */
+};
+
+_Static_assert(sizeof(struct fb3d_frame_size) == 48 &&
+               sizeof(struct fb3d_clip_vertex) == 20, "Sized 3D request");
 #endif

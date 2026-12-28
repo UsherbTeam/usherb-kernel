@@ -377,7 +377,7 @@ static int term_submit(void)
         if (u2 != (verb == 7)) switch_theme();
         if (u2) u2_desk = u2_home[TERM];
 #ifdef NATIVE_DESKTOP
-    } else if (!busy && desktop_app >= 0 && desktop_app < NATIVE_PLOT) {
+    } else if (!busy && desktop_app >= 0 && (desktop_app < NATIVE_PLOT || desktop_app == NATIVE_SVGA)) {
         action = open_linux(desktop_app);
     } else if (!busy && single && qt_available(command)) {
         action = qt_request(command);
@@ -1130,6 +1130,7 @@ static void refresh_linux(void)
 #ifdef NATIVE_DESKTOP
     linux_count = NATIVE_PLOT;
     for (int i = 0; i < linux_count; ++i) linux_ids[i] = i;
+    linux_ids[linux_count++] = NATIVE_SVGA;
 #else
     DIR *dir = opendir("/usr/bin");
     if (dir) {

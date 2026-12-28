@@ -1,0 +1,3 @@
+https://github.com/ValveSoftware/Proton/tree/e78e12322b45bb31e95420a98d41e9aa13c2c07f
+Unmodified top-level launcher, filelock.py and license notices from proton_11.0.
+The Wine build, Windows libraries, prefix and Steam Linux Runtime are separate.

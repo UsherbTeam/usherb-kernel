@@ -20,6 +20,11 @@ for dir in bin boot dev etc home lib mnt opt proc root run sbin sys tmp usr/bin 
 done
 chmod 1777 "$root/tmp"
 chmod 700 "$root/root"
+if [ "${NATIVE_DESKTOP:-0}" = 1 ]; then
+    # The login installer only accepts this exact unprovisioned marker.
+    printf '%s\n' '!Usherb-Setup-v1!' > "$root/etc/shadow"
+    chmod 600 "$root/etc/shadow"
+fi
 cp "$(dirname "$0")/examples/pixels.py" "$root/root/pixels.py"
 cat > "$root/etc/os-release" <<'EOF'
 NAME="Usherb"

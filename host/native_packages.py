@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+    for binary in ("usherb-login", "desktopbus", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
@@ -126,6 +126,21 @@ def collect():
             volume.add(source, "/lib/" + name)
     volume.dependencies(BUILD / "webcheck")
     volume.dependencies(BUILD / "steam-probe")
+    volume.dependencies(BUILD / "usherb-login")
+    volume.dependencies(BUILD / "desktopbus")
+    volume.files["/usr/share/usherb/session.conf"] = (ROOT / "examples/session.conf").read_bytes()
+    from proton_runtime import add_proton
+    add_proton(volume)
+    if os.getenv("USHERB_WINE_TEST") == "1":
+        if os.getenv("NATIVE_DIAGNOSTICS") != "1":
+            raise ValueError("The Wine component probe is restricted to diagnostic images")
+        wine = BUILD / "valve-wine"
+        for name in ("wineserver", "wineservertest"):
+            volume.add(wine / name, "/usr/bin/" + name)
+            volume.dependencies(wine / name)
+        volume.add(wine / "l_intl.nls", "/usr/share/wine/nls/l_intl.nls")
+        for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "SOURCE"):
+            volume.add(wine / name, "/usr/share/doc/valve-wine/" + name)
     manifest = volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
     digest = bytes.fromhex(manifest.decode("ascii").splitlines()[4])
     if len(digest) != 32:
@@ -151,7 +166,7 @@ def collect():
                  "install", "find", "xargs", "flock", "sort", "tr", "uniq", "wc",
                  "cp", "ln", "mv", "chmod", "sha256sum", "cmp", "tar", "xz",
                  "gzip", "bzip2", "zstd", "timeout", "date", "diff", "rmdir", "file",
-                 "mkfifo", "du", "getconf", "nproc"):
+                 "mkfifo", "du", "getconf", "nproc", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
         path = Path("/usr/bin") / name
         blob = volume.add(path)
         if not blob.startswith(b"\x7fELF\x02\x01"):
@@ -255,9 +270,7 @@ def collect():
     volume.files["/usr/share/usherb/check.html"] = Path("examples/check.html").read_bytes()
     volume.tree("/usr/share/terminfo/x", "xterm*")
     volume.tree("/usr/lib/terminfo/x", "xterm*")
-    volume.files["/etc/passwd"] = (b"root:x:0:0:root:/home/desktop:/bin/bash\n"
-                                   b"desktop:x:1000:1000:Desktop:/home/guest:/bin/bash\n")
-    volume.files["/etc/group"] = b"root:x:0:\ndesktop:x:1000:\n"
+    # passwd, group and machine-id belong to each installed system.
     volume.files["/etc/nsswitch.conf"] = b"passwd: files\ngroup: files\nhosts: files dns\n"
     volume.files["/etc/hosts"] = b"127.0.0.1 localhost usherb\n"
     volume.files["/etc/fonts/fonts.conf"] = (

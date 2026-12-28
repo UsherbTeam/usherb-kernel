@@ -25,5 +25,6 @@ int svga_update(unsigned x, unsigned y, unsigned width, unsigned height);
 void svga_leave(void);
 /* USHERB_FB_3D on a writable framebuffer. User memory is checked inside. */
 int svga_render_ioctl(unsigned long arg);
+int svga_render_size_ioctl(unsigned long arg);
 
 #endif

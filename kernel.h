@@ -7,6 +7,8 @@ void console_write(const char *s);
 void console_clear(void);
 int console_getc(void);
 int tty_ready(void);
+int tty_echo_enabled(void);
+void tty_set_echo(int enabled);
 int tty_read(char *dst, unsigned long count);
 void mouse_irq(int enabled);
 

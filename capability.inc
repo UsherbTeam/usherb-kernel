@@ -4,8 +4,8 @@
  * Copyright (C) 1997 Andrew Main <zefram@fysh.org>
  * Integrated by Andrew G. Morgan, cleanup by Robert M. Love.
  *
- * The desktop session permanently drops all privileges. There are no
- * grantable capabilities, executable file capabilities or setuid transitions.
+ * The desktop session permanently drops all global privileges. Namespace
+ * capabilities apply only to that namespace's maps and local credential.
  * The privileged system session does not implement Linux capability sets.
  * It must never be told that it has successfully dropped its privileges. */
 struct cap_header { uint32_t version; int32_t pid; };
@@ -39,8 +39,20 @@ static long cap_sets(int set, word addr, word data)
         if (process_uid() != DESKTOP_UID) return -1;
         struct cap_data sets[2] = {0};
         memcpy(sets, (const void *)data, bytes);
-        for (unsigned i = 0; i < count; ++i)
-            if (sets[i].effective || sets[i].permitted || sets[i].inheritable) return -1;
+        /* Adapt Linux v6.12 security/commoncap.c:cap_capset. A task may
+           lower its permitted set. Effective bits must stay within it. */
+        struct ns_cred *cred = &credentials[active];
+        word effective = sets[0].effective | ((word)sets[1].effective << 32);
+        word permitted = sets[0].permitted | ((word)sets[1].permitted << 32);
+        word inheritable = sets[0].inheritable | ((word)sets[1].inheritable << 32);
+        word added = inheritable & ~cred->inheritable;
+        if ((permitted & ~cred->permitted) || (effective & ~permitted) ||
+            (added & ~cred->bounding) ||
+            (!(cred->effective & (1UL << CAP_SETPCAP)) && (added & ~cred->permitted)))
+            return -1;
+        cred->permitted = permitted;
+        cred->effective = effective;
+        cred->inheritable = inheritable;
         return 0;
     }
     if (header.pid < 0) return -22;
@@ -53,16 +65,26 @@ static long cap_sets(int set, word addr, word data)
     }
     if (process_uid_at(slot) != DESKTOP_UID) return -1;
     if (!user_writable(data, bytes)) return -14;
-    memset((void *)data, 0, bytes);
+    const struct ns_cred *cred = &credentials[slot];
+    struct cap_data sets[2];
+    for (unsigned i = 0; i < count; ++i)
+        sets[i] = (struct cap_data){cred->effective >> (32 * i), cred->permitted >> (32 * i),
+                                  cred->inheritable >> (32 * i)};
+    memcpy((void *)data, sets, bytes);
     return 0;
 }
 
-/* PR_CAPBSET_READ and PR_CAPBSET_DROP for the irrevocably empty
- * bounding set. Dropping requires CAP_SETPCAP even if already empty. */
+/* PR_CAPBSET_READ and PR_CAPBSET_DROP. The initial desktop bounding set
+ * stays empty. In a user namespace only CAP_SETPCAP can drop a bit. */
 static long cap_bound(unsigned operation, word bit)
 {
-    if (process_uid() != DESKTOP_UID || operation == 24) return -1;
-    return bit <= 40 ? 0 : -22; /* CAP_LAST_CAP in Linux v6.8 */
+    if (process_uid() != DESKTOP_UID) return -1;
+    struct ns_cred *cred = &credentials[active];
+    if (operation == 24 && !(cred->effective & (1UL << CAP_SETPCAP))) return -1;
+    if (bit > CAP_LAST_CAP) return -22;
+    if (operation == 23) return !!(cred->bounding & (1UL << bit));
+    cred->bounding &= ~(1UL << bit);
+    return 0;
 }
 
 static long desktop_prctl(unsigned op, word b, word c, word d, word e)

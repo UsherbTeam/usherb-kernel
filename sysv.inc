@@ -66,7 +66,8 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
         int creator, last;
         unsigned long attachments, reserved[2];
     } info = {.key = s->key, .mode = s->mode, .size = m->length,
-              .uid = s->uid, .gid = s->uid, .cuid = s->uid, .cgid = s->uid,
+              .uid = process_map_id(s->uid, 0), .gid = process_map_id(s->uid, 1),
+              .cuid = process_map_id(s->uid, 0), .cgid = process_map_id(s->uid, 1),
               .creator = s->pid, .attachments = m->maps};
     _Static_assert(sizeof(info) == 112, "x86-64 shmid_ds");
     if (!user_writable(b, sizeof info)) return -EFAULT;

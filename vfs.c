@@ -73,6 +73,7 @@ struct file {
     unsigned refs, flags, lock;
 #ifdef NATIVE_DESKTOP
     unsigned fifo_epoch;
+    uint64_t userns_serial; /* namespace observed at proc open */
 #endif
     uint64_t proc_tag;
     unsigned long token;
@@ -329,6 +330,9 @@ void vfs_switch(unsigned leader_slot)
 
 void vfs_exec(void)
 {
+#ifdef NATIVE_DESKTOP
+    process_userns_exec();
+#endif
     thread_names[active_slot] = (struct task_name){0};
     for (int i = 0; i < NFD; ++i)
         if (current.fd[i].cloexec) drop(i);
@@ -362,7 +366,7 @@ static struct file *free_file(void)
 }
 
 #ifdef NATIVE_DESKTOP
-int vfs_enter_desktop(int surface, int input)
+int vfs_enter_desktop(int surface, int input, int console)
 {
     /* Only the launcher may opt into the YDE handoff. No device, named
        FIFO, regular file or inherited stdio crosses this uid transition.
@@ -394,11 +398,11 @@ int vfs_enter_desktop(int surface, int input)
        An inherited tty, pipe or redirected file must never be reused. */
     struct file *in = free_file();
     if (!in) return -EMFILE;
-    *in = (struct file){ .kind = NULL_NODE, .refs = 1 };
+    *in = (struct file){ .kind = console ? TTY_NODE : NULL_NODE, .refs = 1 };
     struct file *out = free_file();
     if (!out) { in->refs = 0; return -EMFILE; }
     *out = (struct file){ .kind = TTY_NODE, .flags = 1, .refs = 2 };
-    strcpy(in->path, "/dev/null");
+    strcpy(in->path, console ? "/dev/console" : "/dev/null");
     strcpy(out->path, "/dev/console");
     if (frame) { ++frame->refs; ++events->refs; }
     vfs_close_all();
@@ -871,10 +875,11 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
 #ifdef NATIVE_DESKTOP
     if (type == LINK_NODE) return (flags & CREATE) && (flags & EXCL) ? -EEXIST : -ELOOP;
     if (process_uid()) {
-        if (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE) return -EACCES;
+        if (!process_console_user() && (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE))
+            return -EACCES;
         if (type == FILE_NODE && !desktop_tree(p) && !EQ(p, "/etc/os-release") &&
             !EQ(p, "/etc/passwd") && !EQ(p, "/etc/group") && !EQ(p, "/etc/hosts") &&
-            !EQ(p, "/etc/resolv.conf")) return -EACCES;
+            !EQ(p, "/etc/machine-id") && !EQ(p, "/etc/resolv.conf")) return -EACCES;
         if (((type == -ENOENT && (flags & CREATE)) ||
              (type == FILE_NODE && (flags & (3 | TRUNC)))) && !may_change(p)) return -EACCES;
     }
@@ -921,7 +926,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
         type == EPOLL_NODE || type == EVENT_NODE || type == SIGNAL_NODE)
         return -EACCES;
     if ((flags & (3 | TRUNC)) &&
-        (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_name(p)))) return -EROFS;
+        (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_write(p)))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3)) {
 #ifdef NATIVE_DESKTOP
         if (home_path(p)) TRY(home_truncate(p, 0));
@@ -1114,7 +1119,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
             return ep_after_io(f, tty_read(buf, count), 0);
         }
 #ifdef NATIVE_DESKTOP
-        if (process_uid()) {
+        if (process_uid() && !process_console_user()) {
             /* Diagnostic output only. Do not feed console escape state. */
             for (size_t i = 0; i < count; ++i) {
                 unsigned char ch = buf[i];
@@ -1185,6 +1190,18 @@ void vfs_output(int fd, const char *text)
 static long transfer_vectors(int fd, struct file *f, size_t count, size_t bytes, int writing)
 {
 #ifdef NATIVE_DESKTOP
+    if (writing && f->kind == PROC_NODE && f->userns_serial) {
+        /* Validate a vectored ID map as a single transaction. */
+        char text[4096];
+        if (bytes >= sizeof text) return -EINVAL;
+        size_t used = 0;
+        for (size_t i = 0; i < count; ++i) {
+            struct vector v = ipc->vectors[i];
+            if (v.len) memcpy(text + used, (const void *)v.base, v.len);
+            used += v.len;
+        }
+        return proc_io(f, text, bytes, 1);
+    }
     if (f->kind == SIGNAL_NODE)
         return signal_io(f, ipc->vectors, count, bytes, writing);
     if (f->kind == INET_NODE)
@@ -1298,7 +1315,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     case DIR_NODE:
         s.mode = (EQ(p, INPUT_DIR) || proc_tree(p)) ? 0040555 : 0040755;
         s.links = 2; s.size = 1024; break;
-    case PROC_NODE: s.mode = proc_can_name(p) ? 0100644 : 0100444; break;
+    case PROC_NODE: s.mode = proc_can_write(p) ? 0100644 : 0100444; break;
     case INPUT_NODE:
         s.mode = 0020444;
         s.rdev = (13u << 8) | (64u + input_device(p)); /* Linux evdev */
@@ -1364,6 +1381,9 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     if (desktop_tree(p) && home_path(p)) s.uid = s.gid = DESKTOP_UID;
     else if (proc_lookup(p, &view)) s.uid = s.gid = process_uid_at(view.leader);
     else if (*p != '/') s.uid = s.gid = process_uid();
+    if (type == FILE_NODE && EQ(p, "/etc/shadow")) s.mode = 0100600;
+    s.uid = process_map_id(s.uid, 0);
+    s.gid = process_map_id(s.gid, 1);
     if (s.dev == 8) {
         s.blksize = home_block_size();
         if (type == FILE_NODE || type == LINK_NODE) s.blocks = home_sectors(s.ino);
@@ -1689,6 +1709,7 @@ static int fb_ioctl(struct file *f, unsigned request, unsigned long arg)
 {
     if (!display_active()) return -EIO;
     if (request == USHERB_FB_3D) return (f->flags & 3) ? svga_render_ioctl(arg) : -EBADF;
+    if (request == USHERB_FB_3D_SIZE) return (f->flags & 3) ? svga_render_size_ioctl(arg) : -EBADF;
     /* Never expose physical addresses or uninitialized ABI padding. */
     static struct fb_fix_screeninfo fixed = {
         .id = "Usherb", .type = FB_TYPE_PACKED_PIXELS, .visual = FB_VISUAL_TRUECOLOR
@@ -1735,11 +1756,16 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     if (f->kind == RENDER_NODE) {
         /* No fbdev mode, drawing, memory mapping or raw command interface.
            Kernel execution is serialized with display_release and modesets. */
-        if (request != USHERB_FB_3D) return -ENOTTY;
+        if (request != USHERB_FB_3D && request != USHERB_FB_3D_SIZE) return -ENOTTY;
         if ((f->flags & 3) != 2) return -EBADF;
         if (!display_active()) return -ENODEV;
-        return svga_render_ioctl(arg);
+        return request == USHERB_FB_3D_SIZE ? svga_render_size_ioctl(arg) : svga_render_ioctl(arg);
     }
+#ifdef NATIVE_DESKTOP
+    if (process_uid() && !process_console_user() &&
+        (f->kind == FB_NODE || f->kind == INPUT_NODE || f->kind == TTY_NODE))
+        return -ENOTTY;
+#endif
     if (request == 0x5421) { /* FIONBIO */
         int on;
         if (!user_ok(arg, sizeof on)) return -EFAULT;
@@ -1768,17 +1794,19 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     }
     if (f->kind != TTY_NODE) return -ENOTTY;
 #ifdef NATIVE_DESKTOP
-    if (process_uid()) return -ENOTTY;
     if (pt_fd(f)) return pt_ioctl(f, request, arg);
 #endif
-    static const struct {
+    struct {
         unsigned input, output, control, local;
         unsigned char line, cc[19];
         unsigned ispeed, ospeed;
     } termios = {0x500, 5, 0xbf, 0x8a3b, 0,
                  {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26}, 38400, 38400};
     _Static_assert(sizeof termios == 44, "x86-64 termios2 layout");
-    enum { LEGACY_TERMIOS = 36 };
+    enum { LEGACY_TERMIOS = 36, TTY_ECHO = 8 };
+#ifdef NATIVE_DESKTOP
+    if (!tty_echo_enabled()) termios.local &= ~TTY_ECHO;
+#endif
     static const uint16_t winsize[] = {25, 80, 0, 0};
     int group;
     const void *value;
@@ -1796,7 +1824,16 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     case 0x5413: value = winsize; n = sizeof winsize; break; /* TIOCGWINSZ */
     case 0x5410: return user_ok(arg, sizeof group) ? 0 : -EFAULT;
     case 0x5402: case 0x5403: case 0x5404:
+#ifdef NATIVE_DESKTOP
+    case 0x402c542b: case 0x402c542c: case 0x402c542d:
+        n = request >= 0x402c542b ? sizeof termios : LEGACY_TERMIOS;
+        if (!user_ok(arg, n)) return -EFAULT;
+        memcpy(&termios, (const void *)arg, n);
+        tty_set_echo(!!(termios.local & TTY_ECHO));
+        return 0;
+#else
         return user_ok(arg, LEGACY_TERMIOS) ? 0 : -EFAULT;
+#endif
     default: return -ENOTTY;
     }
     if (!user_writable(arg, n)) return -EFAULT;
@@ -2041,11 +2078,12 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         struct channel *fifo = fifo_find(p);
         if (fifo && b && (process_uid() != DESKTOP_UID ||
                           (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;
-        if (process_uid() && (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE))
-            return -EACCES;
+        if (process_uid() && !process_console_user() &&
+            (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE)) return -EACCES;
         if (process_uid() && (b & 2) && !desktop_tree(p) && kind != NULL_NODE &&
             kind != PIPE_NODE && kind != SHM_NODE && kind != RENDER_NODE &&
-            !proc_can_name(p)) return -EACCES;
+            !(process_console_user() && (kind == TTY_NODE || kind == FB_NODE)) &&
+            !proc_can_write(p)) return -EACCES;
 #endif
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
             !(kind == PACKAGE_NODE && pkg_exec(p))) {
@@ -2059,7 +2097,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         }
         if ((b & 2) && (kind == COMMAND || kind == INPUT_NODE || kind == URANDOM_NODE))
             return -EACCES;
-        if ((b & 2) && (EQ(p, INPUT_DIR) || (proc_tree(p) && !proc_can_name(p)))) return -EROFS;
+        if ((b & 2) && (EQ(p, INPUT_DIR) || (proc_tree(p) && !proc_can_write(p)))) return -EROFS;
         if ((b & 2) && (kind == PACKAGE_NODE ||
             (kind == DIR_NODE && virtual_dir(p) && fs_is_dir(p)))) return -EROFS;
         return 0;

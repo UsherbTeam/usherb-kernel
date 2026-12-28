@@ -4,12 +4,13 @@
 #ifndef USHERB_LINUXAPPS_H
 #define USHERB_LINUXAPPS_H
 #ifdef NATIVE_DESKTOP
-/* The F3 catalog has six fixed entries. A separate range uses wlrun:
- * one trusted built-in plot and stable slots for verified .qtapp files. */
-enum { NATIVE_STEAM = 4, NATIVE_X = 5, NATIVE_PLOT = 6, LINUX_BUILTINS = NATIVE_PLOT + 1, LINUX_APPS = 32, LINUX_NAME = 24 };
+/* Keep the original application slots. The F3 catalog appends the SVGA
+ * window after X11, while the original plot still launches through wlrun. */
+enum { NATIVE_STEAM = 4, NATIVE_X = 5, NATIVE_PLOT = 6, NATIVE_SVGA = 7,
+       LINUX_BUILTINS = NATIVE_SVGA + 1, LINUX_APPS = 32, LINUX_NAME = 24 };
 static int qt_available(const char *name);
 static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
-    "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot"
+    "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot", "svga-window"
 };
 #else
 enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20 };

@@ -110,16 +110,17 @@ enum {
 
 enum {
     CTX3D = 1, COLOR3D = 1, DEPTH3D = 2, VB3D = 3, VS3D = 1, PS3D = 2,
-    VERTEX_BYTES = 20, CHECK_ROWS = 8, TARGET_ROWS = FB3D_EDGE + CHECK_ROWS,
-    TARGET_WORDS = FB3D_EDGE * TARGET_ROWS, ONE_3D = 0x3f800000,
-    VERTEX_OFFSET = 15u << 20, PIXEL_OFFSET = VERTEX_OFFSET + PAGE
+    VERTEX_BYTES = 20, CHECK_ROWS = 8, ONE_3D = 0x3f800000,
+    VERTEX_OFFSET = (FB_MAX_BYTES + PAGE - 1) & ~(PAGE - 1u),
+    PIXEL_OFFSET = VERTEX_OFFSET + 16 * PAGE,
+    MAX_WORDS = FB3D_MAX_WIDTH * (FB3D_MAX_HEIGHT + CHECK_ROWS)
 };
 
 /* display.c maps the first 16 MiB when available. Neither scratch range
  * intersects the largest legal user mapping, even after page rounding. */
 _Static_assert(((FB_MAX_BYTES + PAGE - 1) & ~(PAGE - 1u)) <= VERTEX_OFFSET &&
-               (3 * FB3D_TRIANGLES + 6) * VERTEX_BYTES <= PAGE &&
-               PIXEL_OFFSET + TARGET_WORDS * 4 <= FB_WINDOW, "3D VRAM layout");
+               (3 * FB3D_MAX_TRIANGLES + 6) * VERTEX_BYTES <= PIXEL_OFFSET - VERTEX_OFFSET &&
+               PIXEL_OFFSET + MAX_WORDS * 4 <= FB_WINDOW, "3D VRAM layout");
 
 /* On pre-GBOBJECTS devices capabilities are variable-length FIFO records
  * in dwords. Check the entire record before accessing a pair. Register 16
@@ -170,15 +171,20 @@ static int render_caps(struct fb3d_frame *frame)
     return 0;
 }
 
-/* [-1024,1024] / 1024 is exactly representable. Do not touch the user's
+/* Fixed-point inputs have at most 24 significant bits. Do not touch the user's
  * SSE/x87 state or accept arbitrary floating-point bits in the kernel. */
-static uint32_t normalized(int n)
+static uint32_t fixed3d(int n, unsigned fractional)
 {
     if (!n) return 0;
     unsigned magnitude = n < 0 ? (unsigned)-n : (unsigned)n;
     unsigned high = 31u - (unsigned)__builtin_clz(magnitude);
-    return ((uint32_t)(n < 0) << 31) | ((117u + high) << 23) |
+    return ((uint32_t)(n < 0) << 31) | ((127u - fractional + high) << 23) |
            ((magnitude << (23 - high)) & 0x7fffff);
+}
+
+static uint32_t normalized(int n)
+{
+    return fixed3d(n, 10);
 }
 
 static void vertex3d(volatile uint32_t *v, int x, int y, int z, uint32_t rgb)
@@ -208,16 +214,18 @@ static void vertex3d(volatile uint32_t *v, int x, int y, int z, uint32_t rgb)
              VB3D,(base)+16,VERTEX_BYTES,0,0, \
              SVGA3D_PRIMITIVE_TRIANGLELIST,count,UINT32_MAX,0,0,0,0)
 
-static int submit_3d(unsigned count, uint32_t background, uint32_t sequence)
+static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
+                     unsigned width, unsigned height)
 {
+    unsigned rows = height + CHECK_ROWS;
     unsigned vertex_bytes = count * 3 * VERTEX_BYTES;
     unsigned total_bytes = vertex_bytes + 6 * VERTEX_BYTES;
     const uint32_t batch[] = {
         PACKET3D(CONTEXT_DEFINE, CTX3D),
         SURFACE3D(COLOR3D, SVGA3D_SURFACE_HINT_RENDERTARGET, SVGA3D_A8R8G8B8,
-                  FB3D_EDGE,TARGET_ROWS),
+                  width,rows),
         SURFACE3D(DEPTH3D, SVGA3D_SURFACE_HINT_DEPTHSTENCIL, SVGA3D_Z_D24S8,
-                  FB3D_EDGE,TARGET_ROWS),
+                  width,rows),
         SURFACE3D(VB3D, SVGA3D_SURFACE_HINT_VERTEXBUFFER, SVGA3D_BUFFER, total_bytes,1),
         DMA3D(VERTEX_OFFSET, total_bytes, VB3D, SVGA3D_WRITE_HOST_VRAM, total_bytes,1),
         PACKET3D(SETRENDERTARGET, CTX3D,SVGA3D_RT_COLOR0,COLOR3D,0,0),
@@ -241,15 +249,15 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence)
                  0x02000001,0x800f0800,0x90e40000, 0x0000ffff),
         PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,VS3D),
         PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,PS3D),
-        PACKET3D(SETVIEWPORT, CTX3D,0,0,FB3D_EDGE,TARGET_ROWS),
+        PACKET3D(SETVIEWPORT, CTX3D,0,0,width,rows),
         PACKET3D(CLEAR, CTX3D,SVGA3D_CLEAR_COLOR | SVGA3D_CLEAR_DEPTH,
-                 background,ONE_3D,0, 0,0,FB3D_EDGE,TARGET_ROWS),
-        PACKET3D(SETVIEWPORT, CTX3D,0,0,FB3D_EDGE,FB3D_EDGE),
+                 background,ONE_3D,0, 0,0,width,rows),
+        PACKET3D(SETVIEWPORT, CTX3D,0,0,width,height),
         DRAW3D(0,count),
-        PACKET3D(SETVIEWPORT, CTX3D,0,FB3D_EDGE,FB3D_EDGE,CHECK_ROWS),
+        PACKET3D(SETVIEWPORT, CTX3D,0,height,width,CHECK_ROWS),
         DRAW3D(vertex_bytes,2),
-        DMA3D(PIXEL_OFFSET, 4 * FB3D_EDGE, COLOR3D, SVGA3D_READ_HOST_VRAM,
-              FB3D_EDGE,TARGET_ROWS),
+        DMA3D(PIXEL_OFFSET, 4 * width, COLOR3D, SVGA3D_READ_HOST_VRAM,
+              width,rows),
         PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,UINT32_MAX),
         PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,UINT32_MAX),
         PACKET3D(SHADER_DESTROY, CTX3D,PS3D,SVGA3D_SHADERTYPE_PS),
@@ -292,12 +300,14 @@ static int render_memory(unsigned long addr, unsigned long bytes, int writing)
     return writing ? user_writable(addr, bytes) : user_ok(addr, bytes);
 }
 
-static int render_frame(struct fb3d_frame *frame)
+static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned height, int sized)
 {
-    if (frame->count > FB3D_TRIANGLES) return -22;
+    if (frame->count > (sized ? FB3D_MAX_TRIANGLES : FB3D_TRIANGLES)) return -22;
+    unsigned stride = sized ? sizeof(struct fb3d_clip_vertex) : sizeof(struct fb3d_vertex);
+    unsigned pixels = width * height;
     unsigned vertex_count = frame->count * 3;
-    if (!render_memory(frame->vertices, vertex_count * sizeof(struct fb3d_vertex), 0) ||
-        !render_memory(frame->pixels, FB3D_BYTES, 1)) return -14;
+    if (!render_memory(frame->vertices, vertex_count * stride, 0) ||
+        !render_memory(frame->pixels, pixels * 4, 1)) return -14;
     if (pending && !sync_fifo()) return -16;
     pending = 0;
     if (!empty()) return -5;
@@ -306,11 +316,29 @@ static int render_frame(struct fb3d_frame *frame)
     volatile uint32_t *upload = vram3d + VERTEX_OFFSET / 4;
     volatile uint32_t *output = vram3d + PIXEL_OFFSET / 4;
     for (unsigned i = 0; i < vertex_count; ++i) {
-        struct fb3d_vertex v;
-        memcpy(&v, (const void *)(frame->vertices + i * sizeof v), sizeof v);
-        if (v.x < -1024 || v.x > 1024 || v.y < -1024 || v.y > 1024 ||
-            v.z < 0 || v.z > 1024) return -22;
-        vertex3d(upload + i * 5, v.x, v.y, v.z, v.rgb);
+        const void *src = (const void *)(frame->vertices + i * stride);
+        volatile uint32_t *dst = upload + i * 5;
+        if (sized) {
+            /* Preserve clip w for perspective-correct interpolation. Integer
+               limits keep NaNs, infinities and untrusted shader code out. */
+            struct fb3d_clip_vertex v;
+            memcpy(&v, src, sizeof v);
+            if (v.x < -FB3D_CLIP_LIMIT || v.x > FB3D_CLIP_LIMIT ||
+                v.y < -FB3D_CLIP_LIMIT || v.y > FB3D_CLIP_LIMIT ||
+                v.z < -FB3D_CLIP_LIMIT || v.z > FB3D_CLIP_LIMIT ||
+                v.w <= 0 || v.w > FB3D_CLIP_LIMIT) return -22;
+            dst[0] = fixed3d(v.x, 16);
+            dst[1] = fixed3d(v.y, 16);
+            dst[2] = fixed3d(v.z, 16);
+            dst[3] = fixed3d(v.w, 16);
+            dst[4] = v.rgb | 0xff000000u;
+        } else {
+            struct fb3d_vertex v;
+            memcpy(&v, src, sizeof v);
+            if (v.x < -1024 || v.x > 1024 || v.y < -1024 || v.y > 1024 ||
+                v.z < 0 || v.z > 1024) return -22;
+            vertex3d(dst, v.x, v.y, v.z, v.rgb);
+        }
     }
     uint32_t sequence = queue[SVGA_FIFO_FENCE] + 1;
     if (!sequence) sequence = 1;
@@ -329,16 +357,16 @@ static int render_frame(struct fb3d_frame *frame)
     }
     /* Clear old data before any DMA so a short write cannot expose a
        previous client's frame. The marker has a nonzero alpha byte. */
-    for (unsigned i = 0; i < TARGET_WORDS; ++i) output[i] = 0;
-    int rc = submit_3d(frame->count, background, sequence);
-    unsigned check = (FB3D_EDGE + CHECK_ROWS / 2) * FB3D_EDGE;
-    if (!rc && (output[check + FB3D_EDGE / 2] != marker ||
+    memset((void *)output, 0, width * (height + CHECK_ROWS) * 4);
+    int rc = submit_3d(frame->count, background, sequence, width, height);
+    unsigned check = (height + CHECK_ROWS / 2) * width;
+    if (!rc && (output[check + width / 2] != marker ||
                 output[check + 2] != background)) rc = -5;
     /* The clear and every vertex carry alpha 255, the pixel shader passes
        it through and blending is disabled. A zero left by the pre-DMA wipe
        proves an incomplete copy, even if the hidden depth probe passed.
        Validate the whole visible image before touching caller memory. */
-    for (unsigned i = 0; !rc && i < FB3D_EDGE * FB3D_EDGE; ++i)
+    for (unsigned i = 0; !rc && i < pixels; ++i)
         if ((output[i] >> 24) != 255) rc = -5;
     if (rc) {
         /* Quarantine the scratch area after a failed transaction. The 2D
@@ -346,31 +374,43 @@ static int render_frame(struct fb3d_frame *frame)
         failed3d = 1;
         return rc;
     }
-    /* Copy only the requested image, with no stride or DMA address under
-       client control. Use byte-safe copies even on unaligned user buffers. */
-    for (unsigned i = 0; i < FB3D_EDGE * FB3D_EDGE; ++i) {
-        uint32_t pixel = output[i];
-        memcpy((void *)(frame->pixels + i * 4), &pixel, sizeof pixel);
-    }
+    /* The completed fence and mfence above precede this packed copy.
+       string.c uses rep movsq and handles unaligned destinations and tails.
+       Never expose the hidden probe rows or the unused part of the window. */
+    memcpy((void *)frame->pixels, (const void *)output, pixels * 4);
     frame->fence = sequence;
     return 0;
 }
 
-int svga_render_ioctl(unsigned long arg)
+static int render_request(unsigned long arg, int sized)
 {
-    struct fb3d_frame frame;
-    if (!render_memory(arg, sizeof frame, 0) ||
-        !render_memory(arg, sizeof frame, 1)) return -14;
-    memcpy(&frame, (const void *)arg, sizeof frame);
-    int rc = render_caps(&frame);
-    if (!rc && frame.count) {
-        /* Do not overwrite part of the returned tile with status fields. */
-        if (frame.pixels >= arg ? frame.pixels - arg < sizeof frame
-                                : arg - frame.pixels < FB3D_BYTES)
+    struct fb3d_frame_size request = {.width = FB3D_EDGE, .height = FB3D_EDGE};
+    struct fb3d_frame *frame = &request.frame;
+    unsigned bytes = sized ? sizeof request : sizeof *frame;
+    if (!render_memory(arg, bytes, 0) || !render_memory(arg, bytes, 1)) return -14;
+    memcpy(&request, (const void *)arg, bytes);
+    int rc = render_caps(frame);
+    if (!rc && frame->count) {
+        unsigned w = request.width, h = request.height;
+        if (w < 64 || w > FB3D_MAX_WIDTH || h < 64 || h > FB3D_MAX_HEIGHT)
+            rc = -22;
+        /* Do not overwrite part of the image with the returned status. */
+        else if (frame->pixels >= arg ? frame->pixels - arg < bytes
+                                      : arg - frame->pixels < 4 * w * h)
             rc = -22;
         else
-            rc = render_frame(&frame);
+            rc = render_frame(frame, w, h, sized);
     }
-    memcpy((void *)arg, &frame, sizeof frame);
+    memcpy((void *)arg, &request, bytes);
     return rc;
+}
+
+int svga_render_ioctl(unsigned long arg)
+{
+    return render_request(arg, 0);
+}
+
+int svga_render_size_ioctl(unsigned long arg)
+{
+    return render_request(arg, 1);
 }

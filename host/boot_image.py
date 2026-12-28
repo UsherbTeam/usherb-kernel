@@ -2,6 +2,7 @@
 """Put the distribution's PID 1 and Usherb's stage scripts in the GRUB module."""
 from pathlib import Path, PurePosixPath
 import io
+import os
 import subprocess
 import zipfile
 import sys
@@ -76,7 +77,11 @@ def build(target, archives):
             append(files, manifest, archive)
     require("sbin/runit" in files, "Missing runit package")
     for stage in "123":
-        files["etc/runit/" + stage] = (True, (ROOT / "init" / stage).read_bytes())
+        script = (ROOT / "init" / stage).read_bytes()
+        # A missing application or data disk must never select the live
+        # image's unauthenticated console on the installed Native system.
+        native = b"1" if os.environ.get("NATIVE_DESKTOP") == "1" else b"0"
+        files["etc/runit/" + stage] = (True, script.replace(b"@NATIVE_DESKTOP@", native))
     include_calculator(files, runtime, binaries)
     # The USTAR writer stores the executable once and deduplicates aliases.
     desktop = (True, (ROOT / "build/yde").read_bytes())

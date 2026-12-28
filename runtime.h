@@ -6,8 +6,20 @@
 #ifdef NATIVE_DESKTOP
 int process_uid(void);
 int process_private_tmp(void);
+int process_console_user(void);
+enum userns_field { NS_UID_MAP = 1, NS_GID_MAP, NS_SETGROUPS };
+unsigned long process_userns(unsigned slot);
+int userns_can_write(unsigned slot);
+unsigned userns_read_field(unsigned slot, enum userns_field field);
+int userns_write_field(unsigned slot, enum userns_field field, unsigned inside,
+                       unsigned parent, unsigned count);
+void process_userns_exec(void);
+unsigned process_map_id(unsigned kernel_id, int group);
+int process_id_matches(unsigned id, int group);
 #else
 static inline int process_uid(void) { return 0; }
+static inline unsigned process_map_id(unsigned id, int group) { (void)group; return id; }
+static inline int process_id_matches(unsigned id, int group) { (void)group; return !id; }
 static inline int process_uid_at(unsigned slot) { (void)slot; return 0; }
 #endif
 
@@ -28,7 +40,7 @@ int runtime_move_shared(int id, unsigned aliases, unsigned long from,
                         unsigned long to, unsigned long bytes);
 int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
-int vfs_enter_desktop(int surface, int input);
+int vfs_enter_desktop(int surface, int input, int console);
 /* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {
     int signo, error, code, padding;

@@ -85,6 +85,7 @@ static long clone32(struct regs *r, word flags, word stack, word parent_tid,
 {
     /* i386 passes a pointer to a descriptor, not an FS base. Install it
      * only in the new thread, inheriting the caller's selector number. */
+    if (flags & CLONE_NEWUSER) return clone_userns(r, flags, stack, parent_tid, child_tid);
     if (flags & 0x10000) {
         struct user_desc32 desc = {0};
         unsigned slot = free_slot();
@@ -175,6 +176,7 @@ static long invoke32(struct regs *r)
     case 252: finish((a & 255) << 8); return 0;
     case 2: case 190: return fork_child(r, 0, 0, nr == 190, 0);
     case 120: return clone32(r, a, b, c, d, e);
+    case 310: return unshare_userns(a);
     case 7: case 114:
         if (nr == 114 && d) return -38; /* i386 rusage has 32-bit timeval */
         return wait_child((int)a, b, (unsigned)c, 0);
@@ -196,14 +198,17 @@ static long invoke32(struct regs *r)
     case 65: return runtime_pgid();
     case 66: return runtime_call(112, 0, 0, 0, 0, 0, 0);
     case 132: case 147: return runtime_call(nr == 132 ? 121 : 124, a, 0, 0, 0, 0, 0);
-    case 24: case 199: return runtime_call(102, 0, 0, 0, 0, 0, 0);
-    case 47: case 200: return runtime_call(104, 0, 0, 0, 0, 0, 0);
-    case 49: case 201: return runtime_call(107, 0, 0, 0, 0, 0, 0);
-    case 50: case 202: return runtime_call(108, 0, 0, 0, 0, 0, 0);
+    case 24: case 47: case 49: case 50: case 138: case 139: {
+        unsigned id = process_map_id(process_uid(), nr == 47 || nr == 50 || nr == 139);
+        return id > UINT16_MAX ? OVERFLOW_ID : id;
+    }
+    case 199: case 200: case 201: case 202: case 215: case 216:
+        return process_map_id(process_uid(), !(nr & 1));
     case 80: case 205: return runtime_call(115, a, b, 0, 0, 0, 0);
     case 81: case 206: return runtime_call(116, a, b, 0, 0, 0, 0);
     case 165: case 171: { /* old i386 getresuid/getresgid use 16-bit ids */
-        uint16_t id = process_uid();
+        unsigned mapped = process_map_id(process_uid(), nr == 171);
+        uint16_t id = mapped > UINT16_MAX ? OVERFLOW_ID : mapped;
         if (!user_writable(a, 2) || !user_writable(b, 2) || !user_writable(c, 2)) return -14;
         memcpy((void *)a, &id, 2);
         memcpy((void *)b, &id, 2);
@@ -211,10 +216,12 @@ static long invoke32(struct regs *r)
         return 0;
     }
     case 209: case 211: return runtime_call(nr == 209 ? 118 : 120, a, b, c, 0, 0, 0);
-    case 23: case 46: case 213: case 214: return runtime_call(105, a, 0, 0, 0, 0, 0);
-    case 70: case 71: case 203: case 204: return runtime_call(113, a, b, 0, 0, 0, 0);
-    case 164: case 170: case 208: case 210: return runtime_call(117, a, b, c, 0, 0, 0);
-    case 138: case 139: case 215: case 216: return process_uid();
+    case 23: case 46: case 213: case 214:
+        return runtime_call(nr == 23 || nr == 213 ? 105 : 106, a, 0, 0, 0, 0, 0);
+    case 70: case 71: case 203: case 204:
+        return runtime_call(nr == 70 || nr == 203 ? 113 : 114, a, b, 0, 0, 0, 0);
+    case 164: case 170: case 208: case 210:
+        return runtime_call(nr == 164 || nr == 208 ? 117 : 119, a, b, c, 0, 0, 0);
     case 88: return process_uid() ? -1 : -38; /* no i386 reboot implementation */
     case 60: return runtime_call(95, a, 0, 0, 0, 0, 0);
     case 122: return runtime_call(63, a, 0, 0, 0, 0, 0);

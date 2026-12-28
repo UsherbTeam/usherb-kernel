@@ -9,6 +9,11 @@ static uint32_t registers[64], ring[4096], vram[FB_WINDOW / 4];
 static uint32_t pixels[FB3D_BYTES / 4];
 static struct fb3d_vertex vertices[3 * FB3D_TRIANGLES];
 static struct fb3d_frame frame;
+static struct fb3d_frame_size sized;
+static struct fb3d_clip_vertex clip[3 * FB3D_MAX_TRIANGLES];
+static uint32_t image[800 * 600];
+static unsigned want_width = 256, want_height = 256;
+static struct fb3d_frame *active_frame = &frame;
 static unsigned selected, devcap, batches, updates, kicks;
 static uint32_t last_update[4];
 enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE };
@@ -17,12 +22,16 @@ static enum behavior behavior;
 int user_ok(unsigned long addr, unsigned long bytes)
 {
     return (addr == (uintptr_t)&frame && bytes == sizeof frame) ||
+           (addr == (uintptr_t)&sized && bytes == sizeof sized) ||
+           (addr == (uintptr_t)clip && bytes <= sizeof clip) ||
            (addr == (uintptr_t)vertices && bytes <= sizeof vertices);
 }
 
 int user_writable(unsigned long addr, unsigned long bytes)
 {
     return (addr == (uintptr_t)&frame && bytes == sizeof frame) ||
+           (addr == (uintptr_t)&sized && bytes == sizeof sized) ||
+           (addr == (uintptr_t)image && bytes == 4 * want_width * want_height) ||
            (addr == (uintptr_t)pixels && bytes == sizeof pixels);
 }
 
@@ -42,7 +51,7 @@ static uint32_t pop_word(void)
 static void consume(void)
 {
     unsigned draws = 0, surfaces = 0, upload = 0, readback = 0;
-    unsigned shaders = 0, destroyed = 0;
+    unsigned shaders = 0, destroyed = 0, views = 0;
     uint32_t background = 0;
     assert(!ring[14]);
     while (ring[2] != ring[3]) {
@@ -53,7 +62,7 @@ static void consume(void)
             continue;
         }
         if (cmd == 30) {
-            assert(draws == 2 && surfaces == 3 && upload && readback &&
+            assert(draws == 2 && views == 3 && surfaces == 3 && upload && readback &&
                    destroyed == 3 && shaders == 2);
             uint32_t seq = pop_word();
             assert(seq && seq != ring[6] && ring[2] == ring[3]);
@@ -68,6 +77,7 @@ static void consume(void)
         switch (cmd) {
         case 1040: /* one face and one mip */
             assert(bytes == 48 && b[3] == 1 && b[11] == 1);
+            if (b[0] != 3) assert(b[9] == want_width && b[10] == want_height + 8);
             ++surfaces;
             break;
         case 1041:
@@ -78,16 +88,17 @@ static void consume(void)
             assert(bytes == 76 && b[0] == 0xfffffffe && b[12] == 1);
             assert(b[16] == 12 && b[17] == b[2] * b[11] && b[18] == 0);
             if (b[6] == 1) {
-                assert(b[1] == (15u << 20) && b[3] == 3 && b[11] == 1);
-                assert(b[10] == (3 * frame.count + 6) * 20 && b[2] == b[10]);
+                assert(b[1] == 14745600 && b[3] == 3 && b[11] == 1);
+                assert(b[10] == (3 * active_frame->count + 6) * 20 && b[2] == b[10]);
                 upload = b[2];
             } else {
-                assert(b[6] == 2 && draws == 2 && b[1] == (15u << 20) + 4096);
-                assert(b[3] == 1 && b[10] == 256 && b[11] == 264 && b[2] == 1024);
+                assert(b[6] == 2 && draws == 2 && b[1] == 14745600 + 65536);
+                assert(b[3] == 1 && b[10] == want_width && b[11] == want_height + 8 &&
+                       b[2] == 4 * want_width && b[1] + b[17] <= sizeof vram);
                 readback = 1;
                 if (behavior != NO_READBACK) {
                     uint32_t *target = vram + b[1] / 4;
-                    uint32_t *probe = vram + (15u << 18) + 15 * frame.count;
+                    uint32_t *probe = vram + 14745600 / 4 + 15 * active_frame->count;
                     assert(probe[2] == 0x3e800000 && probe[17] == 0x3f400000);
                     assert(probe[4] != background && probe[4] != probe[19]);
                     /* Leave a hole in the visible frame while writing both
@@ -97,13 +108,13 @@ static void consume(void)
                         target[k] = background;
                     }
                     target[0] = 0xffabcdef;
-                    target[260 * 256 + 2] = background;
-                    target[260 * 256 + 128] = probe[behavior == BAD_DEPTH ? 19 : 4];
+                    target[(want_height + 4) * want_width + 2] = background;
+                    target[(want_height + 4) * want_width + want_width / 2] = probe[behavior == BAD_DEPTH ? 19 : 4];
                 }
             }
             break;
         case 1057:
-            assert(bytes == 36 && b[1] == 3 && b[7] == 256 && b[8] == 264);
+            assert(bytes == 36 && b[1] == 3 && b[7] == want_width && b[8] == want_height + 8);
             background = b[2];
             break;
         case 1059:
@@ -114,14 +125,20 @@ static void consume(void)
             break;
         case 1063: /* two vertex declarations, one nonindexed range */
             assert(bytes == 112 && b[1] == 2 && b[2] == 1 && b[21] == 1);
-            assert(b[8] == (draws ? 60 * frame.count : 0));
+            assert(b[8] == (draws ? 60 * active_frame->count : 0));
             assert(b[17] == b[8] + 16 && b[9] == 20 && b[18] == 20);
-            assert(b[22] == (draws ? 2 : frame.count) && b[23] == UINT32_MAX);
+            assert(b[22] == (draws ? 2 : active_frame->count) && b[23] == UINT32_MAX);
             assert(b[8] + 60 * b[22] <= upload);
             ++draws;
             break;
         case 1045: case 1046: case 1048: case 1049: case 1050:
-        case 1055: case 1060: case 1061:
+        case 1060: case 1061:
+            break;
+        case 1055:
+            assert(bytes == 20 && b[0] == 1 && !b[1] && b[3] == want_width);
+            assert(b[2] == (views == 2 ? want_height : 0));
+            assert(b[4] == (!views ? want_height + 8 : views == 1 ? want_height : 8));
+            ++views;
             break;
         default: assert(!"unexpected FIFO command");
         }
@@ -140,6 +157,11 @@ static void out32(uint16_t p, uint32_t value)
     assert(p == port + 1);
     registers[selected] = value;
     if (selected == 21 && value) { ++kicks; consume(); }
+}
+
+static int sized_request(void)
+{
+    return svga_render_size_ioctl((uintptr_t)&sized);
 }
 
 static int request(void) { return svga_render_ioctl((uintptr_t)&frame); }
@@ -219,6 +241,50 @@ int main(void)
         assert(svga_update(0,0,800,600));
     }
     assert(updates == 4 && batches == 6);
+    /* Sized clip coordinates preserve w. Both the largest frame and an
+       odd pitch must fit after the QHD scanout and before the aperture end. */
+    failed3d = 0;
+    behavior = COMPLETE;
+    active_frame = &sized.frame;
+    assert(!sized_request() && !sized.frame.fence && batches == 6);
+    assert(svga_render_size_ioctl((uintptr_t)&frame) == -14);
+    sized.width = want_width = 800;
+    sized.height = want_height = 600;
+    sized.frame.count = FB3D_MAX_TRIANGLES + 1;
+    sized.frame.vertices = (uintptr_t)clip;
+    sized.frame.pixels = (uintptr_t)image;
+    assert(sized_request() == -22);
+    --sized.frame.count;
+    ++sized.width;
+    assert(sized_request() == -22);
+    --sized.width;
+    sized.height = UINT32_MAX;
+    assert(sized_request() == -22);
+    sized.height = 63;
+    assert(sized_request() == -22);
+    sized.height = 600;
+    sized.frame.pixels = (uintptr_t)&sized + 44;
+    assert(sized_request() == -22);
+    sized.frame.pixels = UINT64_MAX - 100;
+    assert(sized_request() == -14);
+    sized.frame.pixels = (uintptr_t)image;
+    assert(sized_request() == -22 && batches == 6); /* w = 0 */
+    for (unsigned i = 0; i < 3 * FB3D_MAX_TRIANGLES; ++i) clip[i].w = 2 * 65536;
+    clip[0].x = FB3D_CLIP_LIMIT + 1;
+    assert(sized_request() == -22 && !sized.frame.fence && batches == 6);
+    clip[0].x = -65536;
+    vram[FB_MAX_BYTES / 4 - 1] = 0xaaff00aa;
+    assert(!sized_request() && batches == 7 && sized.frame.fence);
+    assert(vram[FB_MAX_BYTES / 4 - 1] == 0xaaff00aa &&
+           vram[FB_MAX_BYTES / 4] == 0xbf800000 &&
+           vram[FB_MAX_BYTES / 4 + 3] == 0x40000000);
+    assert(image[0] == 0xffabcdef && image[800 * 600 - 1] == 0xff000000);
+    sized.width = want_width = 513;
+    sized.height = want_height = 257;
+    sized.frame.count = 1;
+    image[513 * 257] = 0x12345678;
+    assert(!sized_request() && batches == 8 && image[513 * 257] == 0x12345678);
+    assert(empty());
     mode_width = 2560;
     mode_height = 1440;
     next = ring[2] = ring[3] = sizeof ring - 12;
@@ -229,6 +295,7 @@ int main(void)
     ++clips[1].right;
     assert(!svga_update_many(clips, 2) && empty() && updates == 4);
     --clips[1].right;
+    pending = 1; /* simulate previously published 2D work */
     registers[BUSY] = 1;
     assert(!svga_update_many(clips, 2) && kicks == before);
     registers[BUSY] = 0;

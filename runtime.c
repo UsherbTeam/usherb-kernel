@@ -1640,6 +1640,7 @@ int runtime_signalfd(word mask, struct child_info *out)
             ? &local.signals : &current.signals;
         remove_notice(q, sig, out);
     }
+    out->uid = process_map_id(out->uid, 0);
     return 1;
 }
 
@@ -1756,6 +1757,7 @@ int runtime_deliver_signal(struct regs *r)
             ? &local.signals : &current.signals;
         remove_notice(q, sig, &sf->info);
     }
+    sf->info.uid = process_map_id(sf->info.uid, 0);
     sf->context = (struct signal_context){
         .flags = 2, .alt = local.alt, /* UC_SIGCONTEXT_SS */
         .r8 = r->r8, .r9 = r->r9, .r10 = r->r10, .r11 = r->r11,
@@ -2886,18 +2888,20 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         record_peak(private_pages());
         return put_usage(b, &current.self);
     case 99: return sys_info(a);
-    case 102: case 104: case 107: case 108: return process_uid();
+    case 102: case 107: return process_map_id(process_uid(), 0);
+    case 104: case 108: return process_map_id(process_uid(), 1);
 #ifdef NATIVE_DESKTOP
     case 105: case 106: /* setuid, setgid */
-        return (int)a == process_uid() ? 0 : -EPERM;
+        return process_id_matches((unsigned)a, nr == 106) ? 0 : -EPERM;
     case 113: case 114: case 117: case 119: { /* setre* and setres* */
-        int id = process_uid();
-        if (((int)a != -1 && (int)a != id) || ((int)b != -1 && (int)b != id) ||
-            (nr >= 117 && (int)c != -1 && (int)c != id)) return -EPERM;
+        int group = nr == 114 || nr == 119;
+        if (((int)a != -1 && !process_id_matches(a, group)) ||
+            ((int)b != -1 && !process_id_matches(b, group)) ||
+            (nr >= 117 && (int)c != -1 && !process_id_matches(c, group))) return -EPERM;
         return 0;
     }
     case 116: return process_uid() || a ? -EPERM : 0;
-    case 122: case 123: return process_uid(); /* immutable fsuid, fsgid */
+    case 122: case 123: return process_map_id(process_uid(), nr == 123);
 #endif
     case 109: return set_group((int)a, (int)b);
     case 110: return process_parent_id();
@@ -2908,7 +2912,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return pid;
     case 115: return (int)a < 0 ? -EINVAL : 0; /* no supplementary groups */
     case 118: case 120: { /* getresuid/getresgid */
-        unsigned id = process_uid();
+        unsigned id = process_map_id(process_uid(), nr == 120);
         if (put(a, &id, 4) || put(b, &id, 4)) return -EFAULT;
         return put(c, &id, 4);
     }

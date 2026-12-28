@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include "guest_network.h"
 #include "../desktop.h"
+#include "session_bus.h"
 
 #define HOST "repo.steampowered.com"
 #define LIMIT (64u << 20)
@@ -269,7 +270,7 @@ static size_t hash_program(const char *path, char digest[65])
     return data.n;
 }
 
-static int launch(char *program, int amd64, int bootstrap)
+static int launch(char *program, int amd64, int bootstrap, char *bus_env)
 {
     char *args[] = {program, NULL};
     /* desktopuser dropped inherited credentials and descriptors. Keep root's
@@ -278,7 +279,7 @@ static int launch(char *program, int amd64, int bootstrap)
         "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
         "USER=desktop", "LOGNAME=desktop", "LANG=en_US.UTF-8", "DISPLAY=:0",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
-        "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11",
+        "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11", bus_env,
         "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT,
         /* The first amd64 transition release shares CEF with ubuntu12_64. */
         amd64 ? "LD_LIBRARY_PATH=" ROOT "/steamrt64:" ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32" :
@@ -286,9 +287,10 @@ static int launch(char *program, int amd64, int bootstrap)
         "LD_LIBRARY_PATH=" ROOT "/ubuntu12_32:" ROOT "/ubuntu12_32/panorama:/lib32:"
             ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu", NULL
     };
-    pid_t pid = fork();
+    pid_t parent = getpid(), pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        bus_guard(parent);
         execve(program, args, env);
         perror("steam: execve");
         _exit(126);
@@ -305,10 +307,17 @@ static int launch(char *program, int amd64, int bootstrap)
     return 1;
 }
 
+struct steam_start {
+    size_t size;
+    const char *digest;
+    int cached;
+};
+
 /* Valve's Linux steam.sh uses exit code 42 to request a fresh launch.
  * Do not loop on a crash or automatically replace an unknown installation. */
-static int start(size_t size, const char *digest, int cached)
+static int start_in_session(char *bus_env, void *arg)
 {
+    const struct steam_start *options = arg;
     CHECK(!chdir(ROOT));
     for (unsigned attempt = 0; attempt < 5; ++attempt) {
         int amd64 = exists(EXECUTABLE64);
@@ -316,23 +325,30 @@ static int start(size_t size, const char *digest, int cached)
         const char *name = amd64 ? CLIENT64 : CLIENT32;
         char actual[65];
         size_t bytes = hash_program(program, actual);
-        int bootstrap = !amd64 && bytes == size && !strcmp(actual, digest);
+        int bootstrap = !amd64 && bytes == options->size && !strcmp(actual, options->digest);
         if (!bootstrap && !approved_client(name, bytes, actual)) {
             fprintf(stderr, "steam: unapproved %s (%zu bytes, SHA256 %s). "
                     "A matching Native image is required.\n", name, bytes, actual);
             return 126;
         }
-        if (!attempt && cached)
+        if (!attempt && options->cached)
             puts(bootstrap ? "Steam bootstrap reused from Home, SHA256 OK" :
                              "Steam updated client reused from Home, SHA256 OK");
         printf("Starting Valve %s on Usherb (%s, DISPLAY=:0)\n",
                bootstrap ? "bootstrap" : "client", name);
-        int status = launch(program, amd64, bootstrap);
+        int status = launch(program, amd64, bootstrap, bus_env);
         if (status != 42) return status;
         puts("Steam requested restart (42), rechecking installation");
     }
     fputs("steam: too many consecutive restarts\n", stderr);
     return 1;
+}
+
+/* A single bus spans the i386 updater and every verified restart. */
+static int start(size_t size, const char *digest, int cached)
+{
+    struct steam_start options = {size, digest, cached};
+    return session_bus_run(start_in_session, &options);
 }
 
 int main(int argc, char **argv)

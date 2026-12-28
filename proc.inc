@@ -114,6 +114,14 @@ static int proc_dir(const char *p)
 }
 
 #ifdef NATIVE_DESKTOP
+static enum userns_field proc_ns_field(const char *leaf)
+{
+    if (EQ(leaf, "/uid_map")) return NS_UID_MAP;
+    if (EQ(leaf, "/gid_map")) return NS_GID_MAP;
+    if (EQ(leaf, "/setgroups")) return NS_SETGROUPS;
+    return 0;
+}
+
 static int proc_own_maps(const struct proc_view *v)
 {
     return !v->task && v->pid == process_id() && v->state != 'Z';
@@ -131,7 +139,8 @@ static int proc_kind(const char *p)
     if (!proc_lookup(p, &v)) return -ENOENT;
     if (proc_is_dir(&v)) return DIR_NODE;
 #ifdef NATIVE_DESKTOP
-    if (EQ(v.leaf, "/maps") && proc_own_maps(&v)) return PROC_NODE;
+    if (proc_ns_field(v.leaf) || (EQ(v.leaf, "/maps") && proc_own_maps(&v)))
+        return PROC_NODE;
 #endif
     if (EQ(v.leaf, "/stat") || EQ(v.leaf, "/status") || EQ(v.leaf, "/comm"))
         return PROC_NODE;
@@ -208,6 +217,11 @@ static void proc_open_name(struct file *f, const char *path)
 {
     proc_canonical(f->path, path);
     f->proc_tag = proc_tag(f->path);
+#ifdef NATIVE_DESKTOP
+    struct proc_view v;
+    f->userns_serial = f->proc_tag && proc_lookup(f->path, &v) && proc_ns_field(v.leaf)
+                       ? process_userns(v.slot) : 0;
+#endif
 }
 
 /* Directory cookies are tied to slots. A disappearing task must not
@@ -268,6 +282,7 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
         emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
 #ifdef NATIVE_DESKTOP
         if (proc_own_maps(&v)) emit("maps", 0);
+        emit("uid_map", 0); emit("gid_map", 0); emit("setgroups", 0);
 #endif
     }
     return 1;
@@ -334,14 +349,93 @@ static int proc_prctl(int operation, unsigned long addr)
     return 0;
 }
 
-static int proc_can_name(const char *p)
+static int proc_can_write(const char *p)
 {
     struct proc_view v;
-    return proc_lookup(p, &v) && v.pid == process_id() && EQ(v.leaf, "/comm");
+    if (!proc_lookup(p, &v)) return 0;
+#ifdef NATIVE_DESKTOP
+    if (proc_ns_field(v.leaf)) return userns_can_write(v.slot);
+#endif
+    return v.pid == process_id() && EQ(v.leaf, "/comm");
 }
 
 #ifdef NATIVE_DESKTOP
 #include "cpuinfo.inc"
+
+/* Linux v6.12 fs/proc/base.c and kernel/user_namespace.c. This kernel has
+   one unprivileged parent identity, hence one mapping extent at most.
+   Validate the complete write before publishing any field. */
+static int proc_map_number(const char **cursor, const char *end, unsigned *out)
+{
+    const char *p = *cursor;
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    const char *digits = p;
+    unsigned n = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        unsigned digit = *p++ - '0';
+        if (n > (UINT32_MAX - digit) / 10) return -EINVAL;
+        n = n * 10 + digit;
+    }
+    if (p == digits) return -EINVAL;
+    *cursor = p;
+    *out = n;
+    return 0;
+}
+
+static char *proc_map_column(char *out, unsigned id)
+{
+    char digits[11];
+    char *end = proc_number(digits, id);
+    for (unsigned i = end - digits; i < 10; ++i) *out++ = ' ';
+    return proc_text(out, digits);
+}
+
+static long proc_map_io(struct file *f, unsigned slot, enum userns_field field,
+                        char *buf, size_t count, int writing)
+{
+    unsigned long serial = process_userns(slot);
+    if (f->userns_serial != serial) return -ENOENT;
+    if (writing) {
+        if (!userns_can_write(slot)) return -EPERM;
+        if (f->pos || !count || count >= (field == NS_SETGROUPS ? 8u : 4096u))
+            return -EINVAL;
+        const char *p = buf, *end = buf + count;
+        unsigned inside, parent = 0, extent = 0;
+        if (end[-1] == '\n') --end;
+        if (field == NS_SETGROUPS) {
+            if (end - p >= 4 && !memcmp(p, "deny", 4)) { inside = 1; p += 4; }
+            else if (end - p >= 5 && !memcmp(p, "allow", 5)) { inside = 0; p += 5; }
+            else return -EINVAL;
+        } else {
+            TRY(proc_map_number(&p, end, &inside));
+            TRY(proc_map_number(&p, end, &parent));
+            TRY(proc_map_number(&p, end, &extent));
+        }
+        while (p < end && (*p == ' ' || *p == '\t')) ++p;
+        if (p != end) return -EINVAL;
+        TRY(userns_write_field(slot, field, inside, parent, extent));
+        f->pos = count;
+        return count;
+    }
+    char text[36], *p = text;
+    unsigned value = userns_read_field(slot, field);
+    if (field == NS_SETGROUPS) p = proc_text(p, value ? "deny\n" : "allow\n");
+    else if (!serial || value != UINT32_MAX) {
+        p = proc_map_column(p, serial ? value : 0);
+        *p++ = ' ';
+        p = proc_map_column(p, serial ? DESKTOP_UID : 0);
+        *p++ = ' ';
+        p = proc_map_column(p, serial ? 1 : UINT32_MAX);
+        *p++ = '\n';
+    }
+    size_t n = p - text;
+    if (f->pos >= n) return 0;
+    if (count > n - f->pos) count = n - f->pos;
+    memcpy(buf, text + f->pos, count);
+    f->pos += count;
+    return count;
+}
+
 
 /* Linux v6.12 fs/proc/meminfo.c, GPL-2.0. Adapt show_val_kb and the
    corresponding meminfo_proc_show fields to this kernel's byte counters.
@@ -454,6 +548,8 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
     struct proc_view v;
     if (!proc_lookup(f->path, &v) || generation[v.slot] != f->proc_tag) return -ENOENT;
 #ifdef NATIVE_DESKTOP
+    enum userns_field field = proc_ns_field(v.leaf);
+    if (field) return proc_map_io(f, v.slot, field, buf, count, writing);
     if (EQ(v.leaf, "/maps")) {
         /* fork and SCM_RIGHTS can transfer an open description to a new PID. */
         if (writing || !proc_own_maps(&v)) return -EACCES;
@@ -474,7 +570,7 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         for (size_t i = 0; comm[i]; ++i)
             if ((unsigned char)comm[i] < 32 || comm[i] == 127) comm[i] = '?';
     unsigned threads = proc_threads(v.pid);
-    /* The longest record is under 200 bytes even with 10-digit PIDs. */
+    /* Includes four decimal UIDs and GIDs of up to ten digits each. */
     char text[256], *p = text;
     if (EQ(v.leaf, "/comm")) {
         p = proc_text(p, comm);
@@ -524,8 +620,8 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         p = proc_number(p, v.tid);
         p = proc_text(p, "\nPPid:\t");
         p = proc_number(p, v.ppid);
-        unsigned uid = process_uid_at(v.leader);
         for (int group = 0; group < 2; ++group) {
+            unsigned uid = process_map_id(process_uid_at(v.leader), group);
             p = proc_text(p, group ? "\nGid:" : "\nUid:");
             for (int i = 0; i < 4; ++i) {
                 *p++ = '\t';

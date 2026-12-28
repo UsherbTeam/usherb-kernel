@@ -8,6 +8,8 @@
 #define USHERB_ENTER_WINDOW 0x55534456
 /* Opt in after dropping privileges. Inherited across fork and exec. */
 #define USHERB_PRIVATE_TMP  0x55534457
+/* Irreversibly start a local, unprivileged physical console session. */
+#define USHERB_ENTER_CONSOLE 0x55534459
 #define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)
 #define DESKTOP_UID 1000
 #define DESKTOP_HOME "/home/guest"

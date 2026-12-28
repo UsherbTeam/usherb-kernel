@@ -86,6 +86,7 @@ int process_uid_at(unsigned slot)
 }
 int process_uid(void) { return process_uid_at(active); }
 int process_private_tmp(void) { return desktop_user[current.leader] == 2; }
+int process_console_user(void) { return desktop_user[current.leader] == 3; }
 #endif
 static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
@@ -110,19 +111,23 @@ static int has_siblings(void)
 }
 
 #ifdef NATIVE_DESKTOP
-static long enter_desktop(int surface, int input)
+#include "userns.inc"
+
+static long enter_desktop(int surface, int input, int console)
 {
     /* A vfork child still sees its parent's VM until the first exec. A
      * session may not keep privileged children, shared pages or open files. */
-    if (!active || process_uid()) return -1;
+    /* A console session may drop its device rights through the same
+       sanitized handoff. No non-root caller may acquire them. */
+    if (!active || (process_uid() && (console || !process_console_user()))) return -1;
     if (active != current.leader || has_siblings() || !runtime_private_vm()) return -16;
     for (unsigned i = 1; i < SLOTS; ++i)
         if (tasks[i].state != FREE && tasks[i].leader == i && tasks[i].parent == active)
             return -16;
-    int rc = vfs_enter_desktop(surface, input);
+    int rc = vfs_enter_desktop(surface, input, console);
     if (rc < 0) return rc;
     runtime_unmap_shared();
-    desktop_user[active] = 1;
+    desktop_user[active] = console ? 3 : 1;
     protection[active].signal = 0;
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
     return 0;
@@ -209,6 +214,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
 #ifdef NATIVE_DESKTOP
     compat[slot] = compat[active];
     desktop_user[slot] = desktop_user[current.leader];
+    inherit_identity(slot, leader);
     protection[slot].creator = slot == leader ? current.pid : protection[current.leader].creator;
     protection[slot].signal = 0;
     protection[slot].no_new_privs = protection[active].no_new_privs;
@@ -250,6 +256,31 @@ static long fork_child(struct regs *r, word set_tid, word clear_tid, int wait_ex
     }
     return id;
 }
+
+#ifdef NATIVE_DESKTOP
+static long clone_userns(struct regs *r, word flags, word stack,
+                         word parent_tid, word child_tid)
+{
+    const word parent_set = 0x100000, clear = 0x200000, set = 0x1000000;
+    /* Only a separate process with its own VM, files and fs context.
+       In particular, never accept a request for mount or PID isolation. */
+    if ((flags & ~(parent_set | set | clear)) != (CLONE_NEWUSER | 17)) return -22;
+    if ((flags & parent_set) && !user_writable(parent_tid, sizeof(int))) return -14;
+    if ((flags & (set | clear)) && !user_writable(child_tid, sizeof(int))) return -14;
+    int ns = unused_namespace();
+    if (ns < 0) return ns;
+    unsigned slot = free_slot();
+    /* fork_child uses the same free slot. Kernel execution cannot switch
+       before the private child's identity and optional TID are committed. */
+    long result = fork_child(r, (flags & set) ? child_tid : 0,
+                            (flags & clear) ? child_tid : 0, 0, stack);
+    if (result < 0) return result;
+    install_namespace(slot, ns);
+    int pid = result;
+    if (flags & parent_set) memcpy((void *)parent_tid, &pid, sizeof pid);
+    return result;
+}
+#endif
 
 /* Linux x86-64 clone(flags, child_sp, parent_tid, child_tid, tls).
    For CLONE_THREAD support the coherent pthread sharing model. A thread
@@ -479,6 +510,7 @@ static long wait_id(unsigned which, int id, word dst, unsigned options, word usa
     struct child_info info = {0};
     if (pid) {
         info = child_info(slot, code);
+        info.uid = process_map_id(info.uid, 0);
         if (usage) memset((void *)usage, 0, 144);
     }
     if (dst) memcpy((void *)dst, &info, sizeof info);
@@ -954,15 +986,17 @@ static long invoke(struct regs *r)
     case 125: case 126: return cap_sets(nr == 126, a, b);
     case 157:
         return desktop_prctl(a, b, c, d, e);
+    case 272: return unshare_userns(a);
     case USHERB_PRIVATE_TMP:
-        if (process_uid() != DESKTOP_UID) return -1;
+        if (process_uid() != DESKTOP_UID || process_console_user()) return -1;
         if (has_siblings()) return -16;
         desktop_user[current.leader] = 2;
         return 0;
-    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1);
+    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0);
+    case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1);
     case USHERB_ENTER_WINDOW:
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
-        return enter_desktop((int)a, (int)b);
+        return enter_desktop((int)a, (int)b, 0);
 #endif
     case SYS_ONLINE: return process_uid() ? -1 : online_call(a, b, c);
     case 7: return poll_read(a, b, (int)c < 0 ? FOREVER : (unsigned)c);
@@ -988,6 +1022,9 @@ static long invoke(struct regs *r)
     }
     case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
     case 56: {
+#ifdef NATIVE_DESKTOP
+        if (a & CLONE_NEWUSER) return clone_userns(r, a, b, c, d);
+#endif
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
 #ifdef NATIVE_DESKTOP
         /* glibc posix_spawn falls back here when clone3 is unavailable.

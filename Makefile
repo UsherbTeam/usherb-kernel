@@ -99,7 +99,7 @@ $(QT_CLIENTS): build/%: examples/%.cpp examples/qtwindow.cpp examples/qtwindow.h
 build/wlrun: examples/wlrun.c examples/desktop_surface.h Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/yde: vmmouse.h examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
+build/yde: desktop.h vmmouse.h examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lpng16 -lz
 
 build/packages.tar: build/yde examples/ushell2.png
@@ -114,7 +114,7 @@ build/packages.tar: build/qt6pad $(QT_CLIENTS) host/linux_apps.py host/linux-app
 	    test -n "$$git_version" && apt-get download libwayland-client0:amd64 libwayland-server0:amd64 libffi8:amd64 runit:amd64 python3.12-minimal:amd64 \
 	    libpython3.12-minimal:amd64 libexpat1:amd64 hello:amd64 busybox-static:amd64 libc6:amd64 \
 	    git:amd64="$$git_version" libpcre2-8-0:amd64 zlib1g:amd64
-	python3 host/boot_image.py $@ build/debs/*.deb
+	NATIVE_DESKTOP="$(NATIVE_DESKTOP)" python3 host/boot_image.py $@ build/debs/*.deb
 
 build/usherb.iso: build/usherb.elf boot/grub/grub.cfg $(BASH_STATIC) build/packages.tar
 	mkdir -p build/iso/boot/grub
@@ -172,8 +172,8 @@ build/install.elf: build/install64.elf
 	$(OBJCOPY) -O elf32-i386 $< $@
 	grub-file --is-x86-multiboot $@
 
-build/empty.img: | build
-	sh mkfs.sh "$@"
+build/empty.img: mkfs.sh | build
+	NATIVE_DESKTOP="$(NATIVE_DESKTOP)" sh mkfs.sh "$@"
 
 build/install.iso: build/install.elf build/empty.img build/usherb.iso boot/grub/installer.cfg
 	mkdir -p build/setup/boot/grub

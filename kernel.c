@@ -232,6 +232,11 @@ static struct {
     bool complete, full;
 } tty;
 
+static int tty_echo = 1;
+
+int tty_echo_enabled(void) { return tty_echo; }
+void tty_set_echo(int enabled) { tty_echo = !!enabled; }
+
 int tty_ready(void) {
     if (tty.complete) return 1;
     for (unsigned i = 0; i <= sizeof tty.line; ++i) {
@@ -260,13 +265,16 @@ int tty_ready(void) {
         }
         if (tty.full) continue;
         if (c == '\b' || c == 127) {
-            if (tty.end) { --tty.end; console_putc('\b'); }
+            if (tty.end) {
+                tty.line[--tty.end] = 0;
+                if (tty_echo) console_putc('\b');
+            }
         } else if (c == '\t' || (c >= 32 && c <= 126)) {
             if (tty.end == sizeof tty.line - 1) tty.full = true;
             else {
                 if (c == '\t') c = ' ';
                 tty.line[tty.end++] = (char)c;
-                console_putc(c);
+                if (tty_echo) console_putc(c);
             }
         }
     }
@@ -279,6 +287,7 @@ int tty_read(char *dst, unsigned long count) {
     unsigned n = tty.end - tty.pos;
     if (count < n) n = count;
     if (n) memcpy(dst, tty.line + tty.pos, n);
+    if (!tty_echo) memset(tty.line + tty.pos, 0, n);
     tty.pos += n;
     if (tty.pos == tty.end) {
         tty.pos = tty.end = 0;
@@ -311,7 +320,11 @@ void kernel_main(void) {
                       "Home disk mounted (2 GiB).\n");
     } else console_write("Home disk not mounted. Limited storage.\n");
     int desktop = pkg_native_mount();
-    if (desktop > 0) pkg_desktop_list();
+    if (desktop <= 0 || !pkg_lookup("/usr/bin/usherb-login", &(unsigned long){0})) {
+        console_write("Native login system unavailable. Check the Desktop disk.\n");
+        machine_halt();
+    }
+    pkg_desktop_list();
     console_write(desktop > 0 ? "Native desktop disk mounted.\n" :
                   desktop ? "Invalid desktop disk.\n" : "No native desktop disk.\n");
 #endif
@@ -321,8 +334,12 @@ void kernel_main(void) {
         console_write(status);
     }
     if (start_init() < 0) console_write("Could not start /sbin/runit from the boot image.\n");
+#ifndef NATIVE_DESKTOP
     console_write("Usherb recovery console\n");
     shell_run();
+#else
+    console_write("Native session ended. Power off or reboot to log in.\n");
+#endif
     machine_halt();
 #endif
 }

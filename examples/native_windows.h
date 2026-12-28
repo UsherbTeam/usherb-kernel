@@ -4,6 +4,7 @@
 #ifndef USHERB_NATIVE_WINDOWS_H
 #define USHERB_NATIVE_WINDOWS_H
 #include "desktop_surface.h"
+#include "../desktop.h"
 
 #define APP_WIDTH  (W == 800 ? 640 : DESKTOP_W)
 #define APP_HEIGHT (W == 800 ? 480 : DESKTOP_H)
@@ -39,8 +40,8 @@ static int inherit_channel(int fd, const char *name)
 static int linux_open(int i)
 {
     struct native_window *w = &native[i];
-    /* MFD_NOEXEC_SEAL for channels shared with the UID 1000 X server. */
-    int guest = i == NATIVE_STEAM || i == NATIVE_X;
+    /* MFD_NOEXEC_SEAL for all channels crossing the UID 1000 boundary. */
+    int guest = i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SVGA;
     int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING | (guest ? 8 : 0));
     size_t bytes = sizeof(struct desktop_surface);
     int input[2] = {-1, -1};
@@ -56,6 +57,16 @@ static int linux_open(int i)
     if (pid < 0) goto fail;
     if (!pid) {
         close(input[1]);
+        if (i == NATIVE_SVGA) {
+            /* The kernel validates the seals and pipe, drops privileges
+               and reassigns only these descriptors to 3 and 4. */
+            if (syscall(USHERB_ENTER_WINDOW, fd, input[0])) _exit(126);
+            char *env[] = {DESKTOP_SURFACE_FD "=3", DESKTOP_INPUT_FD "=4",
+                           "HOME=" DESKTOP_HOME, "PATH=/usr/bin:/bin", NULL};
+            char *argv[] = {"svga-window", NULL};
+            execve("/usr/bin/svga-window", argv, env);
+            _exit(127);
+        }
         if (inherit_channel(fd, DESKTOP_SURFACE_FD) ||
             inherit_channel(input[0], DESKTOP_INPUT_FD)) _exit(126);
         char path[64];
@@ -191,7 +202,9 @@ static int linux_tick(int i)
         w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
-        w->status = "Application exited unexpectedly.";
+        w->status = i == NATIVE_SVGA && WIFEXITED(status) && WEXITSTATUS(status) == 77
+                  ? "SVGA3D unavailable. Check VMware 3D settings."
+                  : "Application exited unexpectedly.";
         return -1;
     }
     if (done < 0 && errno != EINTR) {

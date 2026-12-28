@@ -42,10 +42,14 @@ static int isolated(void)
     CHECK(p != MAP_FAILED && !mprotect(p + 4096, 4096, PROT_READ));
     CHECK(ERROR(ioctl(fd, USHERB_FB_3D, p + 4096), EFAULT));
     CHECK(ERROR(ioctl(fd, USHERB_FB_3D, p + 4096 - 8), EFAULT));
+    CHECK(ERROR(ioctl(fd, USHERB_FB_3D_SIZE, p + 4096 - 40), EFAULT));
     CHECK(!munmap(p, 8192));
     struct fb3d_frame f = {0};
     int ret = ioctl(fd, USHERB_FB_3D, &f);
     CHECK((!ret || (ret == -1 && errno == EOPNOTSUPP)) && !f.fence);
+    struct fb3d_frame_size sized = {0};
+    int sized_result = ioctl(fd, USHERB_FB_3D_SIZE, &sized);
+    CHECK(sized_result == ret && (!ret || errno == EOPNOTSUPP) && !sized.frame.fence);
     if (!ret) {
         static uint32_t tile[FB3D_BYTES / 4];
         static const struct fb3d_vertex tri[] = {
@@ -61,6 +65,23 @@ static int isolated(void)
         f.pixels = (uintptr_t)tile;
         CHECK(!ioctl(fd, USHERB_FB_3D, &f) && f.fence);
         CHECK((tile[128 * FB3D_EDGE + 128] & 0x00ffffff) == 0x00d090);
+        static uint32_t image[800 * 600];
+        static const struct fb3d_clip_vertex clip[] = {
+            {-49152,-49152,32768,65536,0xa050d0},
+            { 49152,-49152,32768,65536,0xa050d0},
+            {     0, 49152,32768,65536,0xa050d0}
+        };
+        sized.frame.count = 1;
+        sized.frame.vertices = (uintptr_t)clip;
+        sized.frame.pixels = (uintptr_t)image;
+        sized.width = 801;
+        sized.height = 600;
+        CHECK(ERROR(ioctl(fd, USHERB_FB_3D_SIZE, &sized), EINVAL));
+        sized.width = 800;
+        CHECK(!ioctl(fd, USHERB_FB_3D_SIZE, &sized) && sized.frame.fence &&
+              sized.frame.fence != f.fence);
+        CHECK((image[300 * 800 + 400] & 0x00ffffff) == 0xa050d0);
+        CHECK(image[0] == 0xff000000 && image[800 * 600 - 1] == 0xff000000);
     }
     return 0;
 }
