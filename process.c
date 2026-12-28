@@ -1070,7 +1070,13 @@ static long invoke(struct regs *r)
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
         return enter_desktop((int)a, (int)b, 0);
 #endif
-    case SYS_ONLINE: return process_uid() ? -1 : online_call(a, b, c);
+    case SYS_ONLINE:
+#ifdef NATIVE_DESKTOP
+        /* A logged-in console can inspect its current lease. Do not allow
+           package operations, privileged network I/O or sandbox access. */
+        if (a == NET_STATUS && process_console_user()) return online_call(a, b, c);
+#endif
+        return process_uid() ? -1 : online_call(a, b, c);
     case 7: return poll_read(a, b, (int)c < 0 ? FOREVER : (unsigned)c);
     case 23: return select_read(a, b, c, d, e, 0);
     case 24: return 0;

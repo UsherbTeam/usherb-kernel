@@ -18,7 +18,7 @@ MACHINE = ROOT / "build/native"
 
 @contextmanager
 def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False,
-            system=None, credentials=None, first=True, as_user=False, negative=False):
+            system=None, credentials=None, first=True, as_user=False, negative=False, unplugged=False):
     # An explicit disk, registration or negative-login test must still
     # exercise its own original state. Never write the enrolled base.
     seed = os.getenv("USHERB_TEST_SEED")
@@ -29,6 +29,10 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
         credentials, first = (user, root), False
     args = (["-netdev", "user,id=nat0", "-device", "e1000,netdev=nat0,id=nic0"]
             if nat else ["-nic", "none"])
+    if unplugged:
+        if not nat:
+            raise ValueError("A disconnected start requires a NIC")
+        args += ["-S"]  # Keep the BIOS stopped until link-down is in effect.
     args += ["-debugcon", "file:trace.bin"]
     for i, name in enumerate(("Usherb", "Packages", "Home", "Desktop")):
         path = MACHINE / (name + "-flat.vmdk")
@@ -45,6 +49,9 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
     with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm, vmport=vmport,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         import accounts
+        if unplugged:
+            vm.qmp("set_link", name="nic0", up=False)
+            vm.qmp("cont")
         credentials = credentials or (accounts.password(), accounts.password())
         # A QMP reset keeps the disposable disk overlay, including its
         # account database. Re-authenticate with the same test-only pair.
@@ -61,7 +68,14 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
             if nat:
                 # The guest boots independently of the DHCP exchange.
                 from internet import await_interface
+                if unplugged:
+                    await_interface(vm, "# Interface offline")
+                    vm.qmp("set_link", name="nic0", up=True)
+                # No privileged network command before this point. It would
+                # explicitly retry device initialization and hide the bug.
                 await_interface(vm, "nameserver ")
+                if unplugged:
+                    print("Cold E1000 link-up acquired DHCP without net status")
             yield vm
         finally:
             trace = Path("trace.bin").read_bytes()

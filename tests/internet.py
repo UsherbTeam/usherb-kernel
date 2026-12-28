@@ -37,7 +37,7 @@ def test_network(session, build):
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with session(nat=True) as vm:
+            with session(nat=True, unplugged=True) as vm:
                 vm.run(f"webcheck --fixture {server.server_port}", "guest parallel TCP OK", timeout=95)
                 (build / "tcp-ok").touch()
                 vm.qmp("set_link", name="nic0", up=False)

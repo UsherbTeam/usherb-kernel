@@ -91,6 +91,7 @@ def test(session, machine):
         prompt = b"tester@usherb:~$ "
         for cmd, expected in (
                 (b"id -u", "1000"),
+                (b"net status", "Network offline"),
                 (b"echo $USER", USER),
                 (b"cat /etc/machine-id", identity),
                 (b"dbus-send --session --print-reply --reply-timeout=5000 --dest=org.freedesktop.DBus "

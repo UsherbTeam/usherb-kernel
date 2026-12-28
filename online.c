@@ -134,11 +134,11 @@ long online_call(unsigned long op, unsigned long arg, unsigned long path)
 #endif
     }
     if (op == NET_STATUS) {
-        if (net_init()) return error("Network offline");
+        if (!process_uid()) (void)net_init();
         char status[128];
-        net_status(status);
-        vfs_output(1, status);
-        return 0;
+        int rc = net_status(status);
+        vfs_output(rc ? 2 : 1, status);
+        return rc;
     }
     if (!user_str(arg, 255)) return -14;
     if (op == NET_DNS) return lookup((const char *)arg);

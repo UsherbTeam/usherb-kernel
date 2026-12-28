@@ -300,6 +300,12 @@ int e1000_init(unsigned char mac[6]) {
     if (!mac) return -1;
     if (!running) running = start_card();
     if (!running) return -1;
+#ifdef NATIVE_DESKTOP
+    /* The card and rings are ready even if the virtual cable is down.
+       Keep the MAC so the scheduler can acquire DHCP when carrier appears. */
+    memcpy(mac, address, sizeof address);
+    return 0;
+#else
     unsigned long start = net_millis();
     for (unsigned i = 0; i < 2000000; ++i) {
         if (link_up()) {
@@ -310,6 +316,7 @@ int e1000_init(unsigned char mac[6]) {
         __asm__ volatile ("pause");
     }
     return -1;
+#endif
 }
 
 int e1000_send(const void *frame, unsigned length) {

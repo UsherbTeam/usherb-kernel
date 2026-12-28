@@ -955,9 +955,19 @@ static char *address(char *p, const byte ip[4])
     return p;
 }
 
-void net_status(char out[128])
+int net_status(char out[128])
 {
-    if (!online) { strcpy(out, "Network offline\n"); return; }
+    if (!online || lease_expired()) {
+        strcpy(out, "Network offline\n");
+#ifdef NATIVE_DESKTOP
+        char *p = out + strlen(out);
+        if (!dynamic) strcpy(p, "No active adapter. Check ethernet0.virtualDev = \"e1000\".\n");
+        else if (!nic_connected()) strcpy(p, "e1000: link down. Connect the VMware network adapter.\n");
+        else if (acquire.phase == REQUEST) strcpy(p, "e1000: waiting for DHCP ACK.\n");
+        else strcpy(p, "e1000: waiting for DHCP. Check VMnet8 DHCP and NAT.\n");
+#endif
+        return -1;
+    }
     unsigned prefix = 0;
     for (uint32_t m = mask; m; m <<= 1) ++prefix;
     char *p = append(out, dynamic ? "e1000 " : "rtl8139 ");
@@ -967,6 +977,7 @@ void net_status(char out[128])
     p = address(append(p, " gateway "), router);
     p = address(append(p, " dns "), resolver);
     strcpy(p, dynamic ? " DHCP\n" : "\n");
+    return 0;
 }
 
 int net_vm_host(char out[16])
