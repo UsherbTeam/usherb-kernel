@@ -23,7 +23,7 @@ for delay in 0 15 45 90; do
     echo "Retrying signed distribution metadata in $delay seconds" >&2
     sleep "$delay"
   fi
-  if sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update -qq; then
+  if sudo timeout --kill-after=15s 120s apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update -qq; then
     break
   elif (( delay == 90 )); then
     exit 1

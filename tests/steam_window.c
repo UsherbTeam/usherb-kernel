@@ -6,6 +6,7 @@
 #include <gnu/libc-version.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <stdlib.h>
@@ -17,6 +18,29 @@
 #include <unistd.h>
 
 #define CHECK(ok) do { if (!(ok)) _exit(__LINE__); } while (0)
+
+/* Use the version available with both the Runtime and provider libc. */
+extern void *open_lib(const char *, int);
+extern void *symbol(void *, const char *);
+extern int close_lib(void *);
+__asm__(".symver open_lib,dlopen@GLIBC_2.2.5");
+__asm__(".symver symbol,dlsym@GLIBC_2.2.5");
+__asm__(".symver close_lib,dlclose@GLIBC_2.2.5");
+
+static void shared_library(void)
+{
+    void *lib = open_lib("/home/guest/.local/share/Steam/steamrt64/steam-test.so", RTLD_NOW);
+    CHECK(lib);
+    void *alias = open_lib("/home/guest/.steam/root/steamrt64/steam-test.so", RTLD_NOW);
+    CHECK(alias && alias == lib);
+    int (*test)(size_t, size_t) = symbol(lib, "usherb_dso_check");
+    CHECK(test && test(25U << 20, (2U << 20) - 1) == 42);
+    CHECK(!close_lib(lib));
+    CHECK(test(25U << 20, (2U << 20) - 1) == 0 && test(25U << 20, 1) == 42);
+    CHECK(!close_lib(alias));
+    static const char ok[] = "SteamRT 25 MiB dlopen, alias and private BSS OK\n";
+    CHECK(write(1, ok, sizeof ok - 1) > 0);
+}
 
 static void verify_peer(Display *d)
 {
@@ -153,5 +177,6 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(!access("/home/guest/.steam/steam/logs", R_OK));
     static const char link[] = "SteamRT aliases readable\n";
     CHECK(write(1, link, sizeof link - 1) > 0);
+    shared_library();
     _exit(0);
 }

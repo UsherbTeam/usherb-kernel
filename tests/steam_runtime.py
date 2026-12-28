@@ -139,14 +139,18 @@ def prepare_disk(client=None):
 
 
 def test(session, runtime_abi):
-    disk = prepare_disk()
+    obj = (ROOT / "build/steam-test.so").read_bytes()
+    if not 25 << 20 < len(obj) < 26 << 20:
+        raise ValueError("Invalid large DSO test")
+    disk = prepare_disk({"steamrt64/steam-test.so": obj})
     with session(disk) as vm:
         try:
             result = vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-probe"
                             "; echo SRT-STATUS=$?", "SRT-STATUS=0", timeout=250)
             if not all(s in result.splitlines() for s in (
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
-                    "SteamRT sh, bash and dirname OK", "SteamRT aliases readable")):
+                    "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
+                    "SteamRT 25 MiB dlopen, alias and private BSS OK")):
                 raise AssertionError("Container display or pixel check missing")
         finally:
             trace = Path("trace.bin").read_bytes()

@@ -104,7 +104,7 @@ static void stop(pid_t pid)
  * The server has no physical input device or framebuffer descriptor. */
 /* This private X server has no window manager. Give a normal top-level
    the click, preserving focus inside its existing child widgets. */
-static void focus_pointer_window(Display *d);
+static int focus_pointer_window(Display *d);
 
 static int input(Display *d, int fd)
 {
@@ -112,7 +112,7 @@ static int input(Display *d, int fd)
     ssize_t n = read(fd, ev, sizeof ev);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     if (n <= 0 || n % sizeof ev[0]) return 1;
-    static int x, y, dropped;
+    static int x, y, dropped, skip_left;
     static unsigned char down[256], pressed[4];
     for (int i = 0; i < n / (ssize_t)sizeof ev[0]; ++i) {
         struct input_event e = ev[i];
@@ -128,6 +128,7 @@ static int input(Display *d, int fd)
                 XTestFakeKeyEvent(d, j, False, CurrentTime);
                 down[j] = 0;
             }
+            skip_left = 0;
             dropped = 1;
             continue;
         }
@@ -143,7 +144,13 @@ static int input(Display *d, int fd)
             unsigned button = e.code == BTN_LEFT ? 1 : e.code == BTN_MIDDLE ? 2 :
                               e.code == BTN_RIGHT ? 3 : 0;
             if (button) {
-                if (button == 1 && e.value == 1) focus_pointer_window(d);
+                if (button == 1) {
+                    if (e.value == 1) skip_left = focus_pointer_window(d);
+                    if (skip_left) {
+                        if (!e.value) skip_left = 0;
+                        continue;
+                    }
+                }
                 if (XTestFakeButtonEvent(d, button, !!e.value, CurrentTime))
                     pressed[button] = !!e.value;
             } else if (e.code && e.code <= 247) {
@@ -177,36 +184,149 @@ static int focus_error(Display *d, XErrorEvent *e)
     return stale_window(d, e);
 }
 
-static void focus_pointer_window(Display *d)
+/* A server timestamp is required by ICCCM 4.1.7 for WM_TAKE_FOCUS.
+   Use only our own property and leave pending damage events untouched. */
+static Time server_time(Display *d)
 {
-    Window root = DefaultRootWindow(d), r, child;
-    int x, y, wx, wy;
-    unsigned mask;
-    if (!XQueryPointer(d, root, &r, &child, &x, &y, &wx, &wy, &mask) || !child) return;
-    old_x_error = XSetErrorHandler(focus_error);
-    XWindowAttributes attr;
-    if (XGetWindowAttributes(d, child, &attr) && attr.class == InputOutput &&
-        attr.map_state == IsViewable && !attr.override_redirect) {
-        XWMHints *hints = XGetWMHints(d, child);
-        int accept = !hints || !(hints->flags & InputHint) || hints->input;
-        if (hints) XFree(hints);
-        Window focus;
-        int revert;
-        XGetInputFocus(d, &focus, &revert);
-        for (int n = 0; n < 64 && focus != None && focus != PointerRoot &&
-             focus != root && focus != child; ++n) {
-            Window parent, *children = NULL;
-            unsigned count;
-            if (!XQueryTree(d, focus, &r, &parent, &children, &count)) break;
-            if (children) XFree(children);
-            focus = parent;
-        }
-        XRaiseWindow(d, child);
-        if (accept && focus != child)
-            XSetInputFocus(d, child, RevertToPointerRoot, CurrentTime);
+    XSetWindowAttributes attr = {.event_mask = PropertyChangeMask};
+    Window w = XCreateWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0,
+                             InputOnly, CopyFromParent, CWEventMask, &attr);
+    XChangeProperty(d, w, XA_WM_NAME, XA_STRING, 8, PropModeReplace,
+                    (const unsigned char *)"t", 1);
+    XSync(d, False);
+    XEvent event;
+    Time now = XCheckWindowEvent(d, w, PropertyChangeMask, &event) ?
+               event.xproperty.time : CurrentTime;
+    XDestroyWindow(d, w);
+    return now;
+}
+
+static int contains_atom(Display *d, Window w, Atom property, Atom wanted)
+{
+    Atom type;
+    int format;
+    unsigned long count, left;
+    unsigned char *data = NULL;
+    int found = 0;
+    if (XGetWindowProperty(d, w, property, 0, 128, False, XA_ATOM, &type,
+                           &format, &count, &left, &data) == Success &&
+        type == XA_ATOM && format == 32 && data) {
+        for (unsigned long i = 0; i < count; ++i)
+            if (((Atom *)data)[i] == wanted) found = 1;
+    }
+    if (data) XFree(data);
+    return found;
+}
+
+static int ordinary_window(Display *d, Window w, XWindowAttributes *attr)
+{
+    return XGetWindowAttributes(d, w, attr) && attr->class == InputOutput &&
+           attr->map_state == IsViewable && !attr->override_redirect;
+}
+
+/* Window geometry restored on a different monitor can be off-screen.
+   Position top levels when mapped, without resizing their content or
+   preventing subsequent moves. Leave client-managed popups alone. */
+static void place_window(Display *d, Window w)
+{
+    XWindowAttributes a;
+    old_x_error = XSetErrorHandler(stale_window);
+    if (ordinary_window(d, w, &a)) {
+        int xmax = (int)DESKTOP_W - a.width - 2 * a.border_width;
+        int ymax = (int)DESKTOP_H - a.height - 2 * a.border_width;
+        int x = a.x < 0 || xmax < 0 ? 0 : a.x > xmax ? xmax : a.x;
+        int y = a.y < 0 || ymax < 0 ? 0 : a.y > ymax ? ymax : a.y;
+        if (x != a.x || y != a.y) XMoveWindow(d, w, x, y);
     }
     XSync(d, False);
     XSetErrorHandler(old_x_error);
+}
+
+/* XQueryTree lists bottom to top. Preserve sibling order and give
+   priority to the topmost modal, even if its parent was clicked. */
+static Window raise_group(Display *d, Window target)
+{
+    Window root = DefaultRootWindow(d), r, parent, *windows = NULL;
+    unsigned count = 0;
+    XRaiseWindow(d, target);
+    if (!XQueryTree(d, root, &r, &parent, &windows, &count)) return target;
+    Atom state = XInternAtom(d, "_NET_WM_STATE", False);
+    Atom modal = XInternAtom(d, "_NET_WM_STATE_MODAL", False);
+    Window visited[8];
+    unsigned depth = 0;
+    while (depth < sizeof visited / sizeof *visited) {
+        visited[depth++] = target;
+        Window active = None;
+        for (unsigned i = count > 256 ? count - 256 : 0; i < count; ++i) {
+            XWindowAttributes attr;
+            Window w = windows[i], owner;
+            if (w == target || !XGetTransientForHint(d, w, &owner) ||
+                owner != target || !ordinary_window(d, w, &attr)) continue;
+            unsigned n = 0;
+            while (n < depth && visited[n] != w) ++n;
+            if (n != depth) continue;
+            XRaiseWindow(d, w);
+            if (contains_atom(d, w, state, modal)) active = w;
+        }
+        if (!active) break;
+        XRaiseWindow(d, active);
+        target = active;
+    }
+    if (windows) XFree(windows);
+    return target;
+}
+
+static void focus_client(Display *d, Window child)
+{
+    Window root = DefaultRootWindow(d), focus;
+    int revert;
+    XGetInputFocus(d, &focus, &revert);
+    for (int n = 0; n < 64 && focus != None && focus != PointerRoot &&
+         focus != root && focus != child; ++n) {
+        Window r, parent, *children = NULL;
+        unsigned count;
+        if (!XQueryTree(d, focus, &r, &parent, &children, &count)) break;
+        if (children) XFree(children);
+        focus = parent;
+    }
+    if (focus == child) return; /* Keep keyboard focus in its widget. */
+    XWMHints *hints = XGetWMHints(d, child);
+    int accept = !hints || !(hints->flags & InputHint) || hints->input;
+    if (hints) XFree(hints);
+    Atom protocols = XInternAtom(d, "WM_PROTOCOLS", False);
+    Atom take = XInternAtom(d, "WM_TAKE_FOCUS", False);
+    int request = contains_atom(d, child, protocols, take);
+    Time time = request ? server_time(d) : CurrentTime;
+    if (accept) XSetInputFocus(d, child, RevertToPointerRoot, time);
+    if (request && time != CurrentTime) {
+        XEvent e = {0};
+        e.xclient.type = ClientMessage;
+        e.xclient.display = d;
+        e.xclient.window = child;
+        e.xclient.message_type = protocols;
+        e.xclient.format = 32;
+        e.xclient.data.l[0] = take;
+        e.xclient.data.l[1] = time;
+        XSendEvent(d, child, False, NoEventMask, &e);
+    }
+}
+
+static int focus_pointer_window(Display *d)
+{
+    Window root = DefaultRootWindow(d), r, child;
+    int x, y, wx, wy, consume = 0;
+    unsigned mask;
+    if (!XQueryPointer(d, root, &r, &child, &x, &y, &wx, &wy, &mask) || !child) return 0;
+    old_x_error = XSetErrorHandler(focus_error);
+    XWindowAttributes attr;
+    if (ordinary_window(d, child, &attr)) {
+        Window selected = raise_group(d, child);
+        focus_client(d, selected);
+        consume = selected != child;
+    }
+    XSync(d, False);
+    XSetErrorHandler(old_x_error);
+    return consume;
 }
 
 #ifdef NATIVE_DIAGNOSTICS
@@ -282,16 +402,18 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
                 XWindowAttributes b;
                 if (!XGetWindowAttributes(d, children[j], &b)) break;
                 if (b.map_state == IsViewable && b.class == InputOutput &&
-                    b.x < a.x + a.width && b.y < a.y + a.height &&
-                    a.x < b.x + b.width && a.y < b.y + b.height) break;
+                    b.x < a.x + a.width + 2 * a.border_width &&
+                    b.y < a.y + a.height + 2 * a.border_width &&
+                    a.x < b.x + b.width + 2 * b.border_width &&
+                    a.y < b.y + b.height + 2 * b.border_width) break;
             }
             if (j != count) continue;
             /* Reject the updater. Only sample the form on the left,
                never the QR code on the right. */
             unsigned light = 0, dark = 0, blue = 0;
-            int x0 = a.x < 0 ? 0 : a.x, y0 = a.y < 0 ? 0 : a.y;
-            for (int y = y0; y < DESKTOP_H && y < a.y + a.height; y += 2)
-                for (int x = x0; x < DESKTOP_W && x < a.x + a.width / 2; x += 2) {
+            int x0 = a.x + a.border_width, y0 = a.y + a.border_width;
+            for (int y = y0; y < DESKTOP_H && y < y0 + a.height; y += 2)
+                for (int x = x0; x < DESKTOP_W && x < x0 + a.width / 2; x += 2) {
                     unsigned rgb = surface->pixels[y * DESKTOP_W + x];
                     unsigned red = rgb >> 16 & 255, green = rgb >> 8 & 255, b = rgb & 255;
                     light += red > 180 && green > 180 && b > 180;
@@ -411,6 +533,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
 #ifdef USHERB_SRT_AUDIT
     if (test_requested && !dropped_events(d)) return 1;
 #endif
+    if (s) {
+        XSelectInput(d, DefaultRootWindow(d), SubstructureNotifyMask);
+        XFlush(d);
+    }
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
@@ -460,6 +586,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
             while (XPending(d)) {
                 XEvent event;
                 XNextEvent(d, &event);
+                if (event.type == MapNotify && !event.xmap.override_redirect) {
+                    place_window(d, event.xmap.window);
+                    dirty = 1;
+                }
                 if (damage && event.type == base + XDamageNotify) dirty = 1;
             }
             if (dirty) {

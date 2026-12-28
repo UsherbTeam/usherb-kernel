@@ -5,8 +5,17 @@
 set -euo pipefail
 opts=(-o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25
       -o Acquire::Retries=2 --no-install-recommends --yes)
+mirrors=/etc/apt/apt-mirrors.txt
+saved=
+restore_mirrors() {
+    if [[ -n "$saved" ]]; then
+        sudo cp -- "$saved" "$mirrors"
+        rm -f -- "$saved"
+    fi
+}
+trap restore_mirrors EXIT
 for attempt in 1 2 3; do
-    if sudo timeout --kill-after=20s 180s apt-get "${opts[@]}" --download-only install "$@"; then
+    if sudo timeout --kill-after=20s 150s apt-get "${opts[@]}" --download-only install "$@"; then
         # The same signed indexes and checked .debs are used for installation.
         sudo apt-get "${opts[@]}" --no-download install "$@"
         exit 0
@@ -15,6 +24,20 @@ for attempt in 1 2 3; do
         echo "Package download failed after three bounded attempts" >&2
         exit 1
     fi
-    echo "Retrying the remaining downloads without HTTP pipelining" >&2
-    opts+=(-o Acquire::http::Pipeline-Depth=0)
+    # The Azure mirror can deliver a few bytes every 20s without ever
+    # reaching the HTTP timeout. Reuse the runner's signed Ubuntu indexes
+    # and completed downloads. Change only the mirror transport for this
+    # job, never the distribution, keyring or package hashes.
+    if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
+          -f "$mirrors" && ! -L "$mirrors" ]] &&
+          grep -q 'azure.archive.ubuntu.com' "$mirrors"; then
+        file=$(mktemp)
+        cp -- "$mirrors" "$file"
+        saved=$file
+        echo "Retrying remaining packages via the official Ubuntu archive" >&2
+        echo "https://archive.ubuntu.com/ubuntu/" | sudo tee "$mirrors" >/dev/null
+    else
+        echo "Retrying remaining downloads without HTTP pipelining" >&2
+        opts+=(-o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0)
+    fi
 done

@@ -35,6 +35,9 @@ static int input_client(void)
     Window other = XCreateSimpleWindow(peer, root, 0, 0, 32, 32, 0, 0, 0x221133);
     XSelectInput(peer, target, ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask);
     Atom close = XInternAtom(peer, "WM_DELETE_WINDOW", False);
+    Atom protocols = XInternAtom(peer, "WM_PROTOCOLS", False);
+    Atom take = XInternAtom(peer, "WM_TAKE_FOCUS", False);
+    Window dialog = None, field = None;
     XSetWMProtocols(peer, target, &close, 1);
     XMapWindow(peer, target);
     XMapWindow(peer, other);
@@ -47,7 +50,21 @@ static int input_client(void)
         XNextEvent(peer, &event);
         if (event.type == ClientMessage && event.xclient.data.l[0] == (long)close) {
             XCloseDisplay(peer);
-            return stage == 4 ? 0 : 102;
+            return stage == 7 ? 0 : 102;
+        }
+        if (event.type == ClientMessage && event.xclient.data.l[0] == (long)take) {
+            if (stage != 4 || event.xclient.message_type != protocols ||
+                event.xclient.format != 32 || event.xclient.window != dialog ||
+                !event.xclient.data.l[1]) return 108;
+            Window focus;
+            int revert;
+            XGetInputFocus(peer, &focus, &revert);
+            if (focus != other) return 109; /* WM_HINTS.input is false */
+            XSetInputFocus(peer, field, RevertToParent, (Time)event.xclient.data.l[1]);
+            XGetInputFocus(peer, &focus, &revert);
+            if (focus != field) return 110;
+            stage = 5;
+            puts("X11 WM_TAKE_FOCUS timestamp and child focus OK");
         }
         if (event.type == ButtonPress || event.type == ButtonRelease) {
             if (event.xbutton.button != 1 || event.xbutton.x_root != 440 ||
@@ -72,8 +89,38 @@ static int input_client(void)
                 XClearWindow(peer, target);
                 XFlush(peer);
                 puts("X11 key press and release OK");
+                /* Start outside the work area. Once clamped, this dialog
+                   overlaps the lower right of the parent. */
+                dialog = XCreateSimpleWindow(peer, root, 713, 552, 240, 160, 2, 0, 0x7351b8);
+                field = XCreateSimpleWindow(peer, dialog, 5, 5, 15, 15, 0, 0, 0x080808);
+                XSetTransientForHint(peer, dialog, target);
+                Atom modal = XInternAtom(peer, "_NET_WM_STATE_MODAL", False);
+                XChangeProperty(peer, dialog, XInternAtom(peer, "_NET_WM_STATE", False),
+                                XA_ATOM, 32, PropModeReplace, (unsigned char *)&modal, 1);
+                Atom list[] = {close, take};
+                XSetWMProtocols(peer, dialog, list, 2);
+                XWMHints hints = {.flags = InputHint, .input = False};
+                XSetWMHints(peer, dialog, &hints);
+                XSelectInput(peer, field, KeyPressMask | KeyReleaseMask);
+                XSelectInput(peer, dialog, ButtonPressMask | ButtonReleaseMask);
+                XSelectInput(peer, other, KeyPressMask | KeyReleaseMask);
+                XMapWindow(peer, field);
+                XMapWindow(peer, dialog);
+                XSetInputFocus(peer, other, RevertToPointerRoot, CurrentTime);
+                XSync(peer, False);
                 stage = 4;
             } else if (stage < 4) return 107;
+        } else if (stage < 7 && (event.type == KeyPress || event.type == KeyRelease)) {
+            if (event.xkey.window != field || event.xkey.keycode != KEY_Q + 8 ||
+                (event.xkey.state & Button1Mask)) return 111;
+            if (event.type == KeyPress && stage == 5) stage = 6;
+            else if (event.type == KeyRelease && stage == 6) {
+                stage = 7;
+                XSetWindowBackground(peer, dialog, 0xe9a040);
+                XClearWindow(peer, dialog);
+                XFlush(peer);
+                puts("X11 modal keyboard and click suppression OK");
+            } else return 112;
         }
     }
 }

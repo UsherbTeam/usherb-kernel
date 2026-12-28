@@ -68,14 +68,27 @@ def run_input(vm, width, height):
         time.sleep(.14)
     wait("cursor", lambda f: pixel(f, x, y, width) == 0x0b0c12 and
          pixel(f, x + 1, y + 2, width) == 0xffffff)
-    for down in (True, False):
-        vm.qmp("input-send-event", events=[
-            {"type": "btn", "data": {"button": "left", "down": down}}])
-        time.sleep(.15)
+    def click():
+        for down in (True, False):
+            vm.qmp("input-send-event", events=[
+                {"type": "btn", "data": {"button": "left", "down": down}}])
+            time.sleep(.15)
+    click()
     wait("focus at 440,320", lambda f: b"X11 click and focus OK" in data)
     key(vm, "q")
     wait("key release and repaint", lambda f: b"X11 key press and release OK" in data and
          pixel(f, x - 10, y, width) == 0x269151)
+    # The dialog with a 2px border must move inside 800x600, overlap
+    # its parent, then remain above it after a click on the parent.
+    dx, dy = left + 588 * cw // 800, top + 462 * ch // 600
+    wait("dialog placement", lambda f: pixel(f, dx, dy, width) == 0x7351b8)
+    click()
+    wait("WM_TAKE_FOCUS", lambda f: b"X11 WM_TAKE_FOCUS timestamp and child focus OK" in data)
+    key(vm, "q")
+    wait("modal child key and stacking", lambda f:
+         b"X11 modal keyboard and click suppression OK" in data and
+         pixel(f, dx, dy, width) == 0xe9a040)
+    print(f"X11 {width}x{height} modal placement, stacking and WM_TAKE_FOCUS OK", flush=True)
     key(vm, "f4", "alt")
     wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data and
          pixel(f, x - 10, y, width) != 0x269151, 40)

@@ -273,6 +273,31 @@ def runtime_abi(events):
         nr = (9, 56, 285)[event - 0x7c01]
         details[pid, nr, -rc, hex(low | mid[3] << 16), end[3]] += 1
     print("SteamRT ABI flags (pid, syscall, errno, flags, detail)", list(details.items())[-40:])
+    print("SteamRT library mappings (pid, object, prot, shared, fixed, large, errno)",
+          [(p, names[opt >> 8], opt & 7, int(bool(opt & 8)), int(bool(opt & 16)),
+            int(bool(opt & 32)), -rc) for p, nr, rc, opt in events
+           if nr == 0x7f06 and 21 <= opt >> 8 <= 25][-48:])
+    print("SteamRT IPv4 (pid, nr, type, target, errno)", list(Counter(
+        (p, opt & 1023, opt >> 10 & 3, ("-", "local", "any", "other")[opt >> 12 & 3], -rc)
+        for p, nr, rc, opt in events if nr == 0x7f07).items())[-40:])
+    for pid in sorted({p for p, nr, _, _ in events if nr == 0x7f04})[:4]:
+        order = []
+        for p, nr, rc, opt in events:
+            if p != pid:
+                continue
+            if nr == 0x7ff5:
+                order.append((opt, rc))
+            elif nr == 0x7f04:
+                order.append(("trap", -rc-1))
+            elif nr == 0x7f01:
+                order.append(("signal", -rc))
+            elif nr == 0x7f02:
+                order.append(("tgkill", opt))
+            elif nr == 0x7f06 and opt & 4 and not rc:
+                order.append(("loaded", opt >> 8))
+            elif nr == 0x7f07:
+                order.append(("ip", opt & 1023, opt >> 12 & 3, rc))
+        print("SteamRT trap sequence", pid, order[-48:])
     print("SteamRT SysV controls (pid, nr, cmd, errno)", list(Counter(
         (p, 66 if opt & 512 else 31, opt & 511, -rc)
         for p, nr, rc, opt in events if nr == 0x7f05).items())[-36:])
@@ -378,7 +403,10 @@ def presented_steam_form(log):
         return False
     shown = set(re.findall(rb"^YDE Steam frame ([0-9]+)\r?$", log, re.M))
     form = rb"^X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame ([0-9]+)\r?$"
-    return any(s in shown and int(s) > 0 and not int(s) % 2 for s in re.findall(form, log, re.M))
+    # X11 emits a new marker only after another sampling interval. A
+    # single stale or repeated frame is insufficient to confirm login UI.
+    frames = {int(s) for s in re.findall(form, log, re.M) if s in shown}
+    return len({seq for seq in frames if seq > 0 and not seq % 2}) >= 2
 
 
 def observe_steam(vm, download=False, reuse=False):

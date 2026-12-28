@@ -1462,9 +1462,13 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f05;
-    static unsigned controls;
-    if (nr == 0x7f05) {
+    int extra = nr >= 0x7c01 && nr <= 0x7f07;
+    static unsigned controls, libraries, sockets;
+    if (nr == 0x7f07) {
+        if (sockets++ >= 256) return;
+    } else if (nr == 0x7f06) {
+        if (libraries++ >= 256) return;
+    } else if (nr == 0x7f05) {
         if (controls++ >= 256) return;
     } else if (nr == 0x7f03) {
         if (components++ >= 1024) return;
@@ -1605,6 +1609,29 @@ void syscall_dispatch(struct regs *r)
          nr == 87 || nr == 88 || nr == 90) &&
         rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && process_mntns())
         launch_outcome(nr, nr == 257 || nr == 259 || nr == 88 ? r->rsi : r->rdi, rc);
+    if (nr == 9 && !(r->r10 & 0x20) && process_mntns()) {
+        extern unsigned vfs_diag_library(int);
+        unsigned library = vfs_diag_library((int)r->r8);
+        if (library >= 21 && library <= 25) {
+            unsigned mask = (r->rdx & 7) | ((r->r10 & 1) << 3) |
+                            (r->r10 & 16) | ((r->rsi > (16UL << 20)) << 5);
+            diagnostic(current.pid, 0x7f06, rc, library << 8 | mask);
+        }
+    }
+    if ((nr == 49 || nr == 50 || nr == 42 || nr == 43 || nr == 288) && process_mntns()) {
+        extern unsigned vfs_diag_ip_type(int);
+        unsigned type = vfs_diag_ip_type((int)r->rdi);
+        if (type && rc != BLOCKED) {
+            unsigned target = 0;
+            if ((nr == 49 || nr == 42) && r->rdx >= 16 && user_ok(r->rsi, 16)) {
+                /* Address class only. Never log the port or IP address. */
+                unsigned char *p = (unsigned char *)r->rsi;
+                if (p[0] == 2 && !p[1])
+                    target = p[4] == 127 ? 1 : (p[4] | p[5] | p[6] | p[7]) ? 3 : 2;
+            }
+            diagnostic(current.pid, 0x7f07, rc, nr | (type << 10) | (target << 12));
+        }
+    }
     if ((nr == 66 || nr == 31) && process_mntns()) {
         unsigned cmd = (nr == 66 ? r->rdx : r->rsi) & 0x1ff;
         diagnostic(current.pid, 0x7f05, rc, cmd | (nr == 66 ? 0x200 : 0));
