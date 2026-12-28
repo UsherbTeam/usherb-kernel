@@ -1677,6 +1677,11 @@ static void launch_outcome(unsigned nr, word arg, long rc)
     if (nr == 59) diagnostic(current.pid, 0x7f03, rc, op << 8);
 }
 
+void process_vm_large(unsigned ordinal, unsigned view)
+{
+    if (process_mntns()) diagnostic(current.pid, 0x7f1b, -(long)view, ordinal);
+}
+
 void process_vm_reuse(unsigned units)
 {
     if (process_mntns()) diagnostic(current.pid, 0x7f18, 0, units > 65535 ? 65535 : units);
@@ -1817,12 +1822,14 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f1a;
+    int extra = nr >= 0x7c01 && nr <= 0x7f1b;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
-    static unsigned reuse;
-    if (nr == 0x7f19 || nr == 0x7f1a) {
+    static unsigned reuse, large_views;
+    if (nr == 0x7f1b) {
+        if (large_views++ >= 256) return;
+    } else if (nr == 0x7f19 || nr == 0x7f1a) {
         /* record_shutdown runs once and emits at most 9 * SLOTS. */
     } else if (nr == 0x7f18) {
         if (reuse++ >= 2048) return;

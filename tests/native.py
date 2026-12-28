@@ -326,6 +326,9 @@ def runtime_abi(events):
         if event == 0x7f18:
             reused[pid] += units * 64
     print("SteamRT private mmap reads avoided (pid, KiB)", reused.most_common(16))
+    print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
+          [(p, opt, -rc & 31, int(bool(-rc & 32))) for p, nr, rc, opt in events
+           if nr == 0x7f1b][-32:])
     kinds = ("?", "wide", "shared", "partial", "range", "absent", "anon", "file")
     print("SteamRT remap failures (backing, same/shrink/grow, flags, errno)", Counter(
         (kinds[opt & 7], (opt >> 8) & 3, (opt >> 10) & 7, -rc)

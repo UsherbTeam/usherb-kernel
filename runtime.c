@@ -39,8 +39,10 @@ enum {
     SHM_SLOTS = 256, WINDOW = 16 << 20, SHM_TABLES = WINDOW >> 21,
     SHM_BANK = (1 << 30) / WINDOW,
 #define SHM_LIMIT (maps.compat ? SHM_BANK : SHM_SLOTS)
+#define MAX_SHARED VFS_SHM_OBJECT_MAX
 #else
 #define SHM_LIMIT SHM_SLOTS
+#define MAX_SHARED WINDOW
     SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
 #endif
@@ -143,7 +145,7 @@ struct space {
 #endif
     _Alignas(PAGE) word pixels[FB_WINDOW / PAGE];
 #ifdef NATIVE_DESKTOP
-    _Alignas(PAGE) word shared[SHM_SLOTS][SHM_TABLES];
+    _Alignas(PAGE) word shared[SHM_SLOTS * SHM_TABLES];
     _Alignas(PAGE) word directory[DIRECTORIES];
     word wide[FAR_ROOTS]; /* fits the unused tail of the final directory page */
 #else
@@ -316,6 +318,7 @@ _Static_assert(FRAME_FIRST % PAGE == 0 && SHM_END <= FORK_REFS, "private frame m
 /* Keep the original one-GiB bank for both ABIs. Additional x86-64
    directories follow the private area without moving any existing mmap. */
 #define SHM_TOP (TOP + (word)(SHM_SLOTS - SHM_BANK) * WINDOW)
+_Static_assert(MAX_SHARED == 2 * WINDOW, "at most two adjacent shared slots");
 _Static_assert(SHM_USER + SHM_BANK * WINDOW == HIGH && TOP % (1UL << 30) == 0 &&
                SHM_SLOTS % SHM_BANK == 0 && SHM_SLOTS >= SHM_BANK &&
                sizeof(spaces[0].shared) == PAGE * (SHM_SLOTS / SHM_BANK),
@@ -862,7 +865,7 @@ static void install_space(void)
        The RAM backing the objects is never directly user accessible. */
     l3[SHM_USER >> 30] = (word)s->shared | 7;
     for (unsigned i = SHM_BANK; i < SHM_SLOTS; i += SHM_BANK)
-        l3[(TOP >> 30) + i / SHM_BANK - 1] = (word)s->shared[i] | 7;
+        l3[(TOP >> 30) + i / SHM_BANK - 1] = (word)&s->shared[i * SHM_TABLES] | 7;
 #else
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         word index = (SHM_USER + i * WINDOW) >> 21;
@@ -900,13 +903,34 @@ void runtime_unmap_fb(void)
 /* Only allocate a 4-KiB leaf table for each populated 2-MiB chunk.
    A failed resize must leave both the old PTEs and the length intact.
    A private fork copies the tables and shares only the underlying data. */
-static int resize_shm_tables(unsigned i, word length)
+static unsigned shm_leaf_count(word bytes)
 {
-    word *dir = spaces[VM_SLOT].shared[i];
-    unsigned need = (length + BLOCK - 1) / BLOCK;
-    unsigned have = 0;
-    while (have < SHM_TABLES && dir[have]) ++have;
-    if (need > SHM_TABLES || (need > have && need - have > available)) return -ENOMEM;
+    return (bytes + BLOCK - 1) / BLOCK;
+}
+
+/* A mapping over 16 MiB occupies two complete, adjacent slots. The
+ * second slot has no metadata of its own. Never cross the 4-48 GiB gap.
+ * Preserve all 64 i386 and 256 amd64 slots for small mappings. */
+static int shm_pair_available(unsigned i)
+{
+    return i + 1 < SHM_LIMIT && i + 1 != SHM_BANK && !maps.shared[i + 1].length;
+}
+
+static unsigned free_shared_slots(word bytes)
+{
+    for (unsigned i = 0; i < SHM_LIMIT; ++i) {
+        if (maps.shared[i].length > WINDOW) { ++i; continue; }
+        if (!maps.shared[i].length && (bytes <= WINDOW || shm_pair_available(i)))
+            return i;
+    }
+    return SHM_LIMIT;
+}
+
+static int resize_shm_tables(unsigned i, word old, word length)
+{
+    word *dir = &spaces[VM_SLOT].shared[i * SHM_TABLES];
+    unsigned need = shm_leaf_count(length), have = shm_leaf_count(old);
+    if (need > 2 * SHM_TABLES || (need > have && need - have > available)) return -ENOMEM;
     while (have > need) {
         word frame = dir[--have] & PHYSICAL;
         dir[have] = 0;
@@ -943,7 +967,7 @@ static void unmap_shm(unsigned i, int flushed)
     int id = m->id;
 #ifdef NATIVE_DESKTOP
     if (!m->readonly) vfs_home_writer_put(id, flushed);
-    resize_shm_tables(i, 0);
+    resize_shm_tables(i, m->length, 0);
 #endif
     *m = (struct mapping){0};
     vfs_shm_put(id);
@@ -982,7 +1006,7 @@ static long map_fixed_data(word length, word prot, word flags, int fd, word offs
     word physical, bytes;
     int id = vfs_shm_get(fd, &physical, &bytes);
     if (id < 0) return -EBADF;
-    if (bytes < PAGE || bytes > WINDOW || physical % PAGE ||
+    if (bytes < PAGE || bytes > MAX_SHARED || physical % PAGE ||
         physical < SHM_BASE || physical > SHM_END - bytes) return -EINVAL;
     volatile word *p = fixed_pte(VM_SLOT);
     if (!p || maps.fixed.physical || !(MODE(*p) & ANONYMOUS)) return -EINVAL;
@@ -1057,8 +1081,8 @@ static void fill_shm_pages(struct space *s, unsigned i)
     if (m->prot) flags |= 4;
     if (m->prot & WRITE) flags |= 2;
 #ifdef NATIVE_DESKTOP
-    for (unsigned t = 0; t < SHM_TABLES && t * BLOCK < m->length; ++t) {
-        word frame = s->shared[i][t] & PHYSICAL;
+    for (unsigned t = 0; t < shm_leaf_count(m->length); ++t) {
+        word frame = s->shared[i * SHM_TABLES + t] & PHYSICAL;
         word *table = (word *)frame_alias(frame);
         for (unsigned j = 0; j < 512; ++j) {
             word off = t * BLOCK + j * PAGE;
@@ -1087,7 +1111,7 @@ static void install_shm_pages(unsigned i)
    The VFS serializes the operation on the kernel's single CPU. */
 int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes)
 {
-    if (!bytes || bytes > WINDOW || (from | to) % PAGE ||
+    if (!bytes || bytes > MAX_SHARED || (from | to) % PAGE ||
         from < SHM_BASE || to < SHM_BASE || from > SHM_END - bytes ||
         to > SHM_END - bytes) return -EINVAL;
     unsigned found = 0;
@@ -1148,6 +1172,25 @@ static word shm_slot(word addr)
     return (addr - SHM_USER) / WINDOW;
 }
 
+static word shm_user_base(unsigned i)
+{
+#ifdef NATIVE_DESKTOP
+    if (i >= SHM_BANK) return TOP + (word)(i - SHM_BANK) * WINDOW;
+#endif
+    return SHM_USER + (word)i * WINDOW;
+}
+
+/* Resolve a byte lookup into the trailing slot to its original view.
+ * Operations requiring a mapping base continue to use shm_slot(). */
+static word shm_covering_slot(word addr)
+{
+    word i = shm_slot(addr);
+#ifdef NATIVE_DESKTOP
+    if (i && i < SHM_SLOTS && maps.shared[i - 1].length > WINDOW) --i;
+#endif
+    return i;
+}
+
 /* One retained object reference per mmap, independent of the originating
    descriptor. The backing may move while the virtual addresses stay put. */
 static long map_shared(word length, word prot, word flags, int fd, word offset)
@@ -1158,7 +1201,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (flags & MAP_ANONYMOUS) {
         if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != (MAP_SHARED | MAP_ANONYMOUS)
             || !length || offset) return -EINVAL;
-        if (length > WINDOW) return -ENOMEM;
+        if (length > MAX_SHARED) return -ENOMEM;
         if (prot & ~(word)(READ | WRITE)) return -13;
         bytes = (length + PAGE - 1) & ~(word)(PAGE - 1);
         id = vfs_shm_anonymous(bytes, &physical);
@@ -1166,7 +1209,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         anonymous = 1;
     } else if (vfs_is_home(fd)) {
         if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != MAP_SHARED ||
-            !length || offset % PAGE || length > WINDOW || offset > WINDOW - length)
+            !length || offset % PAGE || length > MAX_SHARED || offset > MAX_SHARED - length)
             return -EINVAL;
         if (prot & ~(word)(READ | WRITE)) return -13;
         id = vfs_shm_home(fd, offset + length, &physical, &bytes);
@@ -1177,7 +1220,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     {
         id = vfs_shm_get(fd, &physical, &bytes);
         if (id < 0) return map_fb(length, prot, flags, fd, offset);
-        if (flags != MAP_SHARED || !length || offset % PAGE || length > WINDOW ||
+        if (flags != MAP_SHARED || !length || offset % PAGE || length > MAX_SHARED ||
             offset > bytes || length > bytes - offset) return -EINVAL;
     }
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
@@ -1192,9 +1235,13 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         readonly = 1;
     }
     if (physical < SHM_BASE || physical >= SHM_END || physical % PAGE ||
-        bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
+        bytes > MAX_SHARED || bytes > SHM_END - physical) return -EIO;
+#ifdef NATIVE_DESKTOP
+    word i = free_shared_slots(length);
+#else
     word i = 0;
     while (i < SHM_LIMIT && maps.shared[i].length) ++i;
+#endif
     if (i == SHM_LIMIT) {
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
         /* Syscall recording can fill before a later cross-site transition.
@@ -1204,11 +1251,11 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         return -ENOMEM;
     }
 #ifdef NATIVE_DESKTOP
-    if (resize_shm_tables(i, length)) return -ENOMEM;
+    if (resize_shm_tables(i, 0, length)) return -ENOMEM;
     if (file_view && !readonly) {
         int rc = vfs_home_writer(id, fd);
         if (rc < 0) {
-            resize_shm_tables(i, 0);
+            resize_shm_tables(i, length, 0);
             return rc;
         }
     }
@@ -1216,10 +1263,15 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     vfs_shm_ref(id);
     maps.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
     install_shm_pages(i);
-#ifdef NATIVE_DESKTOP
-    if (i >= SHM_BANK) return TOP + (i - SHM_BANK) * WINDOW;
+#if defined(NATIVE_DIAGNOSTICS) && defined(NATIVE_DESKTOP)
+    if (bytes > WINDOW) {
+        extern void process_vm_large(unsigned, unsigned);
+        /* Stable per-object ordinal, never addresses, paths or contents. */
+        unsigned ordinal = vfs_shm_key(id, physical) >> 25;
+        process_vm_large(ordinal, shm_leaf_count(length) | ((prot & WRITE) ? 32 : 0));
+    }
 #endif
-    return SHM_USER + i * WINDOW;
+    return shm_user_base(i);
 }
 
 static int full_shm_length(const struct mapping *m, word length)
@@ -1228,9 +1280,8 @@ static int full_shm_length(const struct mapping *m, word length)
            length == ((m->length + PAGE - 1) & ~(word)(PAGE - 1)));
 }
 
-/* Each memfd mapping already owns a whole WINDOW of virtual space, so even
- * with MREMAP_MAYMOVE we can grow in place. This object may have grown
- * through a separate descriptor since the original fd was closed. */
+/* An object may grow through a separate descriptor. When extending
+ * into an occupied second slot, move only with MREMAP_MAYMOVE. */
 static long remap_shm(word addr, word old_length, word length, word flags)
 {
     word i = shm_slot(addr);
@@ -1239,13 +1290,24 @@ static long remap_shm(word addr, word old_length, word length, word flags)
         return -EINVAL;
     struct mapping *m = &maps.shared[i];
     if (!full_shm_length(m, old_length)) return -EFAULT;
-    if (length > WINDOW) return -ENOMEM;
+    if (length > MAX_SHARED) return -ENOMEM;
     /* No SIGBUS handling past EOF. Check the original file offset as well
        as the requested size before changing either the metadata or PTEs. */
     if (!vfs_shm_range(m->id, m->physical, length)) return -EFAULT;
     if ((m->prot & WRITE) && (m->readonly || !vfs_shm_writable(m->id))) return -EPERM;
 #ifdef NATIVE_DESKTOP
-    if (resize_shm_tables(i, length)) return -ENOMEM;
+    if (length > WINDOW && m->length <= WINDOW && !shm_pair_available(i)) {
+        if (!(flags & 1)) return -ENOMEM;
+        unsigned dst = free_shared_slots(length);
+        if (dst == SHM_LIMIT || resize_shm_tables(dst, 0, length)) return -ENOMEM;
+        /* No content copy: this is one mapping, with one backing pin. */
+        maps.shared[dst] = *m;
+        resize_shm_tables(i, m->length, 0);
+        *m = (struct mapping){0};
+        i = dst;
+        m = &maps.shared[i];
+        addr = shm_user_base(i);
+    } else if (resize_shm_tables(i, m->length, length)) return -ENOMEM;
 #endif
     m->length = length;
     install_shm_pages(i);
@@ -1279,10 +1341,10 @@ static long change_shm(word addr, word length, word prot, int unmap)
 
 static const struct mapping *shared_range(word addr, word size)
 {
-    word i = shm_slot(addr);
+    word i = shm_covering_slot(addr);
     if (i >= SHM_SLOTS) return NULL;
     const struct mapping *m = &maps.shared[i];
-    word off = addr % WINDOW;
+    word off = addr - shm_user_base(i);
     return off < m->length && size <= m->length - off ? m : NULL;
 }
 
@@ -2916,7 +2978,7 @@ static word futex_key(word addr, int private)
 #endif
     const struct mapping *m = private ? NULL : shared_range(addr, 4);
     if (m) {
-        word physical = m->physical + addr % WINDOW;
+        word physical = m->physical + (addr - shm_user_base(m - maps.shared));
 #ifdef NATIVE_DESKTOP
         return vfs_shm_key(m->id, physical);
 #else
@@ -3520,15 +3582,12 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
         vfs_shm_ref(maps.shared[i].id);
 #ifdef NATIVE_DESKTOP
         if (!maps.shared[i].readonly) vfs_home_writer_ref(maps.shared[i].id);
-        for (unsigned t = 0; t < SHM_TABLES; ++t) {
-            word table = parent->shared[i][t] & PHYSICAL;
-            if (!table) {
-                child->shared[i][t] = 0;
-                continue;
-            }
+        for (unsigned t = 0; t < shm_leaf_count(maps.shared[i].length); ++t) {
+            unsigned k = i * SHM_TABLES + t;
+            word table = parent->shared[k] & PHYSICAL;
             word frame = take_frame();
             copy_bytes(frame_alias(frame), frame_alias(table), PAGE);
-            child->shared[i][t] = frame | 7;
+            child->shared[k] = frame | 7;
         }
 #else
         memcpy(child->shared[i], parent->shared[i], sizeof child->shared[i]);
@@ -3688,11 +3747,11 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (a % PAGE || (c & ~7UL) || (c & 5) == 5) return -EINVAL;
         if (!b) return 0;
         if (b > ~(word)0 - (PAGE - 1) || a > ~(word)0 - b) return -ENOMEM;
-        word i = shm_slot(a);
+        word i = shm_covering_slot(a);
         if (i >= SHM_SLOTS)
             return user_access(a, b, READ | WRITE | EXEC) ? 0 : -ENOMEM;
         const struct mapping *m = &maps.shared[i];
-        word off = a % WINDOW, mapped = (m->length + PAGE - 1) & ~(word)(PAGE - 1);
+        word off = a - shm_user_base(i), mapped = (m->length + PAGE - 1) & ~(word)(PAGE - 1);
         if (off >= mapped || b > mapped - off) return -ENOMEM;
         return vfs_home_flush(m->id);
     }

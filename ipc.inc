@@ -10,7 +10,7 @@ enum {
     SCM_MAX_FD = 253, /* Linux v6.12 include/net/scm.h (GPL-2.0) */
 #ifdef NATIVE_DESKTOP
     MAX_RIGHTS = SCM_MAX_FD,
-    SHM_COUNT = 512, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
+    SHM_COUNT = 512, SHM_MAX = VFS_SHM_OBJECT_MAX, SHM_BASE = VFS_IPC_END,
     HOME_SNAPSHOT_MAX = 24 << 20,
     SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 320,
 #else
@@ -374,13 +374,14 @@ int vfs_shm_page_owner(unsigned long frame)
 unsigned long vfs_shm_key(int id, unsigned long physical)
 {
     static unsigned long next_sequence;
-    _Static_assert(SHM_MAX <= (1u << 24), "shared futex offset bits");
+    enum { OFFSET_BITS = 25 };
+    _Static_assert(SHM_MAX <= (1u << OFFSET_BITS), "shared futex offset bits");
     struct shared_file *m = &ipc->shared[id];
     if (!m->sequence) {
-        next_sequence = (next_sequence % ((1UL << 39) - 1)) + 1;
+        next_sequence = (next_sequence % ((1UL << (63 - OFFSET_BITS)) - 1)) + 1;
         m->sequence = next_sequence;
     }
-    return (m->sequence << 24) | (physical - shm_address(id));
+    return (m->sequence << OFFSET_BITS) | (physical - shm_address(id));
 }
 
 /* Linux v6.12 include/uapi/linux/memfd.h and mm/memfd.c. */
@@ -511,8 +512,7 @@ static unsigned shm_conflict(const struct shared_file *m, unsigned first, unsign
     return next == first ? 0 : next;
 }
 
-/* Only an internal executable snapshot can exceed a userspace SHM
- * window. Keep descriptor growth and SysV append limits independent. */
+/* Executable snapshots and shared IPC objects have independent limits. */
 static int shm_resize_bounded(struct file *f, size_t length, size_t limit)
 {
     if (!f) return -EBADF;
@@ -821,7 +821,7 @@ static int home_image(const char *path, const unsigned char **image, unsigned lo
         /* The amd64 Steam Web Helper exceeds 16 MiB. This private extent
          * has no fd or user PTE. Retain the existing i386/script bounds
          * and require the same digest and loader checks at every size. */
-        if (*bytes > SHM_MAX && memcmp(copy, "\177ELF\002\001", 6)) return -ENOEXEC;
+        if (*bytes > (16UL << 20) && memcmp(copy, "\177ELF\002\001", 6)) return -ENOEXEC;
         SHA256_HASH hash;
         Sha256Calculate(copy, *bytes, &hash);
         unsigned kind;

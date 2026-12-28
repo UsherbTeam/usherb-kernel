@@ -381,10 +381,12 @@ static void links(void)
 
 #include "file_advice.inc"
 #include "packet_pipe.inc"
+#include "large_shared.inc"
 
 int main(void)
 {
     packet_pipe();
+    large_shared();
     file_advice();
     CHECK(getuid() == 1000);
     CHECK(!getpriority(PRIO_PROCESS, 0));

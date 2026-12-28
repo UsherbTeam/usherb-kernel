@@ -20,6 +20,7 @@ void vfs_mount_destroy(unsigned slot);
 #define VFS_IPC_END     (570UL << 20)
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
 #define VFS_SHM_END   (VFS_IPC_END + (192UL << 20))
+#define VFS_SHM_OBJECT_MAX (32U << 20)
 unsigned long vfs_shm_used_bytes(void);
 int vfs_is_home(int fd);
 int vfs_is_tmpfs(int fd);

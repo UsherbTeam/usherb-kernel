@@ -162,6 +162,7 @@ static void helpers(void)
 
 #include "browser_sandbox.inc"
 #include "browser_profile.inc"
+#include "browser_channels.inc"
 
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
 {
@@ -226,6 +227,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     static const char link[] = "SteamRT aliases readable\n";
     CHECK(write(1, link, sizeof link - 1) > 0);
     shared_library();
+    browser_channels();
     probe_browser_sandbox();
     probe_browser_profile();
     struct stat runtime;
