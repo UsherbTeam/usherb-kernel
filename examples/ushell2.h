@@ -173,63 +173,45 @@ static void u2_terminal(const struct win *w, int focused)
     if (focused && u2_blink) box(x, y+1, U2_CELL, 12, 0, U2_WHITE, 255);
 }
 
-enum { U2_NETWORK, U2_CPU, U2_RAM, U2_SCREEN, U2_LEAF, U2_BELL, U2_CHECK };
+/* host/panel_icons.py provides a 16x16 Breeze mask for each status,
+ * including the theme's own disabled notification icon. */
+enum { U2_NETWORK, U2_CPU, U2_RAM, U2_SCREEN, U2_LEAF, U2_BELL, U2_CHECK,
+       U2_BELL_OFF, U2_ICON_COUNT };
 
-/* Original 15x15 coverage masks. Each row packs two bits per pixel,
- * leftmost first. The network icon is a shortcut, not a radio meter. */
 static void u2_icon(int x, int id)
 {
-    static const uint32_t icons[][15] = {
-        [U2_NETWORK] = {
-            0x00000000,0x00000000,0x00000000,0x001aa900,0x02ffffe0,
-            0x1f9001bd,0x0d01501c,0x006ffe40,0x01f95bd0,0x00404040,
-            0x000bf800,0x000e6c00,0x0001d000,0x0002e000,0x00008000
-        },
-        [U2_CPU] = {
-            0x00208200,0x0075d740,0x02ffffe0,0x07eaaaf4,0x2f8000be,
-            0x0786a4b4,0x078bf8b4,0x2f8bf8be,0x078bf8b4,0x0786a4b4,
-            0x2f8000be,0x07eaaaf4,0x02ffffe0,0x0075d740,0x00208200
-        },
-        [U2_RAM] = {
-            0x00000000,0x00000000,0x05555554,0x2ffffffe,0x2955555a,
-            0x2886248a,0x29db39da,0x29db39da,0x2886248a,0x2955555a,
-            0x2ffffffe,0x05db79d4,0x01d735d0,0x00411040,0x00000000
-        },
-        [U2_SCREEN] = {
-            0x00000000,0x05555554,0x2ffffffe,0x2955555a,0x2800000a,
-            0x2800000a,0x2800000a,0x2800000a,0x2800000a,0x2955555a,
-            0x2ffffffe,0x0555d554,0x001ae900,0x002ffe00,0x00000000
-        },
-        [U2_LEAF] = {
-            0x00000000,0x0e000000,0x0fe50000,0x0ebff800,0x1d056f40,
-            0x1d0002c0,0x0e0b41e0,0x0b02e0e0,0x07407ca0,0x03c01fd0,
-            0x01e407d0,0x007eafe0,0x000aa878,0x0000002c,0x00000004
-        },
-        [U2_BELL] = {
-            0x00004000,0x0001d000,0x000bf800,0x003eaf00,0x00b40780,
-            0x00e002c0,0x01d001d0,0x01d001d0,0x01c000d0,0x038000b0,
-            0x0b9555b8,0x0bfffff8,0x00015000,0x0007f400,0x00015000
-        },
-        [U2_CHECK] = {
-            0x00000000,0x00000000,0x00000000,0x00000000,0x00500000,
-            0x00b40000,0x002c0000,0x000f0280,0x00078f40,0x0001fd00,
-            0x0000b400,0x00000000,0x00000000,0x00000000,0x00000000
+    static unsigned char masks[U2_ICON_COUNT][16*16];
+    static unsigned available;
+    static int loaded;
+    if ((unsigned)id >= U2_ICON_COUNT) return;
+    if (!loaded) {
+        loaded = 1;
+        FILE *f = fopen("/usr/share/usherb/icons/panel.a8", "rb");
+        if (f) {
+            if (fread(masks, 1, sizeof masks, f) == sizeof masks && fgetc(f) == EOF &&
+                !ferror(f)) {
+                for (int k = 0; k < U2_ICON_COUNT; ++k)
+                    for (int i = 0; i < 16*16; ++i)
+                        if (masks[k][i]) {
+                            available |= 1u << k;
+                            break;
+                        }
+            }
+            fclose(f);
         }
-    };
-    uint32_t ink = U2_WHITE;
-    if (id == U2_CHECK) {
-        box(x-7, 4, 15, 15, 7, 0x66d98c, 255);
-        ink = U2_GRAPHITE;
     }
-    if (id == U2_BELL && !u2_bell) ink = U2_RED;
-    for (int j = 0; j < 15; ++j)
-        for (int i = 0; i < 15; ++i)
-            put(x-7+i, 4+j, ink, ((icons[id][j] >> (2*i)) & 3) * 85);
-    if (id == U2_BELL && !u2_bell)
-        for (int i = -6; i <= 6; ++i) {
-            put(x+i, 10-i, U2_GRAPHITE, 255);
-            put(x+i, 11-i, U2_RED, 255);
-        }
+    if (id == U2_BELL && !u2_bell) id = U2_BELL_OFF;
+    uint32_t ink = id == U2_CHECK ? 0x66d98c : id == U2_BELL_OFF ? U2_RED : U2_WHITE;
+    if (!(available & (1u << id))) {
+        static const wchar_t *const labels[U2_ICON_COUNT] = {
+            L"NET", L"CPU", L"RAM", L"Px", L"F8", L"ON", L"OK", L"OFF"
+        };
+        u2_text(x - (int)wcslen(labels[id])*U2_CELL/2, 4, labels[id], ink);
+        return;
+    }
+    for (int j = 0; j < 16; ++j)
+        for (int i = 0; i < 16; ++i)
+            put(x-8+i, (U2_BAR-16)/2+j, ink, masks[id][16*j+i]);
 }
 
 static int u2_desk_at(int x)

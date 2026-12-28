@@ -2,7 +2,7 @@
 """Inspect Valve's signed stable installer on an isolated CI builder.
 
 Never install it on the runner, run maintainer scripts, log into Steam or
-copy the redistributable into a VM archive. Only inspect the file headers.
+copy the installer into a VM archive. Optionally keep the original menu icon.
 """
 import hashlib
 import argparse
@@ -60,9 +60,35 @@ def acquire(work, manifest):
     return work/"package"
 
 
-def inspect(work, bootstrap=None, manifest_path=None):
+def export_icon(directory, dest):
+    """The package has already passed signature, path and SHA-256 checks."""
+    root = directory.resolve(strict=True)
+    for rel in [*(f"usr/share/icons/hicolor/{size}x{size}/apps/steam.png"
+                  for size in (256, 128, 64, 48, 32)), "usr/share/pixmaps/steam.png"]:
+        path = (root / rel).resolve()
+        if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size > 512*1024:
+            continue
+        data = path.read_bytes()
+        if (data[:8] != b"\x89PNG\r\n\x1a\n" or data[16:20] != data[20:24]
+                or not 32 <= int.from_bytes(data[16:20], "big") <= 256):
+            continue
+        dest.write_bytes(data)
+        notice = ("Steam icon from Valve's authenticated steam-launcher package, " + rel +
+                  ". Steam and the Steam logo are trademarks of Valve Corporation.\n").encode()
+        copyright_file = (root / "usr/share/doc/steam-launcher/copyright").resolve()
+        if copyright_file.is_relative_to(root) and copyright_file.is_file():
+            notice += copyright_file.read_bytes()
+        dest.with_suffix(".txt").write_bytes(notice)
+        print("Original Valve application icon", rel)
+        return
+    raise RuntimeError("Valve's signed steam-launcher package is missing its application icon")
+
+
+def inspect(work, bootstrap=None, manifest_path=None, icon=None):
     manifest = [] if manifest_path else None
     directory = acquire(work, manifest)
+    if icon:
+        export_icon(directory, icon)
     programs = 0
     for archive in sorted(directory.rglob("*.tar*")):
         if archive.is_symlink() or not archive.is_file() or not tarfile.is_tarfile(archive):
@@ -108,7 +134,7 @@ def inspect(work, bootstrap=None, manifest_path=None):
     if manifest_path:
         if len(manifest) != 5:
             raise RuntimeError("Cannot pin the official bootstrap")
-        # Only the HTTPS path, lengths and digests enter the downloadable VM.
+        # Never pass installer executable bytes through the manifest.
         manifest_path.write_text("\n".join(manifest) + "\n", encoding="ascii")
         print("Pinned Valve package", manifest[0], manifest[1])
     print("Installer inspection only. No Steam process has been started.")
@@ -118,6 +144,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--diagnostic-object", type=Path)
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--icon", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        inspect(Path(temp), args.diagnostic_object, args.manifest)
+        inspect(Path(temp), args.diagnostic_object, args.manifest, args.icon)

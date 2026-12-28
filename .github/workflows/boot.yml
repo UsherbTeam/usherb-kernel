@@ -37,7 +37,7 @@ jobs:
                    Makefile host/boot_image.py ipc.inc runtime.c vfs.c examples/wlserver.c \
                    e1000.c net.c examples/qtwindow.cpp examples/qtcalc.cpp examples/qtclock.cpp \
                    examples/qtpaint.cpp examples/xdgtest.c examples/qtplot.cpp examples/yde.c examples/yde_gfx.h \
-                   examples/yde_font.h examples/ushell2.png examples/ushell2.h examples/ushell2_wall.h examples/YDE-FONTS.txt; do test -s "$f"; done
+                   examples/yde_font.h examples/ushell2.png examples/ushell2.h examples/ushell2_launcher.h examples/ushell2_icons.h examples/ushell2_wall.h examples/YDE-FONTS.txt; do test -s "$f"; done
           make -n build/usherb.elf > /dev/null
       - name: Upload graphics examples, driver sources and image build files
         uses: actions/upload-artifact@v7
@@ -50,7 +50,7 @@ jobs:
         run: |
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev breeze-icon-theme librsvg2-bin imagemagick libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
           # Some preinstalled C++ runtime versions outlive their source indexes.
           # Refresh the Qt runtime packages from the same Ubuntu indexes used below.
           make build/qtplot build/qt6pad

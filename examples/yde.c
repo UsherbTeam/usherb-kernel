@@ -720,6 +720,7 @@ enum { ITEMS = COUNT(items), QT_ITEM = 6, LINUX_ITEM = 8,
 static int menu_x, menu_y;
 
 #include "ushell2.h"
+#include "ushell2_icons.h"
 
 static void ui_init(void)
 {
@@ -1030,7 +1031,8 @@ static void draw_linux(int i, int focused)
     /* Draw the decoration separately. Do not shade or blend client pixels. */
     box(x, y, w->w, TITLE + 12, 12, edge, 255);
     box(x+1, y+1, w->w-2, TITLE + 12, 11, PANEL, 255);
-    letter(x+16, y+8, 0xf2d2, focused ? ACCENT : MUTED, 0);
+    if (u2) u2_app_icon(x+15, y+8, 20, MENU_LINUX, LOCAL_APPS+i, focused);
+    else letter(x+16, y+8, 0xf2d2, focused ? ACCENT : MUTED, 0);
     utf(x+44, y+8, linux_names[i], 32, focused ? TEXT : MUTED, 1);
     box(x+w->w-62, y+17, 12, 3, 0, focused ? TEXT : MUTED, 255);
     box(x+w->w-28, y+12, 12, 12, 6, focused ? 0xff6b81 : 0x4a4d5e, 255);

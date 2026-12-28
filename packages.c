@@ -148,6 +148,10 @@ static int index_tar(const unsigned char *p, unsigned long left, int boot)
                 file = "calculator"; /* exact immutable paths allowed only at boot */
             else if (boot && !e->executable && !strcmp(e->path, "/usr/share/usherb/ushell2.png"))
                 file = "ushell2.png";
+            /* Flat, read-only artwork from the boot module only. The
+               archive path check below also rejects nested names. */
+            else if (boot && !e->executable && !strncmp(e->path, "/usr/share/usherb/icons/", 24))
+                file = e->path + 24;
             else if (boot && e->executable && !strcmp(e->path, INIT_PATH))
                 file = e->path + 6;
             else if (boot && e->executable && (!strcmp(e->path, "/etc/runit/1") ||

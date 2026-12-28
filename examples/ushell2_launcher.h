@@ -4,8 +4,6 @@
 #ifndef USHELL2_LAUNCHER_H
 #define USHELL2_LAUNCHER_H
 
-#include "ushell2_icons.h"
-
 static int choose(int i);
 static int inside(int x, int y, int w, int h);
 
@@ -15,7 +13,6 @@ static const wchar_t *const u2_titles[] = {
     L"Terminal", L"Files", L"Editor", L"About", L"Wayland", L"Qt Plot",
     L"Qt apps", L"Exit", L"Linux apps"
 };
-static const int u2_icons[] = { TERM, FILES, EDIT, ABOUT, -3, -2, -1, -4, -3 };
 struct u2_result {
     int scope, index, icon;
     wchar_t label[U2_LABEL];
@@ -122,7 +119,7 @@ static void u2_collect(void)
                 u2_add(MENU_QT, i, -1, qt_apps[i]);
         if (menu == MENU_MAIN)
             for (int i = LOCAL_APPS; i < ITEMS; ++i)
-                if (i != QT_ITEM && i != LINUX_ITEM) u2_add(menu, i, u2_icons[i], NULL);
+                if (i != QT_ITEM && i != LINUX_ITEM) u2_add(menu, i, i, NULL);
     }
     if (sel >= u2_count) sel = u2_count ? u2_count-1 : 0;
 }
@@ -236,7 +233,7 @@ static void u2_draw_menu(void)
         box(x, y, l.card, h, h/5, i == sel ? U2_SURFACE : 0x242424, i == sel ? 255 : 173);
         if (i == sel) u2_outline(x, y, l.card, h, h/5, 0x46474c);
         int cy = y+h/2;
-        u2_app_icon(x+h/3, cy-size/2, size, item->icon);
+        u2_app_icon(x+h/3, cy-size/2, size, item->scope, item->icon, i == sel);
         int dot = x+h+h/4, start = dot+cell*3/2;
         box(dot-1, cy-1, 3, 3, 1, U2_INK, 255);
         int end = x+l.card-cell;

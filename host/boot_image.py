@@ -12,6 +12,7 @@ from packages import ROOT, append, command, read_package, require, save
 from python_runtime import PythonRuntime
 from qt_runtime import include_qt
 from qt_repo import include_repo
+from desktop_icons import include_icons
 
 
 def import_init(path, files, manifest):
@@ -83,6 +84,7 @@ def build(target, archives):
         native = b"1" if os.environ.get("NATIVE_DESKTOP") == "1" else b"0"
         files["etc/runit/" + stage] = (True, script.replace(b"@NATIVE_DESKTOP@", native))
     include_calculator(files, runtime, binaries)
+    include_icons(files, native=(native == b"1"))
     # The USTAR writer stores the executable once and deduplicates aliases.
     desktop = (True, (ROOT / "build/yde").read_bytes())
     files["usr/share/usherb/ushell2.png"] = (False, (ROOT / "examples/ushell2.png").read_bytes())

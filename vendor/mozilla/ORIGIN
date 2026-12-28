@@ -1,0 +1,6 @@
+Mozilla Firefox release application icon, unmodified (128 by 128 PNG).
+https://github.com/mozilla-firefox/firefox/tree/a9c532d999637e648da4022831fbab9105980cc1/browser/branding/official
+SHA-256 9926bbb47e152c9747c8e7fbe9d7679fbcf221a4aa13400cbf1d2da3210d1b20
+The Mozilla Public License applies to the file. The Firefox name and logo
+are trademarks of Mozilla. This icon identifies the Firefox application.
+Native builds use the version from the installed Mozilla package.

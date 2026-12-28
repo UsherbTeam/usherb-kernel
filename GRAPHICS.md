@@ -93,10 +93,30 @@ sh run.sh --window
 
 Оба оформления реализованы в [yde.c](examples/yde.c). Панель и терминал новой
 темы находятся в [ushell2.h](examples/ushell2.h). Загрузчик [ushell2_wall.h](examples/ushell2_wall.h)
-читает [PNG](examples/ushell2.png) через libpng и обрезает изображение по центру
-под формат экрана. При сборке на Ubuntu установите также `libpng-dev`.
+читает [PNG](examples/ushell2.png) через libpng и обрезает изображение под формат
+экрана. Для сборки на Ubuntu установите `libpng-dev`, `breeze-icon-theme`,
+`librsvg2-bin` и `imagemagick`.
 Проверить переключение и скриншот можно командой `python3 tests/ushell2.py`
 после сборки образа.
+
+### Значки приложений
+
+Для собственных команд UDE используется шрифт из архива Никиты
+с [оригинальными символами Font Awesome](examples/YDE-FONTS.txt).
+Dolphin, Kate и Konsole получают SVG из KDE Breeze по идентификаторам
+`system-file-manager`, `kate` и `utilities-terminal`. Панель использует
+те же значки Breeze, что и тема KDE, в монохромном режиме.
+
+В Native логотип Firefox берётся из установленного пакета Mozilla,
+а логотип Steam — из проверенного по подписи индекса и SHA-256 пакета
+`steam-launcher` Valve. В обычном образе используется
+[значок из исходников Firefox](vendor/mozilla/ORIGIN). Для приложений Qt
+доступен логотип из ресурсов Qt Widgets. Если у приложения нет своего
+значка, используется исходный символ категории UDE.
+
+[Сборщик](host/desktop_icons.py) помещает изображения и архивы с исходниками
+и лицензиями в `/usr/share/usherb/icons/`. Значки и товарные знаки
+принадлежат своим правообладателям. Лицензия ядра на них не распространяется.
 
 ### Запуск и разработка Yaherb DE
 

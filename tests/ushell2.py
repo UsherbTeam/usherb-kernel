@@ -49,11 +49,23 @@ def wait_launcher(vm, w=1280, h=720, windows=False, index=0):
           launcher_active(f, w, h, windows=windows) and selected(f, index, w, h), (w, h))
 
 
-def panel(w):
-    # Usherb, network, console, selected desk, display and notification bell.
+def panel_icons(frame, w):
+    # A thin symbolic stroke can move a pixel between Breeze releases.
+    # Require several nearly white pixels inside each 16x16 icon only.
     screen = w - (205 if w >= 1600 else 197)
-    return [(170, 21, BAR), (12, 7, WHITE), (90, 8, WHITE), (118, 7, 0xff6969),
-            (146, 10, ACTIVE), (screen, 6, WHITE), (w-15, 15, WHITE)]
+    for cx in (90, screen, w-15):  # Network, display and notification bell
+        bright = 0
+        for y in range(3, 19):
+            start = 3 * (y*w + cx-8)
+            bright += sum(min(frame[i:i+3]) >= 208 for i in range(start, start+48, 3))
+        if bright < 4:
+            return False
+    return True
+
+
+def panel(w):
+    # Usherb, console, selected desk and black bar.
+    return [(170, 21, BAR), (12, 7, WHITE), (118, 7, 0xff6969), (146, 10, ACTIVE)]
 
 
 def terminal(w, h):
@@ -72,7 +84,8 @@ def open_terminal(vm, w, h, capture=None):
     # Opaque diagonal of the native 9x20 terminal glyph, above the prompt.
     expected = terminal(w, h) + [((w-490)//2+22, (h-386)//2+6+57, WHITE)]
     until(vm, "terminal from launcher", lambda f:
-          all(pixel(f, x, y, w) == color for x, y, color in expected), (w, h))
+          all(pixel(f, x, y, w) == color for x, y, color in expected) and
+          panel_icons(f, w), (w, h))
 
 
 def workspace(vm, number):
@@ -282,7 +295,18 @@ def run_ushell2(vm, svga=False):
         key(vm, code)
     samples(vm, "ushell2 command in the same session", shell + result)
     key(vm, "f3")
-    until(vm, "Linux applications menu", lambda f: selected(f, 0), MODE)
+    catalog = until(vm, "Linux applications menu", lambda f: selected(f, 0), MODE)
+    # Inspect the actual package pixels in F3. A monochrome fallback glyph
+    # cannot satisfy the Firefox brand's warm and violet regions.
+    from u2launcher import card
+    left, top, _, height = card(3, *MODE)
+    x = left + height//3
+    y = top + height//2 - height//4
+    icon = [pixel(catalog, x+i, y+j)
+            for i in range(height//2) for j in range(height//2)]
+    assert any((c >> 16) > 180 and (c & 255) < 110 for c in icon), "Missing Firefox artwork"
+    assert any((c & 255) > 150 and (c >> 8 & 255) < 120 for c in icon), "Missing Firefox artwork"
+    capture_launcher(vm, "ushell2-linux")
     if svga:
         # Native, QEMU -vga vmware. F3 starts at index zero. Wrap to the
         # final entry. Exit 77 means no 3D, never a successful GPU frame.

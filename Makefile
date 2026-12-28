@@ -109,7 +109,8 @@ build/wlrun: examples/wlrun.c examples/desktop_surface.h Makefile | build
 build/yde: desktop.h vmmouse.h examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/ushell2_icons.h examples/ushell2_launcher.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lpng16 -lz
 
-build/packages.tar: build/yde examples/ushell2.png
+build/packages.tar: build/yde examples/ushell2.png host/desktop_icons.py host/panel_icons.py host/extra_icons.py \
+                    vendor/mozilla/default128.png vendor/mozilla/LICENSE vendor/mozilla/ORIGIN
 
 # Host-side package extraction only, no maintainer scripts.
 build/packages.tar: build/qt6pad $(QT_CLIENTS) host/linux_apps.py host/linux-apps/catalog.txt host/qt_repo.py build/xdgtest host/qt_runtime.py build/wlrun build/wlserver build/wltest build/wmtest hrghuiet.py user/calc init/1 init/2 init/3 host/boot_image.py host/packages.py host/python_runtime.py host/dependencies.py host/ports.py host/providers.py Makefile | build

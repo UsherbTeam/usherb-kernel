@@ -264,6 +264,11 @@ def collect():
     # supplied by wl_keyboard. Include the distribution's layout rules.
     volume.tree("/usr/share/X11/xkb")
     volume.tree(MOZ)
+    # Display the same Mozilla and Valve assets as the installed packages.
+    volume.add(MOZ / "browser/chrome/icons/default/default128.png",
+               "/usr/share/usherb/icons/firefox.png")
+    volume.add(BUILD / "steam.png", "/usr/share/usherb/icons/steam.png")
+    volume.add(BUILD / "steam.txt", "/usr/share/usherb/icons/steam.txt")
     # Firefox reads application defaults before user preferences. Keep its
     # signed executables, security configuration and user.js untouched.
     volume.files["/usr/lib/firefox/browser/defaults/preferences/usherb.js"] = (

@@ -14,7 +14,7 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-window.c examples/svga_egl.
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-game.c examples/svga_egl.c -lm -o build/svga-game
 gcc -O2 -Wall -Wextra tests/svga_gl.c -lm -o build/svga-gl-test
 ./build/svga-gl-test
-python3 host/steam_audit.py --manifest build/steam.manifest
+python3 host/steam_audit.py --manifest build/steam.manifest --icon build/steam.png
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
