@@ -43,11 +43,11 @@ static int proc_lookup(const char *p, struct proc_view *v)
     p += 6;
     int pid, tid = 0;
     if (!strncmp(p, "self", 4)) {
-        pid = process_id();
+        pid = process_local_pid(process_id());
         p += 4;
     } else if (!strncmp(p, "thread-self", 11)) {
-        pid = process_id();
-        tid = process_tid();
+        pid = process_local_pid(process_id());
+        tid = process_local_pid(process_tid());
         p += 11;
     } else pid = proc_number_in(&p);
     if (!pid || (*p && *p != '/')) return 0;
@@ -70,7 +70,7 @@ static int proc_lookup(const char *p, struct proc_view *v)
     /* Linux v6.12 fs/proc/{base,namespaces}.c uses PTRACE_MODE_READ_FSCREDS
        for these links. Re-evaluate on every lookup, including via dirfds.
        Namespace capabilities never grant access to another process. */
-    if (process_uid() && v->pid != process_id() && !runtime_dumpable(v->leader) &&
+    if (process_uid() && v->pid != process_local_pid(process_id()) && !runtime_dumpable(v->leader) &&
         (EQ(v->leaf, "/cwd") || EQ(v->leaf, "/exe") || EQ(v->leaf, "/maps") ||
          EQ(v->leaf, "/ns") || !strncmp(v->leaf, "/ns/", 4))) return 0;
 #endif
@@ -135,7 +135,7 @@ static enum userns_field proc_ns_field(const char *leaf)
 
 static int proc_own_process(const struct proc_view *v)
 {
-    return v->pid == process_id() && v->state != 'Z';
+    return v->pid == process_local_pid(process_id()) && v->state != 'Z';
 }
 
 static int proc_own_maps(const struct proc_view *v)
@@ -167,7 +167,7 @@ static int proc_kind(const char *p)
     if (proc_root_link(&v)) return LINK_NODE;
     if (proc_own_process(&v) && (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")))
         return PROC_NODE;
-    if ((EQ(v.leaf, "/ns/user") || EQ(v.leaf, "/ns/mnt")) && v.state != 'Z') return NS_NODE;
+    if ((EQ(v.leaf, "/ns/user") || EQ(v.leaf, "/ns/mnt") || EQ(v.leaf, "/ns/pid")) && v.state != 'Z') return NS_NODE;
     if (proc_ns_field(v.leaf) || (EQ(v.leaf, "/maps") && proc_own_maps(&v)))
         return PROC_NODE;
 #endif
@@ -219,6 +219,10 @@ static unsigned proc_ns_inode(const char *path)
 {
     struct proc_view v;
     if (!proc_lookup(path, &v) || v.state == 'Z') return 0;
+    if (EQ(v.leaf, "/ns/pid")) {
+        unsigned serial = process_pid_serial(v.slot);
+        return serial ? serial : 0xeffffffbU;
+    }
     if (EQ(v.leaf, "/ns/mnt")) {
         unsigned serial = process_mnt_serial_at(v.slot);
         return serial ? serial : 0xeffffffcU;
@@ -231,8 +235,8 @@ static unsigned proc_ns_inode(const char *path)
 static void proc_ns_name(char *out, unsigned ino, const char *path)
 {
     struct proc_view v;
-    if (proc_lookup(path, &v) && EQ(v.leaf, "/ns/mnt")) {
-        strcpy(out, "mnt:[");
+    if (proc_lookup(path, &v) && (EQ(v.leaf, "/ns/mnt") || EQ(v.leaf, "/ns/pid"))) {
+        strcpy(out, EQ(v.leaf, "/ns/pid") ? "pid:[" : "mnt:[");
         strcpy(proc_number(out + 5, ino), "]");
         return;
     }
@@ -246,11 +250,11 @@ static void proc_ns_name(char *out, unsigned ino, const char *path)
 static const char *proc_self_link(const char *path, char *out)
 {
     if (EQ(path, "/proc/self")) {
-        proc_number(out, process_id());
+        proc_number(out, process_local_pid(process_id()));
     } else if (EQ(path, "/proc/thread-self")) {
-        char *end = proc_number(out, process_id());
+        char *end = proc_number(out, process_local_pid(process_id()));
         strcpy(end, "/task/");
-        proc_number(end + 6, process_tid());
+        proc_number(end + 6, process_local_pid(process_tid()));
     } else {
 #ifdef NATIVE_DESKTOP
         if (EQ(path, "/proc/mounts")) return "self/mounts";
@@ -270,13 +274,13 @@ static void proc_canonical(char *out, const char *path)
      * between threads or inherited by a child with a different PID. */
     if (!strncmp(path, "/proc/thread-self", 17) && (!path[17] || path[17] == '/')) {
         strcpy(out, "/proc/");
-        char *end = proc_number(out + 6, process_id());
+        char *end = proc_number(out + 6, process_local_pid(process_id()));
         strcpy(end, "/task/");
-        end = proc_number(end + 6, process_tid());
+        end = proc_number(end + 6, process_local_pid(process_tid()));
         strcpy(end, path + 17);
     } else if (!strncmp(path, "/proc/self/", 11) && !EQ(path, "/proc/self/fd")) {
         strcpy(out, "/proc/");
-        char *end = proc_number(out + 6, process_id());
+        char *end = proc_number(out + 6, process_local_pid(process_id()));
         strcpy(end, path + 10);
     } else if (out != path) strcpy(out, path);
 }
@@ -347,6 +351,7 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
     if (EQ(v.leaf, "/ns")) {
         emit("user", 0);
         emit("mnt", 0);
+        emit("pid", 0);
         return 1;
     }
 #endif
@@ -442,7 +447,7 @@ static int proc_can_write(const char *p)
 #ifdef NATIVE_DESKTOP
     if (proc_ns_field(v.leaf)) return userns_can_write(v.slot);
 #endif
-    return v.pid == process_id() && EQ(v.leaf, "/comm");
+    return v.pid == process_local_pid(process_id()) && EQ(v.leaf, "/comm");
 }
 
 #ifdef NATIVE_DESKTOP
@@ -687,7 +692,7 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
     if (writing) {
         /* pthread_setname_np writes the target thread's comm file. Recheck
          * ownership after SCM_RIGHTS or fork, not only at open time. */
-        if (v.pid != process_id() || !EQ(v.leaf, "/comm")) return -EACCES;
+        if (v.pid != process_local_pid(process_id()) || !EQ(v.leaf, "/comm")) return -EACCES;
         TRY(proc_set_name(v.slot, (unsigned long)buf, count));
         return count;
     }

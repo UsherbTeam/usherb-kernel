@@ -36,11 +36,8 @@ static void forget_exec_name(const char *path)
     if (!m_active) return;
     for (unsigned i = 0; i < VFS_SLOTS; ++i) {
         struct context *ctx = &contexts[i];
-        const char *program;
-        int ppid;
-        char state;
-        if (ctx->exe_mount && process_query(i, &ppid, &state, &program) &&
-            beneath(program, path)) ctx->exe_mount = 0;
+        const char *program = ctx->exe_mount ? process_exec_path_at(i) : NULL;
+        if (program && beneath(program, path)) ctx->exe_mount = 0;
     }
 }
 
@@ -469,7 +466,7 @@ static long record_lock_op(struct file *file, int cmd, struct linux_flock *value
     l.type = UNLCK;
     if (conflict) {
         l.type = conflict->type;
-        l.pid = conflict->pid;
+        l.pid = process_local_pid(conflict->pid);
         l.whence = 0;
         l.start = conflict->first;
         l.length = conflict->end == infinity ? 0 : (long)(conflict->end - conflict->first);

@@ -95,10 +95,108 @@ static ino_t namespace_id(const char *path)
     CHECK(!lstat(path, &s) && S_ISLNK(s.st_mode));
     CHECK(!stat(path, &s) && S_ISREG(s.st_mode) && s.st_ino);
     char expected[32], actual[32];
-    const char *type = strstr(path, "/ns/mnt") ? "mnt" : "user";
+    const char *type = strstr(path, "/ns/mnt") ? "mnt" :
+                       strstr(path, "/ns/pid") ? "pid" : "user";
     int n = snprintf(expected, sizeof expected, "%s:[%llu]", type, (unsigned long long)s.st_ino);
     CHECK(readlink(path, actual, sizeof actual) == n && !memcmp(actual, expected, n));
     return s.st_ino;
+}
+
+static void pid_tree(void)
+{
+    int pair[2], yes = 1;
+    pid_t outside = getpid();
+    ino_t initial = namespace_id(SELF "ns/pid");
+    CHECK(syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EPERM);
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    CHECK(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &yes, sizeof yes));
+    int parent_tid = 0, child_tid = 0;
+    unsigned flags = CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID;
+#ifdef __i386__
+    pid_t pid = syscall(SYS_clone, flags, 0, &parent_tid, 0, &child_tid);
+#else
+    pid_t pid = syscall(SYS_clone, flags, 0, &parent_tid, &child_tid, 0);
+#endif
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(pair[0]);
+        CHECK(getpid() == 1 && getppid() == 0 && syscall(SYS_gettid) == 1 && child_tid == 1);
+        CHECK(!kill(1, 0) && kill(outside, 0) == -1 && errno == ESRCH);
+        CHECK(!syscall(SYS_tgkill, 1, 1, 0));
+        CHECK(syscall(SYS_tgkill, outside, outside, 0) == -1 && errno == ESRCH);
+        char name[64];
+        snprintf(name, sizeof name, "/proc/%d/status", outside);
+        CHECK(open(name, O_RDONLY) == -1);
+        CHECK(!access("/proc/1/status", F_OK));
+        CHECK(!access("/proc/self/task/1/status", F_OK));
+        ino_t ns = namespace_id(SELF "ns/pid");
+        CHECK(ns != initial && ns == namespace_id("/proc/1/ns/pid"));
+        int nfd = file(SELF "ns/pid", O_RDONLY);
+        CHECK(ioctl(nfd, NS_GET_NSTYPE, 0) == CLONE_NEWPID && !close(nfd));
+        put(SELF "setgroups", "deny", 0);
+        put(SELF "gid_map", "1000 1000 1\n", 0);
+        put(SELF "uid_map", "1000 1000 1\n", 0);
+        CHECK(send(pair[1], "B", 1, MSG_NOSIGNAL) == 1);
+        struct ucred peer;
+        socklen_t len = sizeof peer;
+        CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.pid == 0);
+        pid_t inner = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+        CHECK(inner >= 0);
+        if (!inner) {
+            CHECK(getpid() == 1 && !getppid() && namespace_id(SELF "ns/pid") != ns);
+            _exit(0);
+        }
+        CHECK(inner > 1);
+        wait_ok(inner);
+        pid_t worker = fork();
+        CHECK(worker >= 0);
+        if (!worker) {
+            CHECK(getppid() == 1 && getpid() > 1 && namespace_id(SELF "ns/pid") == ns);
+            pid_t orphan = fork();
+            CHECK(orphan >= 0);
+            if (!orphan) {
+                for (int i = 0; i < 50 && getppid() != 1; ++i) usleep(1000);
+                CHECK(getppid() == 1);
+                _exit(17);
+            }
+            _exit(0);
+        }
+        wait_ok(worker);
+        int status;
+        CHECK(waitpid(-1, &status, 0) > 1 && WIFEXITED(status) && WEXITSTATUS(status) == 17);
+        /* Keep one member asleep. The outer caller must see EOF once
+           namespace init dies, with no remaining child to reap. */
+        CHECK(send(pair[1], "H", 1, MSG_NOSIGNAL) == 1);
+        worker = fork();
+        CHECK(worker >= 0);
+        if (!worker) {
+            char c;
+            (void)recv(pair[1], &c, 1, 0);
+            _exit(1);
+        }
+        _exit(0);
+    }
+    CHECK(pid > 1 && parent_tid == pid && !child_tid);
+    close(pair[1]);
+    for (int i = 0; i < 2; ++i) {
+        char c;
+        struct iovec vec = {&c, 1};
+        union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } buf;
+        struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
+                           .msg_control = buf.data, .msg_controllen = sizeof buf.data};
+        CHECK(recvmsg(pair[0], &m, 0) == 1 && c == "BH"[i]);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+        CHECK(cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS);
+        struct ucred u;
+        CHECK(cm->cmsg_len == CMSG_LEN(sizeof u));
+        memcpy(&u, CMSG_DATA(cm), sizeof u);
+        CHECK(u.pid == pid && u.uid == DESKTOP_UID && u.gid == DESKTOP_UID);
+    }
+    wait_ok(pid);
+    char c;
+    CHECK(recv(pair[0], &c, 1, MSG_DONTWAIT) == 0);
+    CHECK(!close(pair[0]) && namespace_id(SELF "ns/pid") == initial);
+    puts("guest PID namespace and zygote credentials OK");
 }
 
 static void root_view(void)
@@ -614,6 +712,7 @@ int main(int argc, char **argv)
     CHECK(argc == 1);
     task_links(1);
     reaper_test(argv[0]);
+    pid_tree();
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     root_view();
     CHECK(unshare(CLONE_NEWNS) == -1 && errno == EPERM);

@@ -2382,7 +2382,8 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     if (!f || (f->flags & PATH_ONLY)) return -EBADF;
     /* Linux include/uapi/linux/nsfs.h, NS_GET_NSTYPE. */
     if (f->kind == NS_NODE) return request == 0xb703 ?
-        (!strncmp(f->path, "mnt:[", 5) ? 0x20000 : 0x10000000) : -ENOTTY;
+        (!strncmp(f->path, "mnt:[", 5) ? 0x20000 :
+         !strncmp(f->path, "pid:[", 5) ? 0x20000000 : 0x10000000) : -ENOTTY;
     if (f->kind == RENDER_NODE) {
         /* No fbdev mode, drawing, memory mapping or raw command interface.
            Kernel execution is serialized with display_release and modesets. */

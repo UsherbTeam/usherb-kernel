@@ -135,7 +135,7 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
             uint32_t size, times[6];
             int creator, last;
             uint32_t attachments, reserved[2];
-        } info = { .size = m->length, .creator = s->pid, .last = s->last, .attachments = m->maps };
+        } info = { .size = m->length, .creator = process_local_pid(s->pid), .last = process_local_pid(s->last), .attachments = m->maps };
         _Static_assert(sizeof(info) == 84 && offsetof(struct shm32, creator) == 64, "i386 shmid64_ds");
         memcpy(&info.perm, &perm, sizeof info.perm);
         unsigned long times[] = {s->attached, s->detached, s->changed};
@@ -149,7 +149,7 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
         unsigned long attachments, reserved[2];
     } info = { .perm = perm, .size = m->length,
         .times = {s->attached, s->detached, s->changed},
-        .creator = s->pid, .last = s->last, .attachments = m->maps };
+        .creator = process_local_pid(s->pid), .last = process_local_pid(s->last), .attachments = m->maps };
     _Static_assert(sizeof(info) == 112 && offsetof(struct shm64, creator) == 80, "x86-64 shmid_ds");
     return ipc_copy(b, &info, sizeof info);
 }
@@ -235,7 +235,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
             return 0;
         }
         if (arg >= (unsigned)s->count) return -EINVAL;
-        if (n == 11) return s->last_pid[arg]; /* GETPID */
+        if (n == 11) return process_local_pid(s->last_pid[arg]); /* GETPID */
         if (n == 12) return s->value[arg]; /* GETVAL */
         if (n != 16) return -EINVAL;
         if ((unsigned)value > 32767) return -ERANGE;

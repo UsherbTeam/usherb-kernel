@@ -85,7 +85,7 @@ static long clone32(struct regs *r, word flags, word stack, word parent_tid,
 {
     /* i386 passes a pointer to a descriptor, not an FS base. Install it
      * only in the new thread, inheriting the caller's selector number. */
-    if (flags & (CLONE_NEWUSER | CLONE_NEWNS))
+    if (flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID))
         return clone_userns(r, flags, stack, parent_tid, child_tid);
     if (flags & 0x10000) {
         struct user_desc32 desc = {0};
@@ -205,14 +205,14 @@ static long invoke32(struct regs *r)
         if (!rc) *r = args; /* built-in 64-bit applet */
         return rc;
     }
-    case 20: return process_id();
+    case 20: return process_local_pid(process_id());
     case 64: return process_parent_id();
-    case 224: return process_tid();
-    case 37: return send_signal((int)a, b);
+    case 224: return process_local_pid(process_tid());
+    case 37: return kill_local((int)a, b);
     case 238: return thread_signal(0, (int)a, b);
     case 270: return (int)a > 0 ? thread_signal((int)a, (int)b, c) : -22;
     case 57: return runtime_call(109, a, b, 0, 0, 0, 0);
-    case 65: return runtime_pgid();
+    case 65: return process_local_pid(runtime_pgid());
     case 66: return runtime_call(112, 0, 0, 0, 0, 0, 0);
     case 132: case 147: return runtime_call(nr == 132 ? 121 : 124, a, 0, 0, 0, 0, 0);
     case 24: case 47: case 49: case 50: case 138: case 139: {

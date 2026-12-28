@@ -115,6 +115,7 @@ static int has_siblings(void)
 
 #ifdef NATIVE_DESKTOP
 #include "userns.inc"
+#include "pidns.inc"
 
 static long enter_desktop(int surface, int input, int console)
 {
@@ -149,7 +150,7 @@ static char task_state(const struct task *t)
 int process_id(void) { return owner.pid; }
 int process_tid(void) { return current.pid; }
 unsigned process_slot(void) { return active; }
-int process_parent_id(void) { return current.leader ? tasks[owner.parent].pid : 0; }
+int process_parent_id(void) { return current.leader ? process_local_pid(tasks[owner.parent].pid) : 0; }
 const char *process_path(void) { return executable; }
 const char *process_init_path(void) { return tasks[0].path; }
 int process_wants_reboot(void) { return restarting; }
@@ -159,20 +160,38 @@ int process_query(unsigned slot, int *ppid, char *state, const char **path)
 {
     if (slot >= SLOTS || tasks[slot].state == FREE || tasks[slot].leader != slot) return 0;
     const struct task *t = &tasks[slot];
-    *ppid = slot ? tasks[t->parent].pid : 0;
+    *ppid = slot ? process_local_pid(tasks[t->parent].pid) : 0;
     *state = task_state(t);
     *path = t->path;
+#ifdef NATIVE_DESKTOP
+    return pid_view(pid_ns[active], slot);
+#else
     return t->pid;
+#endif
 }
 
 int process_thread(unsigned slot, int *tgid, char *state)
 {
     if (slot >= SLOTS || !live(slot)) return 0;
     const struct task *t = &tasks[slot];
-    *tgid = tasks[t->leader].pid;
     *state = task_state(t);
+#ifdef NATIVE_DESKTOP
+    *tgid = pid_view(pid_ns[active], t->leader);
+    return pid_view(pid_ns[active], slot);
+#else
+    *tgid = tasks[t->leader].pid;
     return t->pid;
+#endif
 }
+
+#ifdef NATIVE_DESKTOP
+/* Invalidation on rename must include tasks invisible to the caller. */
+const char *process_exec_path_at(unsigned i)
+{
+    if (i >= task_end || !group_live(i)) return NULL;
+    return tasks[i].path;
+}
+#endif
 
 int process_child(int pid)
 {
@@ -220,6 +239,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     compat[slot] = compat[active];
     desktop_user[slot] = desktop_user[current.leader];
     inherit_identity(slot, leader);
+    pid_ns[slot] = pid_ns[active];
     protection[slot].creator = slot == leader ? current.pid : protection[current.leader].creator;
     protection[slot].signal = 0;
     /* This prctl flag belongs to the thread group. Fork starts with it
@@ -272,14 +292,16 @@ static long clone_userns(struct regs *r, word flags, word stack,
     const word parent_set = 0x100000, clear = 0x200000, set = 0x1000000;
     /* Only separate processes with their own VM, files and fs context.
        Reject CLONE_FS, CLONE_THREAD and unsupported namespace requests. */
-    word requested = flags & (CLONE_NEWUSER | CLONE_NEWNS);
+    word requested = flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID);
     if (!requested || (flags & ~(parent_set | set | clear)) != (requested | 17)) return -22;
     if ((flags & parent_set) && !user_writable(parent_tid, sizeof(int))) return -14;
     if ((flags & (set | clear)) && !user_writable(child_tid, sizeof(int))) return -14;
     unsigned slot = free_slot();
     if (slot == SLOTS) return -11;
     struct new_namespaces pending;
-    int rc = prepare_namespaces(requested, &pending);
+    int rc = prepare_pidns(requested);
+    if (rc < 0) return rc;
+    rc = prepare_namespaces(requested & ~(word)CLONE_NEWPID, &pending);
     if (rc < 0) return rc;
     /* fork_child uses the same free slot. Kernel execution cannot switch
        before the private child's identity and optional TID are committed. */
@@ -290,6 +312,15 @@ static long clone_userns(struct regs *r, word flags, word stack,
         return result;
     }
     install_namespaces(slot, &pending);
+    if (requested & CLONE_NEWPID) {
+        install_pidns(slot);
+        if (flags & set) {
+            const int one = 1;
+            runtime_switch(slot);
+            memcpy((void *)child_tid, &one, sizeof one);
+            runtime_switch(active);
+        }
+    }
     int pid = result;
     if (flags & parent_set) memcpy((void *)parent_tid, &pid, sizeof pid);
     return result;
@@ -429,12 +460,13 @@ static void notify_parent(const struct task *t)
 }
 
 /* Linux child subreapers, as used by Steam Runtime's process manager.
-   There is one PID namespace. The ancestor chain is made of group
-   leaders even when the last thread alive is not itself the leader. */
+   The ancestor chain stops at the local init. It uses group leaders
+   even when the last thread alive is not itself the leader. */
 static unsigned adoption_parent(unsigned dying, int *tid)
 {
     for (unsigned p = tasks[dying].parent; p && group_live(p); p = tasks[p].parent) {
-        if (!protection[p].subreaper) continue;
+        if (pid_ns[p] != pid_ns[dying]) break;
+        if (!protection[p].subreaper && p != pid_ns[dying]) continue;
         if (live(p)) {
             *tid = tasks[p].pid;
             return p;
@@ -446,21 +478,22 @@ static unsigned adoption_parent(unsigned dying, int *tid)
             }
         }
     }
-    *tid = tasks[0].pid;
-    return 0;
+    unsigned reaper = pid_ns[dying];
+    *tid = tasks[reaper].pid;
+    return reaper;
 }
 #endif
 
 /* Tear down the group once, regardless of which thread called exit_group
    or faulted. Only the leader becomes waitable by the parent process. */
-static void finish(int status)
+static void finish_group(int status, int drained)
 {
     unsigned leader = current.leader;
 #ifdef NATIVE_DESKTOP
 #ifdef NATIVE_DIAGNOSTICS
     if (leader) diagnostic(owner.pid, 0x7ff6, 0, (unsigned)status);
 #endif
-    if (leader) parent_exiting(leader, 0);
+    if (leader && !drained) parent_exiting(leader, 0);
 #endif
     /* A group exit also cancels syscalls blocked in sibling threads. */
     for (unsigned i = 0; i < SLOTS; ++i)
@@ -512,7 +545,7 @@ static void finish(int status)
     owner.stopped = owner.fatal = 0;
     owner.changed = 1;
 #ifdef NATIVE_DESKTOP
-    notify_parent(&owner);
+    if (!drained) notify_parent(&owner);
 #endif
     vfs_close_all();
     runtime_drop(owner.parent);
@@ -524,7 +557,34 @@ static void finish(int status)
         if (tasks[i].state == VFORK && tasks[i].held == leader)
             tasks[i].state = RUN;
 #endif
-    owner.state = runtime_no_zombie(owner.parent) ? FREE : ZOMBIE;
+    owner.state = drained || runtime_no_zombie(owner.parent) ? FREE : ZOMBIE;
+}
+
+static void finish(int status)
+{
+#ifdef NATIVE_DESKTOP
+    unsigned init = current.leader;
+    if (init && pid_ns[init] == init) {
+        /* No process in a dead PID namespace may run again. Reparent
+           first, then drain all levels iteratively on this CPU. Each
+           live group releases its own VM, files and mount reference.
+           Only the original init's status is reported to its parent. */
+        unsigned saved = active;
+        for (unsigned i = 1; i < task_end; ++i) {
+            if (i == init || tasks[i].leader != i || tasks[i].state == FREE ||
+                !pid_inside(pid_ns[i], init)) continue;
+            if (tasks[i].state == ZOMBIE) tasks[i].state = FREE;
+            else tasks[i].parent = init;
+        }
+        for (unsigned i = 1; i < task_end; ++i) {
+            if (!live(i) || tasks[i].leader == init || !pid_inside(pid_ns[i], init)) continue;
+            activate(i);
+            finish_group(9, 1);
+        }
+        activate(saved);
+    }
+#endif
+    finish_group(status, 0);
 }
 
 static void exit_thread(int status)
@@ -575,7 +635,7 @@ static long wait_event(unsigned which, int id, unsigned options, int *status, un
         if (which == BY_PID && t->pid != id) continue;
         if (which == BY_GROUP) {
             long pgid = t->state == ZOMBIE ? t->group :
-                runtime_call(121, t->pid, 0, 0, 0, 0, 0);
+                runtime_group(i, 0);
             if (pgid != id) continue;
         }
         if (t->state == ZOMBIE) {
@@ -601,7 +661,8 @@ static long wait_child(int target, word status, unsigned options, word usage)
         (usage && !user_writable(usage, 144))) return -14;
     if (target == (-2147483647 - 1)) return -3;
     unsigned which = target == -1 ? ANY_CHILD : target > 0 ? BY_PID : BY_GROUP;
-    int id = !target ? runtime_pgid() : target > 0 ? target : -target;
+    int id = !target ? runtime_pgid() : target > 0 ? target : process_global_pid(-target);
+    if (id < 0) return -10;
     int code;
     long pid = wait_event(which, id, options | EXITED, &code, NULL);
     if (pid > 0) {
@@ -620,7 +681,10 @@ static long wait_id(unsigned which, int id, word dst, unsigned options, word usa
         (options & ~(EXITED | STOPPED | CONTINUED | NOHANG | NOWAIT))) return -22;
     if ((dst && !user_writable(dst, sizeof(struct child_info))) ||
         (usage && !user_writable(usage, 144))) return -14;
-    if (which == BY_GROUP && !id) id = runtime_pgid();
+    if (which == BY_GROUP) {
+        id = id ? process_global_pid(id) : runtime_pgid();
+        if (id < 0) return -10;
+    }
     int code;
     unsigned slot = 0;
     long pid = wait_event(which, id, options, &code, &slot);
@@ -646,9 +710,9 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
     int seen = 0;
     for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
-        if (!group_live(i) || (process_uid() && process_uid_at(i) != process_uid()) ||
-            runtime_call(124, t->pid, 0, 0, 0, 0, 0) != sid ||
-            runtime_call(121, t->pid, 0, 0, 0, 0, 0) != pgrp) continue;
+        if (!group_live(i) || !pid_view(pid_ns[active], i) ||
+            (process_uid() && process_uid_at(i) != process_uid()) ||
+            runtime_group(i, 1) != sid || runtime_group(i, 0) != pgrp) continue;
         int action = runtime_disposition(i, sig);
         if (action < 0) {
             if (!seen) seen = action;
@@ -679,9 +743,18 @@ static long send_signal(int target, unsigned sig)
     for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (!group_live(i) || (target > 0 && t->pid != target)) continue;
+#ifdef NATIVE_DESKTOP
+        if (!pid_view(pid_ns[active], i)) continue;
+        if (pid_ns[active] == i && sig) {
+            /* PID 1 can only be forcibly stopped by an ancestor.
+               kill(-1, sig) always excludes init. */
+            if (target == -1) continue;
+            if (sig == 9 || sig == 19 || sig == 15) { failure = -1; continue; }
+        }
+#endif
         if (target == -1 && current.leader == i) continue;
         if (target <= 0 && target != -1) {
-            long group = runtime_call(121, t->pid, 0, 0, 0, 0, 0);
+            long group = runtime_group(i, 0);
             if (group != (target ? -(long)target : runtime_pgid())) continue;
         }
         if (process_uid() && process_uid_at(i) != process_uid()) {
@@ -1106,9 +1179,26 @@ static void request_shutdown(int reboot)
     finish(0);
 }
 
+static long kill_local(int pid, unsigned sig)
+{
+    if (pid > 0) {
+        pid = process_global_pid(pid);
+        if (pid < 0) return -3;
+    } else if (pid < -1) {
+        if (pid == (-2147483647 - 1)) return -3;
+        int group = process_global_pid(-pid);
+        if (group < 0) return -3;
+        pid = -group;
+    }
+    return send_signal(pid, sig);
+}
+
 static long thread_signal(int pid, int tid, unsigned sig)
 {
     if (tid <= 0 || pid < 0 || sig > 64) return -22;
+    pid = process_global_pid(pid);
+    tid = process_global_pid(tid);
+    if (pid < 0 || tid < 0) return -3;
     for (unsigned i = 0; i < SLOTS; ++i) {
         if (!live(i) || tasks[i].pid != tid) continue;
         int tgid = tasks[tasks[i].leader].pid;
@@ -1202,7 +1292,7 @@ static long invoke(struct regs *r)
     case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
     case 56: {
 #ifdef NATIVE_DESKTOP
-        if (a & (CLONE_NEWUSER | CLONE_NEWNS)) return clone_userns(r, a, b, c, d);
+        if (a & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)) return clone_userns(r, a, b, c, d);
 #endif
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
 #ifdef NATIVE_DESKTOP
@@ -1254,7 +1344,7 @@ static long invoke(struct regs *r)
     case 131: return runtime_sigaltstack(a, b, r->rsp);
     case 247: return wait_id((unsigned)a, (int)b, c, (unsigned)d, e);
 #endif
-    case 62: return send_signal((int)a, (unsigned)b);
+    case 62: return kill_local((int)a, (unsigned)b);
     case 200: return thread_signal(0, (int)a, (unsigned)b);
     case 234: return (int)a > 0 ? thread_signal((int)a, (int)b, (unsigned)c) : -22;
     case 162:

@@ -1311,7 +1311,7 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     case 16: out[0] = s->passcred; break; /* SO_PASSCRED */
     case 17: /* SO_PEERCRED */
         if (s->state != CONNECTED) return -ENOTCONN;
-        out[0] = s->peer_pid;
+        out[0] = process_local_pid(s->peer_pid);
         out[1] = process_map_id(s->peer_uid, 0);
         out[2] = process_map_id(s->peer_uid, 1);
         bytes = sizeof out;
@@ -1366,7 +1366,7 @@ static int collect_rights(const struct message_io *io, struct rights *r)
             int creds[3];
             if (bytes != sizeof creds) return -EINVAL;
             memcpy(creds, p + header, bytes);
-            if (creds[0] != process_id() || !process_id_matches(creds[1], 0) ||
+            if (creds[0] != process_local_pid(process_id()) || !process_id_matches(creds[1], 0) ||
                 !process_id_matches(creds[2], 1)) return -EPERM;
         } else if (h.type == 1) { /* SCM_RIGHTS */
             if (bytes % sizeof(int)) return -EINVAL;
@@ -1456,7 +1456,7 @@ static size_t deliver_control(struct endpoint *s, struct message_io *io, unsigne
     size_t space = m->controllen, prefix = 0;
     char *dst = (char *)m->control;
     if (s->passcred) {
-        int creds[3] = {r->sender, process_map_id(r->sender_uid, 0),
+        int creds[3] = {process_local_pid(r->sender), process_map_id(r->sender_uid, 0),
                         process_map_id(r->sender_uid, 1)};
         if (space < header + sizeof creds) m->flags |= MSG_CTRUNC;
         if (space < header) return 0;

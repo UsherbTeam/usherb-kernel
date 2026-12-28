@@ -5,6 +5,11 @@
 
 #ifdef NATIVE_DESKTOP
 int process_uid(void);
+unsigned process_pid_serial(unsigned slot);
+const char *process_exec_path_at(unsigned slot);
+int process_pid_for(unsigned viewer, int pid);
+int process_local_pid(int pid);
+int process_global_pid(int pid);
 int process_private_tmp(void);
 int process_console_user(void);
 enum userns_field { NS_UID_MAP = 1, NS_GID_MAP, NS_SETGROUPS };
@@ -22,6 +27,8 @@ void process_userns_exec(void);
 unsigned process_map_id(unsigned kernel_id, int group);
 int process_id_matches(unsigned id, int group);
 #else
+static inline int process_local_pid(int pid) { return pid; }
+static inline int process_global_pid(int pid) { return pid; }
 static inline int process_uid(void) { return 0; }
 static inline unsigned process_map_id(unsigned id, int group) { (void)group; return id; }
 static inline int process_id_matches(unsigned id, int group) { (void)group; return !id; }
@@ -112,6 +119,7 @@ void runtime_drop(unsigned parent_slot);
 int runtime_no_zombie(unsigned parent);
 int runtime_disposition(unsigned slot, unsigned sig);
 int runtime_pgid(void);
+int runtime_group(unsigned slot, int session);
 int runtime_sid(void);
 int user_ok(unsigned long addr, unsigned long size);
 int user_writable(unsigned long addr, unsigned long size);

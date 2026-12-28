@@ -34,7 +34,7 @@ static long cap_sets(int set, word addr, word data)
     memcpy(&header, (const void *)addr, sizeof header);
     unsigned bytes = count * sizeof(struct cap_data);
     if (set) {
-        if (header.pid && header.pid != process_tid()) return -1;
+        if (header.pid && header.pid != process_local_pid(process_tid())) return -1;
         if (!user_ok(data, bytes)) return -14;
         if (process_uid() != DESKTOP_UID) return -1;
         struct cap_data sets[2] = {0};
@@ -58,6 +58,8 @@ static long cap_sets(int set, word addr, word data)
     if (header.pid < 0) return -22;
     unsigned slot = active;
     if (header.pid) {
+        header.pid = process_global_pid(header.pid);
+        if (header.pid < 0) return -3;
         slot = 0;
         while (slot < task_end && (tasks[slot].state == FREE || tasks[slot].pid != header.pid))
             ++slot;

@@ -1862,7 +1862,7 @@ int runtime_queue_async(unsigned group, unsigned thread, unsigned sig)
     if (q->count == sizeof q->entries / sizeof q->entries[0] || uid > UINT16_MAX)
         return -EAGAIN;
     q->entries[q->count++] = (struct notice){
-        current.pid, uid, sig, thread < RUNTIME_SLOTS
+        process_pid_for(group, current.pid), uid, sig, thread < RUNTIME_SLOTS
     };
     q->bits |= bit;
     return 1;
@@ -1917,7 +1917,7 @@ int runtime_signalfd(word mask, struct child_info *out)
         current.pending.signo = 0;
     } else if (sig == 32) {
         *out = (struct child_info){
-            .signo = 32, .pid = current.pid, .uid = local.cancel_uid, .code = -6
+            .signo = 32, .pid = process_local_pid(current.pid), .uid = local.cancel_uid, .code = -6
         };
         --local.cancels;
     } else {
@@ -2038,7 +2038,7 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
     } else if (sig == 32) {
         sf->info = (struct child_info){
             .signo = 32, .code = -6, /* SI_TKILL */
-            .pid = current.pid, .uid = local.cancel_uid
+            .pid = process_local_pid(current.pid), .uid = local.cancel_uid
         };
         --local.cancels;
     } else if (sig == 17) {
@@ -2258,6 +2258,12 @@ int runtime_disposition(unsigned slot, unsigned sig)
 
 int runtime_pgid(void) { return current.pgid; }
 int runtime_sid(void) { return current.sid; }
+int runtime_group(unsigned slot, int session)
+{
+    if (slot >= RUNTIME_SLOTS) return -ESRCH;
+    const struct runtime *p = &spaces[slot].state;
+    return session ? p->sid : p->pgid;
+}
 
 static struct runtime *process_state(int pid)
 {
@@ -2328,7 +2334,7 @@ long runtime_getrlimit32(word resource, word addr, int legacy)
 
 static long limits(int pid, word resource, word next, word old)
 {
-    if (!process_state(pid)) return -ESRCH;
+    if (!process_state(process_global_pid(pid))) return -ESRCH;
     if (resource >= 16) return -EINVAL;
     word value = resource_maximum(resource);
     word pair[2] = {value, value};
@@ -2536,7 +2542,8 @@ long runtime_robust32(unsigned nr, word a, word b, word c)
     const struct thread_state *t = &local;
     if (a) {
         unsigned i = 0;
-        while (i < RUNTIME_SLOTS && threads[i].tid != (int)a) ++i;
+        int tid = process_global_pid((int)a);
+        while (i < RUNTIME_SLOTS && threads[i].tid != tid) ++i;
         if (i == RUNTIME_SLOTS) return -ESRCH;
         t = &threads[i];
         /* No cross-process ptrace permission model. */
@@ -2558,7 +2565,7 @@ static long robust64(unsigned nr, word tid_or_head, word b, word c)
         return 0;
     }
     const struct thread_state *t = &local;
-    int tid = (int)tid_or_head;
+    int tid = process_global_pid((int)tid_or_head);
     if (tid) {
         unsigned i = 0;
         while (i < RUNTIME_SLOTS && threads[i].tid != tid) ++i;
@@ -2624,12 +2631,12 @@ static void robust_exit32(struct thread_state *t)
         if (!node || node == addr || !robust_range(node, sizeof next, 0)) break;
         memcpy(&next, (const void *)(word)node, sizeof next);
         if (!(link & 1) && node != (head.pending & ~1u))
-            owner_died(node, head.offset, t->tid, 0, UINT32_MAX);
+            owner_died(node, head.offset, process_pid_for(t->owner, t->tid), 0, UINT32_MAX);
         if ((next & ~1u) == node) break;
         link = next;
     }
     if (head.pending && !(head.pending & 1) && head.pending != addr)
-        owner_died(head.pending, head.offset, t->tid, 1, UINT32_MAX);
+        owner_died(head.pending, head.offset, process_pid_for(t->owner, t->tid), 1, UINT32_MAX);
 }
 
 /* Linux robust futex ABI, kernel/futex/core.c. Handle a death in the
@@ -2648,12 +2655,12 @@ static void robust_exit(struct thread_state *t)
         if (!node || node == addr || !robust_range(node, sizeof next, 0)) break;
         memcpy(&next, (const void *)node, sizeof next);
         if (!(link & 1) && node != (head.pending & ~1UL))
-            owner_died(node, head.offset, t->tid, 0, ~0UL);
+            owner_died(node, head.offset, process_pid_for(t->owner, t->tid), 0, ~0UL);
         if ((next & ~1UL) == node) break;
         link = next;
     }
     if (head.pending && !(head.pending & 1) && head.pending != addr)
-        owner_died(head.pending, head.offset, t->tid, 1, ~0UL);
+        owner_died(head.pending, head.offset, process_pid_for(t->owner, t->tid), 1, ~0UL);
 }
 #endif
 
@@ -2745,7 +2752,7 @@ static unsigned sys_tasks(void)
 {
     unsigned n = 0;
     for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
-        if (threads[i].tid) ++n;
+        if (threads[i].tid && process_local_pid(threads[i].tid)) ++n;
     return n;
 }
 
@@ -3309,11 +3316,11 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 13: return signal_action(a, b, c, d);
     case 14: return signal_mask(a, b, c, d);
     case 35: return sleep_until(1, 0, a, TS64); /* nanosleep */
-    case 39: return pid;
-    case 186: return local.tid;
+    case 39: return process_local_pid(pid);
+    case 186: return process_local_pid(local.tid);
     case 62: /* kill */
         if (b > 64) return -EINVAL;
-        if ((int)a > 0 && !process_state((int)a)) return -ESRCH;
+        if ((int)a > 0 && !process_state(process_global_pid((int)a))) return -ESRCH;
         if ((int)a < -1 && !group_exists(-(long)(int)a, 0)) return -ESRCH;
         return b ? -ENOSYS : 0;
     case 63: {
@@ -3352,13 +3359,17 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 116: return process_uid() || a ? -EPERM : 0;
     case 122: case 123: return process_map_id(process_uid(), nr == 123);
 #endif
-    case 109: return set_group((int)a, (int)b);
+    case 109: {
+        int p = process_global_pid((int)a), g = process_global_pid((int)b);
+        if (p < 0 || g < 0) return (int)b < 0 ? -EINVAL : -ESRCH;
+        return set_group(p, g);
+    }
     case 110: return process_parent_id();
-    case 111: return runtime_pgid();
+    case 111: return process_local_pid(runtime_pgid());
     case 112: /* setsid */
         if (group_exists(pid, 0)) return -EPERM;
         current.sid = current.pgid = pid;
-        return pid;
+        return process_local_pid(pid);
     case 115: return (int)a < 0 ? -EINVAL : 0; /* no supplementary groups */
     case 118: case 120: { /* getresuid/getresgid */
         unsigned id = process_map_id(process_uid(), nr == 120);
@@ -3366,9 +3377,9 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         return put(c, &id, 4);
     }
     case 121: case 124: { /* getpgid/getsid */
-        const struct runtime *p = process_state((int)a);
+        const struct runtime *p = process_state(process_global_pid((int)a));
         if (!p) return -ESRCH;
-        return nr == 124 ? p->sid : p->pgid;
+        return process_local_pid(nr == 124 ? p->sid : p->pgid);
     }
     case 127: { /* rt_sigpending */
         word pending = 0;
@@ -3387,7 +3398,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if ((int)a < 0 || !addr || policy < 0) return -EINVAL;
         if (!user_ok(addr, sizeof priority)) return -EFAULT;
         memcpy(&priority, (const void *)addr, sizeof priority);
-        if (!process_state((int)a)) return -ESRCH;
+        if (!process_state(process_global_pid((int)a))) return -ESRCH;
         if (policy == 1 || policy == 2)
             return priority >= 1 && priority <= 99 ? -EPERM : -EINVAL;
         if (priority != 0) return -EINVAL;
@@ -3396,7 +3407,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     }
     case 143: case 145: /* sched_getparam / sched_getscheduler */
         if ((int)a < 0) return -EINVAL;
-        if (!process_state((int)a)) return -ESRCH;
+        if (!process_state(process_global_pid((int)a))) return -ESRCH;
         return nr == 145 ? 0 : put(b, &id_zero, sizeof id_zero); /* SCHED_OTHER */
     case 146: case 147:
         if (a == 1 || a == 2) return nr == 146 ? 99 : 1;
@@ -3423,12 +3434,12 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 202: return futex(a, (unsigned)b, (unsigned)c, d, e, (unsigned)f, TS64);
     case 203: /* sched_setaffinity: CPU 0 is the only online CPU */
         if ((int)a < 0 || !b) return -EINVAL;
-        if (!process_state((int)a)) return -ESRCH;
+        if (!process_state(process_global_pid((int)a))) return -ESRCH;
         if (!user_ok(c, b < sizeof(word) ? b : sizeof(word))) return -EFAULT;
         return (*(const unsigned char *)c & 1) ? 0 : -EINVAL;
     case 204: { /* sched_getaffinity: raw syscall returns mask byte count */
         if (b < sizeof(word) || b % sizeof(word)) return -EINVAL;
-        if (!process_state((int)a)) return -ESRCH;
+        if (!process_state(process_global_pid((int)a))) return -ESRCH;
         word mask = 1;
         if (put(c, &mask, sizeof mask)) return -EFAULT;
         return sizeof mask;
@@ -3439,7 +3450,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 218: /* set_tid_address */
         if (a && !user_writable(a, sizeof(int))) return -EFAULT;
         local.clear_tid = a;
-        return local.tid;
+        return process_local_pid(local.tid);
     case 228: case 229: return clock_value((int)a, b, nr == 229, TS64);
     case 230: return sleep_until((int)a, (unsigned)b, c, TS64); /* clock_nanosleep */
     case 302: return limits((int)a, b, c, d);
