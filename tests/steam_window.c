@@ -42,6 +42,38 @@ static int write_test(const char *path)
     return 1;
 }
 
+static void mounts(void)
+{
+    char buf[32768];
+    int fd = open("/proc/self/mountinfo", O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    CHECK(!close(fd));
+    if (n <= 0) return;
+    buf[n] = 0;
+    for (char *line = buf, *end; (end = strchr(line, '\n')); line = end + 1) {
+        *end = 0;
+        char *col = line;
+        for (int i = 0; i < 4 && col; ++i) {
+            col = strchr(col, ' ');
+            if (col) ++col;
+        }
+        if (!col) continue;
+        char *opts = strchr(col, ' ');
+        if (!opts) continue;
+        *opts++ = 0;
+        static const char *const paths[] = {"/usr", "/bin", "/home", "/home/guest",
+            "/tmp", "/home/guest/.local", "/home/guest/.local/share",
+            "/home/guest/.local/share/Steam", "/run/user/1000"};
+        for (unsigned j = 0; j < sizeof paths / sizeof *paths; ++j) {
+            if (strcmp(col, paths[j])) continue;
+            const char *label = !strncmp(opts, "ro", 2) ? " ro\n" : " rw\n";
+            CHECK(write(1, "SteamRT mount ", 14) == 14 &&
+                  write(1, paths[j], strlen(paths[j])) > 0 && write(1, label, 4) == 4);
+        }
+    }
+}
+
 static void helpers(void)
 {
     pid_t pid;
@@ -75,6 +107,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(!strcmp(exe, "/run/host/usr/bin/steam-window"));
     CHECK(!access("/proc/self/exe", R_OK));
     CHECK(!access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK));
+    mounts();
     const char *run = getenv("XDG_RUNTIME_DIR");
     const char *result = !run ? "SteamRT runtime directory unset\n" :
                          *run != '/' ? "SteamRT runtime directory is relative\n" :
@@ -101,9 +134,11 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     XCloseDisplay(d);
     static const char message[] = "SteamRT 3c X11 draw and readback OK\n";
     CHECK(write(1, message, sizeof message - 1) == (long)sizeof message - 1);
-    const char *home = write_test("/home/guest/.local/share/Steam/logs/.window-probe") ?
+    int created = write_test("/home/guest/.local/share/Steam/logs/.window-probe");
+    const char *home = created ?
                        "SteamRT logs direct write OK\n" : "SteamRT logs direct write failed\n";
     CHECK(write(1, home, strlen(home)) > 0);
     helpers();
+    CHECK(created);
     _exit(0);
 }

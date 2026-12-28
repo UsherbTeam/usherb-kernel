@@ -255,7 +255,11 @@ static void private_tree(int proc, int syncfd)
     CHECK(!mount("/oldroot" DESKTOP_HOME, "/newroot/homes/guest", NULL, BIND_FLAGS, NULL));
     CHECK(mkdir("/newroot/homes/guest/before-detach", 0700) == -1 && errno == EACCES);
     CHECK(!umount2("/newroot/homes/guest", MNT_DETACH));
-    CHECK(!umount2("/newroot/homes", MNT_DETACH));
+    /* Preserve an explicit /home bind and an identical nested mount of
+       the session directory. The parent's other names remain protected. */
+    CHECK(!mount("/oldroot" DESKTOP_HOME, "/newroot/homes/guest", NULL, BIND_FLAGS, NULL));
+    CHECK(!mkdir("/newroot/shared", 0700));
+    CHECK(!mount("/oldroot/home", "/newroot/shared", NULL, BIND_FLAGS, NULL));
     char source[256];
     snprintf(source, sizeof source, "/oldroot%s", sample);
     CHECK(!mkdir("/newroot/runtime", 0755));
@@ -337,6 +341,26 @@ static void private_tree(int proc, int syncfd)
     /* An explicit writable user bind remains useful after the sandbox
        drops CAP_SYS_ADMIN. Writes must reach the original directory. */
     CHECK(!mkdir("/state/sub", 0700));
+    char identity[256], shared[256];
+    snprintf(identity, sizeof identity, "/homes%s/proof", scratch + 5);
+    snprintf(shared, sizeof shared, "/shared%s/proof", scratch + 5);
+    CHECK(mkdir("/shared/another-user", 0700) == -1 && errno == EACCES);
+    CHECK(chmod("/shared/guest", 0777) == -1);
+    write_all(identity, "visible", O_CREAT | O_EXCL);
+    starts_with(shared, "visible");
+    CHECK(!unlink(shared));
+    write_all("/state/sub/../parent", "local", O_CREAT | O_EXCL);
+    CHECK(!symlink("../parent", "/state/sub/relative"));
+    starts_with("/state/sub/relative", "local");
+    CHECK(symlink("../../../parent", "/state/sub/outside") == -1);
+    CHECK(symlink("/state/parent", "/state/sub/absolute") == -1);
+    CHECK(symlink("data", "/freeze/ro") == -1);
+    CHECK(open("/state/sub/relative", O_WRONLY | O_TRUNC) == -1);
+    CHECK(open("/state/../state/parent", O_WRONLY | O_TRUNC) == -1);
+    CHECK(unlink("/freeze/sub/relative") == -1);
+    CHECK(!unlink("/state/sub/relative"));
+    starts_with("/state/parent", "local");
+    CHECK(!unlink("/state/parent"));
     write_all("/state/sub/new", "ok", O_CREAT | O_EXCL);
     starts_with("/state/sub/new", "ok");
     CHECK(rename("/state/sub/new", "/freeze/data") == -1);

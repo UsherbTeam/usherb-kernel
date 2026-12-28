@@ -1469,6 +1469,60 @@ static long change_pages(word addr, word length, word prot, int unmap)
     return 0;
 }
 
+/* glibc realloc uses mremap on large anonymous allocations. Do not copy
+   their contents or materialize untouched pages. Validate the entire source
+   and reserve any page tables before altering a single PTE. */
+static long remap_private(word addr, word old, word length, word flags)
+{
+    enum { MAYMOVE = 1 };
+    if (addr % PAGE || !old || !length || (flags & ~1UL)) return -EINVAL;
+    if (old > TOP - HIGH || length > TOP - HIGH) return -ENOMEM;
+    old = (old + PAGE - 1) & ~(word)(PAGE - 1);
+    length = (length + PAGE - 1) & ~(word)(PAGE - 1);
+    if (!native_range(addr, old) ||
+        (maps.fixed.physical && addr <= FIXED_DATA && FIXED_DATA < addr + old)) return -EFAULT;
+    unsigned mode = 0;
+    for (word a = addr; a < addr + old; a += PAGE) {
+        volatile word *p = leaf(a);
+        if (!p || (MODE(*p) & (ANONYMOUS | ALLOCATED)) != (ANONYMOUS | ALLOCATED))
+            return -EFAULT;
+        if (mode && mode != MODE(*p)) return -EFAULT;
+        mode = MODE(*p);
+    }
+    if (length <= old) {
+        if (length < old) {
+            long rc = change_pages(addr + length, old - length, 0, 1);
+            if (rc < 0) return rc;
+        }
+        return addr;
+    }
+    word begin = addr + old, extra = length - old;
+    if (native_range(addr, length) && free_run(begin, addr + length, extra)) {
+        if (table_cost(begin, extra) > available) return -ENOMEM;
+        install_tables(begin, extra);
+        for (word a = begin; a < addr + length; a += PAGE) *leaf(a) = META(mode);
+        if (addr >= HIGH && maps.hint == begin) maps.hint = addr + length;
+        flush();
+        return addr;
+    }
+    if (!(flags & MAYMOVE)) return -ENOMEM;
+    long result = placement(0, length / PAGE, 0);
+    if (result < 0) return result;
+    word target = (word)result;
+    if (table_cost(target, length) > available) return -ENOMEM;
+    install_tables(target, length);
+    for (word i = 0; i < old; i += PAGE) {
+        volatile word *source = leaf(addr + i);
+        *leaf(target + i) = *source;
+        *source = 0;
+    }
+    for (word i = old; i < length; i += PAGE) *leaf(target + i) = META(mode);
+    if (target >= HIGH) maps.hint = target + length;
+    trim_tables(addr, old);
+    flush();
+    return result;
+}
+
 /* Private anonymous memory may be reclaimed immediately on MADV_FREE.
    Like MADV_DONTNEED, it keeps the mapping and zero-fills the next fault. */
 static long advise(word addr, word length, word how)
@@ -3171,7 +3225,11 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 #else
         return map_private(a, b, c, d, (int)e, f);
 #endif
-    case 25: return remap_shm(a, b, c, d);
+    case 25:
+#ifdef NATIVE_DESKTOP
+        if (shm_slot(a) >= SHM_SLOTS) return remap_private(a, b, c, d);
+#endif
+        return remap_shm(a, b, c, d);
 #ifdef NATIVE_DESKTOP
     case 28: return advise(a, b, c);
 #endif

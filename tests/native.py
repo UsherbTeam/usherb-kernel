@@ -292,6 +292,13 @@ def steam_issue(line):
                    "Using update UI: sdl", "Using update UI: xwin", "Create window",
                    "Startup - Steam Client launched with", "Unable to read and verify install manifest",
                    "Steam Client launched with:", "Failed to write", "Failed to create",
+                   "Steam logging initialized", "XOpenIM() failed", "XRRGetOutputInfo Workaround",
+                   "XRRGetCrtcInfo Workaround", "Running query: 1 - GpuTopology",
+                   "Response: gpu_topology", "Saving response to:", "browser_subprocess_path",
+                   "appid(steamsysinfo)", "appid(cefwebhelper)", "CefCrashReportingEnabled()",
+                   "Failed to initialize CEF", "Missing X server", "The display server is missing",
+                   "GPU process exited unexpectedly", "Failed to move to new namespace",
+                   "Failed to unshare", "No usable sandbox", "Check failed:",
                    "re-launching steam in SteamRT runtime", "ReexecToLauncher",
                    "Failed to load steamui.so", "Fatal Assertion Failed", "assertion failed",
                    "X Error of failed request", "undefined symbol", "cannot open shared object file",
@@ -318,6 +325,29 @@ def steam_disk_logs(disk):
     import io
     records = {}
     with session(disk, prefer_kvm=True) as vm:
+        import re
+        # Discover missing resources in the installer's own tree. Use only
+        # exact filenames, report size (never file contents) and batch the
+        # guest queries to stay below the interactive command line limit.
+        prefix = "/home/guest/.local/share/Steam/"
+        paths = ("package/steam_client_steamrt64.installed", "package/steam_client_steamrt64.manifest",
+                 "steamrt64/steam", "steamrt64/steamsysinfo", "steamrt64/steamwebhelper.sh",
+                 "steamrt64/steamwebhelper", "steamrt64/steamui.so", "steamrt64/steamclient.so",
+                 "steamrt64/libcef.so", "steamrt64/libtier0_s.so", "clientui/steamui.html")
+        sizes = {}
+        for start in range(0, len(paths), 3):
+            batch = paths[start:start + 3]
+            with redirect_stdout(io.StringIO()):
+                command = "desktopuser /usr/bin/stat -Lc 'probe %n %s' " + " ".join(
+                    prefix + path for path in batch)
+                vm.process.stdin.write((command + "\n").encode("ascii"))
+                vm.process.stdin.flush()
+                out = vm.expect(timeout=60, sensitive=True)
+            for path in batch:
+                m = re.search(r"^probe " + re.escape(prefix + path) + r" ([0-9]{1,12})\r?$", out, re.M)
+                if m:
+                    sizes[path] = int(m.group(1))
+        print("Steam installed resources (bytes)", sizes)
         for name in ("bootstrap_log.txt", "console-linux.txt", "console_log.txt",
                      "webhelper-linux.txt", "cef_log.txt"):
             path = "/home/guest/.local/share/Steam/logs/" + name

@@ -34,14 +34,22 @@ static const char *guest_link_root(const char *target)
     return NULL;
 }
 
-static int guest_link_create(const char *path, unsigned long src, int at_dir)
+static int guest_link_create(const char *path, unsigned long src, int at_dir, const char *scope)
 {
-    if (process_uid() != DESKTOP_UID || !may_change(path)) return -EACCES;
+    if (process_uid() != DESKTOP_UID || (!scope && !may_change(path))) return -EACCES;
     if (!user_str(src, PATH)) return -EFAULT;
     const char *target = (const char *)src;
     if (!*target) return -ENOENT;
     int absolute = *target == '/';
     const char *root = guest_link_root(absolute ? target : path);
+    if (scope) {
+        /* Only persistent links wholly contained in this bind. Absolute
+           targets must name the same visible guest path inside and outside
+           the sandbox. Never store a link to a hidden backing pathname. */
+        if (!home_extended() || !root || !beneath(path, scope) ||
+            (absolute && !beneath(target, scope))) return -EACCES;
+        root = scope;
+    }
     /* Package trees created with symlinkat(dirfd, leaf) may contain
      * absolute links into their future container. Store the literal
      * text in M3 only. Outside a pivoted private tree guest_link_expand

@@ -30,7 +30,7 @@ for delay in 0 15 45 90; do
   fi
 done
 apt-cache policy firefox
-sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential gcc-multilib locales ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
+bash host/ci_apt_install.sh build-essential gcc-multilib locales ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
   libutempter0 libkf5pty-dev libkf5coreaddons-dev qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols \
   xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
   libfreetype-dev fonts-dejavu-core xkb-data libxkbcommon0 adwaita-icon-theme breeze-icon-theme librsvg2-bin dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2 libjson-glib-1.0-0
@@ -52,7 +52,7 @@ for library in "${media[@]}"; do
     echo "::warning::No i386 candidate for $library in this release"
   fi
 done
-sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+bash host/ci_apt_install.sh \
   gcc-mingw-w64-x86-64 git autoconf flex bison perl coreutils util-linux dbus-bin dbus-daemon libcrypt-dev python3.12 libpython3.12-stdlib bubblewrap findutils diffutils sed grep tar xz-utils gzip bzip2 mesa-utils \
   libxft2 libcap2 libseccomp2 libelf1t64 debianutils file "${media[@]}" \
   libibus-1.0-5 xvfb x11-apps xfonts-base libegl-dev libgles-dev x11-xkb-utils libx11-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \

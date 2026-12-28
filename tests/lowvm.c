@@ -47,6 +47,32 @@ static void protected_page(uintptr_t addr)
     CHECK(mprotect((void *)addr, PAGE, RW) == -1);
 }
 
+static void resize_mapping(void)
+{
+    volatile unsigned char *p = mmap(NULL, 4 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    p[0] = 42;
+    p[3 * PAGE] = 77;
+    CHECK(!munmap((void *)(p + PAGE), 2 * PAGE));
+    CHECK(mremap((void *)p, PAGE, 3 * PAGE, 0) == p);
+    CHECK(p[0] == 42 && p[PAGE] == 0 && p[2 * PAGE] == 0);
+    p[PAGE] = 12;
+    CHECK(mremap((void *)p, 3 * PAGE, 4 * PAGE, 0) == MAP_FAILED && errno == ENOMEM);
+    CHECK(p[0] == 42 && p[PAGE] == 12 && p[3 * PAGE] == 77);
+    CHECK(!mprotect((void *)(p + PAGE), PAGE, PROT_READ));
+    CHECK(mremap((void *)p, 3 * PAGE, 4 * PAGE, MREMAP_MAYMOVE) == MAP_FAILED);
+    CHECK(!mprotect((void *)(p + PAGE), PAGE, RW));
+    /* Growth crosses a page table boundary, with an occupied neighbour. */
+    volatile unsigned char *q = mremap((void *)p, 3 * PAGE, 514 * PAGE - 1, MREMAP_MAYMOVE);
+    CHECK(q != MAP_FAILED && q != p);
+    CHECK(q[0] == 42 && q[PAGE] == 12 && q[513 * PAGE] == 0 && p[3 * PAGE] == 77);
+    inaccessible((uintptr_t)p);
+    q[513 * PAGE] = 23;
+    CHECK(mremap((void *)q, 514 * PAGE, PAGE, 0) == q && q[0] == 42);
+    inaccessible((uintptr_t)(q + PAGE));
+    CHECK(!munmap((void *)q, PAGE) && !munmap((void *)(p + 3 * PAGE), PAGE));
+}
+
 static int object(void)
 {
     int fd = memfd_create("lowvm", MFD_CLOEXEC);
@@ -69,6 +95,7 @@ int main(int argc, char **argv)
     inaccessible(START);
     if (argc == 2 && !strcmp(argv[1], "--clean")) return 0;
     CHECK(argc == 1);
+    resize_mapping();
     protected_page((uintptr_t)MNT_POOL_MIB << 20);
     protected_page((uintptr_t)NATIVE_SPACES_MIB << 20);
     protected_page((uintptr_t)NATIVE_DISK_ALIAS_GIB << 30);

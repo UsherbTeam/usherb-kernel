@@ -170,6 +170,26 @@ static unsigned m_home_root(void)
     return root && m_ram(root->src) ? root->id : 0;
 }
 
+/* A bind of /home may expose the current guest's marked home. The
+   parent and any sibling names remain outside the guest's writable root. */
+static const char *m_write_root(const struct m_entry *e)
+{
+    return EQ(e->src, "/home") ? DESKTOP_HOME : e->src;
+}
+
+/* Pressure Vessel can re-bind an already-visible directory at exactly
+   the same location. Only a downward step into an identical backed
+   subtree may retain authority. A read-only parent is never upgraded. */
+static int m_identity_child(unsigned parent, const struct m_entry *child, const char *logical)
+{
+    const struct m_entry *outer = m_by_id(parent);
+    if (!outer || (outer->flags & M_RO) || !outer->home_dir || !child->home_dir ||
+        !EQ(child->dst, logical) || EQ(outer->dst, child->dst) ||
+        !beneath(child->src, m_write_root(outer))) return 0;
+    char previous[PATH];
+    return !m_replace(previous, child->dst, outer->dst, outer->src) && EQ(previous, child->src);
+}
+
 /* Revalidate the exact mount on every mutation. No m_last, path-prefix
  * fallback to another bind, or namespace-local capability grants access.
  * Home cannot expose an alias set read-only per name, so multi-link files
@@ -181,9 +201,10 @@ static int m_bind_access(unsigned id, const char *path, int directory_handle)
     struct m_entry *e = m_by_id(id);
     if (!e) return -EACCES;
     if (e->flags & M_RO) return -EROFS;
+    const char *scope = m_write_root(e);
     if (!e->home_dir || !m_home_root() || !home_path(path) || !desktop_tree(path) ||
-        !desktop_tree(e->src) || !beneath(path, e->src) ||
-        (!directory_handle && EQ(path, e->src))) return -EACCES;
+        !desktop_tree(scope) || !beneath(path, scope) ||
+        (!directory_handle && EQ(path, scope))) return -EACCES;
     char visible[PATH];
     if (m_replace(visible, path, e->src, e->dst) || m_match(visible, 0) != e)
         return -EACCES;
@@ -258,7 +279,9 @@ static int m_self_path(const struct proc_view *v, char *logical, char *out)
 static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *direct)
 {
     /* A direct path can supply a mount ID for this one operand. Traversal
-       through symlinks, magic links, .. or a different Home bind cannot. */
+       through symlinks, magic links or a different Home bind cannot.
+       A checked parent inside the same writable directory mount is safe.
+       Such an operand can never delegate a new bind. */
     unsigned entered = 0;
     int unsafe = 0;
     if (direct) *direct = 0;
@@ -293,7 +316,13 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
             while (*p && *p != '/') ++p;
             size_t len = p - name, used = strlen(logical);
             if (len == 2 && !memcmp(name, "..", 2)) {
-                unsafe = 1;
+                /* The preceding component was checked by is_directory,
+                   or is a live directory handle. A traversal above the
+                   bind root or across an overlay permanently loses direct. */
+                struct m_entry *before = entered ? m_by_id(entered) : NULL;
+                if (how == M_BIND_SOURCE || !before || !before->home_dir ||
+                    EQ(before->dst, logical) || m_match(logical, 0) != before)
+                    unsafe = 1;
                 while (used > 1 && logical[used - 1] != '/') --used;
                 if (used > 1) --used;
             } else if (len != 1 || *name != '.') {
@@ -307,7 +336,8 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
         }
         m_last = m_match(logical, 0);
         if (!m_last) return -ENOENT;
-        if (entered && entered != m_last->id) unsafe = 1;
+        if (entered && entered != m_last->id &&
+            (how == M_BIND_SOURCE || !m_identity_child(entered, m_last, logical))) unsafe = 1;
         if (m_last->home_dir) entered = m_last->id;
         TRY(m_replace(out, logical, m_last->dst, m_last->src));
         if (home_bind && (home_bind != m_last->id || !desktop_tree(out))) return -EACCES;
@@ -468,7 +498,8 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
            tree or another such bind can carry Home write authority. */
         home_dir = kind == DIR_NODE && direct == m_last->id &&
                    (direct == 1 || m_last->home_dir) && process_uid() == DESKTOP_UID &&
-                   home_path(source) && desktop_tree(source);
+                   home_path(source) && (desktop_tree(source) ||
+                   (EQ(source, "/home") && desktop_tree(DESKTOP_HOME)));
         if (sysfs_tree(source)) mode |= M_RO | M_NOSUID | M_NODEV | M_NOEXEC;
     } else {
         if (type != DIR_NODE) return -ENOTDIR;

@@ -628,21 +628,9 @@ int vfs_installed32(const char *path)
     return id > 0 && !home_is_link(id) && (home_mode(id) & 06100u) == 0100u;
 }
 
-/* Utilities that Steam expects from its mounted /usr/bin are not
- * general Home approvals. Keep the two Valve platform roots in sync
- * with host/steam_client.py. No caller-supplied prefix or basename. */
-static const char *runtime_tool(const char *path)
-{
-    static const char prefix[] = DESKTOP_HOME "/.local/share/Steam/steamrt64/"
-        "pv-runtime/steam-runtime-steamrt/steamrt3c_platform_3c.0.";
-    if (!process_mntns() || strncmp(path, prefix, sizeof prefix - 1)) return NULL;
-    const char *suffix = path + sizeof prefix - 1;
-    static const char stable[] = "20261110.268876/files/bin/";
-    static const char bridge[] = "20260824.257593/files/bin/";
-    if (!strncmp(suffix, stable, sizeof stable - 1)) return suffix + sizeof stable - 1;
-    if (!strncmp(suffix, bridge, sizeof bridge - 1)) return suffix + sizeof bridge - 1;
-    return NULL;
-}
+/* Defined after the mount walker. A tool needs both the exact visible
+   read-only /usr/bin role and its own verified release digest. */
+static const char *runtime_tool(const char *path);
 
 static int home_image(const char *path, const unsigned char **image, unsigned long *bytes,
                       unsigned interpreter_class)

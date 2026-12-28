@@ -1176,6 +1176,26 @@ int vfs_resolve(const char *arg, char *out)
 }
 
 #ifdef NATIVE_DESKTOP
+/* pv_runtime_create_copy() builds a new sysroot with hard links in
+   tmp-XXXXXX/usr on each run. Its volatile backing path is not a trust
+   anchor. Check the visible mount, resolved name and exact source, then
+   have home_image check the matching tool-specific SHA-256 pin. */
+static const char *runtime_tool(const char *path)
+{
+    if (!process_mntns() || !m_home_root() || !m_last ||
+        !(m_last->flags & M_RO) || (m_last->flags & M_NOEXEC) ||
+        !EQ(m_last->dst, "/usr") || strncmp(m_logical, "/usr/bin/", 9) ||
+        m_match(m_logical, 0) != m_last) return NULL;
+    char expected[PATH];
+    if (m_replace(expected, m_logical, m_last->dst, m_last->src) ||
+        !EQ(expected, path) || !beneath(path, DESKTOP_HOME)) return NULL;
+    const char *tool = m_logical + 9;
+    if (EQ(tool, "sh")) return "dash";
+    if (EQ(tool, "dash") || EQ(tool, "bash") || EQ(tool, "env") ||
+        EQ(tool, "dirname") || EQ(tool, "readlink")) return tool;
+    return NULL;
+}
+
 /* Set *slot to a private runtime linker snapshot, or -1 for
  * the ordinary unchanged package path. Errors never fall back to a
  * different filesystem. A loader pin cannot authorize direct execve. */
@@ -2499,10 +2519,20 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return home_hardlink(nr, a, b, c, d, e);
     case 88: case 266: { /* symlink / symlinkat */
         char path[PATH];
-        TRY(user_path(nr == 88 ? CWD : (int)b, nr == 88 ? b : c, 0, path, RES_ENTRY));
+        unsigned direct;
+        TRY(user_path_view(nr == 88 ? CWD : (int)b, nr == 88 ? b : c, 0,
+                           path, RES_ENTRY, &direct));
         if (m_ram(path)) return m_symlink(path, a);
         int anchored = nr == 266 && (int)b != CWD && *(const char *)c != '/';
-        TRY(guest_link_create(path, a, anchored));
+        const char *scope = NULL;
+        if (process_mntns()) {
+            TRY(m_bind_access(direct, path, 0));
+            const struct m_entry *entry = m_by_id(direct);
+            if (!entry || !user_str(a, PATH)) return -EFAULT;
+            if (*(const char *)a == '/' && !EQ(entry->src, entry->dst)) return -EACCES;
+            scope = m_write_root(entry);
+        }
+        TRY(guest_link_create(path, a, anchored, scope));
         notify_created(path, 0);
         return 0;
     }
@@ -2622,6 +2652,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         }
         if (process_mntns()) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            struct guest_link *link = guest_link_find(path);
+            if (link) {
+                if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+                TRY(m_bind_access(direct, path, 0));
+                if (link != &disk_link || !link->ino) return -EACCES;
+                /* RES_ENTRY retained the directory entry, not its target. */
+                return home_remove(path, 0);
+            }
             struct binding *socket = bound_name(path);
             if (socket) {
                 if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
