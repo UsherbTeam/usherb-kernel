@@ -54,6 +54,7 @@ jobs:
           failed=0
           python3 -u tests/native.py bus || failed=1
           python3 -u tests/native.py namespaces || failed=1
+          python3 -u tests/native.py valve-wine || failed=1
           exit "$failed"
       - name: Check the X server, real X11 desktop client and both Linux ABIs
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
@@ -145,11 +146,12 @@ jobs:
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
       - name: Build a fresh standalone system with service diagnostics
-        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+        run: NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Check first boot, session bus and namespace isolation
         run: |
           failed=0
-          for probe in accounts bus namespaces; do
+          python3 -u tests/native_install.py || failed=1
+          for probe in accounts bus namespaces valve-wine; do
             python3 -u tests/native.py "$probe" || failed=1
           done
           exit "$failed"

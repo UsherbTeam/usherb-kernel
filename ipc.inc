@@ -868,6 +868,9 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
         s->name = key;
         b->owner = s;
         b->uid = process_uid();
+#ifdef NATIVE_DESKTOP
+        if (*path) notify_created(path, 0);
+#endif
         return 0;
     }
     return -ENOSPC;
@@ -1539,7 +1542,8 @@ static int epoll_control(int epfd, int op, int fd, unsigned long addr)
     if (e->kind != EPOLL_NODE || e == f || op < 1 || op > 3) return -EINVAL;
     if (f->kind == EPOLL_NODE) return -EOPNOTSUPP;
     if (f->kind != SOCKET_NODE && f->kind != INET_NODE && f->kind != PIPE_NODE && f->kind != TTY_NODE &&
-        f->kind != INPUT_NODE && f->kind != EVENT_NODE && f->kind != SIGNAL_NODE) return -EPERM;
+        f->kind != INPUT_NODE && f->kind != EVENT_NODE && f->kind != SIGNAL_NODE &&
+        f->kind != INOTIFY_NODE) return -EPERM;
     struct poll_event event = {0};
     if (op != 2) {
         if (!user_ok(addr, sizeof event)) return -EFAULT;

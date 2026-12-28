@@ -14,7 +14,9 @@ static int home_busy(const char *path)
 static int home_remove(const char *path, int directory)
 {
     if (home_busy(path)) return -EBUSY;
-    return home_unlink(path, directory);
+    TRY(home_unlink(path, directory));
+    notify_deleted(path, directory, 0);
+    return 0;
 }
 
 static void home_update_name(char *path, const char *old, const char *dest)
@@ -48,6 +50,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, old)) return -EBUSY;
     /* The disk checks the new length of every descendant before committing. */
     TRY(home_rename(old, dest));
+    notify_moved(old, dest, type);
     for (unsigned i = 0; i < NOPEN; ++i)
         if (files[i].refs && (files[i].kind == FILE_NODE || files[i].kind == DIR_NODE))
             home_update_name(files[i].path, old, dest);
@@ -173,7 +176,7 @@ static long file_utimes(unsigned nr, unsigned long a, unsigned long b, unsigned 
         }
         mask |= 1u << i;
     }
-    return home_utimes(path, result, mask);
+    return notify_change(path, IN_ATTRIB, home_utimes(path, result, mask));
 }
 
 long vfs_compat_utimes(unsigned nr, unsigned long a, unsigned long b,
@@ -199,7 +202,7 @@ static long file_allocate(struct file *file, unsigned mode, long offset, long le
     if (!(file->flags & 3)) return -EBADF;
     if (!may_change(file->path)) return -EACCES;
     if (len > INT64_MAX - offset) return -EFBIG;
-    return home_allocate(file->path, offset, len);
+    return notify_change(file->path, IN_MODIFY, home_allocate(file->path, offset, len));
 }
 
 /* POSIX process locks. An open home file cannot be unlinked or replaced

@@ -31,6 +31,12 @@ enum {
 };
 static const uint8_t installed[SECTOR] = "USHERB-VM-INSTALLED-1";
 
+#if defined(USHERB_INSTALLER) && defined(NATIVE_DESKTOP)
+/* Only the final phase can issue ATA writes. In ENROLLING the filesystem
+   sees only the first four MiB of the first GRUB module. */
+static enum { FRESH, CHECKING, ENROLLING, RECHECKING, COMMITTING } phase;
+#endif
+
 /* Legacy ATA PIO. Optional secondary devices have separate bounds and probes. */
 enum { PRIMARY = 0x1f0, SECONDARY = 0x170 };
 static inline void out8(uint16_t port, uint8_t value)
@@ -114,10 +120,42 @@ static void select_drive(int slave) { select_device(PRIMARY, slave); }
 static unsigned drive_sectors(int slave)
 {
     uint16_t id[256];
+#if defined(USHERB_INSTALLER) && defined(NATIVE_DESKTOP)
+    /* Recheck the ATA serial and model as well as geometry after setup.
+       Do not compare mutable IDENTIFY words such as feature state. */
+    static uint16_t serial[10], model[20];
+    static int seen;
+    if (slave || identify(PRIMARY, 0, id) != VM_SECTORS) return 0;
+    if (!seen) {
+        memcpy(serial, id + 10, sizeof serial);
+        memcpy(model, id + 27, sizeof model);
+        seen = 1;
+    } else if (memcmp(serial, id + 10, sizeof serial) ||
+               memcmp(model, id + 27, sizeof model)) return 0;
+    return VM_SECTORS;
+#else
     return identify(PRIMARY, slave, id);
+#endif
 }
 
 #ifdef NATIVE_DESKTOP
+#ifdef USHERB_INSTALLER
+/* Even a direct call from a linked runtime service must not probe or
+   transfer sectors on IDE 1:0 or IDE 1:1 in this installer. */
+unsigned ide_native_sectors(void) { return 0; }
+int ide_native_read(unsigned lba, unsigned count, void *data)
+{
+    (void)lba; (void)count; (void)data;
+    return -1;
+}
+int ide_home_probe(void) { return 0; }
+int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
+{
+    (void)lba; (void)count; (void)data; (void)write;
+    return -1;
+}
+int ide_home_flush(void) { return -1; }
+#else
 /* Optional IDE 1:1. No write commands are issued to this disk. Use the existing
    READ MULTIPLE block size when enabled, otherwise plain READ SECTORS. */
 static unsigned native_limit, native_block;
@@ -305,6 +343,7 @@ int ide_home_flush(void)
     return wait_device(SECONDARY, 0);
 }
 #endif
+#endif
 
 static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 {
@@ -313,6 +352,9 @@ static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int
     if (!data || !count || lba >= limit || count > limit - lba) return -1;
 #ifdef USHERB_INSTALLER
     if (slave) return -1;
+#ifdef NATIVE_DESKTOP
+    if (write && phase != COMMITTING) return -1;
+#endif
 #endif
     uint8_t *p = data;
     while (count) {
@@ -350,6 +392,9 @@ static int raw_transfer(int slave, unsigned lba, unsigned count, void *data, int
 
 static int raw_flush(int slave)
 {
+#if defined(USHERB_INSTALLER) && defined(NATIVE_DESKTOP)
+    if (slave || phase != COMMITTING) return -1;
+#endif
     select_drive(slave);
     if (wait_ata(0) < 0) return -1;
     out8(0x1f7, 0xe7);
@@ -418,7 +463,7 @@ int ide_flush(int slave)
 
 /* In the installer, GRUB supplies empty.img and the hybrid boot ISO. */
 extern uint32_t bash_bytes, package_bytes;
-static const uint8_t *const empty = (const void *)(196UL << 20);
+static uint8_t *const data_image = (void *)(196UL << 20);
 static const uint8_t *const image = (const void *)(352UL << 20);
 #ifdef NATIVE_DESKTOP
 /* The Native CD must refuse even a pristine target from the other bundle. */
@@ -430,7 +475,8 @@ static int install_guest(void)
        target size, marker and full blank-disk scan remain mandatory. */
     unsigned a, b, c, d;
     __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    if (!(c & (1u << 31))) return 0;
+    /* Enrollment also needs the guest getrandom() RDRAND source. */
+    if (!(c & (1u << 31)) || !(c & (1u << 30))) return 0;
     __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
                       : "a"(0x40000000), "c"(0));
     uint32_t vendor[] = {b, c, d};
@@ -442,24 +488,135 @@ static int install_guest(void)
 static const uint8_t target[SECTOR] = "USHERB-VM-TARGET-1";
 #endif
 
-/* fs_mount() validates the in-memory ext2 source. No normal disk writes. */
+/* A module may contain executable code immediately above the ext2 volume.
+   None of those bytes are addressable through the filesystem interface. */
+static int module_size_valid(void)
+{
+#ifdef NATIVE_DESKTOP
+    return bash_bytes >= DATA_SECTORS * SECTOR + 64 &&
+           bash_bytes <= DATA_SECTORS * SECTOR + INSTALL_ELF_LIMIT;
+#else
+    return bash_bytes == DATA_SECTORS * SECTOR;
+#endif
+}
+
 int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
 {
-    if (slave || write || !data || bash_bytes != DATA_SECTORS * SECTOR ||
+    if (slave || !data || !module_size_valid() ||
         !count || lba >= DATA_SECTORS || count > DATA_SECTORS - lba) return -1;
-    memcpy(data, empty + lba * SECTOR, count * SECTOR);
+    if (write) {
+#ifdef NATIVE_DESKTOP
+        if (phase != ENROLLING) return -1;
+        memcpy(data_image + lba * SECTOR, data, count * SECTOR);
+        return 0;
+#else
+        return -1;
+#endif
+    }
+    memcpy(data, data_image + lba * SECTOR, count * SECTOR);
     return 0;
 }
 
 int ide_flush(int slave)
 {
+#ifdef NATIVE_DESKTOP
+    /* Every accepted enrollment write was copied to RAM synchronously. */
+    return !slave && phase == ENROLLING ? 0 : -1;
+#else
     (void)slave;
     return -1;
+#endif
 }
+
+#ifdef NATIVE_DESKTOP
+#include "desktop.h"
+#include "sha256.h"
+
+/* fs_mount verifies the single ext2 inode table at block 5, with 256
+   inodes of 256 bytes. Check the stored size and mode as well as fs_read's
+   text result so an embedded NUL cannot hide a second record. */
+static int account_read(const char *path, char *out, unsigned mode)
+{
+    int ino = fs_ino(path);
+    if (ino < 11 || ino > 256 || fs_read(path, out)) return 0;
+    const uint8_t *node = data_image + 5 * 1024 + (ino - 1) * 256;
+    uint16_t actual;
+    uint32_t bytes;
+    memcpy(&actual, node, sizeof actual);
+    memcpy(&bytes, node + 4, sizeof bytes);
+    return actual == (0100000 | mode) && bytes == strlen(out);
+}
+
+static const char *after_hash(const char *p)
+{
+    static const char tail[] = ":0:0:99999:7:::\n";
+    if (strncmp(p, "$2b$10$", 7) || strlen(p) < 60) return NULL;
+    for (unsigned i = 7; i < 60; ++i)
+        if (!strchr("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", p[i]))
+            return NULL;
+    if (strncmp(p + 60, tail, sizeof tail - 1)) return NULL;
+    return p + 60 + sizeof tail - 1;
+}
+
+static int account_rows(const char *path, const char *first, const char *name,
+                        const char *last)
+{
+    char text[FS_MAX_FILE + 1];
+    size_t a = strlen(first), b = strlen(name);
+    return account_read(path, text, 0644) && !strncmp(text, first, a) &&
+           !strncmp(text + a, name, b) && !strcmp(text + a + b, last);
+}
+
+static int accounts_valid(int enrolled)
+{
+    char text[FS_MAX_FILE + 1];
+    if (!account_read("/etc/shadow", text, 0600)) return 0;
+    if (!enrolled) return !strcmp(text, "!Usherb-Setup-v1!\n");
+    if (strncmp(text, "root:", 5)) return 0;
+    const char *user = after_hash(text + 5);
+    if (!user || *user < 'a' || *user > 'z') return 0;
+    char name[25];
+    unsigned n = 0;
+    while (n < sizeof name - 1 && user[n] &&
+           strchr("abcdefghijklmnopqrstuvwxyz0123456789_-", user[n])) ++n;
+    if (user[n] != ':') return 0;
+    memcpy(name, user, n);
+    name[n] = 0;
+    if (!strcmp(name, "root") || !strcmp(name, "nobody")) return 0;
+    const char *second = user + n + 1;
+    const char *end = after_hash(second);
+    if (!end || *end || !memcmp(text + 5, second, 60)) return 0;
+    if (!account_rows("/etc/passwd", "root:x:0:0:root:/home/desktop:/bin/bash\n",
+                      name, ":x:1000:1000:Desktop:" DESKTOP_HOME ":/bin/bash\n") ||
+        !account_rows("/etc/group", "root:x:0:\n", name, ":x:1000:\n")) return 0;
+    if (!account_read("/etc/machine-id", text, 0644) || strlen(text) != 33 ||
+        text[32] != '\n' || text[12] != '4' || !strchr("89ab", text[16])) return 0;
+    for (unsigned i = 0; i < 32; ++i)
+        if (!strchr("0123456789abcdef", text[i])) return 0;
+    return 1;
+}
+
+/* The supervisor mappings keep both code images out of PID 1's address
+   space. Detect any change in these GRUB inputs while it was running.
+   This comparison does not authenticate the CD itself. */
+static int unchanged_images(int enrolled)
+{
+    static SHA256_HASH initial;
+    SHA256_HASH current;
+    Sha256Context context;
+    Sha256Initialise(&context);
+    Sha256Update(&context, &package_bytes, sizeof package_bytes);
+    Sha256Update(&context, image, package_bytes);
+    Sha256Update(&context, (const void *)INSTALL_ELF_BASE, bash_bytes - DATA_SECTORS * SECTOR);
+    Sha256Finalise(&context, &current);
+    if (!enrolled) initial = current;
+    return !memcmp(&initial, &current, sizeof current);
+}
+#endif
 
 static int images_valid(void)
 {
-    if (bash_bytes != DATA_SECTORS * SECTOR || package_bytes % SECTOR ||
+    if (!module_size_valid() || package_bytes % SECTOR ||
         package_bytes < 17 * 2048 || package_bytes > (128u << 20)) return 0;
     if (image[510] != 0x55 || image[511] != 0xaa) return 0;
     unsigned code = 0;
@@ -471,18 +628,29 @@ static int images_valid(void)
     memcpy(&blocks, pvd + 80, sizeof blocks);
     if (blocks < 17 || blocks > package_bytes / 2048 || fs_mount()) return 0;
 #ifdef NATIVE_DESKTOP
-    /* Never install a preconfigured account database or an ext2 image
-       missing the mandatory first-start login marker from mkfs.sh. */
-    char shadow[FS_MAX_FILE + 1];
-    if (fs_read("/etc/shadow", shadow) || strcmp(shadow, "!Usherb-Setup-v1!\n")) return 0;
-#endif
+    const uint8_t *elf = (const void *)INSTALL_ELF_BASE;
+    /* ELF64, little endian, v1, EM_X86_64. The loader validates segments. */
+    if (memcmp(elf, "\177ELF\002\001\001", 7) || elf[18] != 62 || elf[19]) return 0;
+    int enrolled = phase == RECHECKING;
+    return accounts_valid(enrolled) && unchanged_images(enrolled);
+#else
     return 1;
+#endif
 }
 
 /* Compare every byte, in 1 MiB chunks. A NULL source denotes all zeros. */
 static int matches(unsigned lba, unsigned count, const uint8_t *source)
 {
+#ifdef NATIVE_DESKTOP
+    /* 8 MiB is a user address after enrollment. The supervisor-only
+       last MiB of the first module arena never overlaps either payload. */
+    uint64_t *scratch = (void *)(INSTALL_ELF_BASE + INSTALL_ELF_LIMIT);
+    _Static_assert(INSTALL_ELF_BASE == (196UL << 20) + DATA_SECTORS * SECTOR &&
+                   INSTALL_ELF_BASE + INSTALL_ELF_LIMIT + (1UL << 20) <= (204UL << 20),
+                   "installer module and readback buffer bounds");
+#else
     uint64_t *scratch = (void *)(8UL << 20);
+#endif
     while (count) {
         unsigned batch = count > 2048 ? 2048 : count;
         unsigned bytes = batch * SECTOR;
@@ -525,24 +693,49 @@ static int write_verified(unsigned lba, unsigned count, const uint8_t *source)
     return 0;
 }
 
+static int ready_to_install(void)
+{
+#ifdef NATIVE_DESKTOP
+    if (!install_guest()) return 0;
+#endif
+    return images_valid() && drive_sectors(0) == VM_SECTORS &&
+           matches(0, 1, target) && matches(1, VM_SECTORS - 1, NULL) &&
+           drive_sectors(0) == VM_SECTORS && matches(0, 1, target);
+}
+
+#ifdef NATIVE_DESKTOP
+int ide_prepare_enrollment(void)
+{
+    if (phase != FRESH) return -1;
+    phase = CHECKING;
+    if (!ready_to_install()) return -1;
+    phase = ENROLLING;
+    return 0;
+}
+#endif
+
 int ide_install_prepared(void)
 {
 #ifdef NATIVE_DESKTOP
-    if (!install_guest()) return -1;
+    if (phase != ENROLLING) return -1;
+    phase = RECHECKING;  /* seal RAM, remount ext2 and repeat all target checks */
 #endif
-    if (!images_valid() || drive_sectors(0) != VM_SECTORS ||
-        !matches(0, 1, target) || !matches(1, VM_SECTORS - 1, NULL) ||
-        drive_sectors(0) != VM_SECTORS || !matches(0, 1, target))
-        return -1;
+    if (!ready_to_install()) return -1;
+#ifdef NATIVE_DESKTOP
+    phase = COMMITTING;
+#endif
 
     /* Keep sector zero unbootable until the rest has passed readback. */
     unsigned body = package_bytes / SECTOR - 1;
     console_write("[1/3] Copying and checking the system...\n");
     if (write_verified(1, body, image + SECTOR)) return -2;
     console_write("[2/3] Preparing the ext2 data area...\n");
-    if (write_verified(DATA_LBA, DATA_SECTORS, empty) ||
+    if (write_verified(DATA_LBA, DATA_SECTORS, data_image) ||
         write_verified(MARKER_LBA, 1, installed)) return -2;
     console_write("[3/3] Verifying the target and enabling BIOS boot...\n");
+#ifdef NATIVE_DESKTOP
+    if (drive_sectors(0) != VM_SECTORS) return disk_error("device check", 0);
+#endif
     if (!matches(0, 1, target)) return disk_error("target check", 0);
     return write_verified(0, 1, image);
 }

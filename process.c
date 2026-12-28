@@ -3,6 +3,9 @@
  * suspend a saved syscall, never a kernel stack or a borrowed user pointer. */
 #include <stdint.h>
 #include "arch.h"
+#ifdef USHERB_INSTALLER
+#include "ide.h"
+#endif
 #include "display.h"
 #include "packages.h"
 #include "online.h"
@@ -127,6 +130,7 @@ static long enter_desktop(int surface, int input, int console)
     int rc = vfs_enter_desktop(surface, input, console);
     if (rc < 0) return rc;
     runtime_unmap_shared();
+    if (!process_uid()) runtime_set_dumpable(0);
     desktop_user[active] = console ? 3 : 1;
     protection[active].signal = 0;
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
@@ -380,7 +384,11 @@ static void finish(int status)
     if (!leader) {
         runtime_unmap_shared();
         vfs_close_all();
-#ifdef NATIVE_DESKTOP
+#if defined(USHERB_INSTALLER) && defined(NATIVE_DESKTOP)
+        /* The only initial program on the Native CD is the registrar.
+           Its exit/fault status gates the installer's write path. */
+        installer_complete(status);
+#elif defined(NATIVE_DESKTOP)
         /* Recovery has no authentication. Never enter it after runit
            terminates or faults on a machine with local accounts. */
         console_write("\nPID 1 exited. Usherb halted.\n");

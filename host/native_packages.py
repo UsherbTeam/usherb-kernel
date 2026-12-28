@@ -100,7 +100,7 @@ def collect():
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
     for binary in ("usherb-login", "desktopbus", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
-                   "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32",
+                   "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32", "inotifytest", "inotify32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
                    "desktopuser", "steam-probe", "webcheck", "clock32", "socket32", "inet32", "valve32", "signals32", "crossmsg", "crossmsg32", "shmwindow", "threadscale", "pthreadcancel", "sockscale",
@@ -131,9 +131,9 @@ def collect():
     volume.files["/usr/share/usherb/session.conf"] = (ROOT / "examples/session.conf").read_bytes()
     from proton_runtime import add_proton
     add_proton(volume)
-    if os.getenv("USHERB_WINE_TEST") == "1":
-        if os.getenv("NATIVE_DIAGNOSTICS") != "1":
-            raise ValueError("The Wine component probe is restricted to diagnostic images")
+    if os.getenv("USHERB_WINE_TEST") == "1" or os.getenv("NATIVE_INSTALL_TARGET") == "build/install.iso":
+        if not (BUILD / "valve-wine-source.tar.gz").is_file():
+            raise ValueError("Missing corresponding source archive for the Wine component")
         wine = BUILD / "valve-wine"
         for name in ("wineserver", "wineservertest"):
             volume.add(wine / name, "/usr/bin/" + name)

@@ -164,7 +164,11 @@ static void setup(void)
     snprintf(data, sizeof data, "root:%s" TAIL "%s:%s" TAIL, hashes[1], user, hashes[0]);
     save(SHADOW, data, 1);
     explicit_bzero(data, sizeof data);
+#ifdef USHERB_ENROLL_ONLY
+    puts("Account setup confirmed.");
+#else
     puts("Installation complete. Sign in to Usherb.");
+#endif
 }
 
 static void accounts(void)
@@ -195,6 +199,10 @@ int main(void)
     setbuf(stdout, NULL);
     accounts();
     records(0);
+#ifdef USHERB_ENROLL_ONLY
+    explicit_bzero(hashes, sizeof hashes);
+    return 0;
+#else
     int root = 0;
     for (;;) {
         char name[LOGIN_MAX + 1], pass[PASS_MAX + 1] = {0};
@@ -218,10 +226,16 @@ int main(void)
             setenv("XDG_RUNTIME_DIR", DESKTOP_TMP, 1) ||
             setenv("XDG_CONFIG_HOME", DESKTOP_HOME "/.config", 1) ||
             setenv("XDG_CACHE_HOME", DESKTOP_HOME "/.cache", 1) ||
-            setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=" DESKTOP_TMP "/bus", 1) ||
             setenv("PS1", prompt, 1) || chdir(DESKTOP_HOME))
             stopped("Cannot initialize the user environment.");
     }
+    /* Keep a single authenticated session bus across user applications. */
+    if (!root) {
+        execl("/usr/bin/desktopbus", "desktopbus", "--", "/bin/bash",
+              "--noprofile", "--norc", "--noediting", "-i", (char *)NULL);
+        stopped("Cannot start the user session bus.");
+    }
     execl("/bin/bash", "bash", "--noprofile", "--norc", "--noediting", "-i", (char *)NULL);
     stopped("Cannot start GNU Bash.");
+#endif
 }

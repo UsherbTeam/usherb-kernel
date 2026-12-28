@@ -66,6 +66,14 @@ static int proc_lookup(const char *p, struct proc_view *v)
     if (v->slot == VFS_SLOTS) return 0;
     if (process_uid() && process_uid_at(v->slot) != process_uid()) return 0;
     v->leader = v->slot;
+#ifdef NATIVE_DESKTOP
+    /* Linux v6.12 fs/proc/{base,namespaces}.c uses PTRACE_MODE_READ_FSCREDS
+       for these links. Re-evaluate on every lookup, including via dirfds.
+       Namespace capabilities never grant access to another process. */
+    if (process_uid() && v->pid != process_id() && !runtime_dumpable(v->leader) &&
+        (EQ(v->leaf, "/cwd") || EQ(v->leaf, "/exe") || EQ(v->leaf, "/maps") ||
+         EQ(v->leaf, "/ns") || !strncmp(v->leaf, "/ns/", 4))) return 0;
+#endif
     if (!tid) return 1;
     for (v->slot = 0; v->slot < VFS_SLOTS; ++v->slot) {
         int owner;
@@ -87,6 +95,9 @@ static int proc_threads(int pid)
 
 static int proc_is_dir(const struct proc_view *v)
 {
+#ifdef NATIVE_DESKTOP
+    if (EQ(v->leaf, "/ns")) return v->state != 'Z';
+#endif
     return !*v->leaf || (!v->task && EQ(v->leaf, "/task"));
 }
 
@@ -139,6 +150,7 @@ static int proc_kind(const char *p)
     if (!proc_lookup(p, &v)) return -ENOENT;
     if (proc_is_dir(&v)) return DIR_NODE;
 #ifdef NATIVE_DESKTOP
+    if (EQ(v.leaf, "/ns/user") && v.state != 'Z') return NS_NODE;
     if (proc_ns_field(v.leaf) || (EQ(v.leaf, "/maps") && proc_own_maps(&v)))
         return PROC_NODE;
 #endif
@@ -182,6 +194,26 @@ static char *proc_number(char *out, unsigned n)
     return out;
 }
 
+#ifdef NATIVE_DESKTOP
+/* nsfs identity, following Linux v6.12 include/linux/proc_ns.h and
+   fs/nsfs.c. The handle exposes an immutable, never-reused inode.
+   There is no setns implementation or way to change identity with it. */
+static unsigned proc_ns_inode(const char *path)
+{
+    struct proc_view v;
+    if (!proc_lookup(path, &v) || !EQ(v.leaf, "/ns/user") || v.state == 'Z')
+        return 0;
+    unsigned ino = process_userns(v.slot);
+    return ino ? ino : 0xeffffffdU;
+}
+
+static void proc_ns_name(char *out, unsigned ino)
+{
+    strcpy(out, "user:[");
+    strcpy(proc_number(out + 6, ino), "]");
+}
+#endif
+
 /* /proc/thread-self points to TGID/task/TID, unlike /proc/self which
  * always identifies the thread group. Caller provides at least 27 bytes. */
 static const char *proc_self_link(const char *path, char *out)
@@ -192,7 +224,15 @@ static const char *proc_self_link(const char *path, char *out)
         char *end = proc_number(out, process_id());
         strcpy(end, "/task/");
         proc_number(end + 6, process_tid());
-    } else return NULL;
+    } else {
+#ifdef NATIVE_DESKTOP
+        unsigned ino = proc_ns_inode(path);
+        if (!ino) return NULL;
+        proc_ns_name(out, ino);
+#else
+        return NULL;
+#endif
+    }
     return out;
 }
 
@@ -274,6 +314,12 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
     }
 #endif
     if (!proc_lookup(p, &v) || !proc_is_dir(&v)) return 0;
+#ifdef NATIVE_DESKTOP
+    if (EQ(v.leaf, "/ns")) {
+        emit("user", 0);
+        return 1;
+    }
+#endif
     if (*v.leaf) proc_list(v.pid, emit);
     else {
         if (proc_cwd(&v)) emit("cwd", 0);
@@ -281,6 +327,7 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
         if (!v.task) emit("task", 1);
         emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
 #ifdef NATIVE_DESKTOP
+        if (v.state != 'Z') emit("ns", 1);
         if (proc_own_maps(&v)) emit("maps", 0);
         emit("uid_map", 0); emit("gid_map", 0); emit("setgroups", 0);
 #endif

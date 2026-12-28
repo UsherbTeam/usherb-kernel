@@ -828,6 +828,7 @@ if __name__ == "__main__":
                              "Valve Wine server OK (UID 1000, socket, exit)", timeout=75)
                 if "Wine 11.0" not in out or "Valve Wine protocol " not in out:
                     raise AssertionError("Missing version or protocol report from the Valve Wine server")
+                (MACHINE.parent / "valve-wine-ok").touch()
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)
@@ -838,13 +839,16 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["bus"]:
             with session() as vm:
                 out = vm.run("desktopuser /usr/bin/desktopbus --check",
-                             "D-Bus session OK (UID 1000, ListNames)", timeout=50, session_bus=True)
+                             "D-Bus session OK (UID 1000, ListNames)", timeout=50)
                 if "D-Bus session stopped" not in out.splitlines():
                     raise AssertionError("D-Bus did not shut down")
                 (MACHINE.parent / "dbus-ok").touch()
                 vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/proton-check",
-                       "Valve Proton 11 launcher, prefix lock and Wine environment OK", timeout=100, session_bus=True)
+                       "Valve Proton 11 launcher, prefix lock and Wine environment OK", timeout=100)
                 (MACHINE.parent / "proton-launcher-ok").touch()
+                vm.run("desktopuser /usr/bin/inotifytest", "inotify OK", timeout=60)
+                vm.run("desktopuser --lib32 /usr/bin/inotify32", "inotify OK", timeout=60)
+                (MACHINE.parent / "inotify-ok").touch()
         elif sys.argv[1:] == ["resources"]:
             resources()
             (MACHINE.parent / "native-ram-ok").touch()

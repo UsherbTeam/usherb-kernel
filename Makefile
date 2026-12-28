@@ -169,6 +169,19 @@ clean:
 # the installer code. Build the VMware bundle only on explicit request.
 INSTALL_OBJECTS := $(filter-out build/ide.o build/kernel.o,$(OBJECTS)) \
                    build/setup-ide.o build/setup-kernel.o build/setup-installer.o
+ifeq ($(NATIVE_DESKTOP),1)
+# The Native CD starts an enrollment-only ELF in ring 3 after all disk
+# checks. It is appended to the in-memory ext2 source, never installed.
+INSTALL_OBJECTS := $(filter-out build/loader.o build/process.o,$(INSTALL_OBJECTS)) \
+                   build/setup-loader.o build/setup-process.o
+build/setup-loader.o build/setup-process.o: $(MODE_STAMP)
+build/enroll: examples/usherb-login.c desktop.h Makefile | build
+	$(CC) -std=gnu11 -Os -Wall -Wextra -DUSHERB_ENROLL_ONLY -static -fno-pie -no-pie -s $< -o $@ -lcrypt
+	test "$(stat -c %s $@)" -le 3145728
+build/install.iso: build/enroll
+endif
+-include $(filter build/setup-%.d,$(INSTALL_OBJECTS:.o=.d))
+
 build/setup-%.o: %.c Makefile build/usherb_version.h | build
 	$(CC) $(CFLAGS) -DUSHERB_INSTALLER -c $< -o $@
 
@@ -188,6 +201,9 @@ build/install.iso: build/install.elf build/empty.img build/usherb.iso boot/grub/
 	mkdir -p build/setup/boot/grub
 	version=$$(python3 host/version.py) && sed "s/@VERSION@/$$version/g" boot/grub/installer.cfg > build/setup/boot/grub/grub.cfg
 	cp build/install.elf build/empty.img build/usherb.iso build/setup/boot/
+ifeq ($(NATIVE_DESKTOP),1)
+	cat build/enroll >> build/setup/boot/empty.img
+endif
 	grub-mkrescue -d /usr/lib/grub/i386-pc -o $@ build/setup
 
 .PHONY: vmware test-vmware test-vmnet

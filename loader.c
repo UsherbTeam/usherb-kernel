@@ -5,6 +5,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "arch.h"
+#ifdef USHERB_INSTALLER
+#include "ide.h"
+#endif
 #include "packages.h"
 #include "runtime.h"
 #include "vfs.h"
@@ -516,6 +519,22 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
 #endif
     enter_user(program.interp ? linker.entry : program.entry, sp);
 }
+
+#if defined(USHERB_INSTALLER) && defined(NATIVE_DESKTOP)
+/* The first module contains two disjoint regions. Only the leading ext2
+ * volume can be changed by enrollment. The static ELF has no interpreter,
+ * no default accounts and no path into the normal boot archive. */
+int start_enrollment(void)
+{
+    static const char *const args[] = { "/usr/bin/usherb-login", NULL };
+    static const char *const env[] = { "LC_ALL=C", "TERM=dumb", NULL };
+    if (bash_bytes <= 4*MIB || bash_bytes > 4*MIB + INSTALL_ELF_LIMIT) return -ENOEXEC;
+    process_init();
+    if (vfs_init() < 0) return -ENOENT;
+    return launch(args[0], (const uint8_t *)INSTALL_ELF_BASE, bash_bytes - 4*MIB,
+                  -1, 1, args, env);
+}
+#endif
 
 int launch_bash(unsigned argc, const char *const argv[], const char *const env[]) {
     if (!bash_bytes) {

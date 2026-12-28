@@ -62,7 +62,7 @@ struct vm_state {
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
     word heap32_start;
-    int compat, direct_loader;
+    int compat, direct_loader, dumpable;
 #ifdef NATIVE_DIAGNOSTICS
     struct moz_image moz[3];
     unsigned shared_full;
@@ -753,6 +753,17 @@ static void unmap_shm(unsigned i)
 
 #ifdef NATIVE_DESKTOP
 int runtime_private_vm(void) { return vm_refs[VM_SLOT] == 1; }
+
+/* Linux v6.12 kernel/sys.c and kernel/ptrace.c. Dumpability belongs
+   to the address space, hence shared during vfork and between threads.
+   Ordinary fork copies vm_state and exec resets it after detachment. */
+int runtime_dumpable(unsigned leader)
+{
+    if (leader >= RUNTIME_SLOTS || !spaces[leader].state.pid) return 0;
+    return spaces[spaces[leader].state.vm].memory.dumpable;
+}
+
+void runtime_set_dumpable(int enabled) { maps.dumpable = !!enabled; }
 #endif
 
 void runtime_unmap_shared(void)
@@ -2491,6 +2502,7 @@ void runtime_init(void)
        only after a vfork child has detached from the old VM. */
     compat_reset();
     maps.compat = maps.direct_loader = 0;
+    maps.dumpable = 1;
     maps.heap32_start = 0;
     /* Blocked signals survive exec, unlike caught dispositions. */
     if (!(local.mask & CHLD_BIT)) current.pending.signo = 0;

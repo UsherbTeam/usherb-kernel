@@ -16,6 +16,15 @@ int ide_home_flush(void);
 #endif
 #ifdef USHERB_INSTALLER
 _Noreturn void installer_main(void);
+#ifdef NATIVE_DESKTOP
+/* The first module is a 4 MiB RAM filesystem followed by the static
+   installer ELF. The final MiB of the boot module arena is scratch. */
+#define INSTALL_ELF_BASE  (200UL << 20)
+#define INSTALL_ELF_LIMIT (3UL << 20)
+int ide_prepare_enrollment(void);
+int start_enrollment(void);
+_Noreturn void installer_complete(int status);
+#endif
 /* 0 verified, -1 refused without writing, -2 failed during installation. */
 int ide_install_prepared(void);
 #endif

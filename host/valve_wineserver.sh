@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Optional disposable CI diagnostic. This compiles Valve's unmodified Unix
+# The Native installer and diagnostic VMs include Valve's unmodified Unix
 # wineserver component only. No Wine program is run on the image builder.
 set -euo pipefail
 export LC_ALL=C

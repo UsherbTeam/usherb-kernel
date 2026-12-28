@@ -23,6 +23,9 @@ struct ns_cred {
 static struct user_namespace user_spaces[SLOTS];
 static struct ns_cred credentials[SLOTS];
 static word identity_serial;
+/* Never recycle nsfs inodes while namespace handles may still exist.
+   Linux v6.12 reserves 0xEFFFFFFD for the initial user namespace. */
+static unsigned next_userns_ino = 0xf0000000U;
 
 static void inherit_identity(unsigned slot, unsigned leader)
 {
@@ -36,7 +39,7 @@ static void inherit_identity(unsigned slot, unsigned leader)
 static int unused_namespace(void)
 {
     if (process_uid() != DESKTOP_UID) return -1;
-    if (credentials[active].ns) return -28; /* maximum depth reached */
+    if (credentials[active].ns || next_userns_ino == UINT32_MAX) return -28;
     unsigned char used[SLOTS] = {0};
     for (unsigned i = 0; i < task_end; ++i)
         if (tasks[i].state != FREE) used[credentials[i].ns] = 1;
@@ -48,7 +51,7 @@ static int unused_namespace(void)
 static void install_namespace(unsigned slot, unsigned ns)
 {
     user_spaces[ns] = (struct user_namespace){
-        .serial = ++identity_serial, .creator = credentials[active].group_serial,
+        .serial = next_userns_ino++, .creator = credentials[active].group_serial,
         .inside = {UINT32_MAX, UINT32_MAX}
     };
     credentials[slot] = (struct ns_cred){
@@ -98,6 +101,8 @@ int userns_can_write(unsigned slot)
     const struct ns_cred *caller = &credentials[active];
     if (!ns || process_uid() != DESKTOP_UID ||
         tasks[slot].state == FREE || tasks[slot].state == ZOMBIE) return 0;
+    if (tasks[slot].leader != current.leader && !runtime_dumpable(tasks[slot].leader))
+        return 0;
     if (caller->ns == ns) return !!(caller->effective & (1UL << CAP_SYS_ADMIN));
     /* Only the creating process in the parent namespace. A reused PID
        or unrelated task with the same global UID is insufficient. */

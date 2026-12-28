@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Run under desktopuser on the native guest, once per ABI. */
 #define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -11,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
+#include <linux/nsfs.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -75,12 +78,25 @@ static void identity(uid_t u, gid_t g, int admin)
     CHECK(open("/dev/input/event0", O_RDONLY) == -1);
     CHECK(open("/etc/passwd", O_WRONLY) == -1 && open("/etc/shadow", O_RDONLY) == -1);
     CHECK(open("/proc/1/status", O_RDONLY) == -1);
+    CHECK(kill(1, 0) == -1 && errno == EPERM);
     CHECK(syscall(USHERB_ENTER_CONSOLE) < 0 && syscall(USHERB_ENTER_DESKTOP) < 0);
+}
+
+static ino_t namespace_id(const char *path)
+{
+    struct stat s;
+    CHECK(!lstat(path, &s) && S_ISLNK(s.st_mode));
+    CHECK(!stat(path, &s) && S_ISREG(s.st_mode) && s.st_ino);
+    char expected[32], actual[32];
+    int n = snprintf(expected, sizeof expected, "user:[%llu]", (unsigned long long)s.st_ino);
+    CHECK(readlink(path, actual, sizeof actual) == n && !memcmp(actual, expected, n));
+    return s.st_ino;
 }
 
 static void *sibling(void *arg)
 {
     CHECK(unshare(CLONE_NEWUSER) == -1 && errno == EINVAL);
+    CHECK(!prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
     return arg;
 }
 
@@ -95,6 +111,10 @@ static void mapped_child(const char *path)
         identity(65534, 65534, 1);
         CHECK(setuid(65534) == -1 && setuid(0) == -1);
         char ch;
+        CHECK(!prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
+        CHECK(namespace_id(SELF "ns/user") != 0xeffffffdU);
+        CHECK(write(pair[1], "p", 1) == 1 && read(pair[1], &ch, 1) == 1);
+        CHECK(!prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
         CHECK(write(pair[1], "r", 1) == 1 && read(pair[1], &ch, 1) == 1);
         identity(42, 43, 1);
         struct ucred peer;
@@ -107,7 +127,20 @@ static void mapped_child(const char *path)
     }
     close(pair[1]);
     char ch, name[64];
-    CHECK(read(pair[0], &ch, 1) == 1);
+    CHECK(read(pair[0], &ch, 1) == 1 && ch == 'p');
+    CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1);
+    snprintf(name, sizeof name, "/proc/%d/uid_map", pid);
+    CHECK(open(name, O_WRONLY) == -1);
+    snprintf(name, sizeof name, "/proc/%d/exe", pid);
+    CHECK(readlink(name, &ch, 1) == -1);
+    snprintf(name, sizeof name, "/proc/%d/ns/user", pid);
+    CHECK(open(name, O_RDONLY) == -1 && readlink(name, &ch, 1) == -1);
+    CHECK(write(pair[0], "x", 1) == 1 && read(pair[0], &ch, 1) == 1 && ch == 'r');
+    ino_t ino = namespace_id(name);
+    CHECK(ino != namespace_id(SELF "ns/user"));
+    int ns = file(name, O_RDONLY);
+    CHECK(ioctl(ns, NS_GET_NSTYPE, 0) == CLONE_NEWUSER);
+    CHECK(setns(ns, CLONE_NEWUSER) == -1);
     snprintf(name, sizeof name, "/proc/%d/uid_map", pid);
     expect(name, "");
     int stale = file(name, O_RDONLY);
@@ -131,11 +164,20 @@ static void mapped_child(const char *path)
     wait_ok(pid);
     CHECK(read(stale, &ch, 1) == -1);
     close(stale);
+    struct stat s;
+    CHECK(!fstat(ns, &s) && s.st_ino == ino);
+    close(ns);
 }
 
 static void mapped_self(const char *path)
 {
+    int old = file(SELF "ns/user", O_RDONLY);
     CHECK(!unshare(CLONE_NEWUSER));
+    struct stat s;
+    CHECK(!fstat(old, &s) && s.st_ino == 0xeffffffdU);
+    close(old);
+    ino_t ino = namespace_id(SELF "ns/user");
+    CHECK(ino != s.st_ino);
     identity(65534, 65534, 1);
     expect(SELF "setgroups", "allow\n");
     put(SELF "gid_map", "0 1000 1\n", EPERM);
@@ -169,10 +211,13 @@ static void mapped_self(const char *path)
     caps[0].effective |= ADMIN;
     caps[0].permitted |= ADMIN;
     CHECK(syscall(SYS_capset, &header, caps) == -1 && errno == EPERM);
+    CHECK(!prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
         identity(0, 0, 0);
+        CHECK(!prctl(PR_GET_DUMPABLE, 0, 0, 0, 0));
+        CHECK(namespace_id(SELF "ns/user") == ino);
         execl(path, path, "--dropped", (char *)NULL);
         CHECK(0);
     }
@@ -181,6 +226,7 @@ static void mapped_self(const char *path)
 
 int main(int argc, char **argv)
 {
+    CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1);
     if (argc == 2) {
         int nonroot = !strcmp(argv[1], "--nonroot");
         int mapped = !strcmp(argv[1], "--mapped");
@@ -200,6 +246,9 @@ int main(int argc, char **argv)
     CHECK(syscall(SYS_clone, mixed | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
     pthread_t t;
     CHECK(!pthread_create(&t, NULL, sibling, NULL) && !pthread_join(t, NULL));
+    CHECK(!prctl(PR_GET_DUMPABLE, 0, 0, 0, 0));
+    CHECK(prctl(PR_SET_DUMPABLE, 2, 0, 0, 0) == -1 && errno == EINVAL);
+    CHECK(!prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
     mapped_child(argv[0]);
     pid_t pid = fork();
     CHECK(pid >= 0);
@@ -208,6 +257,23 @@ int main(int argc, char **argv)
         _exit(0);
     }
     wait_ok(pid);
+#ifdef __i386__
+    pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!unshare(CLONE_NEWUSER));
+        put(SELF "uid_map", "65536 1000 1", 0);
+        put(SELF "setgroups", "deny", 0);
+        put(SELF "gid_map", "65537 1000 1", 0);
+        identity(65536, 65537, 1);
+        /* i386 syscall 106, 16-bit ownership fields at byte offset 12. */
+        unsigned short legacy[32];
+        CHECK(!syscall(SYS_stat, DESKTOP_HOME, legacy));
+        CHECK(legacy[6] == 65534 && legacy[7] == 65534);
+        _exit(0);
+    }
+    wait_ok(pid);
+#endif
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     printf("guest userns %zu OK\n", 8 * sizeof(void *));
     return 0;

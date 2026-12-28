@@ -41,7 +41,7 @@ enum {
 enum kind {
     FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, URANDOM_NODE, COMMAND, LINK_NODE, PIPE_NODE,
     PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE, INET_NODE,
-    RENDER_NODE, SIGNAL_NODE
+    RENDER_NODE, SIGNAL_NODE, NS_NODE, INOTIFY_NODE
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
        RDHUP = 0x2000 };
@@ -111,6 +111,19 @@ struct fifo {
 struct guest_link { char path[PATH], target[PATH]; uint32_t ino; };
 struct fifo_wait { struct file *file; int cloexec; unsigned epoch; };
 static void fifo_cancel(unsigned slot);
+/* Per-open inotify state shares the existing supervisor-only file pool.
+ * One extra record is reserved for reporting queue overflow. */
+enum { IN_GROUPS = 24, IN_MARKS = 64, IN_QUEUE = 128 };
+struct in_header { int32_t wd; uint32_t mask, cookie, len; };
+struct in_record { struct in_header header; char name[256]; };
+struct in_mark { char path[PATH]; int wd, dir; unsigned mask; };
+struct in_group {
+    unsigned next, count, pending, head, overflow, bytes;
+    int uid;
+    struct in_mark marks[IN_MARKS];
+    struct in_record queue[IN_QUEUE + 1];
+};
+static void notify_created(const char *path, int directory);
 struct desktop_files {
     struct context tasks[VFS_SLOTS];
     struct file open[NOPEN];
@@ -119,6 +132,8 @@ struct desktop_files {
     struct fifo_wait fifo_waits[VFS_SLOTS];
     unsigned nlocks;
     struct record_lock locks[NLOCK], staged[NLOCK + 2];
+    uint32_t watching, move_cookie;
+    struct in_group notify[IN_GROUPS];
 };
 _Static_assert(VFS_FILES_START < VFS_HOME_START &&
                sizeof(struct desktop_files) <= VFS_HOME_START - VFS_FILES_START,
@@ -189,6 +204,7 @@ static int may_change(const char *p) { (void)p; return 1; }
 #include "ipc.inc"
 #ifdef NATIVE_DESKTOP
 #include "signalfd.inc"
+#include "inotify.inc"
 #include "inet_vfs.inc"
 #include "pty.inc"
 #include "fifo.inc"
@@ -201,6 +217,7 @@ static int file_readable(struct file *f)
     if (!f) return -EBADF;
     if ((f->flags & 3) == 1) return 0;
 #ifdef NATIVE_DESKTOP
+    if (f->kind == INOTIFY_NODE) return table->notify[f->device].pending != 0;
     if (f->kind == SIGNAL_NODE) return runtime_signalfd(f->signal_mask, NULL);
     if (f->kind == INET_NODE) return ip_poll(f, IN) != 0;
     if (pt_fd(f)) return pt_readable(f);
@@ -239,7 +256,8 @@ static short file_poll(struct file *f, short events)
         return ready;
     }
 #ifdef NATIVE_DESKTOP
-    if (f->kind == SIGNAL_NODE) return file_readable(f) ? events & (IN | RDNORM) : 0;
+    if (f->kind == SIGNAL_NODE || f->kind == INOTIFY_NODE)
+        return file_readable(f) ? events & (IN | RDNORM) : 0;
     if (f->kind == INET_NODE) return ip_poll(f, events);
     if (pt_fd(f)) return pt_poll(f, events);
 #endif
@@ -272,6 +290,10 @@ static void release_file(struct file *f)
     f->lock = 0;
     unwatch(f);
 #ifdef NATIVE_DESKTOP
+    if (f->kind == INOTIFY_NODE) notify_close(f);
+    if (f->kind == FILE_NODE || f->kind == DIR_NODE || f->kind == PACKAGE_NODE)
+        notify_event(f->path, (f->flags & 3) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE,
+                     f->kind == DIR_NODE, 0);
     if (f->kind == INET_NODE) inet_close(f->inet.id);
     if (pt_fd(f)) pt_close(f);
 #endif
@@ -784,6 +806,15 @@ static const struct file *internal_file(const char *path)
     return NULL;
 }
 
+#ifdef NATIVE_DESKTOP
+static unsigned ns_handle_inode(const char *p)
+{
+    if (*p == '/') return proc_ns_inode(p);
+    const struct file *f = internal_file(p);
+    return f && f->kind == NS_NODE ? f->userns_serial : 0;
+}
+#endif
+
 /* Synthetic commands are visible to PATH lookup but have no file payload. */
 static int inspect(const char *path, size_t *size)
 {
@@ -890,8 +921,10 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
         if (pt_child(p)) return -EROFS;
 #endif
 #ifdef NATIVE_DESKTOP
-        if (home_path(p)) TRY(home_create(p, 0, mode & ~runtime_umask()));
-        else
+        if (home_path(p)) {
+            TRY(home_create(p, 0, mode & ~runtime_umask()));
+            notify_created(p, 0);
+        } else
 #endif
         TRY(status(fs_touch(p)));
         /* A new inode is empty. Do not truncate it again or flush a second
@@ -912,6 +945,16 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     }
     if (type == URANDOM_NODE && (flags & (3 | TRUNC))) return -EACCES;
 #ifdef NATIVE_DESKTOP
+    if (type == NS_NODE) {
+        if (flags & NOFOLLOW) return -ELOOP;
+        if (flags & (3 | TRUNC)) return -EROFS;
+        unsigned ino = ns_handle_inode(p);
+        if (!ino) return -ENOENT;
+        *f = (struct file){ .kind = NS_NODE, .refs = 1, .userns_serial = ino };
+        proc_ns_name(f->path, ino);
+        current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+        return fd;
+    }
     if (type == TTY_NODE) {
         unsigned device = pt_device(p);
         if (device == 0x502) return pt_open(1, 0, flags);
@@ -923,13 +966,13 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     }
 #endif
     if (type == COMMAND || type == SHM_NODE || type == SOCKET_NODE || type == INET_NODE ||
-        type == EPOLL_NODE || type == EVENT_NODE || type == SIGNAL_NODE)
+        type == EPOLL_NODE || type == EVENT_NODE || type == SIGNAL_NODE || type == INOTIFY_NODE)
         return -EACCES;
     if ((flags & (3 | TRUNC)) &&
         (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_write(p)))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3)) {
 #ifdef NATIVE_DESKTOP
-        if (home_path(p)) TRY(home_truncate(p, 0));
+        if (home_path(p)) TRY(notify_change(p, IN_MODIFY, home_truncate(p, 0)));
         else
 #endif
         TRY(status(fs_write(p, "")));
@@ -957,6 +1000,10 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     f->kind = type;
     proc_open_name(f, p);
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+#ifdef NATIVE_DESKTOP
+    if (type == FILE_NODE || type == DIR_NODE || type == PACKAGE_NODE)
+        notify_event(f->path, IN_OPEN, type == DIR_NODE, 0);
+#endif
     return fd;
 }
 
@@ -1082,6 +1129,10 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
 #ifdef NATIVE_DESKTOP
+    if (f->kind == INOTIFY_NODE) {
+        struct vector v = {(unsigned long)buf, count};
+        return writing ? -EBADF : notify_read(f, &v, 1, count);
+    }
     if (f->kind == SIGNAL_NODE) {
         struct vector v = {(unsigned long)buf, count};
         return signal_io(f, &v, 1, count, writing);
@@ -1092,7 +1143,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     }
 #endif
     if (!count && !(writing && f->kind == SOCKET_NODE)) return 0;
-    if (f->kind == RENDER_NODE) return -EINVAL;
+    if (f->kind == RENDER_NODE || f->kind == NS_NODE) return -EINVAL;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
 #ifdef NATIVE_DESKTOP
     if (pt_fd(f)) return ep_after_io(f, pt_io(f, buf, count, writing), writing);
@@ -1145,6 +1196,9 @@ static long transfer(int fd, char *buf, size_t count, int writing)
         if (count > length - f->pos) count = length - f->pos;
         memcpy(buf, data + f->pos, count);
         f->pos += count;
+#ifdef NATIVE_DESKTOP
+        if (count) notify_event(f->path, IN_ACCESS, 0, 0);
+#endif
         return count;
     }
 
@@ -1155,7 +1209,10 @@ static long transfer(int fd, char *buf, size_t count, int writing)
         if (writing && (f->flags & APPEND)) TRY(home_stat(f->path, &pos));
         long result = writing ? home_write(f->path, pos, buf, count) :
                                 home_read(f->path, pos, buf, count);
-        if (result > 0) f->pos = pos + result;
+        if (result > 0) {
+            f->pos = pos + result;
+            notify_event(f->path, writing ? IN_MODIFY : IN_ACCESS, 0, 0);
+        }
         return result;
     }
 #endif
@@ -1202,6 +1259,8 @@ static long transfer_vectors(int fd, struct file *f, size_t count, size_t bytes,
         }
         return proc_io(f, text, bytes, 1);
     }
+    if (f->kind == INOTIFY_NODE)
+        return writing ? -EBADF : notify_read(f, ipc->vectors, count, bytes);
     if (f->kind == SIGNAL_NODE)
         return signal_io(f, ipc->vectors, count, bytes, writing);
     if (f->kind == INET_NODE)
@@ -1234,7 +1293,9 @@ static long vectored(int fd, unsigned long p, size_t count, int writing)
 
 static int unseekable(const struct file *f)
 {
-    return f->kind == SIGNAL_NODE || f->kind == RENDER_NODE || f->kind == TTY_NODE ||
+    return f->kind == INOTIFY_NODE || f->kind == NS_NODE ||
+           f->kind == SIGNAL_NODE || f->kind == RENDER_NODE ||
+           f->kind == TTY_NODE ||
            f->kind == PIPE_NODE || f->kind == INPUT_NODE ||
            f->kind == SOCKET_NODE || f->kind == INET_NODE || f->kind == EPOLL_NODE || f->kind == EVENT_NODE;
 }
@@ -1316,6 +1377,14 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         s.mode = (EQ(p, INPUT_DIR) || proc_tree(p)) ? 0040555 : 0040755;
         s.links = 2; s.size = 1024; break;
     case PROC_NODE: s.mode = proc_can_write(p) ? 0100644 : 0100444; break;
+#ifdef NATIVE_DESKTOP
+    case NS_NODE:
+        s.dev = 9;
+        s.mode = 0100444;
+        s.ino = ns_handle_inode(p);
+        if (!s.ino) return -ENOENT;
+        break;
+#endif
     case INPUT_NODE:
         s.mode = 0020444;
         s.rdev = (13u << 8) | (64u + input_device(p)); /* Linux evdev */
@@ -1353,7 +1422,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
 #endif
         s.dev = 5; s.links = 0; s.blksize = 4096; break;
     case INET_NODE: case SOCKET_NODE: s.mode = 0140777; s.dev = 6; s.blksize = 4096; break;
-    case SIGNAL_NODE: case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
+    case INOTIFY_NODE: case SIGNAL_NODE: case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
     case COMMAND: s.mode = 0100755; break;
     case PACKAGE_NODE:
         s.dev = 4;
@@ -1382,6 +1451,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     else if (proc_lookup(p, &view)) s.uid = s.gid = process_uid_at(view.leader);
     else if (*p != '/') s.uid = s.gid = process_uid();
     if (type == FILE_NODE && EQ(p, "/etc/shadow")) s.mode = 0100600;
+    if (type == NS_NODE) s.uid = s.gid = 0;
     s.uid = process_map_id(s.uid, 0);
     s.gid = process_map_id(s.gid, 1);
     if (s.dev == 8) {
@@ -1590,7 +1660,7 @@ static void emit_entry(const char *name, int is_dir)
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
     if (listing.proc_dir && name[0] != '.' &&
         (fd_dir(listing.proc_dir) || EQ(name, "self") || EQ(name, "thread-self") ||
-         EQ(name, "exe") || EQ(name, "cwd")))
+         EQ(name, "exe") || EQ(name, "cwd") || EQ(name, "user")))
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
 #ifdef NATIVE_DESKTOP
@@ -1624,6 +1694,9 @@ static long entries(int fd, unsigned long buf, size_t count)
     TRY(vfs_list(f->path, emit_entry));
     if (listing.full && !listing.used) return -EINVAL;
     if (listing.index > listing.skip) f->pos = listing.index - listing.full;
+#ifdef NATIVE_DESKTOP
+    if (listing.used) notify_event(f->path, IN_ACCESS, 1, 0);
+#endif
     return listing.used;
 }
 
@@ -1753,6 +1826,8 @@ static long terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    /* Linux include/uapi/linux/nsfs.h, NS_GET_NSTYPE. */
+    if (f->kind == NS_NODE) return request == 0xb703 ? 0x10000000 : -ENOTTY;
     if (f->kind == RENDER_NODE) {
         /* No fbdev mode, drawing, memory mapping or raw command interface.
            Kernel execution is serialized with display_release and modesets. */
@@ -1774,6 +1849,12 @@ static long terminal(int fd, unsigned request, unsigned long arg)
         return 0;
     }
 #ifdef NATIVE_DESKTOP
+    if (f->kind == INOTIFY_NODE && request == 0x541b) {
+        if (!user_writable(arg, sizeof(int))) return -EFAULT;
+        int available = table->notify[f->device].bytes;
+        memcpy((void *)arg, &available, sizeof available);
+        return 0;
+    }
     if (f->kind == INET_NODE && request == 0x541b) {
         if (!user_writable(arg, sizeof(int))) return -EFAULT;
         inet_pump();
@@ -1903,12 +1984,16 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 88: case 266: { /* symlink / symlinkat */
         char path[PATH];
         TRY(user_path(nr == 88 ? CWD : (int)b, nr == 88 ? b : c, 0, path, RES_ENTRY));
-        return guest_link_create(path, a);
+        TRY(guest_link_create(path, a));
+        notify_created(path, 0);
+        return 0;
     }
     case 133: case 259: { /* mknod / mknodat: desktop FIFO only */
         char path[PATH];
         TRY(user_path(nr == 133 ? CWD : fd, nr == 133 ? a : b, 0, path, RES_ENTRY));
-        return fifo_create(path, nr == 133 ? b : c);
+        TRY(fifo_create(path, nr == 133 ? b : c));
+        notify_created(path, 0);
+        return 0;
     }
     case 90: case 91: case 268: case 452: { /* chmod family */
         char path[PATH];
@@ -1924,7 +2009,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                 return 0;
             }
             if (file->kind != FILE_NODE && file->kind != DIR_NODE) return -EOPNOTSUPP;
-            return home_path(file->path) ? home_chmod(file->path, b) : -EROFS;
+            return home_path(file->path) ?
+                notify_change(file->path, IN_ATTRIB, home_chmod(file->path, b)) : -EROFS;
         }
         if (nr == 452 && (d & ~0x1100UL)) return -EINVAL;
         TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
@@ -1941,7 +2027,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             pts->pairs[device - 0x8800u].mode = (nr == 90 ? b : c) & 07777;
             return 0;
         }
-        if (home_path(path)) return home_chmod(path, nr == 90 ? b : c);
+        if (home_path(path)) return notify_change(path, IN_ATTRIB, home_chmod(path, nr == 90 ? b : c));
         size_t bytes;
         int kind = inspect(path, &bytes);
         return kind < 0 ? kind : -EROFS;
@@ -1963,6 +2049,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
             if (link == &disk_link) return home_remove(path, 0);
             memset(link, 0, sizeof *link);
+            notify_event(path, IN_DELETE, 0, 0);
             return 0;
         }
         struct channel *q = fifo_find(path);
@@ -1971,6 +2058,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
             fifo_meta(q)->path[0] = 0;
             fifo_idle(q);
+            notify_event(path, IN_DELETE, 0, 0);
             return 0;
         }
         struct binding *bound = bound_name(path);
@@ -1986,14 +2074,15 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         char path[PATH];
         TRY(user_path(CWD, a, 0, path, 0));
         if (!may_change(path)) return -EACCES;
-        return home_path(path) ? home_truncate(path, b) : -EOPNOTSUPP;
+        return home_path(path) ? notify_change(path, IN_MODIFY, home_truncate(path, b)) : -EOPNOTSUPP;
     }
 #endif
     case 77: /* ftruncate */
 #ifdef NATIVE_DESKTOP
         if (file && file->kind == FILE_NODE && !may_change(file->path)) return -EACCES;
         if (file && file->kind == FILE_NODE && home_path(file->path))
-            return (file->flags & 3) ? home_truncate(file->path, b) : -EINVAL;
+            return (file->flags & 3) ?
+                notify_change(file->path, IN_MODIFY, home_truncate(file->path, b)) : -EINVAL;
 #endif
         return shm_resize(file, b);
     case 157: return proc_prctl(a, b); /* per-thread name */
@@ -2006,6 +2095,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 213: return (int)a > 0 ? epoll_open(0) : -EINVAL;
     case 233: return epoll_control(fd, b, c, d);
 #ifdef NATIVE_DESKTOP
+    case 253: return notify_open(0); /* inotify_init */
+    case 254: return notify_add(fd, b, c);
+    case 255: return notify_rm(fd, (int)b);
+    case 294: return notify_open(a); /* inotify_init1 */
     case 282: return signal_fd(fd, b, c, 0);
     case 289: return signal_fd(fd, b, c, (unsigned)d);
 #endif
@@ -2120,7 +2213,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (target || tty_device(path) || framebuffer(path) || render_device(path) || urandom(path) || command(path) ||
             virtual_dir(path) || package_file(path, &unused)) return -EEXIST;
 #ifdef NATIVE_DESKTOP
-        if (home_path(path)) return home_create(path, 1, b & ~runtime_umask());
+        if (home_path(path)) {
+            TRY(home_create(path, 1, b & ~runtime_umask()));
+            notify_created(path, 1);
+            return 0;
+        }
 #endif
         return status(fs_mkdir(path));
     }
@@ -2128,7 +2225,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (nr == 263 && b) return -EOPNOTSUPP;
         if (proc_tree(path)) return -EROFS;
         struct binding *binding = bound_name(path);
-        if (binding) { memset(binding, 0, sizeof *binding); return 0; }
+        if (binding) {
+            memset(binding, 0, sizeof *binding);
+#ifdef NATIVE_DESKTOP
+            notify_event(path, IN_DELETE, 0, 0);
+#endif
+            return 0;
+        }
         if (input_child(path)) return input_device(path) >= 0 ? -EACCES : -ENOENT;
 #ifdef NATIVE_DESKTOP
         if (pt_child(path)) return pt_device(path) ? -EACCES : -ENOENT;

@@ -245,6 +245,11 @@ static long invoke32(struct regs *r)
         }
         return file_result32(a, poll_result(vfs_epoll((int)a, b, (int)c), timeout));
     }
+    /* Fixed-width Linux inotify records are identical on i386 and x86-64. */
+    case 291: return vfs_call(253, 0, 0, 0, 0, 0, 0);
+    case 292: return vfs_call(254, a, b, c, 0, 0, 0);
+    case 293: return vfs_call(255, a, b, 0, 0, 0, 0);
+    case 332: return vfs_call(294, a, 0, 0, 0, 0, 0);
     case 321: return vfs_call(282, a, b, c, 0, 0, 0); /* signalfd */
     case 327: return vfs_call(289, a, b, c, d, 0, 0); /* signalfd4 */
     case 323: return vfs_call(284, a, 0, 0, 0, 0, 0);
@@ -321,7 +326,7 @@ static long invoke32(struct regs *r)
     case 42: return vfs_call(22, a, 0, 0, 0, 0, 0);
     case 54: /* Only identical wire layouts; fb_fix_screeninfo is different. */
         if (b != 0x5401 && b != 0x540f && b != 0x5413 && b != 0x541b &&
-            b != 0x5421 && b != 0x5429 && b != 0x802c542a) return -25;
+            b != 0x5421 && b != 0x5429 && b != 0xb703 && b != 0x802c542a) return -25;
         return vfs_call(16, a, b, c, 0, 0, 0);
     case 324: return vfs_call(285, a, b, (d << 32) | c, (f << 32) | e, 0, 0);
     case 55: case 221:

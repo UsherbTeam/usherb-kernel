@@ -19,10 +19,16 @@ def report():
         lines.append(f"{name:13} {results[0]:12} {results[1]:12} {results[2]}")
     lines += ["", "Firefox local HTML on direct launch     "
               + ("PASS" if (BUILD / "firefox.url-ok").is_file() else "UNCONFIRMED"),
+              "Native CD, pre-write registration, boot "
+              + ("PASS" if (BUILD / "native-install-ok").is_file() else "UNCONFIRMED"),
               "Native accounts and second login        "
               + ("PASS" if (BUILD / "accounts-ok").is_file() else "UNCONFIRMED"),
+              "File and directory events, i386 + amd64 "
+              + ("PASS" if (BUILD / "inotify-ok").is_file() else "UNCONFIRMED"),
               "D-Bus session ListNames and shutdown    "
               + ("PASS" if (BUILD / "dbus-ok").is_file() else "UNCONFIRMED"),
+              "Valve wineserver IPC as UID 1000       "
+              + ("PASS" if (BUILD / "valve-wine-ok").is_file() else "UNCONFIRMED"),
               "Proton 11 launcher and lock (no game)   "
               + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),
               "User namespace ID maps and restrictions "

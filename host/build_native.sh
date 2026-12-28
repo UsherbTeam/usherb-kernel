@@ -25,7 +25,7 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/epollet.c -o build/epollet
 gcc -O2 -Wall -Wextra -m32 -fPIE -pie tests/epollet.c -o build/epollet32
 ./build/epollet
 ./build/epollet32
-for test in pty home guest_script resources lock memfd pair wake urandom fdcookie sigchld signalfd spawn stackattrs; do
+for test in pty home guest_script resources lock memfd pair wake urandom fdcookie sigchld signalfd inotify spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \
@@ -35,6 +35,7 @@ for test in clock32 socket32 valve32 signals32 inet32; do
     gcc -m32 -O2 -pthread -Wall -Wextra -fPIE -pie tests/$test.c -o build/$test
 done
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie -pthread tests/signalfd.c -o build/signalfd32
+gcc -m32 -O2 -Wall -Wextra -fPIE -pie -pthread tests/inotify.c -o build/inotify32
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/crossmsg.c -o build/crossmsg32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/crossmsg.c -o build/crossmsg
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
@@ -69,8 +70,18 @@ g++ -std=c++17 -fPIC -no-pie -O2 tests/kpty.cpp -o build/kptytest \
 # matching glibc locale, without copying the runner's shared locale archive.
 mkdir -p build/en_US.utf8
 localedef --no-archive -i en_US -f UTF-8 build/en_US.utf8
+if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
+    timeout 8m bash host/valve_wineserver.sh
+fi
 python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img
 gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/home_map.c -o build/home-map-test
 ./build/home-map-test build/home.img
 python3 host/native_vm.py "${NATIVE_RAM_MIB:-8192}"
+if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
+    for vm in build/native build/native-setup; do
+        cp build/valve-wine-source.tar.gz "$vm/"
+        mkdir "$vm/valve-wine-notices"
+        cp build/valve-wine/{AUTHORS,SOURCE,LICENSE,COPYING.LIB} "$vm/valve-wine-notices/"
+    done
+fi

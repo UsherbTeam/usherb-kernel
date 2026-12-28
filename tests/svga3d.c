@@ -14,7 +14,9 @@ static struct fb3d_clip_vertex clip[3 * FB3D_MAX_TRIANGLES];
 static uint32_t image[800 * 600];
 static unsigned want_width = 256, want_height = 256;
 static struct fb3d_frame *active_frame = &frame;
-static unsigned selected, devcap, batches, updates, kicks;
+static unsigned selected, batches, updates, kicks;
+static uint32_t devcaps[82];
+static unsigned want_depth = 9;
 static uint32_t last_update[4];
 enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE };
 static enum behavior behavior;
@@ -77,7 +79,11 @@ static void consume(void)
         switch (cmd) {
         case 1040: /* one face and one mip */
             assert(bytes == 48 && b[3] == 1 && b[11] == 1);
-            if (b[0] != 3) assert(b[9] == want_width && b[10] == want_height + 8);
+            assert(b[0] == surfaces + 1);
+            if (b[0] == 1) assert(b[1] == 64 && b[2] == 2);
+            if (b[0] == 2) assert(b[1] == 128 && b[2] == want_depth);
+            if (b[0] == 3) assert(b[1] == 16 && b[2] == 37 && b[10] == 1);
+            else assert(b[9] == want_width && b[10] == want_height + 8);
             ++surfaces;
             break;
         case 1041:
@@ -148,7 +154,11 @@ static void consume(void)
 static uint32_t in32(uint16_t p)
 {
     assert(p == port + 1);
-    return selected == 52 ? devcap : registers[selected];
+    if (selected == 52) {
+        assert(registers[52] < 82);
+        return devcaps[registers[52]];
+    }
+    return registers[selected];
 }
 
 static void out32(uint16_t p, uint32_t value)
@@ -204,10 +214,43 @@ int main(void)
     ring[35] = 0;
     assert(request() == -95);
     ring[35] = 1;
+    assert(request() == -95); /* no shader versions */
+    ring[32] = 8;
+    ring[36] = 4;
+    ring[37] = 5;  /* VS 2.0 */
+    ring[38] = 6;
+    ring[39] = 9;  /* PS 1.4 */
+    assert(request() == -95);
+    ring[39] = 11; /* PS 2.0, default legacy color/depth ops */
     assert(!request() && !frame.fence && !batches);
+    ring[32] = 10;
+    ring[40] = 33;
+    ring[41] = 1; /* A8R8G8B8 sampled only */
+    assert(request() == -95);
+    ring[41] = 8;
+    assert(!request());
+    ring[40] = 44;
+    ring[41] = 0;
+    assert(request() == -95 && !failed3d);
     registers[CAPS] |= SVGA_CAP_GBOBJECTS;
     assert(request() == -95);
-    devcap = 1;
+    devcaps[0] = 1;
+    devcaps[4] = 3;
+    devcaps[6] = 11;
+    devcaps[33] = 8;
+    devcaps[44] = 64;
+    assert(request() == -95); /* VS 1.1 cannot execute vs_2_0 */
+    devcaps[4] = 5;
+    devcaps[6] = UINT32_MAX;
+    assert(request() == -95);
+    devcaps[6] = 11;
+    devcaps[33] = 1;
+    assert(request() == -95);
+    devcaps[33] = 8;
+    devcaps[44] = 0;
+    assert(request() == -95 && !failed3d && !batches && !kicks);
+    devcaps[44] = 64;
+    assert(!request() && !frame.fence);
     ring[4] &= ~1u;
     assert(request() == -95);
     ring[4] |= 1;
@@ -279,6 +322,9 @@ int main(void)
            vram[FB_MAX_BYTES / 4] == 0xbf800000 &&
            vram[FB_MAX_BYTES / 4 + 3] == 0x40000000);
     assert(image[0] == 0xffabcdef && image[800 * 600 - 1] == 0xff000000);
+    devcaps[44] = 0;
+    devcaps[81] = 64; /* only the alternate 24/8 format permits depth use */
+    want_depth = 120;
     sized.width = want_width = 513;
     sized.height = want_height = 257;
     sized.frame.count = 1;

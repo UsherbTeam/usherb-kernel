@@ -89,6 +89,12 @@ static long cap_bound(unsigned operation, word bit)
 
 static long desktop_prctl(unsigned op, word b, word c, word d, word e)
 {
+    if (op == 3) return runtime_dumpable(current.leader); /* PR_GET_DUMPABLE */
+    if (op == 4) { /* PR_SET_DUMPABLE, Linux kernel/sys.c */
+        if (b > 1) return -22;
+        runtime_set_dumpable(b);
+        return 0;
+    }
     if (op == 23 || op == 24) return cap_bound(op, b);
     if (process_uid() != DESKTOP_UID)
         return vfs_call(157, op, b, c, d, e, 0);

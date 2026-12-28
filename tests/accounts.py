@@ -2,6 +2,7 @@
 """Test registration via the same serial console as an interactive install."""
 from pathlib import Path
 import os
+import re
 import secrets
 import subprocess
 from boot import PROMPT
@@ -77,7 +78,8 @@ def test(session, machine):
     with session(system=system, credentials=creds, negative=True) as vm:
         vm.run("id -u", "0")
         vm.run("grep -q '^tester:x:1000:1000:' /etc/passwd && echo provisioned", "provisioned")
-        vm.run("read mid < /etc/machine-id && echo ${#mid}", "32")
+        identity = vm.run("cat /etc/machine-id").splitlines()[1]
+        assert re.fullmatch("[0-9a-f]{32}", identity)
         send(vm, b"halt")
         vm.expect(b"Usherb halted.\r\n", timeout=40)
     with system.open("rb") as disk:
@@ -90,6 +92,9 @@ def test(session, machine):
         for cmd, expected in (
                 (b"id -u", "1000"),
                 (b"echo $USER", USER),
+                (b"cat /etc/machine-id", identity),
+                (b"dbus-send --session --print-reply --reply-timeout=5000 --dest=org.freedesktop.DBus "
+                 b"/org/freedesktop/DBus org.freedesktop.DBus.ListNames && echo bus-ready", "bus-ready"),
                 (b"desktopuser /usr/bin/id -un", USER),
                 (b"echo $HOME", "/home/guest"),
                 (b"if read pw < /etc/shadow; then echo exposed; else echo protected; fi", "protected"),
@@ -111,4 +116,23 @@ def test(session, machine):
         send(vm, b"sleep 60 & exit 111")
         tail = vm.expect(b"Usherb halted.\r\n", timeout=45)
         assert "usherb login:" not in tail and "recovery console" not in tail
+        assert "Usherb: console stopped" in tail
+    # Damage a detached test database. Startup must neither enroll again nor
+    # open the development console, even when the expected marker is absent.
+    from boot import boot
+    with system.open("r+b") as disk:
+        disk.seek(-(4 << 20), os.SEEK_END)
+        offset = disk.read().index(b"root:$2b$10$")
+        disk.seek(offset - (4 << 20), os.SEEK_END)
+        disk.write(b"X")
+    args = ["-nic", "none"]
+    for i, name in enumerate(("Packages", "Home", "Desktop"), 1):
+        path = machine / (name + "-flat.vmdk")
+        args += ["-drive", f"file={path},format=raw,if=ide,index={i},snapshot=on"]
+    with boot(system, video="vmware", iso=None, network=args,
+              memory=(machine / "RAM").read_text().strip() + "M") as vm:
+        out = vm.expect(b"Usherb halted.\r\n", timeout=90, sensitive=True)
+        assert "Invalid account record." in out
+        assert all(t not in out for t in ("System installation", "usherb login:",
+                                           "recovery console", "root@usherb:"))
     print("Installer rejected invalid credentials, protected secrets and kept UID 1000 after restart")

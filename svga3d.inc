@@ -27,6 +27,7 @@
 /*
  * Copyright 1998-2021 VMware, Inc.
  * Copyright 2012-2021 VMware, Inc.
+ * Copyright 2007-2014 VMware, Inc. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person
  * obtaining a copy of this software and associated documentation
@@ -73,6 +74,17 @@
 #define SVGA_FIFO_CAP_3D_HWVERSION_REVISED (1 << 8)
 #define SVGA3D_HWVERSION_WS8_B1 0x00020001
 #define SVGA3D_DEVCAP_3D 0
+#define SVGA3D_DEVCAP_VERTEX_SHADER_VERSION 4
+#define SVGA3D_DEVCAP_FRAGMENT_SHADER_VERSION 6
+#define SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8 33
+#define SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8 44
+#define SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT 81
+#define SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET 0x08
+#define SVGA3DFORMAT_OP_ZSTENCIL 0x40
+/* Mesa 24.0.0 src/gallium/drivers/svga/include/svga3d_shaderdefs.h.
+ * The VS and PS version fields use different enum scales. */
+#define SVGA3DVSVERSION_20 5
+#define SVGA3DPSVERSION_20 11
 
 enum {
     SVGA_CMD_FENCE = 30,
@@ -92,6 +104,7 @@ enum {
     SVGA_3D_CMD_DRAW_PRIMITIVES = 1063,
 
     SVGA3D_A8R8G8B8 = 2, SVGA3D_Z_D24S8 = 9, SVGA3D_BUFFER = 37,
+    SVGA3D_Z_D24S8_INT = 120,
     SVGA3D_SURFACE_HINT_VERTEXBUFFER = 1 << 4,
     SVGA3D_SURFACE_HINT_RENDERTARGET = 1 << 6,
     SVGA3D_SURFACE_HINT_DEPTHSTENCIL = 1 << 7,
@@ -122,10 +135,14 @@ _Static_assert(((FB_MAX_BYTES + PAGE - 1) & ~(PAGE - 1u)) <= VERTEX_OFFSET &&
                (3 * FB3D_MAX_TRIANGLES + 6) * VERTEX_BYTES <= PIXEL_OFFSET - VERTEX_OFFSET &&
                PIXEL_OFFSET + MAX_WORDS * 4 <= FB_WINDOW, "3D VRAM layout");
 
+struct formats3d {
+    uint32_t vs, ps, color, depth, depth_int;
+};
+
 /* On pre-GBOBJECTS devices capabilities are variable-length FIFO records
  * in dwords. Check the entire record before accessing a pair. Register 16
  * (SVGA_FIFO_DEAD) contains arbitrary host data, not a device error bit. */
-static int legacy_3d_enabled(void)
+static int legacy_3d_enabled(struct formats3d *fmt)
 {
     unsigned end = SVGA_FIFO_GUEST_3D_HWVERSION;
     for (unsigned pos = SVGA_FIFO_3D_CAPS; pos < end; ) {
@@ -133,8 +150,21 @@ static int legacy_3d_enabled(void)
         if (length < 2 || length > end - pos) return 0;
         if (queue[pos + 1] == SVGA3D_FIFO_CAPS_RECORD_DEVCAPS) {
             if (length & 1) return 0;
-            for (unsigned i = pos + 2; i < pos + length; i += 2)
-                if (queue[i] == SVGA3D_DEVCAP_3D) return queue[i + 1] == 1;
+            /* The 3D enable bit alone says nothing about the render
+               target, depth surface or vertex/fragment programs. */
+            int enabled = 0;
+            for (unsigned i = pos + 2; i < pos + length; i += 2) {
+                uint32_t value = queue[i + 1];
+                switch (queue[i]) {
+                case SVGA3D_DEVCAP_3D: enabled = value == 1; break;
+                case SVGA3D_DEVCAP_VERTEX_SHADER_VERSION: fmt->vs = value; break;
+                case SVGA3D_DEVCAP_FRAGMENT_SHADER_VERSION: fmt->ps = value; break;
+                case SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8: fmt->color = value; break;
+                case SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8: fmt->depth = value; break;
+                case SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT: fmt->depth_int = value; break;
+                }
+            }
+            return enabled;
         }
         pos += length;
     }
@@ -143,7 +173,13 @@ static int legacy_3d_enabled(void)
 
 static int failed3d;
 
-static int render_caps(struct fb3d_frame *frame)
+static uint32_t read_devcap3d(unsigned id)
+{
+    set(SVGA_REG_DEV_CAP, id);
+    return reg(SVGA_REG_DEV_CAP);
+}
+
+static int render_caps(struct fb3d_frame *frame, unsigned *depth)
 {
     frame->caps = frame->fifo_caps = frame->hw_version = frame->fence = 0;
     if (!running || !queue) return -95; /* EOPNOTSUPP */
@@ -155,19 +191,38 @@ static int render_caps(struct fb3d_frame *frame)
         device.vram_bytes < FB_WINDOW) return -95;
     if (failed3d) return -5;
 
+    /* As in Mesa 24.0.0 svga_format.c, the original A8R8G8B8 and D24S8
+       operations are implicit when absent from a legacy capability list.
+       An explicit zero or an unsupported shader version must be respected. */
+    struct formats3d fmt = {.color = SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET,
+                            .depth = SVGA3DFORMAT_OP_ZSTENCIL};
     if (frame->caps & SVGA_CAP_GBOBJECTS) {
         /* Modern hardware reports capabilities through the selector.
          * No MOB mappings or DirectX command buffers are requested. */
-        set(SVGA_REG_DEV_CAP, SVGA3D_DEVCAP_3D);
-        if (reg(SVGA_REG_DEV_CAP) != 1) return -95;
+        if (read_devcap3d(SVGA3D_DEVCAP_3D) != 1) return -95;
+        fmt.vs = read_devcap3d(SVGA3D_DEVCAP_VERTEX_SHADER_VERSION);
+        fmt.ps = read_devcap3d(SVGA3D_DEVCAP_FRAGMENT_SHADER_VERSION);
+        fmt.color = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8);
+        fmt.depth = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8);
+        if (!(fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
+            fmt.depth_int = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT);
         frame->hw_version = SVGA3D_HWVERSION_WS8_B1;
     } else {
         unsigned index = (frame->fifo_caps & SVGA_FIFO_CAP_3D_HWVERSION_REVISED)
                          ? SVGA_FIFO_3D_HWVERSION_REVISED : SVGA_FIFO_3D_HWVERSION;
         frame->hw_version = queue[index];
         if (frame->hw_version < SVGA3D_HWVERSION_WS8_B1 ||
-            frame->hw_version == UINT32_MAX || !legacy_3d_enabled()) return -95;
+            frame->hw_version == UINT32_MAX || !legacy_3d_enabled(&fmt)) return -95;
     }
+    if (fmt.vs < SVGA3DVSVERSION_20 || fmt.vs == UINT32_MAX ||
+        fmt.ps < SVGA3DPSVERSION_20 || fmt.ps == UINT32_MAX ||
+        fmt.color == UINT32_MAX || !(fmt.color & SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET))
+        return -95;
+    if (fmt.depth != UINT32_MAX && (fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
+        *depth = SVGA3D_Z_D24S8;
+    else if (fmt.depth_int != UINT32_MAX && (fmt.depth_int & SVGA3DFORMAT_OP_ZSTENCIL))
+        *depth = SVGA3D_Z_D24S8_INT;
+    else return -95;
     return 0;
 }
 
@@ -215,7 +270,7 @@ static void vertex3d(volatile uint32_t *v, int x, int y, int z, uint32_t rgb)
              SVGA3D_PRIMITIVE_TRIANGLELIST,count,UINT32_MAX,0,0,0,0)
 
 static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
-                     unsigned width, unsigned height)
+                     unsigned width, unsigned height, unsigned depth)
 {
     unsigned rows = height + CHECK_ROWS;
     unsigned vertex_bytes = count * 3 * VERTEX_BYTES;
@@ -224,7 +279,7 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
         PACKET3D(CONTEXT_DEFINE, CTX3D),
         SURFACE3D(COLOR3D, SVGA3D_SURFACE_HINT_RENDERTARGET, SVGA3D_A8R8G8B8,
                   width,rows),
-        SURFACE3D(DEPTH3D, SVGA3D_SURFACE_HINT_DEPTHSTENCIL, SVGA3D_Z_D24S8,
+        SURFACE3D(DEPTH3D, SVGA3D_SURFACE_HINT_DEPTHSTENCIL, depth,
                   width,rows),
         SURFACE3D(VB3D, SVGA3D_SURFACE_HINT_VERTEXBUFFER, SVGA3D_BUFFER, total_bytes,1),
         DMA3D(VERTEX_OFFSET, total_bytes, VB3D, SVGA3D_WRITE_HOST_VRAM, total_bytes,1),
@@ -300,7 +355,8 @@ static int render_memory(unsigned long addr, unsigned long bytes, int writing)
     return writing ? user_writable(addr, bytes) : user_ok(addr, bytes);
 }
 
-static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned height, int sized)
+static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned height,
+                        unsigned depth, int sized)
 {
     if (frame->count > (sized ? FB3D_MAX_TRIANGLES : FB3D_TRIANGLES)) return -22;
     unsigned stride = sized ? sizeof(struct fb3d_clip_vertex) : sizeof(struct fb3d_vertex);
@@ -358,7 +414,7 @@ static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned heigh
     /* Clear old data before any DMA so a short write cannot expose a
        previous client's frame. The marker has a nonzero alpha byte. */
     memset((void *)output, 0, width * (height + CHECK_ROWS) * 4);
-    int rc = submit_3d(frame->count, background, sequence, width, height);
+    int rc = submit_3d(frame->count, background, sequence, width, height, depth);
     unsigned check = (height + CHECK_ROWS / 2) * width;
     if (!rc && (output[check + width / 2] != marker ||
                 output[check + 2] != background)) rc = -5;
@@ -389,7 +445,8 @@ static int render_request(unsigned long arg, int sized)
     unsigned bytes = sized ? sizeof request : sizeof *frame;
     if (!render_memory(arg, bytes, 0) || !render_memory(arg, bytes, 1)) return -14;
     memcpy(&request, (const void *)arg, bytes);
-    int rc = render_caps(frame);
+    unsigned depth = 0;
+    int rc = render_caps(frame, &depth);
     if (!rc && frame->count) {
         unsigned w = request.width, h = request.height;
         if (w < 64 || w > FB3D_MAX_WIDTH || h < 64 || h > FB3D_MAX_HEIGHT)
@@ -399,7 +456,7 @@ static int render_request(unsigned long arg, int sized)
                                       : arg - frame->pixels < 4 * w * h)
             rc = -22;
         else
-            rc = render_frame(frame, w, h, sized);
+            rc = render_frame(frame, w, h, depth, sized);
     }
     memcpy((void *)arg, &request, bytes);
     return rc;
