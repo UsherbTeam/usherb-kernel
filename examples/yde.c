@@ -1583,7 +1583,7 @@ static int ui_key(const struct input_event *event)
     } else if (menu) {
         if (code == KEY_UP) menu_step(-1);
         else if (code == KEY_DOWN || code == KEY_TAB) menu_step(1);
-        else if (code == KEY_ENTER && value == 1) return choose(sel);
+        else if ((code == KEY_ENTER || code == KEY_KPENTER) && value == 1) return choose(sel);
         else if (value == 1 && (code == KEY_ESC || (menu != MENU_MAIN && code == KEY_LEFT)))
             menu_back();
         else if (value == 1 && menu == MENU_MAIN && code == KEY_RIGHT) {

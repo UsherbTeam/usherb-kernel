@@ -5,7 +5,7 @@ import tempfile
 
 from native import session
 from qt import check_pixels
-from yde import ACCENT, FOCUSED, exit_yde, key, launch, menu, serial_exit, text_samples
+from yde import ACCENT, FOCUSED, exit_yde, key, launch, menu, select_menu, serial_exit, text_samples
 
 
 def run_window_exit(vm):
@@ -28,7 +28,8 @@ def run_window_exit(vm):
     vm.process.stdin.flush()
     warning = text_samples("Не сохранено", 480, 484, ink=ACCENT)
     check_pixels(vm, "serial exit warning", draft + warning)
-    menu(vm, 1)
+    select_menu(vm, 1)
+    key(vm, "kp_enter")
     check_pixels(vm, "returned to files", [(614, 108, FOCUSED)])
     menu(vm, 7)
     check_pixels(vm, "fresh warning after working in another window", draft + warning)
@@ -38,10 +39,7 @@ def run_window_exit(vm):
     # Queue Enter, then Alt+F4 in one PS/2 burst, before Qt has mapped its
     # first toplevel. Normal waitpid status and a responsive editor are both
     # required. A hidden or abandoned process cannot satisfy this check.
-    key(vm, "f1")
-    for _ in range(4):
-        key(vm, "up")
-    check_pixels(vm, "Qt plot selected", [(274, 363, ACCENT)])
+    select_menu(vm, 5)
     keys = [("ret", True), ("ret", False), ("alt", True), ("f4", True),
             ("f4", False), ("alt", False)]
     vm.qmp("input-send-event", events=[

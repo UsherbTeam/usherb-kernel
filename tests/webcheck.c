@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include "../examples/guest_network.h"
 
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "webcheck failed line %d: %s (errno %d)\n", __LINE__, #test, errno); \
@@ -169,7 +170,10 @@ static void https(void)
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
-    if (argc == 1) https();
+    if (argc == 1) {
+        if (!guest_network_ready()) return 1;
+        https();
+    }
     else if (argc == 3 && !strcmp(argv[1], "--fixture") && atoi(argv[2]) > 0)
         fixture(argv[2]);
     else return 2;

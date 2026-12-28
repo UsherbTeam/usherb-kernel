@@ -39,6 +39,10 @@ def session(home=None, video="vmware", expect_home=True, nat=False):
         if mounted != expect_home:
             raise AssertionError(f"Unexpected Home disk mount status {mounted}")
         try:
+            if nat:
+                # The guest boots independently of the DHCP exchange.
+                from internet import await_interface
+                await_interface(vm, "nameserver ")
             yield vm
         finally:
             trace = Path("trace.bin").read_bytes()
@@ -165,7 +169,8 @@ def observe_steam(vm, download=False, reuse=False):
             raise RuntimeError("Kernel failure or excessive output during bootstrap")
         if download and not watching and b"Starting Valve bootstrap on Usherb" in log:
             watching = True
-            deadline = time.monotonic() + 180
+            # The signed updater fetches about 500 MiB, then unpacks it.
+            deadline = time.monotonic() + 420
         if log.endswith(PROMPT):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
@@ -176,6 +181,9 @@ def observe_steam(vm, download=False, reuse=False):
         progress = re.findall(rb"Downloading update \(([0-9,]+) of ([0-9,]+) KB\)", log)
         if progress:
             print("Steam update progress in KiB", *[n.decode() for n in progress[-1]])
+        print("Steam updater observed unpack:", b"Extracting" in log)
+        print("Steam updater observed install:", b"Installing update" in log)
+        print("Observer ended at timeout:", not log.endswith(PROMPT))
         print("Valve update manifest received:", b"Downloaded new manifest:" in log)
     suffix = "cached" if reuse else "download" if download else "probe"
     save_frame(vm, "native-steam-" + suffix)

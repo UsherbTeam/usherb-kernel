@@ -38,7 +38,6 @@ def test_network(session, build):
         worker.start()
         try:
             with session(nat=True) as vm:
-                vm.run("cat /etc/resolv.conf")
                 vm.run(f"webcheck --fixture {server.server_port}", "guest parallel TCP OK", timeout=95)
                 (build / "tcp-ok").touch()
                 vm.qmp("set_link", name="nic0", up=False)

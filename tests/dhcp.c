@@ -185,7 +185,7 @@ int main(void)
     response = OLD_ACK;
     client_ip = CLIENT + 1;
     dns_ip = ROUTER + 1;
-    ms += 1000;
+    ms += 1100;
     for (int i = 0; i < 3; ++i) inet_pump();
     CHECK(discovers == before + 2 && inet_dns_server(ip) == -101);
     response = ACCEPT;

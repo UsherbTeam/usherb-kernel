@@ -23,17 +23,33 @@ def key(vm, code, modifier=None):
     time.sleep(.09)
 
 
-def menu(vm, selection):
+MENU_ICONS = [(5, 5), (5, 4), (13, 5), (10, 3), (9, 3), (4, 5), (9, 5), (10, 4), (9, 3)]
+
+
+def menu_icon(row):
+    x, y = MENU_ICONS[row]
+    return 270 + x, 138 + 44*row + y
+
+
+def select_menu(vm, selection):
+    """Leave the requested main-menu row highlighted, without activating it."""
+    # The emulated PS/2 keyboard only queues 16 bytes. F1 and four extended
+    # arrow taps take 18. Wait for the guest to process every navigation step.
+    if not 0 <= selection < len(MENU_ICONS):
+        raise ValueError("Invalid YDE menu selection")
+    direction = 1 if selection <= len(MENU_ICONS) // 2 else -1
+    row = 0
     key(vm, "f1")
-    if selection <= 3:
-        for _ in range(selection):
-            key(vm, "down")
-    else:
-        for _ in range(9 - selection):
-            key(vm, "up")
-    # Fully opaque sample from each Nerd Font icon in the highlighted row.
-    x, y = [(5, 5), (5, 4), (13, 5), (10, 3), (9, 3), (4, 5), (9, 5), (10, 4), (9,3)][selection]
-    check_pixels(vm, f"menu item {selection}", [(270+x, 138+44*selection+y, ACCENT)])
+    while True:
+        check_pixels(vm, f"menu item {row}", [(*menu_icon(row), ACCENT)])
+        if row == selection:
+            return
+        key(vm, "down" if direction == 1 else "up")
+        row = (row + direction) % len(MENU_ICONS)
+
+
+def menu(vm, selection):
+    select_menu(vm, selection)
     key(vm, "ret")
 
 
@@ -182,7 +198,18 @@ def run_yde(vm, capture="yde"):
     key(vm, "ret")
     check_pixels(vm, "Wayland return", moved)
     menu(vm, 5)
-    check_plot(vm)
+    try:
+        check_plot(vm)
+    except TimeoutError:
+        # Distinguish an unconsumed Enter from a blocked child without
+        # replaying input that could dismiss a slow-starting application.
+        w, h, frame = vm.screenshot()
+        print(f"Qt Plot timeout: mode {w}x{h}")
+        if (w, h) == (800, 600):
+            rows = [i for i in range(len(MENU_ICONS)) if pixel(frame, *menu_icon(i)) == ACCENT]
+            print("YDE panel visible", pixel(frame, 23, 17) == ACCENT,
+                  "accented menu icons", rows, "Qt plot drawn", pixel(frame, 80, 92) == 0x0f182a)
+        raise
     key(vm, "ret")
     check_pixels(vm, "Qt return", moved)
     exit_yde(vm, old_mode)

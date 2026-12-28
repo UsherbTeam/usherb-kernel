@@ -479,7 +479,9 @@ static void acquire_step(unsigned long now)
         memset(local, 0, 4);
         acquire.phase = DISCOVER;
         acquire.xid = transaction_id(now);
-        acquire.deadline = now + (1000UL << acquire.backoff);
+        /* A newly configured E1000 may defer its first receive by one
+           second. Do not invalidate the first OFFER at that boundary. */
+        acquire.deadline = now + (acquire.backoff ? 1000UL << acquire.backoff : 1500UL);
         if (acquire.backoff < 3) ++acquire.backoff;
         if (dhcp_send(acquire.xid, NULL, 0, NULL)) reset_acquisition(now + 1000);
         return;

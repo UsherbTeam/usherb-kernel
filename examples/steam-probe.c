@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "guest_network.h"
 
 #define HOST "repo.steampowered.com"
 #define LIMIT (64u << 20)
@@ -48,6 +49,7 @@ static int ready(int fd, short events)
 static int dial(void)
 {
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
+    if (!guest_network_ready()) exit(1);
     CHECK(!getaddrinfo(HOST, "443", &hints, &list));
     int fd = -1;
     for (struct addrinfo *a = list; a; a = a->ai_next) {
