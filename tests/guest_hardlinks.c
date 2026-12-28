@@ -260,6 +260,45 @@ static void sysroot_links(int root)
     puts("guest pressure-vessel sysroot links OK");
 }
 
+/* pressure-vessel removes an empty LC_MESSAGES with a live directory
+   handle. Reusing the name must never redirect an old descriptor. */
+static void remove_open_dir(int parent)
+{
+    const char *name = "LC_MESSAGES";
+    CHECK(!mkdirat(parent, name, 0700));
+    int dir = openat(parent, name, DIR_FLAGS);
+    int path = openat(parent, name, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int copy = dup(dir);
+    struct stat before, after;
+    CHECK(dir >= 0 && path >= 0 && copy >= 0 && !fstat(dir, &before));
+    CHECK(unlinkat(dir, ".", AT_REMOVEDIR) == -1 && errno == EINVAL);
+    CHECK(!mkdirat(dir, "inside", 0700));
+    CHECK(unlinkat(parent, name, AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
+    CHECK(!unlinkat(path, "inside", AT_REMOVEDIR));
+    CHECK(!unlinkat(parent, name, AT_REMOVEDIR));
+    CHECK(fstatat(parent, name, &after, 0) == -1 && errno == ENOENT);
+    CHECK(!close(dir));
+    CHECK(!fstatat(path, "", &after, AT_EMPTY_PATH) && !after.st_nlink &&
+          after.st_ino == before.st_ino && after.st_dev == before.st_dev);
+    CHECK(!mkdirat(parent, name, 0700));
+    CHECK(!fstatat(parent, name, &after, 0) && after.st_ino != before.st_ino);
+    CHECK(!close(path));
+    CHECK(!fstat(copy, &after) && !after.st_nlink && after.st_ino == before.st_ino &&
+          after.st_uid == before.st_uid && after.st_mode == before.st_mode);
+    int replacement = openat(parent, name, DIR_FLAGS);
+    CHECK(replacement >= 0 && !mkdirat(replacement, "keep", 0700));
+    CHECK(unlinkat(copy, "keep", AT_REMOVEDIR) == -1 && errno == ENOENT);
+    CHECK(mkdirat(copy, "intruder", 0700) == -1 && errno == ENOENT);
+    CHECK(fchdir(copy) == -1 && errno == ENOENT);
+    char alias[96];
+    snprintf(alias, sizeof alias, "/proc/self/fd/%d/keep", copy);
+    CHECK(open(alias, DIR_FLAGS) == -1 && errno == ENOENT);
+    CHECK(!close(copy));
+    CHECK(!unlinkat(replacement, "keep", AT_REMOVEDIR));
+    CHECK(!close(replacement) && !unlinkat(parent, name, AT_REMOVEDIR));
+    puts("guest open rmdir OK");
+}
+
 static void stage(void)
 {
     missing(SCRATCH);
@@ -267,6 +306,7 @@ static void stage(void)
     CHECK(!mkdir(FIXTURE, 0700));
     int dir = open(FIXTURE, DIR_FLAGS);
     CHECK(dir >= 0 && !mkdirat(dir, "nested", 0700));
+    remove_open_dir(dir);
     int sub = openat(dir, "nested", DIR_FLAGS);
     CHECK(sub >= 0);
     int fd = openat(dir, "original", NEW_FLAGS, 0600);

@@ -1,11 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* VFS name transitions are serialized with all file and task operations.
    Never redirect an existing handle to a different file on replacement. */
-static int home_busy(const char *path)
+static int home_busy(const char *path, unsigned *open_dirs)
 {
     if (m_busy(path) || fifo_below(path) || guest_link_below(path)) return 1;
-    for (unsigned i = 0; i < NOPEN; ++i)
-        if (files[i].refs && beneath(files[i].path, path)) return 1;
+    for (unsigned i = 0; i < NOPEN; ++i) {
+        const struct file *f = &files[i];
+        if (!f->refs || !beneath(f->path, path)) continue;
+        if (!open_dirs || f->kind != DIR_NODE || !EQ(f->path, path)) return 1;
+        ++*open_dirs;
+    }
+    if (open_dirs)
+        for (unsigned i = 0; i < NSOCK; ++i)
+            if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, path)) return 1;
     for (unsigned i = 0; i < VFS_SLOTS; ++i)
         if (contexts[i].cwd[0] && beneath(contexts[i].cwd, path)) return 1;
     return 0;
@@ -13,8 +20,30 @@ static int home_busy(const char *path)
 
 static int home_remove(const char *path, int directory)
 {
-    if (home_busy(path)) return -EBUSY;
-    TRY(home_unlink(path, directory));
+    unsigned opens = 0;
+    if (home_busy(path, directory ? &opens : NULL)) return -EBUSY;
+    if (opens) {
+        /* Like Linux v6.12 fs/namei.c:vfs_rmdir, disconnect the name
+           from all live handles. Only change them after a successful
+           commit, including the disk's own emptiness and root checks. */
+        int ino = home_ino(path);
+        if (ino < 0) return ino;
+        unsigned mode = home_mode(ino), owner = desktop_tree(path) ? DESKTOP_UID : 0;
+        TRY(home_detach_dir(path, ino, opens));
+        for (unsigned i = 0; i < NOPEN; ++i) {
+            struct file *f = &files[i];
+            if (!f->refs || f->kind != DIR_NODE || !EQ(f->path, path)) continue;
+            f->removed_ino = ino;
+            f->removed_mode = mode;
+            f->removed_uid = owner;
+            /* No absolute path remains for lookup, rename, SCM_RIGHTS or
+               metadata updates. Never expose a hidden bind source in proc. */
+            strcpy(f->path, "dir:[");
+            strcpy(proc_number(f->path + 5, ino), "] (deleted)");
+        }
+    } else {
+        TRY(home_unlink(path, directory));
+    }
     notify_deleted(path, directory, 0);
     return 0;
 }
@@ -72,7 +101,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (nr == 316 && e && home_stat(dest, &length) >= 0) return -EEXIST;
     if (EQ(old, dest) || home_ino(old) == home_ino(dest)) return 0;
     /* home_rename also rejects moving linked subtrees across ownership domains. */
-    if (bound_name(dest) || home_busy(dest)) return -EBUSY;
+    if (bound_name(dest) || home_busy(dest, NULL)) return -EBUSY;
     for (unsigned i = 0; i < NSOCK; ++i)
         if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, old)) return -EBUSY;
     /* The disk checks the new length of every descendant before committing. */
@@ -93,17 +122,19 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
 static int home_stats(int by_fd, unsigned long source, unsigned long dst, int width)
 {
     char path[PATH];
+    int removed = 0;
     if (by_fd) {
         struct file *file = get((int)source);
         if (!file) return -EBADF;
+        removed = removed_dir(file);
         strcpy(path, file->path);
     } else {
         TRY(user_path(CWD, source, 0, path, 0));
     }
     unsigned long result[15] = {0};
-    if (home_path(path)) {
+    if (removed || home_path(path)) {
         unsigned long bytes;
-        TRY(home_stat(path, &bytes));
+        if (!removed) TRY(home_stat(path, &bytes));
         unsigned long block_size = home_block_size();
         result[0] = 0x55534842;
         result[1] = result[9] = block_size;

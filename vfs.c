@@ -77,6 +77,7 @@ struct file {
     unsigned refs, flags, lock;
 #ifdef NATIVE_DESKTOP
     unsigned fifo_epoch, mnt_id, mnt_serial, home_root;
+    unsigned removed_ino, removed_mode, removed_uid; /* held Home directory */
     uint64_t userns_serial; /* namespace observed at proc open */
 #endif
     uint64_t proc_tag;
@@ -278,11 +279,17 @@ static int desktop_visible(const char *p)
            !beneath(p, "/etc/shadow") && !beneath(p, "/etc/gshadow");
 }
 
+static int removed_dir(const struct file *f)
+{
+    return f && f->kind == DIR_NODE && f->removed_ino;
+}
+
 /* SCM_RIGHTS may transport a private open description to another tree.
    Its backing path must never become a writable dirfd or proc alias there. */
 static int foreign_home_fd(const struct file *f)
 {
-    return f && f->mnt_serial && f->mnt_serial != process_mnt_serial() && home_path(f->path);
+    return f && f->mnt_serial && f->mnt_serial != process_mnt_serial() &&
+           (home_path(f->path) || removed_dir(f));
 }
 
 static int may_change(const char *p)
@@ -392,6 +399,11 @@ static void release_file(struct file *f)
     f->lock = 0;
     unwatch(f);
 #ifdef NATIVE_DESKTOP
+    if (removed_dir(f)) {
+        home_put_dir(f->removed_ino);
+        f->removed_ino = 0;
+        return;
+    }
     if (f->kind == INOTIFY_NODE) notify_close(f);
     if (f->kind == FILE_NODE || f->kind == DIR_NODE || f->kind == PACKAGE_NODE)
         notify_event(f->path, (f->flags & 3) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE,
@@ -862,6 +874,7 @@ static int resolve(int at, const char *p, char *out, int how)
         if (f->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(f)) return -ENOENT;
 #ifdef NATIVE_DESKTOP
+        if (removed_dir(f)) return -ENOENT;
         if (foreign_home_fd(f)) return -EACCES;
 #endif
         base = f->path;
@@ -938,6 +951,7 @@ static int resolve(int at, const char *p, char *out, int how)
             const struct file *dir = fd_target(out);
             if (!dir) return -ENOENT;
             if (dir->kind != DIR_NODE) return -ENOTDIR;
+            if (removed_dir(dir)) return -ENOENT;
             if (dir->mnt_serial || dir->path[0] != '/') return -EACCES;
             const char *q = p;
             while (*q == '/') ++q;
@@ -1069,6 +1083,9 @@ static int inspect(const char *path, size_t *size)
     if (*path != '/') {
         const struct file *f = internal_file(path);
         if (!f) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+        if (removed_dir(f)) return -ENOENT; /* never reopen via a proc link */
+#endif
         if (f->kind == SHM_NODE) *size = ipc->shared[f->shm].length;
         return f->kind;
     }
@@ -1172,6 +1189,9 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
        Never reconstruct a memfd from the printable "memfd:[NN]" name. */
     if (target && *target != '/') {
         struct file *source = fd_target(p);
+#ifdef NATIVE_DESKTOP
+        if (removed_dir(source)) return -ENOENT;
+#endif
         if (source && source->kind == SHM_NODE)
             return reopen_memfd(source, fd, f, flags);
     }
@@ -1291,6 +1311,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
     f->kind = type;
     proc_open_name(f, p);
 #ifdef NATIVE_DESKTOP
+    f->removed_ino = 0;
     f->mnt_serial = process_mnt_serial();
     f->mnt_id = f->mnt_serial ? m_last->id : 0;
     f->home_root = 0;
@@ -1656,6 +1677,21 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     if (target && !nofollow) p = target;
     struct linux_stat s = { .dev = 1, .ino = file_id(p), .links = 1, .blksize = 1024 };
 #ifdef NATIVE_DESKTOP
+    if (!strncmp(p, "dir:[", 5) && !(target && nofollow)) {
+        const struct file *held = internal_file(p);
+        if (removed_dir(held)) {
+            s.dev = 8;
+            s.ino = held->removed_ino;
+            s.links = 0;
+            s.mode = 0040000 | held->removed_mode;
+            s.uid = process_map_id(held->removed_uid, 0);
+            s.gid = process_map_id(held->removed_uid, 1);
+            s.blksize = home_block_size();
+            home_times(s.ino, s.times);
+            *out = s;
+            return 0;
+        }
+    }
     if (sysfs_tree(p) && !(target && nofollow)) {
         const struct sysfs_entry *entry = sysfs_find(p);
         if (!entry) return -ENOENT;
@@ -2047,6 +2083,7 @@ static long entries(int fd, unsigned long buf, size_t count)
 #ifdef NATIVE_DESKTOP
     /* O_PATH directories work as dirfds without granting getdents64. */
     if (f->flags & PATH_ONLY) return -EBADF;
+    if (removed_dir(f)) return -ENOENT; /* Linux iterate_dir: IS_DEADDIR */
     if (process_mntns()) {
         char logical[PATH];
         TRY(m_fd_name(f, logical));
@@ -2448,6 +2485,17 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         char path[PATH];
         unsigned direct;
         TRY(user_path_view(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, RES_ENTRY, &direct));
+        if (nr == 84 || (nr == 263 && c == 0x200)) {
+            /* The path walker collapses dot components. Never let rmdir
+               turn "." or ".." into removal of the held directory. */
+            const char *name = (const char *)(nr == 263 ? b : a);
+            size_t end = strlen(name);
+            while (end && name[end - 1] == '/') --end;
+            size_t start = end;
+            while (start && name[start - 1] != '/') --start;
+            if (end - start == 1 && name[start] == '.') return -EINVAL;
+            if (end - start == 2 && !memcmp(name + start, "..", 2)) return -39;
+        }
         if (posix_child(path)) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
@@ -2544,6 +2592,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (file->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(file)) return -ENOENT;
 #ifdef NATIVE_DESKTOP
+        if (removed_dir(file)) return -ENOENT;
         if (foreign_home_fd(file)) return -EACCES;
         if (process_mntns()) return m_chdir_fd(file);
 #endif

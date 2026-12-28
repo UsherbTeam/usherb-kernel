@@ -784,7 +784,7 @@ static void discard(unsigned id, unsigned first)
     }
 }
 
-static int remove_node(unsigned id, int directory)
+static int remove_node(unsigned id, int directory, unsigned opens)
 {
     if (id <= 2 || (*mode_word(id) & SESSION_DIR)) return -16;
     struct inode *n = node(id);
@@ -808,9 +808,18 @@ static int remove_node(unsigned id, int directory)
         if (n->type == LINK) --vol->links;
         discard(id, 0);
     }
-    indices->sibling[id] = vol->first_free;
-    vol->first_free = id;
-    ++vol->unused;
+    if (opens) {
+        /* Only detached empty directories reach here. Their disk records
+           are free, but reserve the serial number in RAM through last close.
+           The child list no longer uses peer, and NONE is not a valid next
+           free slot. A reboot rebuilds the ordinary free list from disk. */
+        indices->sibling[id] = NONE;
+        indices->peer[id] = opens;
+    } else {
+        indices->sibling[id] = vol->first_free;
+        vol->first_free = id;
+        ++vol->unused;
+    }
     *mode_word(id) = 0;
     set_size(id, 0);
     memset(n, 0, sizeof *n);
@@ -821,8 +830,27 @@ int home_unlink(const char *p, int directory)
 {
     int id = resolve(p, 0, 0);
     if (id < 0) return id;
-    int r = remove_node(id, directory);
+    int r = remove_node(id, directory, 0);
     return r ? r : commit();
+}
+
+int home_detach_dir(const char *p, unsigned id, unsigned opens)
+{
+    int found = resolve(p, 0, 0);
+    if (found < 0) return found;
+    if (!opens || opens >= NONE || (unsigned)found != id) return -22;
+    int r = remove_node(id, 1, opens);
+    return r ? r : commit();
+}
+
+void home_put_dir(unsigned id)
+{
+    if (mounted <= 0 || id <= 2 || id > limit || node(id)->type ||
+        indices->sibling[id] != NONE || !indices->peer[id]) return;
+    if (--indices->peer[id]) return;
+    indices->sibling[id] = vol->first_free;
+    vol->first_free = id;
+    ++vol->unused;
 }
 
 int home_rename(const char *old, const char *to)
@@ -853,7 +881,7 @@ int home_rename(const char *old, const char *to)
         }
     }
     if (dst > 0) {
-        int r = remove_node(dst, directory);
+        int r = remove_node(dst, directory, 0);
         if (r) return r;
     }
     unlink_name(id);
