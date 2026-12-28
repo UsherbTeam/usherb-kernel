@@ -1382,10 +1382,16 @@ int vfs_init(void)
 }
 
 #ifdef NATIVE_DESKTOP
+int vfs_is_tmpfs(int fd)
+{
+    struct file *f = get(fd);
+    return f && f->kind == FILE_NODE && m_ram(f->path);
+}
+
 int vfs_is_home(int fd)
 {
     struct file *f = get(fd);
-    return f && f->kind == FILE_NODE && (f->flags & 3) != 1 && home_path(f->path);
+    return f && f->kind == FILE_NODE && !(f->flags & PATH_ONLY) && (f->flags & 3) != 1 && home_path(f->path);
 }
 
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset)
@@ -1409,12 +1415,18 @@ const unsigned char *vfs_mapping(int fd, unsigned long *size)
     struct file *f = get(fd);
     if (!size) return NULL;
     *size = 0;
-    if (!f || (f->flags & 3) == 1) return NULL;
+    if (!f || (f->flags & PATH_ONLY) || (f->flags & 3) == 1) return NULL;
     if (f->kind == SHM_NODE) {
         *size = ipc->shared[f->shm].length;
         return (const unsigned char *)shm_address(f->shm);
     }
 #ifdef NATIVE_DESKTOP
+    if (vfs_is_tmpfs(fd)) {
+        struct m_node *n = m_find(f->path);
+        if (!n || !m_from_fd(f) || n->dir || n->symlink) return NULL;
+        *size = n->size;
+        return m_bytes(n);
+    }
     if (f->kind == PACKAGE_NODE && EQ(f->path, "/etc/resolv.conf")) return resolver_text(size);
 #endif
     return f->kind == PACKAGE_NODE ? pkg_lookup(f->path, size) : NULL;
@@ -1479,12 +1491,10 @@ static long urandom_read(char *buf, size_t count)
 static long transfer(int fd, char *buf, size_t count, int writing)
 {
     struct file *f = get(fd);
-    if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
+    if (!f || (f->flags & PATH_ONLY) || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
 #ifdef NATIVE_DESKTOP
     if (m_ram(f->path)) return m_io(f, buf, count, writing);
     if (f->kind == SYSFS_NODE) return writing ? -EROFS : sysfs_read(f, buf, count);
-    if ((f->kind == DIR_NODE || f->kind == LINK_NODE || f->kind == SOCKET_PATH_NODE) &&
-        (f->flags & PATH_ONLY)) return -EBADF;
     if (f->kind == INOTIFY_NODE) {
         struct vector v = {(unsigned long)buf, count};
         return writing ? -EBADF : notify_read(f, &v, 1, count);
@@ -2271,7 +2281,7 @@ static int fb_ioctl(struct file *f, unsigned request, unsigned long arg)
 static long terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
-    if (!f) return -EBADF;
+    if (!f || (f->flags & PATH_ONLY)) return -EBADF;
     /* Linux include/uapi/linux/nsfs.h, NS_GET_NSTYPE. */
     if (f->kind == NS_NODE) return request == 0xb703 ?
         (!strncmp(f->path, "mnt:[", 5) ? 0x20000 : 0x10000000) : -ENOTTY;
@@ -2578,12 +2588,19 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         char path[PATH];
         unsigned direct;
         TRY(user_path_view(CWD, a, 0, path, 0, &direct));
+        if (m_ram(path)) return (m_last->flags & M_RO) ? -EROFS : m_resize(m_find(path), b);
         TRY(m_home_change(direct, path, 0));
         return home_path(path) ? notify_change(path, IN_MODIFY, home_truncate(path, b)) : -EOPNOTSUPP;
     }
 #endif
     case 77: /* ftruncate */
 #ifdef NATIVE_DESKTOP
+        if (vfs_is_tmpfs(fd)) {
+            if ((file->flags & PATH_ONLY) || !(file->flags & 3)) return -EBADF;
+            struct m_entry *entry = m_from_fd(file);
+            if (!entry || (entry->flags & M_RO)) return -EROFS;
+            return m_resize(m_find(file->path), b);
+        }
         if (file && file->kind == FILE_NODE && home_path(file->path)) {
             TRY(m_home_fd_write(file));
             return (file->flags & 3) ?
@@ -2674,9 +2691,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (nr == 2 || nr == 257) {
 #ifdef NATIVE_DESKTOP
         /* Linux v6.12 fs/open.c:build_open_how (GPL-2.0). For O_PATH
-         * directory handles, ignore access and creation flags before
-         * lookup. A requested O_RDWR must not grant directory I/O. */
-        if ((b & (PATH_ONLY | DIRECTORY)) == (PATH_ONLY | DIRECTORY))
+         * ignore access and creation flags before any lookup, including
+         * for socket paths, ordinary files and read-only mounts. */
+        if (b & PATH_ONLY)
             b &= PATH_ONLY | DIRECTORY | NOFOLLOW | CLOEXEC;
 #endif
         if ((b & (CREATE | EXCL)) == (CREATE | EXCL)) how = RES_ENTRY;
@@ -2697,6 +2714,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         int kind = inspect(p, &size);
         if (kind < 0) return kind;
 #ifdef NATIVE_DESKTOP
+        /* Socket writes refer to a connection, not a change to the
+           read-only mount. Check the same path owner as connect(). */
+        if (kind == SOCKET_NODE && (b & 2) && !(b & ~6UL))
+            return socket_path_allowed(p) ? 0 : -EACCES;
         if ((b & 2) && sysfs_tree(p)) return -EROFS;
         if ((b & 2) && process_mntns() && home_path(p))
             TRY(m_home_change(direct, p, kind == DIR_NODE));

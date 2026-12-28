@@ -163,6 +163,10 @@ def collect():
     # libcapsule in the signed Steam Runtime uses this provider-side library.
     volume.add(LIB / "libelf.so.1", "/lib/x86_64-linux-gnu/libelf.so.1")
     volume.dependencies(LIB / "libelf.so.1")
+    # pv-adverb and pressure-vessel-wrap use JSON-GLib before they can
+    # configure their own runtime. Keep the provider independent of Home.
+    volume.add(LIB / "libjson-glib-1.0.so.0", "/lib/x86_64-linux-gnu/libjson-glib-1.0.so.0")
+    volume.dependencies(LIB / "libjson-glib-1.0.so.0")
     volume.dependencies(BUILD / "usherb-login")
     volume.dependencies(BUILD / "desktopbus")
     volume.files["/usr/share/usherb/session.conf"] = (ROOT / "examples/session.conf").read_bytes()
@@ -221,8 +225,16 @@ def collect():
     # These shell scripts and the static cache tool do not need ldd.
     volume.add("/usr/bin/which")
     volume.add("/usr/bin/ldd")
-    volume.add("/usr/sbin/ldconfig")
-    volume.add("/usr/sbin/ldconfig", "/sbin/ldconfig")
+    # On Ubuntu ldconfig may be a shell front-end for dpkg triggers.
+    # Pressure Vessel reads the ELF header before binding it into the
+    # runtime. Ship libc-bin's actual tool at both names in the guest.
+    ldconfig = Path("/usr/sbin/ldconfig")
+    if ldconfig.read_bytes().startswith(b"#!"):
+        ldconfig = ldconfig.with_name("ldconfig.real")
+    data = volume.add(ldconfig, "/usr/sbin/ldconfig")
+    if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b"\x3e\0":
+        raise ValueError("Expected the amd64 ldconfig from libc-bin")
+    volume.add(ldconfig, "/sbin/ldconfig")
     volume.add("/usr/share/misc/magic.mgc")
     volume.add("/usr/share/misc/magic.mgc", "/usr/lib/file/magic.mgc")
     # Steam's PATH is private. Leave the kernel's small built-ins intact

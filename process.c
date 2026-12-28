@@ -367,10 +367,23 @@ static long send_signal(int target, unsigned sig);
 
 static void parent_exiting(unsigned group, int tid)
 {
+    /* A particular thread can go away while its thread group is still
+       alive. As with reparenting to a subreaper, PDEATHSIG can fire
+       again when the new parent thread also exits. During exec the
+       surviving group leader is always the new parent. */
+    int survivor = 0;
+    if (tid) {
+        if (live(group) && tasks[group].pid != tid) survivor = tasks[group].pid;
+        else for (unsigned i = 1; i < task_end; ++i)
+            if (live(i) && tasks[i].leader == group && tasks[i].pid != tid) {
+                survivor = tasks[i].pid;
+                break;
+            }
+    }
     for (unsigned i = 1; i < task_end; ++i) {
         if (!group_live(i) || tasks[i].parent != group || !protection[i].creator ||
             (tid && protection[i].creator != tid)) continue;
-        protection[i].creator = 0;
+        protection[i].creator = survivor;
         unsigned sig = protection[i].signal;
         if (sig) send_signal(tasks[i].pid, sig);
     }
@@ -389,7 +402,8 @@ void process_exec_commit(void)
     for (const char *q = name; *q; ++q) if (*q == '/') name = q + 1;
     static const char *const classes[] = {
         "steam", "srt-bwrap", "pv-adverb", "pressure-vessel-wrap", "steamwebhelper",
-        "steam-runtime-launcher-service", "ldconfig"
+        "steam-runtime-launcher-service", "ldconfig", "x86_64-linux-gnu-srt-launcher-service",
+        "x86_64-linux-gnu-exec", "srt-client-container", "srt-logger", "bash"
     };
     for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i)
         if (!strcmp(name, classes[i])) diagnostic(current.pid, 0x7ff7, 0, i + 1);
@@ -440,6 +454,9 @@ static void finish(int status)
 {
     unsigned leader = current.leader;
 #ifdef NATIVE_DESKTOP
+#ifdef NATIVE_DIAGNOSTICS
+    if (leader) diagnostic(owner.pid, 0x7ff6, 0, (unsigned)status);
+#endif
     if (leader) parent_exiting(leader, 0);
 #endif
     /* A group exit also cancels syscalls blocked in sibling threads. */
@@ -1368,10 +1385,11 @@ void task_tick(struct regs *r)
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
-    static unsigned calls, launches, setup_errors, stages;
-    if (nr == 0x7ff7) {
-        if (stages++ >= 512) return;
-    }
+    static unsigned calls, launches, setup_errors, stages, exits, private_errors;
+    if (nr == 0x7ff7 && stages++ >= 512) return;
+    if (nr == 0x7ff6 && exits++ >= 1024) return;
+    if (nr == 0x7ff5 && private_errors++ >= 1024) return;
+    int event = nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7ff5;
     if (calls < 300000) ++calls;
     else {
         /* Large downloads can fill the trace before the updater execs
@@ -1380,7 +1398,7 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
         int setup = status < 0 && status >= -4095 &&
                     (nr == 157 || nr == 317 || nr == 272 || nr == 308 ||
                      nr == 155 || nr == 165 || nr == 442 || nr == 166);
-        if (!setup && nr != 0x7ff7 && nr != 59 && nr != 322 && nr != 56 && nr != 435 &&
+        if (!setup && !event && nr != 59 && nr != 322 && nr != 56 && nr != 435 &&
             nr != (0x8000 | 11) && nr != (0x8000 | 358) &&
             nr != (0x8000 | 120) && nr != (0x8000 | 435) &&
             nr != 0x7ff8 && nr != 0x7ff9 &&
@@ -1390,8 +1408,8 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
             return;
         if (setup) {
             if (setup_errors++ >= 512) return;
-        } else if (nr != 0x7ff7 && launches++ >= 2048) return;
-        if (nr != 0x7ff7 && nr != 0x7ff8 && nr != 0x7ff9 && nr != 157) option = 0;
+        } else if (!event && launches++ >= 2048) return;
+        if (!event && nr != 0x7ff8 && nr != 0x7ff9 && nr != 157) option = 0;
     }
     uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
     for (unsigned i = 0; i < sizeof(record); ++i)
@@ -1464,6 +1482,13 @@ void syscall_dispatch(struct regs *r)
 #endif
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
+#ifdef NATIVE_DESKTOP
+    /* Fixed numeric errno/syscall pairs only, even after the large
+       updater download has exhausted the general trace budget. */
+    if (rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && rc != -25 &&
+        (rc != -2 || nr == 59 || nr == 322) && process_mntns())
+        diagnostic(current.pid, 0x7ff5, rc, nr);
+#endif
     if (nr == 9 && rc == -12)
         diagnostic(current.pid, 0x7ff9, rc, (r->rsi + (1UL << 20) - 1) >> 20);
     diagnostic(current.pid, nr, rc, (nr == 16 || nr == 72 || nr == 202 || nr == 144) ?

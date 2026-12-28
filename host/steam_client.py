@@ -259,7 +259,7 @@ def inspect(work, name, data):
     digest = hashlib.sha256(data).hexdigest()
     print("Steam update ELF", arch, name, len(data), digest)
     if name in CONTAINER_ELFS or name in CAPTURE_ELFS or name.endswith((
-            "/steam", "/steamwebhelper", "/srt-logger", "/pressure-vessel-wrap", "/srt-bwrap")):
+            "/steam", "/steamwebhelper", "/srt-logger", "/pressure-vessel-wrap", "/srt-bwrap", "/pv-adverb")):
         for line in info.splitlines():
             if line.strip().startswith(("LOAD ", "Type:", "Entry point")) or "NEEDED" in line:
                 print(line.strip())
@@ -375,6 +375,7 @@ def add_client(volume):
         if os.getenv("NATIVE_DIAGNOSTICS") != "1" or os.getenv("NATIVE_INSTALL_TARGET"):
             raise ValueError("Steam Runtime probes require disposable diagnostic disks")
         records = collect(volume.files)
+        volume.files["/opt/audit/runtime-ld.so.conf"] = b"/lib/x86_64-linux-gnu\n/lib32\n"
     else:
         records = collect()
     # The kernel checks these only for the matching ABI's PT_INTERP.

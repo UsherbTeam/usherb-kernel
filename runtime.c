@@ -1551,7 +1551,7 @@ static long map_private(word hint, word length, word prot, word flags,
     unsigned mode = ALLOCATED | shared | prot;
     if (low64(addr)) mode |= DENY_EXEC;
     if (flags & MAP_ANONYMOUS) mode |= ANONYMOUS;
-    else if (vfs_memfd_noexec(fd)) {
+    else if (vfs_memfd_noexec(fd) || vfs_is_tmpfs(fd)) {
         /* Validate before native_map can replace a MAP_FIXED target. */
         if ((prot & EXEC) || !runtime_has_nx()) return -13;
         mode |= DENY_EXEC;

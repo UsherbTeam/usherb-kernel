@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* VFS name transitions are serialized with all file and task operations.
    Never redirect an existing handle to a different file on replacement. */
+static int socket_below(const char *path)
+{
+    /* A pathname binding survives close(2) until unlink(2). It is not
+       listed by the on-disk backend when checking directory emptiness. */
+    for (unsigned i = 0; i < NSOCK; ++i)
+        if (ipc->bindings[i].path[0] && beneath(ipc->bindings[i].path, path)) return 1;
+    return 0;
+}
+
 static int home_busy(const char *path, unsigned *open_dirs)
 {
     if (m_busy(path) || fifo_below(path) || guest_link_below(path)) return 1;
@@ -10,9 +19,7 @@ static int home_busy(const char *path, unsigned *open_dirs)
         if (!open_dirs || f->kind != DIR_NODE || !EQ(f->path, path)) return 1;
         ++*open_dirs;
     }
-    if (open_dirs)
-        for (unsigned i = 0; i < NSOCK; ++i)
-            if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, path)) return 1;
+    if (open_dirs && socket_below(path)) return 1;
     for (unsigned i = 0; i < VFS_SLOTS; ++i) {
         const struct context *ctx = &contexts[i];
         if (!ctx->cwd[0]) continue;
@@ -91,7 +98,9 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     char old[PATH], dest[PATH];
     if (nr == 316 && (e & ~1UL)) return -EOPNOTSUPP;
     TRY(user_path(nr == 82 ? CWD : (int)a, nr == 82 ? a : b, 0, old, RES_ENTRY));
+    const struct m_entry *from = m_ram(old) ? m_last : NULL;
     TRY(user_path(nr == 82 ? CWD : (int)c, nr == 82 ? b : d, 0, dest, RES_ENTRY));
+    if (from || m_ram(dest)) return m_rename(old, from, dest, nr == 316 && e);
     if (!may_change(old) || !may_change(dest)) return -EACCES;
     /* Open files follow a rename. Keep their ownership domain stable. */
     if (m_busy(old) || fifo_below(old) || fifo_below(dest) ||
@@ -105,8 +114,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (EQ(old, dest) || home_ino(old) == home_ino(dest)) return 0;
     /* home_rename also rejects moving linked subtrees across ownership domains. */
     if (bound_name(dest) || home_busy(dest, NULL)) return -EBUSY;
-    for (unsigned i = 0; i < NSOCK; ++i)
-        if (ipc->bindings[i].path[0] && beneath(ipc->bindings[i].path, old)) return -EBUSY;
+    if (socket_below(old) || socket_below(dest)) return -EBUSY;
     /* A private cwd with a different logical name cannot follow a
        rename of its backing directory or any of that directory's parents. */
     if (m_active)

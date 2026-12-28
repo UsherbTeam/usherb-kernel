@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -111,6 +113,42 @@ static char state[256];
 
 static char sample[] = DESKTOP_HOME "/mnt-probe-XXXXXX";
 
+/* The linker cache is written to a temporary name, then renamed twice.
+   This checks holes, truncation, symbolic replacements and NX snapshots. */
+static void tmp_cache(void)
+{
+    const char *path = "/tmp/files/cache", *next = "/tmp/files/cache~";
+    int fd = open(next, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(lseek(fd, 32768, SEEK_SET) == 32768 && write(fd, "end", 3) == 3);
+    CHECK(!ftruncate(fd, 32769) && !ftruncate(fd, 32771));
+    char value[3];
+    CHECK(pread(fd, value, 3, 32768) == 3 && !memcmp(value, "e\0\0", 3));
+    CHECK(!symlink("private", path));
+    CHECK(renameat2(AT_FDCWD, next, AT_FDCWD, path, RENAME_NOREPLACE) < 0 && errno == EEXIST);
+    CHECK(!renameat(AT_FDCWD, next, AT_FDCWD, path));
+    CHECK(rename(path, "/tmp/alias/cache2") == -1 && errno == EXDEV);
+    CHECK(rename("/tmp/alias/cache", "/tmp/alias/cache2") == -1 && errno == EROFS);
+    CHECK(rename(path, "/tmp/other") == 0 && !rename("/tmp/other", path));
+    CHECK(write(fd, "!", 1) == 1 && !close(fd));
+    starts_with("/tmp/files/private", "isolated");
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    unsigned char *map = mmap(NULL, 32772, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(map != MAP_FAILED && !map[16384] && map[32768] == 'e' && map[32771] == '!');
+    CHECK(mprotect(map, 4096, PROT_READ | PROT_EXEC) < 0 && errno == EACCES);
+    CHECK(mmap(NULL, 4096, PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EACCES);
+    CHECK(!close(fd) && !truncate(path, 0) && !unlink(path));
+    CHECK(map[32771] == '!' && !munmap(map, 32772));
+    for (int i = 0; i < 4; ++i) {
+        fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(fd >= 0 && !ftruncate(fd, 32772));
+        CHECK(pread(fd, value, 3, 32768) == 3 && !memcmp(value, "\0\0\0", 3));
+        CHECK(!close(fd) && !unlink(path));
+    }
+    puts("guest tmpfs cache replacement OK");
+}
+
 static void private_tree(int proc, int syncfd)
 {
     int stale = dir("/etc");
@@ -145,6 +183,7 @@ static void private_tree(int proc, int syncfd)
     CHECK(!syscall(SYS_mount_setattr, alias, "", AT_EMPTY_PATH | 0x8000, attr, sizeof attr));
     CHECK(open("/tmp/alias/private", O_WRONLY | O_TRUNC) == -1 && errno == EROFS);
     starts_with("/tmp/alias/link", "isolated");
+    tmp_cache();
     CHECK(!close(alias));
     CHECK(!umount2("/tmp/alias", MNT_DETACH));
     starts_with("/tmp/files/private", "isolated");
@@ -184,7 +223,10 @@ static void private_tree(int proc, int syncfd)
     CHECK(!mount("none", "/newroot/runtime", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
     snprintf(source, sizeof source, "/oldroot%s", scratch);
     CHECK(!mkdir("/newroot/state", 0700));
-    CHECK(!mount(source, "/newroot/state", NULL, BIND_FLAGS, NULL));
+    int pinned = dir(source);
+    snprintf(fdpath, sizeof fdpath, "/oldroot/proc/self/fd/%d", pinned);
+    CHECK(!mount(fdpath, "/newroot/state", NULL, BIND_FLAGS, NULL));
+    CHECK(!close(pinned));
     CHECK(!mkdir("/newroot/detach", 0700));
     CHECK(!mount(source, "/newroot/detach", NULL, BIND_FLAGS, NULL));
     CHECK(!mkdir("/newroot/freeze", 0700));
@@ -281,7 +323,8 @@ static void initial_tree(int proc, const struct stat *before)
 
 /* A real pathname listener, never an abstract fallback. The client
    sees exactly the one socket bind under an otherwise private /tmp. */
-#define ORIGINAL "/tmp/usherb-listener"
+#define ENDPOINT "/tmp/usherb-endpoint"
+#define ORIGINAL ENDPOINT "/listener"
 #define INSIDE "/tmp/.X11-unix/X42"
 #define NEIGHBOUR "/tmp/usherb-neighbour"
 
@@ -290,6 +333,12 @@ static void socket_client(void)
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = INSIDE};
     struct stat st;
     CHECK(!stat(INSIDE, &st) && S_ISSOCK(st.st_mode));
+    CHECK(!access(INSIDE, W_OK));
+    int path = open(INSIDE, O_PATH | O_RDWR | O_TRUNC);
+    int flag = 1;
+    CHECK(path >= 0 && fcntl(path, F_GETFL) == O_PATH);
+    CHECK(ioctl(path, FIONBIO, &flag) < 0 && errno == EBADF);
+    CHECK(!close(path));
     CHECK(stat(NEIGHBOUR, &st) < 0 && errno == ENOENT);
     CHECK(stat(ORIGINAL, &st) < 0 && errno == ENOENT);
     CHECK(unlink(INSIDE) < 0);
@@ -303,6 +352,10 @@ static void socket_client(void)
 static void bind_socket(char *helper)
 {
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = ORIGINAL};
+    struct stat gone;
+    CHECK(!mkdir(ENDPOINT, 0700));
+    CHECK(open(ORIGINAL, O_PATH | O_CREAT, 0600) == -1 && errno == ENOENT);
+    CHECK(stat(ORIGINAL, &gone) == -1 && errno == ENOENT);
     int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     CHECK(listener >= 0 && !bind(listener, (struct sockaddr *)&addr, sizeof addr));
     CHECK(!listen(listener, 2));
@@ -341,7 +394,11 @@ static void bind_socket(char *helper)
     int peer = accept(listener, NULL, NULL);
     CHECK(peer >= 0 && read(peer, &c, 1) == 1 && c == 'X');
     CHECK(!close(peer) && !close(listener));
+    CHECK(rmdir(ENDPOINT) == -1 && errno == EBUSY);
+    CHECK(!mkdir(ENDPOINT "-other", 0700));
+    CHECK(rename(ENDPOINT "-other", ENDPOINT) == -1 && errno == EBUSY);
     CHECK(!unlink(ORIGINAL) && !unlink(NEIGHBOUR));
+    CHECK(!rename(ENDPOINT "-other", ENDPOINT) && !rmdir(ENDPOINT));
     puts("guest private X11 socket bind OK");
 }
 
@@ -368,7 +425,7 @@ static void steam_tmp(char *helper)
                          "--ro-bind-try", "/lib", "/lib",
                          "--ro-bind-try", "/lib64", "/lib64",
                          "--bind", "/proc", "/proc", "--bind", "/tmp", "/tmp",
-                         "--", "/usr/bin/test", "-f", visible, NULL};
+                         "--", "/usr/bin/mountns", "--tmp-client", visible, NULL};
         execv(probe[0], probe);
         perror("steam tmp exec");
         _exit(127);
@@ -381,8 +438,90 @@ static void steam_tmp(char *helper)
     puts("guest private Steam tmp OK");
 }
 
+/* Replicate Pressure Vessel's link layout inside a private mount tree.
+   pv-adverb may still start the child if ldconfig fails, so checking
+   exit status alone is not sufficient. */
+#define LDSO "/var/pressure-vessel/ldso"
+
+static void cache_client(void)
+{
+    struct stat st, etc;
+    CHECK(!lstat(LDSO "/ld.so.conf", &st) && S_ISREG(st.st_mode));
+    starts_with("/etc/ld.so.conf", "/lib/x86_64-linux-gnu\n");
+    CHECK(!lstat(LDSO "/ld.so.cache", &st) && S_ISREG(st.st_mode) && st.st_size > 4096);
+    CHECK(!stat("/etc/ld.so.cache", &etc) && st.st_size == etc.st_size && st.st_ino == etc.st_ino);
+    int fd = open("/etc/ld.so.cache", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    char *map = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    const char *path = "/lib/x86_64-linux-gnu/libgcc_s.so.1";
+    CHECK(map != MAP_FAILED && memmem(map, st.st_size, path, strlen(path) + 1));
+    CHECK(!close(fd) && !munmap(map, st.st_size));
+    puts("guest pv-adverb linker cache OK");
+}
+
+static void adverb_child(void)
+{
+    int ready[2];
+    CHECK(!pipe(ready));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(ready[0]);
+        CHECK(write(ready[1], "r", 1) == 1);
+        close(ready[1]);
+        for (;;) pause();
+    }
+    char c;
+    close(ready[1]);
+    CHECK(read(ready[0], &c, 1) == 1 && c == 'r');
+    printf("guest pv-adverb background pid %d\n", pid);
+    fflush(stdout);
+    _exit(42);
+}
+
+static void pv(char *helper, char *adverb, int cache)
+{
+    char *args[] = {
+        helper, "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/lib64", "/lib64", "--ro-bind-try", "/lib32", "/lib32",
+        "--ro-bind", "/sbin", "/sbin", "--ro-bind", "/bin", "/bin",
+        "--ro-bind", "/opt/audit", "/opt/audit",
+        "--proc", "/proc", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp",
+        "--dir", "/etc", "--tmpfs", LDSO,
+        "--ro-bind", "/etc/ld.so.cache", LDSO "/runtime-ld.so.cache",
+        "--ro-bind", "/opt/audit/runtime-ld.so.conf", LDSO "/runtime-ld.so.conf",
+        "--symlink", "runtime-ld.so.cache", LDSO "/ld.so.cache",
+        "--symlink", "runtime-ld.so.conf", LDSO "/ld.so.conf",
+        "--symlink", LDSO "/ld.so.cache", "/etc/ld.so.cache",
+        "--symlink", LDSO "/ld.so.conf", "/etc/ld.so.conf",
+        "--", adverb, cache ? "--regenerate-ld.so-cache" : "--terminate-with-main",
+        cache ? LDSO : "--terminate-timeout=1",
+        cache ? "--add-ld.so-path=/lib/x86_64-linux-gnu" : "--terminate-idle-timeout=0",
+        "--", "/usr/bin/mountns", cache ? "--cache-client" : "--adverb-child", NULL
+    };
+    CHECK(!setenv("TMPDIR", "/tmp", 1));
+    execv(args[0], args);
+    perror("Steam Runtime Bubblewrap");
+    _exit(127);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--cache-client")) {
+        cache_client();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--adverb-child")) adverb_child();
+    if (argc == 4 && (!strcmp(argv[1], "--pv-cache") || !strcmp(argv[1], "--pv-supervise")))
+        pv(argv[2], argv[3], !strcmp(argv[1], "--pv-cache"));
+    if (argc == 3 && !strcmp(argv[1], "--tmp-client")) {
+        struct stat st;
+        CHECK(!stat(argv[2], &st) && S_ISREG(st.st_mode));
+        write_all("/tmp/after-pivot", "ok", O_CREAT | O_EXCL);
+        starts_with("/tmp/after-pivot", "ok");
+        CHECK(!unlink("/tmp/after-pivot"));
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--socket-client")) {
         socket_client();
         return 0;

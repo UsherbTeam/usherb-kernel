@@ -9,6 +9,8 @@
 #include <time.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <poll.h>
 #include "desktop_surface.h"
@@ -131,7 +133,39 @@ static int input(Display *d, int fd)
     return 0;
 }
 
+/* Some X11 clients create and destroy popups between XQueryTree and
+   XGetWindowAttributes. Ignore only BadWindow during enumeration. */
+static int (*old_x_error)(Display *, XErrorEvent *);
+static int stale_window(Display *d, XErrorEvent *e)
+{
+    return e->error_code == BadWindow ? 0 : old_x_error(d, e);
+}
+
 #ifdef NATIVE_DIAGNOSTICS
+/* Xlib may prefer an abstract address, but the Steam Runtime also
+   needs to bind the named filesystem socket into Bubblewrap. */
+static int named_display(const char *display, pid_t pid)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof addr.sun_path, "/tmp/.X11-unix/X%c", display[1]);
+    struct stat path, ref;
+    int fd = open(addr.sun_path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int matching = !lstat(addr.sun_path, &path) && S_ISSOCK(path.st_mode) &&
+                   !fstat(fd, &ref) && path.st_ino == ref.st_ino && path.st_dev == ref.st_dev;
+    close(fd);
+    if (!matching) return 0;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    int ok = !connect(fd, (struct sockaddr *)&addr, sizeof addr) &&
+             !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) &&
+             len == sizeof peer && peer.uid == DESKTOP_UID && peer.pid == pid;
+    close(fd);
+    return ok;
+}
+
 /* Only classify window properties in the disposable test image. Never
    print arbitrary titles, X property bytes, image data or QR contents. */
 static int login_title(Display *d, Window w, Atom atom)
@@ -151,13 +185,6 @@ static int login_title(Display *d, Window w, Atom atom)
     }
     if (data) XFree(data);
     return matched;
-}
-
-static int (*old_x_error)(Display *, XErrorEvent *);
-static int stale_window(Display *d, XErrorEvent *e)
-{
-    /* A transient popup may go away between QueryTree and GetProperty. */
-    return e->error_code == BadWindow ? 0 : old_x_error(d, e);
 }
 
 static void observe_steam_windows(Display *d, const struct desktop_surface *surface)
@@ -226,6 +253,7 @@ static int mirror(Display *d, struct desktop_surface *s)
         Window p, r, *children = NULL;
         unsigned n = 0;
         int viewable = 0;
+        old_x_error = XSetErrorHandler(stale_window);
         if (XQueryTree(d, root, &r, &p, &children, &n)) {
             for (unsigned i = 0; i < n; ++i) {
                 XWindowAttributes attr;
@@ -239,6 +267,8 @@ static int mirror(Display *d, struct desktop_surface *s)
             }
         }
         if (children) XFree(children);
+        XSync(d, False);
+        XSetErrorHandler(old_x_error);
         if (!viewable) { XDestroyImage(img); return 0; }
     }
     if (!s->sequence || memcmp(s->pixels, img->data, sizeof s->pixels)) {
@@ -443,6 +473,14 @@ int main(int argc, char **argv)
             break;
         }
         fputs("X11 local peer verified\n", stderr);
+#ifdef NATIVE_DIAGNOSTICS
+        if (!named_display(display, pid)) {
+            fputs("X11 pathname peer verification failed\n", stderr);
+            XCloseDisplay(d);
+            break;
+        }
+        fputs("X11 pathname peer verified\n", stderr);
+#endif
         result = check(d);
         if (!result && glinfo) {
             pid_t child = fork();

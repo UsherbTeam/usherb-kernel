@@ -9,15 +9,20 @@ struct m_entry {
     char dst[PATH], src[PATH];
     unsigned flags, id, home_dir;
 };
+/* Keep one page per file plus two bounded buffers for atomic linker
+   cache replacement (old and new). No allocation outside the existing
+   per-namespace pool and no shared frames between namespaces. */
+enum { M_WIDE_COUNT = 2, M_WIDE_SIZE = 96 * 1024 };
 struct m_node {
     char name[PATH];
-    unsigned dir, mode, size, symlink;
+    unsigned dir, mode, size, symlink, wide;
     unsigned char data[4096];
 };
 struct m_tree {
     struct m_entry mounts[M_CAP];
     struct m_node nodes[M_NODES];
-    unsigned next, detached;
+    unsigned next, detached, wide_used;
+    unsigned char wide[M_WIDE_COUNT][M_WIDE_SIZE];
 };
 _Static_assert(sizeof(struct m_tree) * VFS_MNT_LIMIT <= (MNT_POOL_SIZE_MIB << 20),
                "mount namespace pool overflow");
@@ -203,6 +208,7 @@ static int m_home_fd_write(const struct file *f)
  * next resolution (notably for the two operands of mount and pivot). */
 static char m_logical[PATH];
 static struct m_entry *m_last;
+enum { M_BIND_SOURCE = 8 }; /* m_walk_view only, never from user flags */
 
 static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *direct)
 {
@@ -322,6 +328,16 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
                 TRY(m_fd_name(f, logical));
                 m_last = m_match(logical, 0);
                 if (!m_last) return -ENOENT;
+                /* Bubblewrap 0.12 pins the source with openat(O_PATH)
+                   and gives mount(2) the exact proc fd path. Only that
+                   operand may convey a directory from the still-mounted
+                   original tree. A suffix, inherited fd, symlink chain or
+                   proc traversal by any file operation cannot do so. */
+                if (how == M_BIND_SOURCE && direct && !*p && links == 1 && !unsafe &&
+                    fd_tail(out) && f->kind == DIR_NODE && (f->flags & PATH_ONLY) &&
+                    f->mnt_serial == process_mnt_serial() && f->mnt_id == 1 &&
+                    m_last->id == 1 && !m_current()->detached)
+                    *direct = 1;
                 strcpy(out, f->path);
             }
             /* No device access through nodev aliases. */
@@ -348,7 +364,7 @@ static int m_operand(unsigned long addr, char *logical, char *path, unsigned *di
 {
     if (!user_str(addr, PATH)) return -EFAULT;
     if (!*(const char *)addr) return -ENOENT;
-    TRY(m_walk_view(CWD, (const char *)addr, path, 0, direct));
+    TRY(m_walk_view(CWD, (const char *)addr, path, direct ? M_BIND_SOURCE : 0, direct));
     strcpy(logical, m_logical);
     size_t unused;
     return inspect(path, &unused);
@@ -567,6 +583,38 @@ static long m_report(struct file *f, char *buf, size_t count, int detailed)
     return total;
 }
 
+static unsigned char *m_bytes(struct m_node *n)
+{
+    return n->wide ? m_current()->wide[n->wide - 1] : n->data;
+}
+
+static int m_resize(struct m_node *n, unsigned long size)
+{
+    if (!n) return -ENOENT;
+    if (n->dir) return -EISDIR;
+    if (n->symlink) return -EINVAL;
+    if (size > M_WIDE_SIZE) return -EFBIG;
+    struct m_tree *t = m_current();
+    if (size > sizeof n->data && !n->wide) {
+        unsigned i;
+        for (i = 0; i < M_WIDE_COUNT; ++i)
+            if (!(t->wide_used & (1u << i))) break;
+        if (i == M_WIDE_COUNT) return -ENOSPC;
+        t->wide_used |= 1u << i;
+        n->wide = i + 1;
+        memcpy(m_bytes(n), n->data, n->size);
+    } else if (size <= sizeof n->data && n->wide) {
+        /* On shrink the first size bytes survive, the rest are never
+           observable if this slot is assigned to another file. */
+        memcpy(n->data, m_bytes(n), size);
+        t->wide_used &= ~(1u << (n->wide - 1));
+        n->wide = 0;
+    }
+    if (size > n->size) memset(m_bytes(n) + n->size, 0, size - n->size);
+    n->size = (unsigned)size;
+    return 0;
+}
+
 static int m_open(const char *p, unsigned flags, unsigned mode, int fd, struct file *f)
 {
     struct m_node *n = m_find(p);
@@ -579,7 +627,7 @@ static int m_open(const char *p, unsigned flags, unsigned mode, int fd, struct f
     if (n->symlink && !(flags & PATH_ONLY)) return -ELOOP;
     if (n->dir && (flags & (3 | TRUNC))) return -EISDIR;
     if (!n->dir && (flags & DIRECTORY)) return -ENOTDIR;
-    if ((flags & TRUNC) && (flags & 3)) n->size = 0;
+    if ((flags & TRUNC) && (flags & 3)) TRY(m_resize(n, 0));
     *f = (struct file){ .kind = n->symlink ? LINK_NODE : n->dir ? DIR_NODE : FILE_NODE,
         .refs = 1, .flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC),
         .mnt_serial = process_mnt_serial(), .mnt_id = m_last->id };
@@ -590,7 +638,7 @@ static int m_open(const char *p, unsigned flags, unsigned mode, int fd, struct f
 
 static long m_io(struct file *f, char *buf, size_t count, int writing)
 {
-    if (f->flags & PATH_ONLY) return -EBADF;
+    if ((f->flags & PATH_ONLY) || !m_from_fd(f)) return -EBADF;
     struct m_node *n = m_find(f->path);
     if (!n) return -ENOENT;
     if (n->dir) return -EISDIR;
@@ -599,15 +647,15 @@ static long m_io(struct file *f, char *buf, size_t count, int writing)
         struct m_entry *e = m_from_fd(f);
         if (!e || (e->flags & M_RO)) return -EROFS;
         if (f->flags & APPEND) f->pos = n->size;
-        if (f->pos >= sizeof n->data) return -EFBIG;
-        if (count > sizeof n->data - f->pos) count = sizeof n->data - f->pos;
-        if (f->pos > n->size) memset(n->data + n->size, 0, f->pos - n->size);
-        memcpy(n->data + f->pos, buf, count);
-        if (f->pos + count > n->size) n->size = f->pos + count;
+        if (!count) return 0;
+        if (f->pos >= M_WIDE_SIZE) return -EFBIG;
+        if (count > M_WIDE_SIZE - f->pos) count = M_WIDE_SIZE - f->pos;
+        if (f->pos + count > n->size) TRY(m_resize(n, f->pos + count));
+        memcpy(m_bytes(n) + f->pos, buf, count);
     } else {
         if (f->pos >= n->size) return 0;
         if (count > n->size - f->pos) count = n->size - f->pos;
-        memcpy(buf, n->data + f->pos, count);
+        memcpy(buf, m_bytes(n) + f->pos, count);
     }
     f->pos += count;
     return count;
@@ -641,7 +689,30 @@ static int m_remove(const char *path, int dir)
         if (&t->nodes[i] != n && beneath(t->nodes[i].name, path)) return -39;
     for (unsigned i = 0; i < NOPEN; ++i)
         if (files[i].refs && EQ(files[i].path, path)) return -EBUSY;
+    if (n->wide) t->wide_used &= ~(1u << (n->wide - 1));
     memset(n, 0, sizeof *n);
+    return 0;
+}
+
+/* rename(2) for cache files made by GLib and ldconfig. Both operands
+   are resolved with RES_ENTRY. Replacing a symlink must never overwrite
+   its target. The path-based VFS refuses busy destinations, and only
+   updates source handles after every fallible check has passed. */
+static int m_rename(const char *old, const struct m_entry *from, const char *dst, int noreplace)
+{
+    if (!m_ram(old) || !m_ram(dst) || !from || from != m_last) return -18; /* EXDEV */
+    if (from->flags & M_RO) return -EROFS;
+    struct m_node *n = m_find(old), *target = m_find(dst);
+    if (!n) return -ENOENT;
+    if (target && noreplace) return -EEXIST;
+    if (EQ(old, dst)) return 0;
+    if (n->dir) return -EOPNOTSUPP;
+    if (m_busy(old) || m_busy(dst)) return -EBUSY;
+    if (target) TRY(m_remove(dst, 0));
+    strcpy(n->name, dst);
+    for (unsigned i = 0; i < NOPEN; ++i)
+        if (files[i].refs && files[i].mnt_serial == process_mnt_serial() &&
+            EQ(files[i].path, old)) strcpy(files[i].path, dst);
     return 0;
 }
 

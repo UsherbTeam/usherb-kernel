@@ -360,11 +360,13 @@ def observe_steam(vm, download=False, reuse=False):
         for line in log.splitlines():
             if re.fullmatch(rb"(?:X11 mapped window|X11 Steam sign-in title and painted window) [0-9]+x[0-9]+", line):
                 print("Steam stage", line.decode())
-            elif line.startswith((b"User fault vector", b"X11 local peer verified", b"X11 server and pixel readback OK")):
+            elif line.startswith((b"User fault vector", b"X11 local peer verified",
+                                  b"X11 pathname peer verified", b"X11 server and pixel readback OK")):
                 print("Steam stage", line[:120].decode("ascii", "replace"))
             elif msg := steam_issue(line.decode("ascii", "replace")):
                 print("Steam stage", msg)
-        if b"X11 local peer verified" not in log or b"X11 server and pixel readback OK" not in log:
+        if (b"X11 local peer verified" not in log or b"X11 pathname peer verified" not in log or
+                b"X11 server and pixel readback OK" not in log):
             raise AssertionError("Steam requires an authenticated local X11 display on both boots")
     # Only the probe fetches the installer. The updater itself always checks
     # for updates, so 'Downloading manifest' is expected even with no NIC.
@@ -409,6 +411,10 @@ def observe_steam(vm, download=False, reuse=False):
     events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
     stages = [(p, kind) for p, nr, status, kind in events if nr == 0x7ff7]
     print("Steam exec classes (pid, class)", stages[-48:])
+    print("Steam process exits (pid, wait status)", [(p, opt) for p, nr, _, opt in events
+          if nr == 0x7ff6 and opt][-48:])
+    print("Steam private runtime failures (pid, syscall, errno)", Counter(
+          (p, opt, -rc) for p, nr, rc, opt in events if nr == 0x7ff5).most_common(48))
     print("Runtime setup failures", [(p, nr, status, opt) for p, nr, status, opt in events
           if nr in (157, 317, 272, 308, 155, 165, 442, 166) and -4096 < status < 0][-24:])
     signin = (any(kind == 5 for _, kind in stages) and
@@ -1028,6 +1034,17 @@ if __name__ == "__main__":
                 helper = "/opt/audit/adverb-" + sys.argv[1].removeprefix("srt-")
                 vm.run("desktopuser " + helper + " -- /usr/bin/test -d /proc/self "
                        "&& echo PV-ADVERB-OK", "PV-ADVERB-OK", timeout=90)
+                runtime = " /opt/audit/" + sys.argv[1] + " " + helper
+                vm.run("desktopuser /usr/bin/mountns --pv-cache" + runtime,
+                       "guest pv-adverb linker cache OK", timeout=160)
+                result = vm.run("desktopuser /usr/bin/mountns --pv-supervise" + runtime +
+                                "; echo PV-CHILD=$?", "PV-CHILD=42", timeout=90)
+                import re
+                background = re.findall(r"^guest pv-adverb background pid ([0-9]+)$", result, re.M)
+                if len(background) != 1:
+                    raise AssertionError("Expected one pv-adverb descendant")
+                vm.run("/usr/bin/test ! -d /proc/" + background[0] + " && echo PV-REAPED",
+                       "PV-REAPED", timeout=20)
                 vm.run("desktopuser /opt/audit/" + sys.argv[1] + " " + args +
                        " --ro-bind /usr /usr --proc /proc --dev-bind /dev /dev --ro-bind /sys /sys"
                        " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)

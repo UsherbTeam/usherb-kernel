@@ -45,9 +45,9 @@ def report():
               + ("PASS" if (BUILD / "hardlinks-ok").is_file() else "UNCONFIRMED"),
               "Private tmpfs, remount and pivot_root   "
               + ("PASS" if (BUILD / "mountns-ok").is_file() else "UNCONFIRMED"),
-              "Ubuntu Bubblewrap isolated process      "
+              "Ubuntu Bubblewrap and X11 socket bind   "
               + ("PASS" if (BUILD / "bwrap-ok").is_file() else "UNCONFIRMED"),
-              "User namespace ID maps and restrictions "
+              "ID maps, restrictions and subreapers    "
               + ("PASS" if (BUILD / "userns-ok").is_file() else "UNCONFIRMED"),
               "i386 dynamic PIE and ET_EXEC with glibc  "
               + ("PASS" if (BUILD / "glibc32-ok").is_file() else "UNCONFIRMED"),

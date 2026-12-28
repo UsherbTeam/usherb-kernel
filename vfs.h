@@ -22,6 +22,7 @@ void vfs_mount_destroy(unsigned slot);
 #define VFS_SHM_END   (VFS_IPC_END + (192UL << 20))
 unsigned long vfs_shm_used_bytes(void);
 int vfs_is_home(int fd);
+int vfs_is_tmpfs(int fd);
 unsigned long vfs_shm_key(int id, unsigned long physical);
 /* A private copy must retain this restriction independently of its fd. */
 int vfs_memfd_noexec(int fd);
