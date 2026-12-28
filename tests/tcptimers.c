@@ -61,6 +61,34 @@ static void reply(unsigned long now, uint32_t ack)
     tcp_input(&flow, p, sizeof p);
 }
 
+static void tcp_stats(void)
+{
+    struct inet_tcp_info info;
+    reset();
+    flow.tcp.output.size = 4;
+    tick(0);
+    tcp_snapshot(&flow, &info);
+    CHECK(info.state == 1 && info.snd_mss == MSS && info.unacked == 1 && !info.rtt);
+    reply(24, 704);
+    tcp_snapshot(&flow, &info);
+    CHECK(info.rtt == 24000 && info.rttvar == 12000 && !info.unacked);
+    flow.tcp.output.size = 4;
+    tick(30);
+    reply(62, 708);
+    tcp_snapshot(&flow, &info);
+    CHECK(info.rtt == 25000 && info.rttvar == 11000);
+    /* Retransmission invalidates the outstanding time sample. */
+    flow.tcp.output.size = 4;
+    tick(70);
+    tick(570);
+    tcp_snapshot(&flow, &info);
+    CHECK(info.total_retrans == 1 && info.backoff == 1 && info.rto == 1000000);
+    reply(588, 712);
+    tcp_snapshot(&flow, &info);
+    CHECK(info.rtt == 25000 && info.rttvar == 11000 && !info.backoff && !info.unacked);
+    puts("TCP_INFO MSS, timing, retransmission and ACK accounting OK");
+}
+
 static void namespace_transport(void)
 {
     reset();
@@ -155,6 +183,7 @@ static void local_transport(void)
 
 int main(void)
 {
+    tcp_stats();
     namespace_transport();
     local_transport();
     reset();

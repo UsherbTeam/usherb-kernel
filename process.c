@@ -1781,11 +1781,15 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f15;
+    int extra = nr >= 0x7c01 && nr <= 0x7f17;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
-    static unsigned paths;
-    if (nr == 0x7f15) {
+    static unsigned paths, remaps, options;
+    if (nr == 0x7f17) {
+        if (options++ >= 384) return;
+    } else if (nr == 0x7f16) {
+        if (remaps++ >= 256) return;
+    } else if (nr == 0x7f15) {
         if (paths++ >= 1024) return;
     } else if (nr == 0x7f14) {
         if (peers++ >= 256) return;
@@ -1950,6 +1954,17 @@ void syscall_dispatch(struct regs *r)
             *b = (struct burst){(unsigned)current.pid, 0, nr, rc};
         unsigned repeats = ++b->repeats;
         if (repeats <= 8) diagnostic(current.pid, 0x7ff5, rc, nr);
+        if (nr == 25 && repeats <= 8) {
+            extern unsigned runtime_remap_kind(word, word);
+            unsigned cls = runtime_remap_kind(r->rdi, r->rsi);
+            unsigned op = r->rdx < r->rsi ? 1 : r->rdx > r->rsi ? 2 : 0;
+            diagnostic(current.pid, 0x7f16, rc, cls | (op << 8) | ((r->r10 & 7) << 10));
+        }
+        if ((nr == 54 || nr == 55) && repeats <= 8) {
+            unsigned level = r->rsi < 127 ? r->rsi : 127;
+            unsigned opt = r->rdx < 255 ? r->rdx : 255;
+            diagnostic(current.pid, 0x7f17, rc, (nr == 54 ? 32768 : 0) | (level << 8) | opt);
+        }
         if (repeats <= 3 && (nr == 257 || nr == 21 || nr == 90 || nr == 86 || nr == 254)) {
             unsigned op = nr == 257 ? 1 : nr == 21 ? 2 : nr == 90 ? 3 : nr == 86 ? 4 : 5;
             unsigned src = name_scope(nr == 257 || nr == 254 ? r->rsi : r->rdi);

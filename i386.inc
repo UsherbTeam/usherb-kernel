@@ -359,6 +359,10 @@ static long invoke32(struct regs *r)
         if (b != 0x5401 && b != 0x540f && b != 0x5413 && b != 0x541b &&
             b != 0x5421 && b != 0x5429 && b != 0xb703 && b != 0x802c542a) return -25;
         return vfs_call(16, a, b, c, 0, 0, 0);
+    /* Linux v6.12 arch/x86/kernel/sys_ia32.c. Both ABIs have a
+       split offset, only fadvise64_64 also splits the length. */
+    case 250: return vfs_call(221, a, (c << 32) | b, d, e, 0, 0);
+    case 272: return vfs_call(221, a, (c << 32) | b, (e << 32) | d, f, 0, 0);
     case 324: return vfs_call(285, a, b, (d << 32) | c, (f << 32) | e, 0, 0);
     case 55: case 221:
         if ((b >= 5 && b <= 7) || (b >= 12 && b <= 14)) {

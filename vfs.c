@@ -2767,6 +2767,15 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #endif
         return shm_resize(file, b);
     case 157: return proc_prctl(a, b); /* per-thread name */
+#ifdef NATIVE_DESKTOP
+    case 221: /* fadvise64: Linux mm/fadvise.c, v6.12 */
+        if (!file || (file->flags & PATH_ONLY)) return -EBADF;
+        if (file->kind == PIPE_NODE) return -ESPIPE;
+        if ((long)c < 0 || (unsigned)d > 5) return -EINVAL;
+        /* Home uses direct I/O. Package files, tmpfs and memfd are
+           already resident. A hint must never alter data or position. */
+        return 0;
+#endif
     case 285: /* fallocate */
 #ifdef NATIVE_DESKTOP
         if (vfs_is_tmpfs(fd)) {

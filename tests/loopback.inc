@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by both i386 and x86-64 guest probes. Run without a NIC. */
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/wait.h>
@@ -17,6 +18,17 @@ static void local_tcp(void)
     CHECK(!getsockname(listener, (struct sockaddr *)&local, &len) && len == sizeof local);
     CHECK(local.sin_port && local.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
     CHECK(!listen(listener, 4));
+    struct tcp_info info;
+    len = sizeof info;
+    memset(&info, 0x7d, sizeof info);
+    CHECK(!getsockopt(listener, IPPROTO_TCP, TCP_INFO, &info, &len) && len == 104);
+    CHECK(info.tcpi_state == TCP_LISTEN && !info.tcpi_unacked && info.tcpi_sacked == 4);
+    unsigned char short_info[2] = {0, 0x42};
+    len = 1;
+    CHECK(!getsockopt(listener, IPPROTO_TCP, TCP_INFO, short_info, &len) && len == 1);
+    CHECK(short_info[0] == TCP_LISTEN && short_info[1] == 0x42);
+    len = 0;
+    CHECK(!getsockopt(listener, IPPROTO_TCP, TCP_INFO, NULL, &len) && !len);
     int value = 0;
     len = sizeof value;
     CHECK(!getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN, &value, &len) && value);
@@ -35,6 +47,11 @@ static void local_tcp(void)
     for (unsigned i = 0; i < 3; ++i) {
         int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         CHECK(fd >= 0 && !connect(fd, (struct sockaddr *)&local, sizeof local));
+        len = sizeof info;
+        CHECK(!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) &&
+              info.tcpi_state == TCP_ESTABLISHED);
+        CHECK(!getsockopt(listener, IPPROTO_TCP, TCP_INFO, &info, &len) &&
+              info.tcpi_state == TCP_LISTEN && info.tcpi_unacked == 1);
         CHECK(write(fd, "abcd", 4) == 4);
         CHECK(epoll_wait(ep, &event, 1, 1000) == 1 && event.data.u64 == 123);
         CHECK(epoll_wait(ep, &event, 1, 0) == 0);
@@ -52,6 +69,11 @@ static void local_tcp(void)
         CHECK(read(child, buf, sizeof buf) == 4 && !memcmp(buf, "abcd", 4));
         CHECK(read(child, buf, 1) == -1 && errno == EAGAIN);
         CHECK(!shutdown(fd, SHUT_WR) && read(child, buf, 1) == 0);
+        len = sizeof info;
+        CHECK(!getsockopt(child, IPPROTO_TCP, TCP_INFO, &info, &len) &&
+              info.tcpi_state == TCP_CLOSE_WAIT);
+        CHECK(!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) &&
+              info.tcpi_state == TCP_FIN_WAIT2);
         int copy = dup(child);
         CHECK(copy >= 0 && !close(child) && write(copy, "ok", 2) == 2);
         CHECK(!close(copy));

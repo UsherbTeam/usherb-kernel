@@ -306,6 +306,13 @@ def runtime_abi(events):
          scopes[opt & 31] if opt & 31 else "-", -rc)
         for _, nr, rc, opt in events if nr == 0x7f15 and opt >> 10 < 6
         and ((opt >> 5) & 31) < len(scopes) and (opt & 31) < len(scopes)).most_common(36))
+    kinds = ("?", "wide", "shared", "partial", "range", "absent", "anon", "file")
+    print("SteamRT remap failures (backing, same/shrink/grow, flags, errno)", Counter(
+        (kinds[opt & 7], (opt >> 8) & 3, (opt >> 10) & 7, -rc)
+        for _, nr, rc, opt in events if nr == 0x7f16).most_common(24))
+    print("SteamRT socket options (set, level, option, errno)", Counter(
+        (opt >> 15, opt >> 8 & 127, opt & 255, -rc)
+        for _, nr, rc, opt in events if nr == 0x7f17).most_common(24))
     print("SteamRT local TCP (pid, nr, endpoint ID, errno)", [
         (p, opt & 1023, opt >> 10, -rc) for p, nr, rc, opt in events if nr == 0x7f14][-32:])
     print("SteamRT startup (deciseconds, pid, event, detail)", [

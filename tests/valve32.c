@@ -379,8 +379,11 @@ static void links(void)
     CHECK(!close(home) && !rmdir(dir));
 }
 
+#include "file_advice.inc"
+
 int main(void)
 {
+    file_advice();
     CHECK(getuid() == 1000);
     CHECK(!getpriority(PRIO_PROCESS, 0));
     CHECK(setpriority(PRIO_PROCESS, 1, 10) == -1 && errno == EPERM);

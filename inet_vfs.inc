@@ -268,6 +268,15 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
     if (!user_writable(len, sizeof cap)) return -EFAULT;
     memcpy(&cap, (const void *)len, sizeof cap);
     if ((int)cap < 0) return -EINVAL;
+    if (level == 6 && opt == 11) { /* IPPROTO_TCP, TCP_INFO */
+        struct inet_tcp_info info;
+        TRY(inet_tcp_info(f->inet.id, &info));
+        if (cap > sizeof info) cap = sizeof info;
+        if (cap && !user_writable(value, cap)) return -EFAULT;
+        if (cap) memcpy((void *)value, &info, cap);
+        memcpy((void *)len, &cap, sizeof cap);
+        return 0;
+    }
     if (cap > sizeof result) cap = sizeof result;
     if (cap && !user_writable(value, cap)) return -EFAULT;
     if (!level && opt == 11) {

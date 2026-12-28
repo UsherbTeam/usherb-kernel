@@ -285,8 +285,11 @@ static size_t meminfo_total(void)
     return strtoul(text + 9, NULL, 10) << 10;
 }
 
+#include "file_advice.inc"
+
 int main(int argc, char **argv)
 {
+    file_advice();
     cpu_clocks();
     priorities();
     desktop_channels();

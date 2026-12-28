@@ -1616,6 +1616,20 @@ static long change_pages(word addr, word length, word prot, int unmap)
     return 0;
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+/* Classify only the backing store. Never report the address or length. */
+unsigned runtime_remap_kind(word addr, word bytes)
+{
+    if (wide_address(addr)) return 1;
+    word i = shm_slot(addr);
+    if (i < SHM_SLOTS) return full_shm_length(&maps.shared[i], bytes) ? 2 : 3;
+    if (!native_range(addr, bytes)) return 4;
+    volatile word *p = leaf(addr);
+    if (!p || !(MODE(*p) & ALLOCATED)) return 5;
+    return (MODE(*p) & ANONYMOUS) ? 6 : 7;
+}
+#endif
+
 /* glibc realloc uses mremap on large anonymous allocations. Do not copy
    their contents or materialize untouched pages. Validate the entire source
    and reserve any page tables before altering a single PTE. */

@@ -50,6 +50,9 @@ struct client {
             unsigned flight, mss, window, congestion, advertised, tries, duplicates;
             int sent_fin, ack_fin, got_fin, pending_fin;
             unsigned long retry, progress, last_rx, last_probe;
+            unsigned long sample_start;
+            uint32_t sample_end;
+            unsigned sampling, srtt, rttvar, total_retrans;
             unsigned keepalive, keepidle, keepintvl, keepcnt, unanswered, user_timeout;
             /* Local transport never shares packet state with a NIC. */
             byte loop_ip[4];
@@ -324,6 +327,27 @@ static void acknowledge(struct client *s)
     emit_tcp(s, next_seq(s), ACK, 0, 0);
 }
 
+/* Measure one outstanding data segment at a time. Discard ambiguous
+   samples on retransmission (Karn). Keep the existing retransmission
+   timer policy independent of TCP_INFO's microsecond estimator. */
+static void sample_ack(struct client *s, uint32_t ack)
+{
+    if (!s->tcp.sampling || (int32_t)(ack - s->tcp.sample_end) < 0) return;
+    s->tcp.sampling = 0;
+    unsigned long elapsed = net_millis() - s->tcp.sample_start;
+    if (elapsed > 120000) return;
+    unsigned usec = elapsed ? elapsed * 1000 : 1;
+    unsigned mean = s->tcp.srtt;
+    if (!mean) {
+        s->tcp.srtt = usec;
+        s->tcp.rttvar = usec / 2;
+    } else {
+        unsigned delta = mean > usec ? mean - usec : usec - mean;
+        s->tcp.rttvar = (3 * s->tcp.rttvar + delta) / 4;
+        s->tcp.srtt = (7 * mean + usec) / 8;
+    }
+}
+
 static void arm(struct client *s, unsigned long now)
 {
     unsigned delay = s->tcp.probes ? s->tcp.probes : s->tcp.tries;
@@ -390,6 +414,7 @@ static void drive_tcp(struct client *s, unsigned long now)
         if (s->tcp.probes < 3) ++s->tcp.probes;
         arm(s, now);
         if (q->size) {
+            s->tcp.sampling = 0;
             if (emit_tcp(s, s->tcp.una, ACK | PSH, 0, 1)) return;
             if (!s->tcp.flight) s->tcp.flight = 1;
         } else if (s->tcp.sent_fin) emit_tcp(s, s->tcp.una, FIN | ACK, 0, 0);
@@ -402,6 +427,8 @@ static void drive_tcp(struct client *s, unsigned long now)
             return;
         }
         arm(s, now);
+        s->tcp.sampling = 0;
+        ++s->tcp.total_retrans;
         if (s->phase == SYN_SENT) emit_tcp(s, s->tcp.una, SYN, 0, 0);
         else if (s->tcp.flight) {
             s->tcp.congestion = s->tcp.mss;
@@ -429,6 +456,11 @@ static void drive_tcp(struct client *s, unsigned long now)
         if (!s->tcp.nodelay && off && n < s->tcp.mss && !s->wr) return;
         if (emit_tcp(s, next_seq(s), ACK | PSH, off, n)) return;
         s->tcp.flight += n;
+        if (!off && !s->tcp.tries) {
+            s->tcp.sample_start = now;
+            s->tcp.sample_end = s->tcp.una + n;
+            s->tcp.sampling = 1;
+        }
         if (!s->tcp.retry) arm(s, now);
     }
 }
@@ -469,6 +501,7 @@ static void advance_ack(struct client *s, uint32_t seq, uint32_t ack, unsigned w
         s->tcp.window = window;
     }
     if (!n) return;
+    sample_ack(s, ack);
     s->tcp.probes = 0;
     unsigned bytes = smaller(n, s->tcp.flight);
     discard(&s->tcp.output, bytes);
@@ -812,6 +845,71 @@ long inet_timeout_ms(int id, int writing, long ms)
 }
 
 #include "loopback.inc"
+
+/* Linux TCP states (include/net/tcp_states.h). The local transport
+   acknowledges a write immediately, without a trip through the NIC. */
+static unsigned tcp_state(const struct client *s)
+{
+    switch (s->phase) {
+    case LISTEN_LOCAL: return 10; /* LISTEN */
+    case RESOLVING: case SYN_SENT: return 2;
+    case ESTABLISHED: case CONNECTED_LOCAL: {
+        int direct = s->phase == CONNECTED_LOCAL;
+        if (!(direct ? s->wr : s->tcp.sent_fin))
+            return s->tcp.got_fin ? 8 : 1; /* CLOSE_WAIT or ESTABLISHED */
+        if (s->tcp.got_fin) return direct || s->tcp.ack_fin ? 7 : 9;
+        return direct || s->tcp.ack_fin ? 5 : 4; /* FIN_WAIT2 or FIN_WAIT1 */
+    }
+    default: return 7; /* CLOSE */
+    }
+}
+
+static void tcp_snapshot(const struct client *s, struct inet_tcp_info *info)
+{
+    _Static_assert(sizeof *info == 104, "TCP_INFO Linux compatibility prefix");
+    memset(info, 0, sizeof *info);
+    info->state = tcp_state(s);
+    if (s->phase == LISTEN_LOCAL) {
+        info->unacked = s->tcp.pending;
+        info->sacked = s->tcp.backlog;
+        return;
+    }
+    if (s->phase == CONNECTED_LOCAL) {
+        info->rcv_space = s->tcp.rcvbuf;
+        return;
+    }
+    if (s->phase != ESTABLISHED && s->phase != SYN_SENT) return;
+    unsigned mss = s->tcp.mss;
+    info->retransmits = smaller(s->tcp.tries, 255);
+    info->probes = smaller(s->tcp.probes, 255);
+    info->backoff = smaller(s->tcp.probes ? s->tcp.probes : s->tcp.tries, 3);
+    info->rto = 500000u << info->backoff;
+    info->pmtu = MSS + IP + 20;
+    info->advmss = MSS;
+    info->rcv_mss = MSS;
+    info->snd_mss = mss;
+    if (mss) {
+        info->unacked = (s->tcp.flight + mss - 1) / mss;
+        info->snd_cwnd = (s->tcp.congestion + mss - 1) / mss;
+    }
+    if (s->phase == SYN_SENT || (s->tcp.sent_fin && !s->tcp.ack_fin))
+        ++info->unacked;
+    if (s->phase == ESTABLISHED)
+        info->last_ack_recv = net_millis() - s->tcp.last_rx;
+    info->rtt = s->tcp.srtt;
+    info->rttvar = s->tcp.rttvar;
+    info->rcv_space = s->tcp.rcvbuf;
+    info->total_retrans = s->tcp.total_retrans;
+}
+
+int inet_tcp_info(int id, struct inet_tcp_info *info)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->type != STREAM) return -92;
+    tcp_snapshot(s, info);
+    return 0;
+}
 
 int inet_tcp_option(int id, int level, int name, int set, int value)
 {

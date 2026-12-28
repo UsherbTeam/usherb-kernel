@@ -43,6 +43,16 @@ int inet_report(int id, struct inet_report *report);
 /* Milliseconds for blocking I/O, -1 reads the current value. */
 long inet_timeout_ms(int id, int writing, long ms);
 int inet_tcp_option(int id, int level, int name, int set, int value);
+/* Common x86-64/i386 prefix through total_retrans of struct tcp_info,
+   Linux v6.12 include/uapi/linux/tcp.h (GPL-2.0 WITH Linux-syscall-note). */
+struct inet_tcp_info {
+    unsigned char state, ca_state, retransmits, probes, backoff, options, scale, flags;
+    unsigned rto, ato, snd_mss, rcv_mss, unacked, sacked, lost, retrans, fackets;
+    unsigned last_data_sent, last_ack_sent, last_data_recv, last_ack_recv;
+    unsigned pmtu, rcv_ssthresh, rtt, rttvar, snd_ssthresh, snd_cwnd, advmss;
+    unsigned reordering, rcv_rtt, rcv_space, total_retrans;
+};
+int inet_tcp_info(int id, struct inet_tcp_info *info);
 int inet_shutdown(int id, unsigned how);
 int inet_events(int id);
 int inet_available(int id);
