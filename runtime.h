@@ -31,6 +31,7 @@ unsigned userns_read_parent(unsigned slot, enum userns_field field);
 int userns_write_field(unsigned slot, enum userns_field field, unsigned inside,
                        unsigned parent, unsigned count);
 void process_userns_exec(void);
+int process_nice(unsigned slot);
 unsigned process_map_id(unsigned kernel_id, int group);
 int process_id_matches(unsigned id, int group);
 #else

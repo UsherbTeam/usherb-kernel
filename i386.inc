@@ -247,6 +247,7 @@ static long invoke32(struct regs *r)
     case 158: return 0; /* int80_dispatch yields below */
     case 168: return poll_read(a, b, (int)c < 0 ? FOREVER : c);
     case 116: return runtime_sysinfo32(a);
+    case 96: case 97: return priority_call(nr == 97, a, b, c);
     case 117: return ipc32(a, b, c, d, e, f);
     case 393: return vfs_call(64, a, b, c, 0, 0, 0);
     case 394: return vfs_call(66, a, b, c, d, 0, 0);

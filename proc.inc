@@ -815,6 +815,14 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         /* Fields 9..24 end at RSS. Counters are not yet measured. */
         for (unsigned field = 9; field <= 24; ++field) {
             *p++ = ' ';
+#ifdef NATIVE_DESKTOP
+            if (field == 18 || field == 19) {
+                int n = process_nice(v.slot) + (field == 18 ? 20 : 0);
+                if (n < 0) { *p++ = '-'; n = -n; }
+                p = proc_number(p, n);
+                continue;
+            }
+#endif
             p = proc_number(p, field == 20 ? threads : 0);
         }
         *p++ = '\n';

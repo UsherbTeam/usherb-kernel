@@ -15,6 +15,7 @@
 #include <sys/shm.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -381,6 +382,21 @@ static void links(void)
 int main(void)
 {
     CHECK(getuid() == 1000);
+    CHECK(!getpriority(PRIO_PROCESS, 0));
+    CHECK(setpriority(PRIO_PROCESS, 1, 10) == -1 && errno == EPERM);
+    CHECK(!setpriority(PRIO_PROCESS, 0, 1));
+    CHECK(getpriority(PRIO_PROCESS, getpid()) == 1);
+    CHECK(setpriority(PRIO_PROCESS, 0, 0) == -1 && errno == EACCES);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(getpriority(PRIO_PROCESS, 0) == 1);
+        CHECK(!setpriority(PRIO_PROCESS, 0, 19));
+        CHECK(getpriority(PRIO_PROCESS, getpid()) == 19);
+        _exit(0);
+    }
+    reaped(child);
+    CHECK(getpriority(PRIO_PROCESS, 0) == 1);
     cpuinfo();
     large_private();
     segments();

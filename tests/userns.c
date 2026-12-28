@@ -27,6 +27,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include "../desktop.h"
 
@@ -310,6 +311,9 @@ static void pid_tree(void)
         CHECK(namespace_id(SELF "ns/net") != network);
         CHECK(getpid() == 1 && getppid() == 0 && syscall(SYS_gettid) == 1 && child_tid == 1);
         CHECK(!kill(1, 0) && kill(outside, 0) == -1 && errno == ESRCH);
+        CHECK(getpriority(PRIO_PROCESS, 1) == getpriority(PRIO_PROCESS, 0));
+        CHECK(setpriority(PRIO_PROCESS, 1, -3) == -1 && errno == EACCES);
+        CHECK(setpriority(PRIO_PROCESS, outside, 8) == -1 && errno == ESRCH);
         CHECK(!syscall(SYS_tgkill, 1, 1, 0));
         CHECK(syscall(SYS_tgkill, outside, outside, 0) == -1 && errno == ESRCH);
         char name[64];

@@ -6,6 +6,9 @@
 #include <pthread.h>
 #include <poll.h>
 #include <sys/select.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
 #include <stdio.h>
@@ -64,6 +67,60 @@ static void cpu_clocks(void)
     CHECK(clock_ms(CLOCK_PROCESS_CPUTIME_ID) - start >= parent + work);
     CHECK(clock_gettime(-1, &res) == -1 && errno == EINVAL);
     puts("guest thread and process CPU clocks OK");
+}
+
+struct background {
+    atomic_int started, count, done;
+};
+
+static void *background_worker(void *arg)
+{
+    struct background *w = arg;
+    pid_t tid = syscall(SYS_gettid);
+    CHECK(tid != getpid() && !getpriority(PRIO_PROCESS, 0));
+    CHECK(!setpriority(PRIO_PROCESS, 0, 40));
+    CHECK(getpriority(PRIO_PROCESS, tid) == 19);
+    CHECK(syscall(SYS_getpriority, PRIO_PROCESS, 0) == 1);
+    CHECK(getpriority(PRIO_PROCESS, getpid()) == 0);
+    atomic_store(&w->started, tid);
+    while (!atomic_load(&w->done)) {
+        atomic_fetch_add(&w->count, 1);
+        CHECK(!sched_yield());
+    }
+    return NULL;
+}
+
+static void priorities(void)
+{
+    struct background w = {0};
+    pthread_t thread;
+    CHECK(!getpriority(PRIO_PROCESS, 0));
+    CHECK(getpriority(99, 0) == -1 && errno == EINVAL);
+    CHECK(getpriority(PRIO_PROCESS, 1234567) == -1 && errno == ESRCH);
+    CHECK(!pthread_create(&thread, NULL, background_worker, &w));
+    while (!atomic_load(&w.started)) CHECK(!sched_yield());
+    CHECK(getpriority(PRIO_PROCESS, atomic_load(&w.started)) == 19);
+    CHECK(getpriority(PRIO_PGRP, 0) == 0);
+    int before = atomic_load(&w.count);
+    for (int i = 0; i < 400; ++i) CHECK(!sched_yield());
+    int turns = atomic_load(&w.count) - before;
+    /* Check actual dispatch preference without depending on host speed. */
+    CHECK(turns > 0 && turns < 100);
+    atomic_store(&w.done, 1);
+    CHECK(!pthread_join(thread, NULL));
+    CHECK(getpriority(PRIO_PROCESS, atomic_load(&w.started)) == -1 && errno == ESRCH);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(!setpriority(PRIO_PROCESS, 0, -40));
+        CHECK(getpriority(PRIO_PROCESS, 0) == -20);
+        CHECK(syscall(SYS_getpriority, PRIO_PROCESS, 0) == 40);
+        CHECK(!setpriority(PRIO_PROCESS, getpid(), 0));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    puts("guest foreground and background thread priorities OK");
 }
 
 static void shared(void)
@@ -231,6 +288,7 @@ static size_t meminfo_total(void)
 int main(int argc, char **argv)
 {
     cpu_clocks();
+    priorities();
     desktop_channels();
     shared();
     sem_waiters();

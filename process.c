@@ -116,6 +116,7 @@ static int has_siblings(void)
 #ifdef NATIVE_DESKTOP
 #include "userns.inc"
 #include "pidns.inc"
+#include "priority.inc"
 
 static long enter_desktop(int surface, int input, int console)
 {
@@ -236,6 +237,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     t->frame = *r;
     t->frame.rax = 0;
 #ifdef NATIVE_DESKTOP
+    slices[slot] = (struct slice){ .nice = slices[active].nice };
     compat[slot] = compat[active];
     desktop_user[slot] = desktop_user[current.leader];
     inherit_identity(slot, leader);
@@ -1248,6 +1250,7 @@ static long invoke(struct regs *r)
     long rc;
     switch (nr) {
 #ifdef NATIVE_DESKTOP
+    case 140: case 141: return priority_call(nr == 141, a, b, c);
     case 125: case 126: return cap_sets(nr == 126, a, b);
     case 157:
         return desktop_prctl(a, b, c, d, e);
@@ -1544,10 +1547,22 @@ static void schedule(struct regs *r)
         inet_pump();
 #endif
         while (task_end > 1 && tasks[task_end - 1].state == FREE) --task_end;
+#ifdef NATIVE_DESKTOP
+        int retry_credit = 0;
+more_credit:;
+        int deferred = 0;
+#endif
         unsigned next = previous;
         for (unsigned n = 0; n < task_end; ++n) {
             /* The previous thread itself may have freed the last slot. */
             if (++next >= task_end) next = 0;
+#ifdef NATIVE_DESKTOP
+            if (retry_credit && tasks[next].state != RUN) continue;
+            if (postpone(next)) {
+                deferred = 1;
+                continue;
+            }
+#endif
             if (!ready(next)) continue;
             *r = current.frame;
             __asm__ volatile ("fxrstor64 %0" :: "m"(current.fx) : "memory");
@@ -1561,6 +1576,14 @@ static void schedule(struct regs *r)
             runtime_cpu_resume();
             return;
         }
+#ifdef NATIVE_DESKTOP
+        /* If only background jobs can run, refill them without retrying
+           blocked calls or idling. Even nice 19 needs at most 19 refills. */
+        if (deferred) {
+            retry_credit = 1;
+            goto more_credit;
+        }
+#endif
         /* Every process is blocked. An IRQ only wakes this loop in ring 0. */
         __asm__ volatile ("sti; hlt; cli" ::: "memory");
     }
@@ -1568,6 +1591,13 @@ static void schedule(struct regs *r)
 
 void task_tick(struct regs *r)
 {
+#ifdef NATIVE_DESKTOP
+    if (extend_quantum()) {
+        display_refresh();
+        inet_pump();
+        return;
+    }
+#endif
     schedule(r);
 }
 
