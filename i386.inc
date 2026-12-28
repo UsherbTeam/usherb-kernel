@@ -6,6 +6,7 @@ extern long runtime_futex32(unsigned nr, word a, word b, word c, word d, word e,
 extern long runtime_clock32(unsigned nr, word a, word b, word c);
 extern long runtime_sigaction32(word sig, word action, word old, word size);
 extern long runtime_robust32(unsigned nr, word a, word b, word c);
+extern long vfs_compat_utimes(unsigned nr, word a, word b, word c, word d);
 extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
 extern long vfs_legacy_stat(unsigned nr, word arg, word dst);
 extern long vfs_compat_stat(int at, word addr, word dst, unsigned flags);
@@ -167,6 +168,8 @@ static long invoke32(struct regs *r)
     word d = (uint32_t)r->rsi, e = (uint32_t)r->rdi, f = (uint32_t)r->rbp;
     const word max_io = 0x7ffff000u;
     switch (nr) {
+    case 30: case 271: case 299: case 320: case 412:
+        return vfs_compat_utimes(nr, a, b, c, d);
     case 1: exit_thread((a & 255) << 8); return 0;
     case 252: finish((a & 255) << 8); return 0;
     case 2: case 190: return fork_child(r, 0, 0, nr == 190, 0);

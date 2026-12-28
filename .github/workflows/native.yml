@@ -131,6 +131,9 @@ jobs:
             export USHERB_ELF_AUDIT="$RUNNER_TEMP/valve.elf"
           fi
           NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Verify X11 in a private desktop session
+        if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
+        run: python3 tests/native.py x11
       - name: Exercise guest TCP, DNS and HTTPS
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         run: python3 tests/native.py network

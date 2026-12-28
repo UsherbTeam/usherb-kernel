@@ -74,9 +74,8 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
     TRY(home_stat(path, &bytes));
     unsigned long block_size = home_block_size();
     unsigned long avail = home_free() / block_size;
-    /* File slots remaining are not maintained as a counter. */
     unsigned long result[15] = {0x55534842, block_size, 64512, avail, avail,
-                                9216, ~0UL, 8, 255, block_size, 0x26};
+                                home_capacity(), home_free_inodes(), 8, 255, block_size, 0x26};
     if (width) {
         /* f_type, f_bsize, five counters, two-word fsid, f_namelen,
          * f_frsize, f_flags, four spare words. */
@@ -104,6 +103,89 @@ long vfs_compat_statfs(unsigned nr, unsigned long a, unsigned long b, unsigned l
     if (nr == 99 || nr == 100) return home_stats(nr == 100, a, b, 32);
     if (b != 84) return -EINVAL; /* sizeof(struct compat_statfs64) */
     return home_stats(nr == 269, a, c, 64);
+}
+
+/* Adapted from Linux v6.12 fs/utimes.c, GPL-2.0
+ * https://github.com/torvalds/linux/blob/v6.12/fs/utimes.c
+ * Both ABIs share the same validation, OMIT semantics and Home update.
+ * No 32-bit conversion is performed on the i386 time64 seconds field. */
+enum { UTIME_NOW = (1L << 30) - 1, UTIME_OMIT = (1L << 30) - 2 };
+
+static int nsec_valid(long nsec)
+{
+    if (nsec == UTIME_OMIT || nsec == UTIME_NOW) return 1;
+    return nsec >= 0 && nsec <= 999999999;
+}
+
+static long file_utimes(unsigned nr, unsigned long a, unsigned long b, unsigned long c,
+                        unsigned long d, int compat)
+{
+    int at = nr == 132 || nr == 235 ? CWD : (int)a;
+    unsigned long path_arg = nr == 132 || nr == 235 ? a : b;
+    unsigned long times = nr == 132 || nr == 235 ? b : c;
+    unsigned flags = nr == 280 ? d : 0;
+    unsigned long result[4] = {0, UTIME_NOW, 0, UTIME_NOW};
+    if (times) {
+        long raw[4] = {0};
+        unsigned n = nr == 132 ? 2 : 4;
+        if (compat == 32) {
+            int32_t small[4];
+            if (!user_ok(times, n * 4)) return -EFAULT;
+            memcpy(small, (void *)times, n * 4);
+            for (unsigned i = 0; i < n; ++i) raw[i] = small[i];
+        } else {
+            if (!user_ok(times, n * 8)) return -EFAULT;
+            memcpy(raw, (void *)times, n * 8);
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            long sec = nr == 132 ? raw[i] : raw[2 * i];
+            long ns = nr == 132 ? 0 : raw[2 * i + 1];
+            if (compat == 64) ns = (int32_t)ns;
+            if (nr == 235 || nr == 261) {
+                if (ns < 0 || ns >= 1000000) return -EINVAL;
+                ns *= 1000;
+            }
+            if (!nsec_valid(ns)) return -EINVAL;
+            result[i * 2] = sec;
+            result[i * 2 + 1] = ns;
+        }
+        if (result[1] == UTIME_OMIT && result[3] == UTIME_OMIT) return 0;
+    }
+    if (flags & ~(EMPTY_PATH | 0x100u)) return -EINVAL;
+    if (!path_arg && at != CWD) {
+        if (flags) return -EINVAL;
+        flags = EMPTY_PATH;
+    }
+    char path[PATH];
+    TRY(user_path(at, path_arg, flags, path, 0));
+    if (!may_change(path)) return -EACCES;
+    if (!home_path(path)) return -EROFS;
+    unsigned mask = 0;
+    unsigned long now = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned long ns = result[i * 2 + 1];
+        if (ns == UTIME_OMIT) continue;
+        if (ns == UTIME_NOW) {
+            if (!now) now = runtime_realtime_ms();
+            if (!now) return -EIO;
+            result[i * 2] = now / 1000;
+            result[i * 2 + 1] = now % 1000 * 1000000;
+        }
+        mask |= 1u << i;
+    }
+    return home_utimes(path, result, mask);
+}
+
+long vfs_compat_utimes(unsigned nr, unsigned long a, unsigned long b,
+                       unsigned long c, unsigned long d)
+{
+    switch (nr) {
+    case 30: return file_utimes(132, a, b, 0, 0, 32);
+    case 271: return file_utimes(235, a, b, 0, 0, 32);
+    case 299: return file_utimes(261, a, b, c, 0, 32);
+    case 320: case 412: return file_utimes(280, a, b, c, d, nr == 412 ? 64 : 32);
+    default: return -ENOSYS;
+    }
 }
 
 /* Linux x86-64 POSIX process locks. An open home file cannot be unlinked

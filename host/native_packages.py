@@ -131,9 +131,16 @@ def collect():
     if len(digest) != 32:
         raise ValueError("Invalid installer executable hash")
     # Binary SHA-256 allowlist for immutable snapshots of installed i386
-    # programs. Only the signed bootstrap and our own test ELF are eligible.
+    # programs. The update digests are appended separately by add_client.
     volume.files["/usr/share/usherb/approved-i386"] = (
         digest + hashlib.sha256((BUILD / "elf32pie").read_bytes()).digest())
+    volume.add(BUILD / "installed64", "/usr/bin/installed64")
+    volume.files["/usr/share/usherb/approved-amd64"] = hashlib.sha256(
+        volume.files["/usr/bin/installed64"]).digest()
+    from steam_client import add_client
+    add_client(volume)
+    from x11_runtime import add_x11
+    add_x11(volume)
     # Use only the Mozilla root certificates from the distribution package.
     # Do not import the runner's locally installed trust anchors.
     roots = sorted(Path("/usr/share/ca-certificates/mozilla").glob("*.crt"))

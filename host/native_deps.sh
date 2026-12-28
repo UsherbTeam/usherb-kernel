@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Used on the disposable Ubuntu 24.04 image builder, never on a user's PC.
 set -euo pipefail
+sudo dpkg --add-architecture i386
 key=$(mktemp)
 trap 'rm -f "$key"' EXIT
 curl -fsSL --retry 3 https://packages.mozilla.org/apt/repo-signing-key.gpg > "$key"
@@ -33,5 +34,14 @@ sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essent
   libutempter0 libkf5pty-dev libkf5coreaddons-dev qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols \
   xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
   libfreetype-dev fonts-dejavu-core xkb-data libxkbcommon0 adwaita-icon-theme dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2
+# Both ELF classes from the same signed Ubuntu release.
+runtime=(libstdc++6 libgcc-s1 libatomic1 zlib1g libx11-6 libxext6 libxfixes3
+         libxrandr2 libxi6 libxrender1 libxss1 libxcursor1 libxtst6 libxinerama1
+         libxxf86vm1 libxcb1 libdbus-1-3 libgl1 libegl1 libasound2t64 libpulse0
+         libfontconfig1 libfreetype6 libudev1 libcurl4t64 libvulkan1 libsdl2-2.0-0)
+sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+  xvfb x11-xkb-utils libx11-dev libxtst-dev libnss3 libnspr4 libgbm1 libdrm2 \
+  libcups2t64 libxcomposite1 libxdamage1 libatspi2.0-0t64 libatk-bridge2.0-0t64 \
+  "${runtime[@]}" "${runtime[@]/%/:i386}"
 test -x /usr/lib/firefox/firefox
 dpkg-query -W firefox kate dolphin konsole

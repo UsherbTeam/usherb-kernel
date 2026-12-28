@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Run "hometest write" on a disposable disk, then "hometest read" after
    booting a new VM process with that same disk. The read pass never writes. */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@
 enum { KEEP = 52 };
 static off_t limit, start;
 static long block_size;
+static int extended;
 static const unsigned char tail[] = {0xff, 0, 'E', 0x80, 'N', 0, 'D', 0x7f};
 static unsigned char pattern[128];
 
@@ -35,6 +37,8 @@ static unsigned long available(void)
     CHECK(statfs(HOME, &s) == 0);
     CHECK((s.f_bsize == 32768 || s.f_bsize == 131072) && s.f_blocks == 64512);
     CHECK(s.f_frsize == s.f_bsize);
+    CHECK((s.f_files == 9216 || s.f_files == 36864) && s.f_ffree < s.f_files);
+    extended = s.f_files == 36864;
     if (!block_size) {
         block_size = s.f_bsize;
         start = block_size - 63;
@@ -72,6 +76,20 @@ static void verify(int fd)
     CHECK(pread(fd, buf, sizeof buf, limit - (off_t)sizeof tail) == (ssize_t)sizeof tail);
     CHECK(memcmp(buf, tail, sizeof tail) == 0);
     CHECK(read(fd, buf, sizeof buf) == 0); /* pread left the cursor at EOF */
+    CHECK(lseek(fd, 0, SEEK_DATA) == 0);
+    CHECK(lseek(fd, 0, SEEK_HOLE) == block_size);
+    CHECK(lseek(fd, block_size, SEEK_DATA) == limit - block_size);
+    CHECK(lseek(fd, limit - 1, SEEK_HOLE) == limit);
+    CHECK(lseek(fd, limit, SEEK_DATA) == -1 && errno == ENXIO);
+    if (extended) {
+        CHECK(s.st_atim.tv_sec == 1700000000 && s.st_atim.tv_nsec == 123456789);
+        CHECK(s.st_mtim.tv_sec == 4200000000LL && s.st_mtim.tv_nsec == 654321);
+        struct statx sx;
+        CHECK(!statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx));
+        CHECK((sx.stx_mask & (STATX_ATIME | STATX_MTIME)) == (STATX_ATIME | STATX_MTIME));
+        CHECK(sx.stx_mtime.tv_sec == s.st_mtim.tv_sec && sx.stx_mtime.tv_nsec == 654321);
+        CHECK(sx.stx_atime.tv_nsec == 123456789 && sx.stx_ctime.tv_sec == s.st_ctim.tv_sec);
+    }
 }
 
 static void prepare(void)
@@ -114,6 +132,15 @@ static void prepare(void)
     CHECK(available() == before - 2);
     CHECK(ftruncate(fd, limit + 1) == -1 && errno == EFBIG);
     CHECK(pwrite(fd, tail, 1, limit) == -1 && errno == EFBIG);
+    if (extended) {
+        struct timespec times[2] = {{1700000000, 123456789}, {4200000000LL, 0}};
+        CHECK(!futimens(fd, times));
+        times[0].tv_nsec = UTIME_OMIT;
+        times[1].tv_nsec = 654321;
+        CHECK(!utimensat(AT_FDCWD, STAGE "/new", times, 0));
+        times[1].tv_nsec = 1000000000;
+        CHECK(utimensat(AT_FDCWD, STAGE "/new", times, 0) == -1 && errno == EINVAL);
+    }
     CHECK(fsync(fd) == 0);
 
     /* Rename both the open file and its parent. Keep using the same fd. */

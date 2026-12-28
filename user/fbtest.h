@@ -4,6 +4,7 @@
 
 #include "fbdev.h"
 #include "fb_draw.h"
+#include "fb3d.h"
 
 enum {
     FB_WIDTH = 800, FB_HEIGHT = 600, FB_STRIDE = FB_WIDTH * 4,
@@ -124,16 +125,86 @@ static int fb_wait(void)
     }
 }
 
+static void fb_print_hex(uint32_t v)
+{
+    char hex[9];
+    for (unsigned i = 0; i < 8; ++i) {
+        hex[7 - i] = "0123456789abcdef"[v & 15];
+        v >>= 4;
+    }
+    hex[8] = 0;
+    send(1, hex);
+}
+
+/* No software drawing in this test. The rear triangle is submitted last.
+ * Check the interpolated color, occlusion, exposed rim and clear separately. */
+static int fb_test_3d(int fd, int show)
+{
+    static const struct fb3d_vertex triangles[] = {
+        {-512,-512,256,0x00ff00}, {512,-512,256,0x0000ff}, {0,512,256,0xff0000},
+        {-896,-896,768,0xffcc44}, {896,-896,768,0xffcc44}, {0,896,768,0xffcc44}
+    };
+    struct fb3d_frame f = {0};
+    uint32_t center = 0;
+    long rc = fd < 0 ? -95 : call(16, fd, USHERB_FB_3D, (long)&f);
+    if (!rc) {
+        long addr = fb_syscall6(9, 0, FB3D_BYTES, 3, 0x22, -1, 0);
+        if (addr <= 0) rc = -12;
+        else {
+            uint32_t *p = (uint32_t *)addr;
+            f.count = 2;
+            f.background = 0x111927;
+            f.vertices = (uintptr_t)triangles;
+            f.pixels = addr;
+            rc = call(16, fd, USHERB_FB_3D, (long)&f);
+            if (!rc) {
+                center = p[128 * FB3D_EDGE + 128] & 0x00ffffff;
+                unsigned r = center >> 16, g = (center >> 8) & 255, b = center & 255;
+                if (!f.fence || r < 121 || r > 135 || g < 58 || g > 70 ||
+                    b < 58 || b > 70 || (p[0] & 0xffffff) != f.background ||
+                    (p[208 * FB3D_EDGE + 128] & 0xffffff) != 0xffcc44) rc = -5;
+            }
+            if (!rc && show) {
+                long map = fb_check(fd) == 1 ? fb_syscall6(9, 0, FB_BYTES, 3, 1, fd, 0) : -1;
+                if (map <= 0) rc = -22;
+                else {
+                    volatile uint32_t *screen = (volatile uint32_t *)map;
+                    for (unsigned y = 0; y < FB3D_EDGE; ++y)
+                        for (unsigned x = 0; x < FB3D_EDGE; ++x)
+                            screen[(172+y)*FB_WIDTH + 272+x] = p[y*FB3D_EDGE+x];
+                    if (fb_wait()) rc = -5;
+                    call(11, map, FB_BYTES, 0);
+                }
+            }
+            call(11, addr, FB3D_BYTES, 0);
+        }
+    }
+    if (fd >= 0) call(3, fd, 0, 0);
+    send(1, !rc ? "SVGA3D readback OK" : rc == -95 ? "SVGA3D unavailable" :
+            rc == -110 ? "SVGA3D timeout" : "SVGA3D test failed");
+    send(1, " caps="); fb_print_hex(f.caps);
+    send(1, " fifo="); fb_print_hex(f.fifo_caps);
+    send(1, " hw="); fb_print_hex(f.hw_version);
+    send(1, " fence="); fb_print_hex(f.fence);
+    send(1, " center="); fb_print_hex(center);
+    send(1, " errno="); fb_print_hex((uint32_t)-rc);
+    send(1, "\n");
+    return rc != 0;
+}
+
 static int fbtest(int argc, char **argv)
 {
     int info = argc == 2 && equal(argv[1], "info");
     int write_rows = argc == 2 && equal(argv[1], "write");
     int kernel = argc == 2 && equal(argv[1], "kernel");
-    if (argc != 1 && !info && !write_rows && !kernel) {
-        send(2, "Usage: fbtest [info|write|kernel]\n");
+    int show = argc == 2 && equal(argv[1], "triangle");
+    int three = show || (argc == 2 && equal(argv[1], "3d"));
+    if (argc != 1 && !info && !write_rows && !kernel && !three) {
+        send(2, "Usage: fbtest [info|write|kernel|3d|triangle]\n");
         return 2;
     }
     int fd = (int)call(2, (long)"/dev/fb0", 2, 0); /* O_RDWR */
+    if (three) return fb_test_3d(fd, show);
     int mode = fd < 0 ? -1 : fb_check(fd);
     if (mode != 1 || info) {
         if (fd >= 0) call(3, fd, 0, 0);

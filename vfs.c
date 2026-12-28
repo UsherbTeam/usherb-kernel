@@ -6,6 +6,8 @@
 #include "fbdev.h"
 #include "framebuffer.h"
 #include "fb_draw.h"
+#include "fb3d.h"
+#include "svga.h"
 #include "fs.h"
 #ifdef NATIVE_DESKTOP
 #include "home.h"
@@ -116,8 +118,8 @@ struct desktop_files {
     unsigned nlocks;
     struct record_lock locks[NLOCK], staged[NLOCK + 2];
 };
-_Static_assert(VFS_FILES_START < VFS_IPC_END &&
-               sizeof(struct desktop_files) <= VFS_IPC_END - VFS_FILES_START,
+_Static_assert(VFS_FILES_START < VFS_HOME_START &&
+               sizeof(struct desktop_files) <= VFS_HOME_START - VFS_FILES_START,
                "desktop file tables must precede shared memory");
 static struct desktop_files *const table = (void *)VFS_FILES_START;
 #define contexts (table->tasks)
@@ -677,12 +679,13 @@ static int resolve(int at, const char *p, char *out, int how)
 #ifdef NATIVE_DESKTOP
         struct guest_link *link = guest_link_find(out);
         if (link) {
-            if (process_uid() != DESKTOP_UID) return -EACCES;
+            if (!link->ino) return -EIO;
+            if (process_uid() != DESKTOP_UID || !desktop_tree(out)) return -EACCES;
             const char *q = p;
             while (*q == '/') ++q;
             if (!*q && (how & RES_ENTRY)) return *p ? -ENOTDIR : 0;
             if (!*p && (how & RES_NOFOLLOW)) return 0;
-            if (++followed > 40) return -ELOOP;
+            if (++followed > MAXSYMLINKS) return -ELOOP;
             TRY(guest_link_expand(link, scratch, &p, out, &used));
             continue;
         }
@@ -739,7 +742,8 @@ static int inspect(const char *path, size_t *size)
     if (!desktop_visible(path)) return -EACCES;
     struct guest_link *link = guest_link_find(path);
     if (link) {
-        if (process_uid() != DESKTOP_UID) return -EACCES;
+        if (!link->ino) return -EIO;
+        if (process_uid() != DESKTOP_UID || !desktop_tree(path)) return -EACCES;
         *size = strlen(link->target);
         return LINK_NODE;
     }
@@ -1160,6 +1164,13 @@ static long seek(int fd, long offset, int whence)
     if (f->kind == NULL_NODE || f->kind == URANDOM_NODE) return 0;
     if (unseekable(f)) return -ESPIPE;
     if (proc_stale(f)) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+    if ((whence == 3 || whence == 4) && f->kind == FILE_NODE && home_path(f->path)) {
+        long next = home_seek(f->path, offset, whence);
+        if (next >= 0) f->pos = next;
+        return next;
+    }
+#endif
     size_t base = 0;
     if (whence == 1) base = f->pos;
     else if (whence == 2) {
@@ -1271,7 +1282,11 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
 #ifdef NATIVE_DESKTOP
         {
             const struct guest_link *link = guest_link_find(p);
-            if (link) s.ino = link->ino;
+            if (link) {
+                if (!link->ino) return -EIO;
+                s.ino = link->ino;
+                if (link == &disk_link) s.dev = 8;
+            }
         }
 #endif
         break;
@@ -1285,7 +1300,8 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     else if (*p != '/') s.uid = s.gid = process_uid();
     if (s.dev == 8) {
         s.blksize = home_block_size();
-        if (type == FILE_NODE) s.blocks = home_sectors(s.ino);
+        if (type == FILE_NODE || type == LINK_NODE) s.blocks = home_sectors(s.ino);
+        home_times(s.ino, s.times);
         s.mode = (s.mode & ~07777u) | home_mode(s.ino);
     }
 #endif
@@ -1307,7 +1323,7 @@ static int attributes(const char *p, unsigned long dst, int nofollow)
 }
 
 /* Linux statx for file and plugin discovery. Only advertise fields this
- * filesystem can report. No timestamps or mount IDs are measured here. */
+ * filesystem can report. Only M3 Home records timestamps. */
 struct linux_statx {
     uint32_t mask, blksize;
     uint64_t attributes;
@@ -1335,6 +1351,14 @@ static int stat_extended(const char *p, unsigned flags, unsigned mask, unsigned 
         .rdev_major = s.rdev >> 8, .rdev_minor = s.rdev & 255,
         .dev_major = s.dev >> 8, .dev_minor = s.dev & 255
     };
+#ifdef NATIVE_DESKTOP
+    if (s.dev == 8 && home_extended()) {
+        x.mask |= 0xe0; /* STATX_ATIME | STATX_MTIME | STATX_CTIME */
+        memcpy(x.timestamps, s.times, 16);
+        memcpy(x.timestamps + 4, s.times + 4, 16);
+        memcpy(x.timestamps + 6, s.times + 2, 16);
+    }
+#endif
     memcpy((void *)dst, &x, sizeof x);
     return 0;
 }
@@ -1462,6 +1486,7 @@ static void emit_entry(const char *name, int is_dir)
     if (listing.in_dev && EQ(name, "pts")) ino = file_id(PTS_DIR);
     if (listing_fifo) ino = listing_fifo->ino;
     if (listing_link) ino = listing_link->ino;
+    if (home_listing_id()) ino = home_listing_id();
 #endif
     if (listing.proc_dir && name[0] != '.') {
         char full[64]; /* proc task entries and short /proc/self/fd or /dev/fd links */
@@ -1482,7 +1507,7 @@ static void emit_entry(const char *name, int is_dir)
     if (socket_entry) p[18] = 12; /* DT_SOCK */
 #ifdef NATIVE_DESKTOP
     if (listing_fifo) p[18] = 1; /* DT_FIFO */
-    if (listing_link) p[18] = 10; /* DT_LNK */
+    if (listing_link || home_is_link(home_listing_id())) p[18] = 10; /* DT_LNK */
 #endif
     memcpy(p + 19, name, n);
     listing.used += span;
@@ -1595,6 +1620,7 @@ static int draw_request(struct file *f, unsigned long arg)
 static int fb_ioctl(struct file *f, unsigned request, unsigned long arg)
 {
     if (!display_active()) return -EIO;
+    if (request == USHERB_FB_3D) return (f->flags & 3) ? svga_render_ioctl(arg) : -EBADF;
     /* Never expose physical addresses or uninitialized ABI padding. */
     static struct fb_fix_screeninfo fixed = {
         .id = "Usherb", .type = FB_TYPE_PACKED_PIXELS, .visual = FB_VISUAL_TRUECOLOR
@@ -1807,6 +1833,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         int kind = inspect(path, &bytes);
         return kind < 0 ? kind : -EROFS;
     }
+    case 132: case 235: case 261: case 280: /* utime, utimes, futimesat, utimensat */
+        return file_utimes(nr, a, b, c, d, 0);
     case 73: return file_lock(file, b);
     case 82: case 264: case 316: /* rename, renameat, renameat2 */
         return home_move(nr, a, b, c, d, e);
@@ -1820,6 +1848,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (link) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+            if (link == &disk_link) return home_remove(path, 0);
             memset(link, 0, sizeof *link);
             return 0;
         }

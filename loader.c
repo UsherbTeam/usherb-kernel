@@ -403,11 +403,16 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
 #endif
     if (compat && !inspect32(&program, image, size, converted, direct_loader))
         return -ENOEXEC;
-    /* No scripts, ELF64, static executables or alternate interpreters on
-       the descriptor path. inspect32 matched the packaged i386 linker. */
-    if (shm_id >= 0 && (!compat || !program.interp)) return -ENOEXEC;
 #endif
     if (!compat && !inspect_elf(&program, image, size, false)) return -ENOEXEC;
+#ifdef NATIVE_DESKTOP
+    /* Only a verified Home snapshot may use the amd64 interpreter.
+       A sealed descriptor alone still grants i386 execution only. */
+    if (shm_id >= 0 && (!program.interp ||
+        (!compat && (!vfs_installed32(path) ||
+                     strcmp(program.interp, "/lib64/ld-linux-x86-64.so.2")))))
+        return -ENOEXEC;
+#endif
     const char *adjusted[MAX_POINTERS + 1];
     if (program.interp) {
         unsigned long bytes;

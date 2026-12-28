@@ -198,11 +198,11 @@ static int exec_child(int signal_fd)
     return failed(__LINE__);
 }
 
-static int installed_test(void)
+static int installed_test(const char *source, int amd64)
 {
     char path[128], data[8192];
     snprintf(path, sizeof path, DESKTOP_HOME "/test-elf-%d", getpid());
-    int src = open(PROBE, O_RDONLY | O_CLOEXEC);
+    int src = open(source, O_RDONLY | O_CLOEXEC);
     int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0700);
     CHECK(src >= 0 && fd >= 0);
     ssize_t n;
@@ -211,7 +211,8 @@ static int installed_test(void)
     pid_t pid = fork();
     CHECK(pid >= 0);
     char *args[] = {path, NULL};
-    char *env[] = {"LD_LIBRARY_PATH=/lib32", "HOME=" DESKTOP_HOME, "LANG=C", NULL};
+    char *env[] = {amd64 ? "LD_LIBRARY_PATH=/lib/x86_64-linux-gnu" : "LD_LIBRARY_PATH=/lib32",
+                   "HOME=" DESKTOP_HOME, "LANG=C", NULL};
     if (!pid) {
         execve(path, args, env);
         perror("installed ELF");
@@ -245,7 +246,8 @@ static int exec_test(void)
     char mark;
     CHECK(read(p[0], &mark, 1) == 1 && mark == 'Y');
     close(p[0]);
-    CHECK(!installed_test());
+    CHECK(!installed_test(PROBE, 0));
+    CHECK(!installed_test("/usr/bin/installed64", 1));
     puts("desktopuser exec OK");
     return 0;
 }

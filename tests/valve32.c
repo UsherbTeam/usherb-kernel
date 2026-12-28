@@ -14,6 +14,7 @@
 #include <sys/sem.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -212,6 +213,51 @@ static void fifo(void)
     CHECK(!close(rd) && !unlink(path));
 }
 
+/* Recreate the relative links used by staging directories in an updater.
+   Verify the i386 time32 and time64 syscalls against the same inode. */
+static void extraction(void)
+{
+    struct statfs64 info;
+    CHECK(!statfs64("/home/guest", &info));
+    if (info.f_files != 36864) return; /* older Home layout */
+    int base = open("/home/guest", O_RDONLY | O_DIRECTORY);
+    char stage[64], moved[64];
+    snprintf(stage, sizeof stage, "extract-%d", getpid());
+    snprintf(moved, sizeof moved, "installed-%d", getpid());
+    CHECK(base >= 0 && !mkdirat(base, stage, 0700));
+    int dir = openat(base, stage, O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0 && !mkdirat(dir, "lib", 0700));
+    int fd = openat(dir, "data", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && write(fd, "ok", 2) == 2);
+    CHECK(!symlinkat("../data", dir, "lib/alias"));
+    CHECK(symlinkat("../../../etc", dir, "lib/escape") == -1 && errno == EACCES);
+    CHECK(!symlinkat("./lib/alias", dir, "tmp"));
+    CHECK(!renameat(dir, "tmp", dir, "latest"));
+    CHECK(!renameat(base, stage, base, moved));
+    char buf[64];
+    CHECK(readlinkat(dir, "lib/alias", buf, sizeof buf) == 7 && !memcmp(buf, "../data", 7));
+    int alias = openat(dir, "latest", O_RDONLY);
+    CHECK(alias >= 0 && read(alias, buf, 2) == 2 && !memcmp(buf, "ok", 2));
+    int32_t t32[4] = {1700000000, 4567, 1700000001, 5678};
+    CHECK(!syscall(320, dir, "latest", t32, 0));
+    struct stat64 s;
+    CHECK(!fstat64(fd, &s) && s.st_mtim.tv_nsec == 5678 && s.st_atim.tv_nsec == 4567);
+    int64_t t64[4] = {0, UTIME_OMIT, 4300000000LL, 4321};
+    CHECK(!syscall(412, fd, NULL, t64, 0));
+    struct statx sx;
+    CHECK(!syscall(383, dir, "latest", 0, STATX_BASIC_STATS, &sx));
+    CHECK(sx.stx_mtime.tv_sec == t64[2] && sx.stx_mtime.tv_nsec == 4321);
+    CHECK(sx.stx_atime.tv_nsec == 4567 && sx.stx_ino == s.st_ino);
+    CHECK(!close(fd) && !close(alias));
+    /* Moving a link up to the session root cannot grant access beyond it. */
+    CHECK(!renameat(dir, "lib/alias", base, stage));
+    CHECK(openat(base, stage, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(!unlinkat(base, stage, 0));
+    CHECK(!unlinkat(dir, "latest", 0) && !unlinkat(dir, "data", 0));
+    CHECK(!unlinkat(dir, "lib", AT_REMOVEDIR));
+    CHECK(!close(dir) && !unlinkat(base, moved, AT_REMOVEDIR) && !close(base));
+}
+
 static void links(void)
 {
     char dir[96], alias[96], root[96], data[112], text[128];
@@ -274,6 +320,7 @@ int main(void)
     events();
     fifo();
     links();
+    extraction();
     puts("valve32 OK");
     return 0;
 }

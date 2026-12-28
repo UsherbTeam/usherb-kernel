@@ -5,6 +5,16 @@
 /* 1 mounted, 0 absent, -1 bad volume. Paths are absolute and normalized. */
 int home_mount(void);
 unsigned home_block_size(void);
+unsigned home_capacity(void);
+unsigned home_free_inodes(void);
+unsigned home_listing_id(void);
+int home_is_link(unsigned id);
+int home_extended(void);
+int home_symlink(const char *p, const char *target);
+int home_readlink(const char *p, char target[512]);
+long home_seek(const char *p, long pos, int whence);
+void home_times(unsigned id, unsigned long times[6]);
+int home_utimes(const char *p, const unsigned long times[4], unsigned mask);
 /* Linux st_blocks counts allocated 512-byte sectors, excluding sparse holes. */
 unsigned home_sectors(unsigned id);
 int home_path(const char *p);

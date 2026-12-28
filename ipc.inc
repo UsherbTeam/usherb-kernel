@@ -3,6 +3,8 @@
  * open-file descriptions. Kernel operations run to completion or return
  * VFS_RETRY before changing any descriptor, queue, or user buffer. */
 
+#include "unix_abi.h"
+
 enum {
     SHM_PAGE = 4096,
 #ifdef NATIVE_DESKTOP
@@ -14,7 +16,7 @@ enum {
 #endif
     SHM_PAGES = SHM_BYTES / SHM_PAGE,
     BACKLOG = 8, MAX_RIGHTS = 28, MAX_BATCH = 32,
-    IOV_MAX = 1024, UNIX_PATH = 108
+    IOV_MAX = 1024, UNIX_PATH = UNIX_PATH_MAX
 };
 _Static_assert(SHM_BASE % SHM_PAGE == 0 && SHM_BYTES % SHM_PAGE == 0 &&
                SHM_MAX <= SHM_BYTES, "shared memory extent bounds");
@@ -39,9 +41,10 @@ struct message {
     unsigned flags, reserved;
 };
 struct control_header { size_t length; int level, type; };
-struct unix_address { uint16_t family; char path[UNIX_PATH]; };
+/* A leading zero denotes a binary name. Length zero means unbound. */
+struct unix_key { unsigned char len; char path[UNIX_PATH]; };
 _Static_assert(sizeof(struct message) == 56 && sizeof(struct control_header) == 16 &&
-               sizeof(struct unix_address) == 110, "x86-64 socket ABI");
+               sizeof(struct sockaddr_un) == 110, "x86-64 socket ABI");
 
 /* ABI selection is kernel state, never a user flag or padding byte. The
  * queue contains file references and a sender PID, not wire-format cmsgs. */
@@ -75,11 +78,11 @@ struct endpoint {
     unsigned waiting, backlog, batches;
     int no_read, no_write, peer_pid, listener_pid, peer_uid;
     int passcred;
-    char name[UNIX_PATH], peer_name[UNIX_PATH];
+    struct unix_key name, peer_name;
     struct rights rights[MAX_BATCH];
     struct channel rx;
 };
-struct binding { char path[UNIX_PATH]; int uid; struct endpoint *owner; };
+struct binding { char path[UNIX_PATH]; unsigned char abstract_len; int uid; struct endpoint *owner; };
 /* open counts distinct open descriptions. dup, SCM_RIGHTS and fork
    retain the description via file.refs. Mappings pin the object separately. */
 struct shared_file { unsigned open, maps, seals, first; size_t length; };
@@ -412,7 +415,7 @@ static int shm_resize(struct file *f, size_t length)
 
 #ifdef NATIVE_DESKTOP
 #include "sha256.h"
-/* The UID 1000 session can execute only a release-pinned i386 binary from
+/* The UID 1000 session can execute only a release-pinned ELF binary from
  * its own home directory. No setuid bits, fallback scripts or mutable
  * executable mapping. Copy and hash the exact bytes that launch will use. */
 int vfs_installed32(const char *path)
@@ -437,7 +440,9 @@ int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long 
         if (home_read(path, 0, copy, *bytes) != (long)*bytes) return -EIO;
         SHA256_HASH hash;
         Sha256Calculate(copy, *bytes, &hash);
-        if (!pkg_approved32(hash.bytes)) return -EACCES;
+        if (*bytes < 20 || memcmp(copy, "\177ELF", 4) || copy[5] != 1 ||
+            (copy[4] != 1 && copy[4] != 2) ||
+            !pkg_approved_elf(copy[4], hash.bytes)) return -EACCES;
         /* No descriptor exposes this slot. Caller immediately pins it
            before the first operation that can allocate another object. */
         m->seals = 15;
@@ -556,7 +561,7 @@ static struct binding *bound_name(const char *p)
 {
     if (*p != '/') return NULL;
     for (unsigned i = 0; i < NSOCK; ++i)
-        if (EQ(ipc->bindings[i].path, p)) return &ipc->bindings[i];
+        if (!ipc->bindings[i].abstract_len && EQ(ipc->bindings[i].path, p)) return &ipc->bindings[i];
     return NULL;
 }
 
@@ -621,7 +626,11 @@ static void close_endpoint(struct endpoint *s)
         s = ipc->closing[n];
         while (s->waiting) queue_close(s->pending[--s->waiting]);
         for (unsigned i = 0; i < NSOCK; ++i)
-            if (ipc->bindings[i].owner == s) ipc->bindings[i].owner = NULL;
+            if (ipc->bindings[i].owner == s) {
+                struct binding *b = &ipc->bindings[i];
+                if (b->abstract_len) memset(b, 0, sizeof *b);
+                else b->owner = NULL;
+            }
         if (s->peer) s->peer->peer = NULL;
         clear_rx(s);
         s->state = UNUSED;
@@ -658,8 +667,8 @@ static void link_endpoints(struct endpoint *a, struct endpoint *b, int peer_pid)
     /* socketpair or a same-identity pathname connection. Capture the
        credentials even if the peer later exits or its PID is reused. */
     a->peer_uid = b->peer_uid = process_uid();
-    strcpy(a->peer_name, b->name);
-    strcpy(b->peer_name, a->name);
+    a->peer_name = b->name;
+    b->peer_name = a->name;
 }
 
 static int create_socket(int pair, int family, unsigned type, int protocol, unsigned long dst)
@@ -689,41 +698,76 @@ static int create_socket(int pair, int family, unsigned type, int protocol, unsi
     return 0;
 }
 
-static int socket_path(unsigned long addr, unsigned len, char *out)
+/* unix_validate_addr adapted from Linux v6.8 net/unix/af_unix.c
+ * (Alan Cox and contributors, GPL-2.0-or-later). Our caller checks the
+ * length before copying from the guest. The address never goes through
+ * string functions for abstract binds, including embedded/trailing NULs. */
+static int unix_validate_addr(const struct sockaddr_un *sunaddr, unsigned addr_len)
 {
-    struct unix_address un = {0};
-    if (len <= sizeof un.family || len > sizeof un) return -EINVAL;
+    if (addr_len <= __builtin_offsetof(struct sockaddr_un, sun_path) ||
+        addr_len > sizeof(*sunaddr))
+        return -EINVAL;
+    if (sunaddr->sun_family != 1) return -EINVAL; /* AF_UNIX */
+    return 0;
+}
+
+static int socket_path(unsigned long addr, unsigned len, struct unix_key *key)
+{
+    struct sockaddr_un un = {0};
+    if (len > sizeof un || len <= sizeof un.sun_family) return -EINVAL;
     if (!user_ok(addr, len)) return -EFAULT;
     memcpy(&un, (const void *)addr, len);
-    if (un.family != 1) return -EAFNOSUPPORT;
-    if (!un.path[0]) return -EOPNOTSUPP; /* abstract names */
-    /* Qt passes a full sockaddr_un with unspecified padding after the
-       pathname. A short addrlen is already zero-extended by the copy. */
+    TRY(unix_validate_addr(&un, len));
+    if (!un.sun_path[0]) {
+        key->len = len - sizeof un.sun_family;
+        memcpy(key->path, un.sun_path, key->len);
+        return 0;
+    }
+    /* Ignore unspecified padding after a pathname's first NUL. */
     size_t n = 0;
-    while (n < sizeof un.path && un.path[n]) ++n;
-    if (n == sizeof un.path) return -ENAMETOOLONG;
-    TRY(vfs_resolve(un.path, out));
-    if (strlen(out) >= UNIX_PATH) return -ENAMETOOLONG;
+    while (n < sizeof un.sun_path && un.sun_path[n]) ++n;
+    if (n == sizeof un.sun_path) return -ENAMETOOLONG;
+    char path[PATH];
+    TRY(vfs_resolve(un.sun_path, path));
+    n = strlen(path) + 1;
+    if (n > UNIX_PATH) return -ENAMETOOLONG;
+    key->len = n;
+    memcpy(key->path, path, n);
     return 0;
+}
+
+static struct binding *socket_binding(const struct unix_key *key)
+{
+    if (*key->path) return bound_name(key->path);
+    for (unsigned i = 0; i < NSOCK; ++i) {
+        struct binding *b = &ipc->bindings[i];
+        if (b->abstract_len == key->len && b->uid == process_uid() &&
+            !memcmp(b->path, key->path, key->len)) return b;
+    }
+    return NULL;
 }
 
 static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
 {
-    if (s->state != FRESH || *s->name) return -EINVAL;
-    char path[PATH];
-    TRY(socket_path(addr, len, path));
-    if (!may_change(path)) return -EACCES;
-    if (special(path) || EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
-        return -EACCES;
-    size_t size;
-    int kind = inspect(path, &size);
-    if (kind >= 0) return -EADDRINUSE;
-    if (kind != -ENOENT) return kind;
+    if (s->state != FRESH || s->name.len) return -EINVAL;
+    struct unix_key key = {0};
+    TRY(socket_path(addr, len, &key));
+    const char *path = key.path;
+    if (*path) {
+        if (!may_change(path)) return -EACCES;
+        if (special(path) || EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
+            return -EACCES;
+        size_t size;
+        int kind = inspect(path, &size);
+        if (kind >= 0) return -EADDRINUSE;
+        if (kind != -ENOENT) return kind;
+    } else if (socket_binding(&key)) return -EADDRINUSE;
     for (unsigned i = 0; i < NSOCK; ++i) {
         struct binding *b = &ipc->bindings[i];
-        if (b->path[0]) continue;
-        strcpy(b->path, path);
-        strcpy(s->name, path);
+        if (b->path[0] || b->abstract_len) continue;
+        memcpy(b->path, path, key.len);
+        if (!*path) b->abstract_len = key.len;
+        s->name = key;
         b->owner = s;
         b->uid = process_uid();
         return 0;
@@ -733,7 +777,7 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
 
 static int socket_listen(struct endpoint *s, unsigned backlog)
 {
-    if (s->state == CONNECTED || !s->name[0]) return -EINVAL;
+    if (s->state == CONNECTED || !s->name.len) return -EINVAL;
     s->state = LISTENER;
     s->listener_pid = process_id();
     s->backlog = backlog > BACKLOG ? BACKLOG : (backlog ? backlog : 1);
@@ -744,10 +788,10 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
 {
     struct endpoint *s = f->socket;
     if (s->state != FRESH) return -EISCONN;
-    char path[PATH];
-    TRY(socket_path(addr, len, path));
-    struct binding *b = bound_name(path);
-    if (!b) return -ENOENT;
+    struct unix_key key = {0};
+    TRY(socket_path(addr, len, &key));
+    struct binding *b = socket_binding(&key);
+    if (!b) return *key.path ? -ENOENT : -ECONNREFUSED;
     /* Sharing an AF_UNIX connection also permits SCM_RIGHTS. */
     if (b->uid != process_uid()) return -EACCES;
     struct endpoint *listener = b->owner;
@@ -756,27 +800,27 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     struct endpoint *accepted = new_endpoint();
     if (!accepted) return -ENOSPC;
     accepted->passcred = listener->passcred;
-    strcpy(accepted->name, listener->name);
+    accepted->name = listener->name;
     link_endpoints(s, accepted, listener->listener_pid);
     listener->pending[listener->waiting++] = accepted;
     return 0;
 }
 
-static unsigned address_out(const char *name, unsigned long dst, unsigned capacity)
+static unsigned address_out(const struct unix_key *name, unsigned long dst, unsigned capacity)
 {
-    struct unix_address un = { .family = 1 };
-    strcpy(un.path, name);
-    unsigned n = sizeof un.family + (*name ? strlen(name) + 1 : 0);
+    struct sockaddr_un un = { .sun_family = 1 };
+    memcpy(un.sun_path, name->path, name->len);
+    unsigned n = sizeof un.sun_family + name->len;
     if (capacity) memcpy((void *)dst, &un, capacity < n ? capacity : n);
     return n;
 }
 
-static int socket_name(const char *name, unsigned long dst, unsigned long length)
+static int socket_name(const struct unix_key *name, unsigned long dst, unsigned long length)
 {
     unsigned cap;
     if (!user_writable(length, sizeof cap)) return -EFAULT;
     memcpy(&cap, (const void *)length, sizeof cap);
-    if (cap > sizeof(struct unix_address)) cap = sizeof(struct unix_address);
+    if (cap > sizeof(struct sockaddr_un)) cap = sizeof(struct sockaddr_un);
     if (cap && !user_writable(dst, cap)) return -EFAULT;
     cap = address_out(name, dst, cap);
     memcpy((void *)length, &cap, sizeof cap);
@@ -790,7 +834,7 @@ static int socket_accept(struct file *f, unsigned long addr, unsigned long len, 
     if (s->state != LISTENER) return -EINVAL;
     if (!s->waiting) return would_block(f, 0);
     struct endpoint *t = s->pending[0];
-    if (addr) TRY(socket_name(t->peer_name, addr, len));
+    if (addr) TRY(socket_name(&t->peer_name, addr, len));
     int fd = install_socket(t, flags);
     if (fd < 0) return fd;
     --s->waiting;
@@ -1170,7 +1214,7 @@ static long message_transfer(struct file *f, struct message_io *io, unsigned fla
     if (writing && f->kind == SOCKET_NODE && m->name && m->namelen) return -EISCONN;
     if (!writing) {
         if (m->controllen && !user_writable(m->control, m->controllen)) return -EFAULT;
-        if (m->namelen > sizeof(struct unix_address)) m->namelen = sizeof(struct unix_address);
+        if (m->namelen > sizeof(struct sockaddr_un)) m->namelen = sizeof(struct sockaddr_un);
         if (m->name && m->namelen && !user_writable(m->name, m->namelen)) return -EFAULT;
         m->flags = flags & MSG_CMSG_CLOEXEC;
     }
@@ -1190,7 +1234,7 @@ static long message_transfer(struct file *f, struct message_io *io, unsigned fla
     if (rc >= 0 && !writing) {
         /* Unbound AF_UNIX packet pairs have no sender pathname. */
         m->namelen = m->name && f->socket->type == SOCK_STREAM ?
-            address_out(f->socket->peer_name, m->name, m->namelen) : 0;
+            address_out(&f->socket->peer_name, m->name, m->namelen) : 0;
     }
     return rc;
 }
@@ -1257,11 +1301,11 @@ static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsig
         unsigned len;
         if (!user_writable(h, sizeof len)) return -EFAULT;
         memcpy(&len, (const void *)h, sizeof len);
-        if (len > sizeof(struct unix_address)) len = sizeof(struct unix_address);
+        if (len > sizeof(struct sockaddr_un)) len = sizeof(struct sockaddr_un);
         if (len && !user_writable(e, len)) return -EFAULT;
         long rc = stream_io(f, &v, 1, c, 0, d, NULL);
         if (rc >= 0) {
-            len = s->type == SOCK_STREAM ? address_out(s->peer_name, e, len) : 0;
+            len = s->type == SOCK_STREAM ? address_out(&s->peer_name, e, len) : 0;
             memcpy((void *)h, &len, sizeof len);
         }
         return rc;
@@ -1270,8 +1314,8 @@ static long socket_call(long nr, int fd, unsigned long b, unsigned long c, unsig
     case 48: return socket_shutdown(s, b);
     case 49: return socket_bind(s, b, c);
     case 50: return socket_listen(s, b);
-    case 51: return socket_name(s->name, b, c);
-    case 52: return s->state != CONNECTED ? -ENOTCONN : socket_name(s->peer_name, b, c);
+    case 51: return socket_name(&s->name, b, c);
+    case 52: return s->state != CONNECTED ? -ENOTCONN : socket_name(&s->peer_name, b, c);
     case 54: case 55: return socket_option(s, b, c, d, e, nr == 54);
     default: return -ENOSYS;
     }

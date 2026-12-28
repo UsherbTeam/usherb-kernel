@@ -20,5 +20,7 @@ int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height);
 /* A busy FIFO returns zero. Retain all damage until a later submission. */
 int svga_update(unsigned x, unsigned y, unsigned width, unsigned height);
 void svga_leave(void);
+/* USHERB_FB_3D on a writable framebuffer. User memory is checked inside. */
+int svga_render_ioctl(unsigned long arg);
 
 #endif

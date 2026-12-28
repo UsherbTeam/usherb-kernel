@@ -1803,6 +1803,15 @@ static int read_clock(int id, word *ms)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+unsigned long runtime_realtime_ms(void)
+{
+    word ms = 0;
+    read_clock(0, &ms);
+    return ms;
+}
+#endif
+
 enum time_format { TS64, TV64, TS32, TV32, TS64_I386 };
 
 static long clock_value(int id, word addr, int resolution, enum time_format format)

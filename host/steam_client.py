@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Pin Linux Steam updates for unprivileged execve on the Native guest.
+
+Valve's updater still authenticates and installs the release in the guest.
+The image builder only reads named ELF members, never executes them or
+extracts an archive tree, and distributes only hashes and sizes.
+"""
+import hashlib
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import zipfile
+
+# file, size, sha2 for the uncompressed-transport ZIPs in Valve's stable
+# https://client-update.fastly.steamstatic.com/steam_client_{ubuntu12,steamrt64}
+# manifests. Ubuntu12 is the bridge from the i386 .deb to the amd64 client.
+# Review new pins when upstream updates the executables. Never learn them
+# from a writable guest disk, an unpinned package or a failed download.
+ARCHIVES = (
+    # steam_client_ubuntu12, version 1792618285
+    ("steam_ubuntu12.zip.2d79dcdc2ac3b644f2663cb2607964d537ee7f13", 4552071,
+     "12fb90991a1ec79e3912cec1c06a23959cec21a18ccdab652a716048bce991a7"),
+    ("steam_steamrt_ubuntu12.zip.12e605deb8653fd90e2bed5e7301871608f02b47", 4706605,
+     "a6986ba56085ee9169b2a94a31dfd93fbb412118abb514492b7d235d30606f61"),
+    ("bins_ubuntu12.zip.f86d2980247827d0de3da59eb96f8885f3df5207", 76110471,
+     "c2343282a34fe3da7400f39d1c26a57cdb3a8d320016b103092013246fd9ae65"),
+    ("bins_steamrt_ubuntu12.zip.05ace2ddaa811afa700efd8d4f3c35ce24554d7a", 109924435,
+     "8c6c8605d5ab24577cae41f5b59e550d841026652eee8e65da27aee91cac20ed"),
+    ("bins_misc_ubuntu12.zip.f8ced8ce928c1195f7176b442c2a8f8a731d3a2a", 29388966,
+     "81cead844fbd7bc88ad089d26503fd6871c298d89e26a38bf90cacf855ff66e4"),
+    ("webkit_ubuntu12.zip.e228cb81d596d47e0b829467fd6cf62c298079d8", 124887415,
+     "4030d3a85d036cea241a66bafa6ded53e37323dd46d961715756855cf785c02b"),
+    ("webkit_steamrt_ubuntu12.zip.c6b5282a313a4ba1558fb9c53c905d283645b590", 10630,
+     "42e06107381c439efe2e323e34e3394cbe21e176f9483cb738da797f231371f0"),
+    ("runtime_steamrt_ubuntu12.zip.e9edd7325258d74533681f158780da72e5c1c333", 127613727,
+     "05c77fe295f385c0f6a877580976fba51093d2ea9fb1e4268d14e44cf5ffa1ee"),
+    # steam_client_steamrt64, version 1797911173
+    ("steam_steamrt64.zip.8ea5134e47f09fa0112c21f401feed6c8c56f576", 4597279,
+     "e8a89d1984cf7a8e5ab27d6311d465bd15e82f2b635f087ebac7be0c39b177ef"),
+    ("steam_steamrt_steamrt64.zip.d9fec085877aafe6f9959598d3ae8fbdbf893c8c", 5692655,
+     "18bde7a15d67f5780c127507fab4d15e97ee35cc35bfa1b46442088739a616f2"),
+    ("bins_steamrt_steamrt64.zip.ec0b99f9d5006ee93b4f38183ada4922857eb342", 122904454,
+     "00f3f1ac0c9f25363a73e3d8024dd0208409d821841d28beda746bf1346ba49b"),
+    ("webkit_steamrt_steamrt64.zip.f703ab35812242ffb174ae6a2a6c03eeddf5a8ca", 124954176,
+     "6cb43f41a59d255d58f35c5db14922c2d9bcd379eee8a7dc74cba32c463c52e6"),
+    ("runtime_steamrt_steamrt64.zip.6d3a9d5ab19741123efdda62ca54c9e2d75eacab", 127735964,
+     "d5cc9d4c3e7ba61f00b62dbdd828b5cbb505752ff11844769c47e6b10a6a6d78"),
+)
+
+# No general-purpose linker, shell, debugger or script interpreter.
+PROGRAMS = {
+    "ubuntu12_32/steam", "ubuntu12_32/steam_monitor", "ubuntu12_32/reaper",
+    "ubuntu12_32/steam-launch-wrapper", "ubuntu12_32/gldriverquery",
+    "ubuntu12_64/steamwebhelper", "ubuntu12_64/gldriverquery",
+    "steamrt64/steam", "steamrt64/steamwebhelper", "steamrt64/steam_monitor",
+    "steamrt64/steam-launch-wrapper", "steamrt64/reaper", "steamrt64/gamelauncher",
+}
+PV = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/bin/"
+PROGRAMS.update(PV + p for p in (
+    "pressure-vessel-wrap", "pressure-vessel-unruntime", "srt-logger",
+    "steam-runtime-check-requirements", "steam-runtime-supervisor",
+    "steam-runtime-launch-client", "steam-runtime-launcher-service",
+))
+ABI = {
+    (1, 3): ("i386", "/lib/ld-linux.so.2"),
+    (2, 62): ("amd64", "/lib64/ld-linux-x86-64.so.2"),
+}
+SHARE = "/usr/share/usherb/"
+
+
+def acquire(path, name, size, sha2):
+    for cdn in ("fastly", "akamai"):
+        url = f"https://client-update.{cdn}.steamstatic.com/{name}"
+        rc = sp.run(["curl", "-q", "--proto", "=https", "--tlsv1.2", "-fsS",
+                     "--retry", "1", "--connect-timeout", "10", "--max-time", "75",
+                     "--max-filesize", str(size), "--output", path, url]).returncode
+        if rc:
+            continue
+        with path.open("rb") as stream:
+            if path.stat().st_size != size or hashlib.file_digest(stream, "sha256").hexdigest() != sha2:
+                raise ValueError(f"Valve archive verification failed: {name}")
+        print("Verified Valve archive", name, sha2, flush=True)
+        return True
+    # An expired archive must never result in an unverified replacement.
+    print(f"::warning::Valve archive unavailable, its executables remain unapproved: {name}")
+    return False
+
+
+def inspect(work, name, data):
+    if data[:4] != b"\x7fELF" or data[5:7] != b"\x01\x01":
+        raise ValueError(f"Expected a little-endian ELF program: {name}")
+    arch, loader = ABI[data[4], int.from_bytes(data[18:20], "little")]
+    obj = work / "inspect.elf"
+    obj.write_bytes(data)
+    # readelf only, never ldd or the guest dynamic loader on the builder.
+    info = sp.check_output(["readelf", "-Whld", obj], text=True,
+                           env=dict(os.environ, LC_ALL="C"))
+    if f"Requesting program interpreter: {loader}]" not in info:
+        print("Skipping unsupported program interpreter", name)
+        return
+    digest = hashlib.sha256(data).hexdigest()
+    print("Steam update ELF", arch, name, len(data), digest)
+    if name.endswith(("/steam", "/steamwebhelper")):
+        for line in info.splitlines():
+            if line.strip().startswith(("LOAD ", "Type:", "Entry point")) or "NEEDED" in line:
+                print(line.strip())
+    return arch, name, len(data), digest
+
+
+def collect():
+    records = set()
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        path = work / "archive.zip"
+        for pin in ARCHIVES:
+            if not acquire(path, *pin):
+                continue
+            with zipfile.ZipFile(path) as archive:
+                seen = set()
+                for member in archive.infolist():
+                    name = member.filename.replace("\\", "/").removeprefix("./")
+                    if name not in PROGRAMS:
+                        continue
+                    if name in seen:
+                        raise ValueError(f"Duplicate Valve ZIP member: {name}")
+                    seen.add(name)
+                    if not 52 <= member.file_size <= 16 << 20:
+                        print("Skipping unsupported program size", name, member.file_size)
+                        continue
+                    record = inspect(work, name, archive.read(member))
+                    if record:
+                        records.add(record)
+    return sorted(records)
+
+
+def add_client(volume):
+    records = collect()
+    for arch in ("i386", "amd64"):
+        key = SHARE + "approved-" + arch
+        original = volume.files.get(key, b"")
+        digests = {bytes.fromhex(row[3]) for row in records if row[0] == arch}
+        hashes = original + b"".join(sorted(digests))
+        if len(hashes) > 32 * 32 or len(hashes) % 32:
+            raise ValueError(f"Invalid {arch} allowlist length")
+        if hashes:
+            volume.files[key] = hashes
+    clients = [f"{name} {size} {digest}\n" for _, name, size, digest in records
+               if name in ("ubuntu12_32/steam", "steamrt64/steam")]
+    if not clients:
+        print("::warning::No matching Steam update available. Only the installer is approved.")
+    volume.files[SHARE + "steam.clients"] = "".join(clients).encode("ascii")
+    volume.files["/usr/bin/steam"] = volume.files["/usr/bin/steam-probe"]
+
+
+if __name__ == "__main__":
+    print("Steam pinned executables:", len(collect()))

@@ -70,7 +70,9 @@ def resources():
     subprocess.run(["cp", "--sparse=always", MACHINE / "Home-flat.vmdk", disk], check=True)
     legacy = Path.cwd() / "legacy.raw"
     subprocess.run([sys.executable, ROOT / "host/home_disk.py", "--gib", "2", legacy], check=True)
-    for path, gib in ((disk, 8), (legacy, 2)):
+    legacy8 = Path.cwd() / "legacy8.raw"
+    subprocess.run([sys.executable, ROOT / "host/home_disk.py", "--legacy", legacy8], check=True)
+    for path, gib in ((disk, 8), (legacy, 2), (legacy8, 8)):
         if path.stat().st_size != gib << 30:
             raise AssertionError(f"Incorrect size for {path.name}")
         for task in ("write", "read"):
@@ -86,6 +88,10 @@ def resources():
         if image.read(len(before)) != before:
             raise AssertionError("Mismatched volume was modified")
     with session() as vm:
+        fb = vm.run("fbtest 3d; echo fb-rc=$?", "SVGA3D unavailable", timeout=35)
+        if "fb-rc=1" not in fb.splitlines():
+            raise AssertionError("Unexpected SVGA3D status on QEMU")
+        vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("elf32test", "elf32test OK", timeout=35)
         vm.run("elf32check", "elf32check OK", timeout=45)
         vm.run("echo bash64-restored", "bash64-restored")
@@ -191,10 +197,13 @@ def observe_steam(vm, download=False, reuse=False):
     save_frame(vm, "native-steam-" + suffix)
     # Only the probe fetches the installer. The updater itself always checks
     # for updates, so 'Downloading manifest' is expected even with no NIC.
-    if reuse and (b"Valve package SHA256 OK" in log or
-                  b"Steam bootstrap reused from Home, SHA256 OK" not in log or
-                  b"Starting Valve bootstrap on Usherb" not in log):
-        raise AssertionError("Offline restart did not reuse the verified Steam bootstrap")
+    if reuse:
+        old = (b"Steam bootstrap reused from Home, SHA256 OK" in log and
+               b"Starting Valve bootstrap on Usherb" in log)
+        updated = (b"Steam updated client reused from Home, SHA256 OK" in log and
+                   b"Starting Valve client on Usherb" in log)
+        if b"Valve package SHA256 OK" in log or not (old or updated):
+            raise AssertionError("Offline restart did not reuse the verified Steam executable")
     if download and b"Downloaded new manifest:" not in log:
         raise AssertionError("Valve's updater did not receive its release manifest")
     if download and b"Steam sealed i386 ELF SHA256 OK" not in log:
@@ -225,7 +234,7 @@ def observe_steam(vm, download=False, reuse=False):
     if b"User fault" in log:
         raise AssertionError("A Valve process faulted in the test VM")
     if download or reuse:
-        if b"Steam Client launched with:" not in log:
+        if b"Steam Client launched with:" not in log and b"Steam updated client reused" not in log:
             raise AssertionError("Steam bootstrap did not reach its startup message")
         if b"The futex facility returned an unexpected error code" in log:
             raise AssertionError("i386 glibc aborted a futex wait")
@@ -708,6 +717,9 @@ if __name__ == "__main__":
             application("firefox", online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
+        elif sys.argv[1:] == ["x11"]:
+            with session() as vm:
+                vm.run("xsession; echo x11-rc=$?", "X11 server and pixel readback OK", timeout=90)
         elif sys.argv[1:] == ["steam-start"]:
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"
@@ -716,7 +728,7 @@ if __name__ == "__main__":
                 observe_steam(vm, download=True)
             with session(disk) as vm:
                 observe_steam(vm, reuse=True)
-            print("Steam offline bootstrap restart OK")
+            print("Steam offline executable reuse OK")
         elif sys.argv[1:] == ["steam-fetch"]:
             with session(nat=True) as vm:
                 vm.run("steam-probe --check", "Steam sealed i386 ELF SHA256 OK", timeout=270)

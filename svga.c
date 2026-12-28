@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* VMware SVGA II legacy framebuffer. No DMA, IRQs, 3D or blitting.
-   The only command tells the host which pixels the guest has changed. */
+/* VMware SVGA II scanout. Optional offscreen SVGA3D shares its FIFO. */
 #include <stddef.h>
 #include "svga.h"
 #include "display.h"
@@ -26,6 +25,10 @@ static unsigned first, next, mode_width, mode_height;
 static int extended, reserve, running, pending;
 static volatile uint32_t *queue;
 
+#ifdef USHERB_SVGA_TEST
+static uint32_t in32(uint16_t p);
+static void out32(uint16_t p, uint32_t v);
+#else
 static inline uint32_t in32(uint16_t p) {
     uint32_t v;
     __asm__ volatile ("inl %1,%0" : "=a"(v) : "Nd"(p) : "memory");
@@ -35,6 +38,8 @@ static inline uint32_t in32(uint16_t p) {
 static inline void out32(uint16_t p, uint32_t v) {
     __asm__ volatile ("outl %0,%1" :: "a"(v), "Nd"(p) : "memory");
 }
+
+#endif
 
 /* SVGA II uses adjacent 32-bit I/O ports at BAR0 and BAR0 + 1. */
 static uint32_t reg(unsigned index) {
@@ -122,7 +127,7 @@ int svga_probe(struct svga_info *out) {
     return 0;
 }
 
-/* At most one command is outstanding. Both offsets must equal our own
+/* At most one batch is outstanding. Both offsets must equal our own
    cursor between frames. Host-written offsets never index guest memory. */
 static int empty(void) {
     return !(next & 3) && next >= first && next < device.fifo_bytes &&
@@ -197,22 +202,13 @@ int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height) {
     return 0;
 }
 
-int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
-    if (!running || !width || !height || x >= mode_width || y >= mode_height ||
-        width > mode_width - x || height > mode_height - y) return 0;
-    const uint32_t update[] = { CMD_UPDATE, x, y, width, height };
-    /* The VMware renderer can consume commands asynchronously. Never wait
-       in the scheduler or submit twice when a frame is still in flight. */
-    if (pending && reg(BUSY)) return 0;
-    pending = 0;
-    if (!empty()) {
-        running = 0;
-        return 0;
-    }
+/* Caller has drained the FIFO, checked available space and validated the
+   batch. Publish an entire reserved batch with one NEXT_CMD change. */
+static void publish(const uint32_t *words, unsigned count) {
     __asm__ volatile ("sfence" ::: "memory");
-    if (reserve) queue[Q_RESERVED] = sizeof update;
-    for (unsigned i = 0; i < sizeof update / sizeof update[0]; ++i) {
-        queue[next / 4] = update[i];
+    if (reserve) queue[Q_RESERVED] = count * 4;
+    for (unsigned i = 0; i < count; ++i) {
+        queue[next / 4] = words[i];
         next += 4;
         if (next == device.fifo_bytes) next = first;
         /* Uncached writes are ordered on x86. Legacy hosts checkpoint
@@ -226,5 +222,22 @@ int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
     __asm__ volatile ("mfence" ::: "memory");
     set(SYNC, 1);
     pending = 1;
+}
+
+int svga_update(unsigned x, unsigned y, unsigned width, unsigned height) {
+    if (!running || !width || !height || x >= mode_width || y >= mode_height ||
+        width > mode_width - x || height > mode_height - y) return 0;
+    const uint32_t update[] = { CMD_UPDATE, x, y, width, height };
+    /* The VMware renderer can consume commands asynchronously. Never wait
+       in the scheduler or submit twice when a frame is still in flight. */
+    if (pending && reg(BUSY)) return 0;
+    pending = 0;
+    if (!empty()) {
+        running = 0;
+        return 0;
+    }
+    publish(update, sizeof update / sizeof update[0]);
     return 1;
 }
+
+#include "svga3d.inc"

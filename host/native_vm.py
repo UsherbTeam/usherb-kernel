@@ -50,6 +50,7 @@ def build(memory):
     descriptor("Packages", "55504b47")
     settings = vm.VMX.decode().split("ide1:0.present")[0]
     settings = (settings.replace('memsize = "2048"', f'memsize = "{memory}"')
+                .replace('mks.enable3d = "FALSE"', 'mks.enable3d = "TRUE"')
                 .replace('svga.vramSize = "33554432"', 'svga.vramSize = "134217728"')
                 .replace('displayName = "Usherb"', 'displayName = "Usherb Native"'))
     settings += 'bios.bootOrder = "hdd"\n'
@@ -62,7 +63,7 @@ def build(memory):
                      f'ide1:{port}.deviceType = "disk"\n')
     (DEST / "Usherb.vmx").write_text(settings, encoding="utf-8")
     (DEST / "RAM").write_text(str(memory))
-    for file in ("LICENSE", "VERSION", "NATIVE.md", "examples/YDE-FONTS.txt", "SHA256-LICENSE.txt"):
+    for file in ("LICENSE", "VERSION", "NATIVE.md", "SVGA3D.md", "fb3d.h", "examples/YDE-FONTS.txt", "SHA256-LICENSE.txt"):
         if Path(file).is_file():
             shutil.copyfile(file, DEST / Path(file).name)
     shutil.copyfile(BUILD / "native-versions", DEST / "native-versions.txt")

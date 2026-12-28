@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Optional diagnostic, not a Steam client. No runner-provided binaries,
- * account or bundled Steam files. The VM only contains release hashes. */
+/* Unprivileged Valve installer and restart supervisor. The guest supplies
+ * no account and contains only hashes of the proprietary executables. */
 #define _GNU_SOURCE
 #include <archive.h>
 #include <archive_entry.h>
@@ -16,8 +16,10 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "guest_network.h"
+#include "../desktop.h"
 
 #define HOST "repo.steampowered.com"
 #define LIMIT (64u << 20)
@@ -27,14 +29,19 @@
 
 struct bytes { unsigned char *p; size_t n; };
 
-static void verify(struct bytes data, size_t size, const char *digest)
+static void sha256_hex(struct bytes data, char actual[65])
 {
     unsigned char hash[32];
     unsigned n;
+    CHECK(EVP_Digest(data.p, data.n, hash, &n, EVP_sha256(), NULL) && n == 32);
+    for (unsigned i = 0; i < n; ++i) snprintf(actual + 2*i, 3, "%02x", hash[i]);
+}
+
+static void verify(struct bytes data, size_t size, const char *digest)
+{
     char actual[65];
     CHECK(data.n == size);
-    CHECK(EVP_Digest(data.p, size, hash, &n, EVP_sha256(), NULL) && n == 32);
-    for (unsigned i = 0; i < n; ++i) snprintf(actual + 2*i, 3, "%02x", hash[i]);
+    sha256_hex(data, actual);
     CHECK(!strcmp(digest, actual));
 }
 
@@ -162,14 +169,19 @@ static struct bytes member(struct bytes input, const char *name)
     return out;
 }
 
-#define USERHOME "/home/guest"
+#define USERHOME DESKTOP_HOME
 #define ROOT USERHOME "/.local/share/Steam"
-#define EXECUTABLE ROOT "/ubuntu12_32/steam"
+#define CLIENT32 "ubuntu12_32/steam"
+#define CLIENT64 "steamrt64/steam"
+#define EXECUTABLE ROOT "/" CLIENT32
+#define EXECUTABLE64 ROOT "/" CLIENT64
+#define IMAGE_LIMIT (16u << 20)
 
 static void layout(void)
 {
     static const char *dirs[] = { USERHOME "/.local", USERHOME "/.local/share", ROOT,
-        ROOT "/ubuntu12_32", ROOT "/logs", USERHOME "/.steam" };
+        ROOT "/ubuntu12_32", ROOT "/logs", USERHOME "/.steam",
+        USERHOME "/.cache", USERHOME "/.config" };
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
         struct stat st;
         CHECK(mkdir(dirs[i], 0700) == 0 || errno == EEXIST);
@@ -205,45 +217,138 @@ static void install(struct bytes image)
     }
 }
 
-/* Valve uses the physical executable's parent to locate the installation.
-   The kernel rechecks the digest of the bytes it actually executes. */
-static void start(size_t size, const char *digest, int cached)
+static int exists(const char *path)
 {
-    int fd = open(EXECUTABLE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
+    if (!lstat(path, &st)) return 1;
+    CHECK(errno == ENOENT);
+    return 0;
+}
+
+/* The updater replaces the installer and can change architectures. Accept
+ * only the named, independently pinned release in its expected directory.
+ * execve checks a separate immutable kernel snapshot against the allowlist. */
+static int approved_client(const char *name, size_t size, const char *digest)
+{
+    FILE *f = fopen("/usr/share/usherb/steam.clients", "r");
+    if (!f) return 0;
+    char entry[64], hash[65];
+    size_t bytes;
+    int match = 0;
+    while (fscanf(f, "%63s %zu %64s", entry, &bytes, hash) == 3)
+        if (!strcmp(entry, name) && bytes == size && !strcmp(hash, digest)) {
+            match = 1;
+            break;
+        }
+    fclose(f);
+    return match;
+}
+
+static size_t hash_program(const char *path, char digest[65])
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     CHECK(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
-          (size_t)st.st_size == size && (st.st_mode & 0100));
-    struct bytes data = { malloc(size), size };
-    CHECK(data.p && read(fd, data.p, size) == (ssize_t)size);
+          (st.st_mode & 0100) && st.st_size > 0 && st.st_size <= IMAGE_LIMIT);
+    struct bytes data = { malloc(st.st_size), st.st_size };
+    CHECK(data.p);
+    for (size_t pos = 0; pos < data.n;) {
+        ssize_t n = read(fd, data.p + pos, data.n - pos);
+        if (n < 0 && errno == EINTR) continue;
+        CHECK(n > 0);
+        pos += n;
+    }
     CHECK(!close(fd));
-    verify(data, size, digest);
-    if (cached) puts("Steam bootstrap reused from Home, SHA256 OK");
+    sha256_hex(data, digest);
     free(data.p);
+    return data.n;
+}
+
+static int launch(char *program, int amd64, int bootstrap)
+{
+    char *args[] = {program, NULL};
+    /* desktopuser dropped inherited credentials and descriptors. Keep root's
+     * session environment out of the child, including loader overrides. */
+    char *env[] = {
+        "PATH=/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
+        "USER=desktop", "LOGNAME=desktop", "LANG=en_US.UTF-8", "DISPLAY=:0",
+        "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11",
+        "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT,
+        amd64 ? "LD_LIBRARY_PATH=" ROOT "/steamrt64:/lib/x86_64-linux-gnu:/lib32" :
+        bootstrap ? "LD_LIBRARY_PATH=/lib32" :
+        "LD_LIBRARY_PATH=" ROOT "/ubuntu12_32:" ROOT "/ubuntu12_32/panorama:/lib32:"
+            ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu", NULL
+    };
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        execve(program, args, env);
+        perror("steam: execve");
+        _exit(126);
+    }
+    int status;
+    pid_t rc;
+    do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
+    CHECK(rc == pid);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "steam: child terminated by signal %d\n", WTERMSIG(status));
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
+/* Valve's Linux steam.sh uses exit code 42 to request a fresh launch.
+ * Do not loop on a crash or automatically replace an unknown installation. */
+static int start(size_t size, const char *digest, int cached)
+{
     CHECK(!chdir(ROOT));
-    char *args[] = { EXECUTABLE, NULL };
-    char *env[] = {"PATH=/usr/bin:/bin", "HOME=" USERHOME, "TMPDIR=/tmp/guest",
-                   "USER=desktop", "LOGNAME=desktop", "LANG=C", "LD_LIBRARY_PATH=/lib32",
-                   "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT, NULL};
-    puts("Starting Valve bootstrap on Usherb (no X11 session)");
-    execve(EXECUTABLE, args, env);
-    perror("steam-probe: execve");
-    exit(126);
+    for (unsigned attempt = 0; attempt < 5; ++attempt) {
+        int amd64 = exists(EXECUTABLE64);
+        char *program = amd64 ? EXECUTABLE64 : EXECUTABLE;
+        const char *name = amd64 ? CLIENT64 : CLIENT32;
+        char actual[65];
+        size_t bytes = hash_program(program, actual);
+        int bootstrap = !amd64 && bytes == size && !strcmp(actual, digest);
+        if (!bootstrap && !approved_client(name, bytes, actual)) {
+            fprintf(stderr, "steam: unapproved %s (%zu bytes, SHA256 %s). "
+                    "A matching Native image is required.\n", name, bytes, actual);
+            return 126;
+        }
+        if (!attempt && cached)
+            puts(bootstrap ? "Steam bootstrap reused from Home, SHA256 OK" :
+                             "Steam updated client reused from Home, SHA256 OK");
+        printf("Starting Valve %s on Usherb (%s, DISPLAY=:0)\n",
+               bootstrap ? "bootstrap" : "client", name);
+        int status = launch(program, amd64, bootstrap);
+        if (status != 42) return status;
+        puts("Steam requested restart (42), rechecking installation");
+    }
+    fputs("steam: too many consecutive restarts\n", stderr);
+    return 1;
 }
 
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
-    if (argc != 2 || (strcmp(argv[1], "--check") && strcmp(argv[1], "--run"))) {
-        puts("steam-probe --check | --run   (downloads the official bootstrap only)");
-        puts("Experimental. No desktop, login or games. Do not enter credentials.");
+    const char *prog = strrchr(argv[0], '/');
+    prog = prog ? prog + 1 : argv[0];
+    int run = (argc == 1 && !strcmp(prog, "steam")) ||
+              (argc == 2 && !strcmp(argv[1], "--run"));
+    if (!run && (argc != 2 || strcmp(argv[1], "--check"))) {
+        puts("steam                        run Valve's updater and client");
+        puts("steam-probe --check | --run  verify installer or start Steam");
         return 2;
     }
     if (!getuid()) {
-        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/steam-probe", argv[1], NULL);
+        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/steam-probe",
+              run ? "--run" : "--check", NULL);
         perror("desktopuser");
         return 1;
     }
-    CHECK(getuid() == 1000 && geteuid() == 1000 && getgid() == 1000 && getegid() == 1000);
+    CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
+          getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
+    umask(0077);
     char path[1024], digest[65], elf_digest[65];
     size_t size, elf_size;
     FILE *f = fopen("/usr/share/usherb/steam.manifest", "r");
@@ -251,13 +356,12 @@ int main(int argc, char **argv)
                       &elf_size, elf_digest) == 5);
     fclose(f);
     CHECK(!strncmp(path, "/steam/pool/", 12) && size && size <= LIMIT &&
-          elf_size && elf_size <= (16u << 20));
-    puts("Steam bootstrap diagnostic (UID 1000). No login or game support.");
-    if (!strcmp(argv[1], "--run")) {
+          elf_size && elf_size <= IMAGE_LIMIT);
+    puts("Steam on Usherb (UID 1000). Experimental. Do not enter credentials.");
+    if (run) {
         layout();
-        struct stat st;
-        if (!lstat(EXECUTABLE, &st)) start(elf_size, elf_digest, 1);
-        CHECK(errno == ENOENT);
+        if (exists(EXECUTABLE64) || exists(EXECUTABLE))
+            return start(elf_size, elf_digest, 1);
     }
     printf("Downloading %zu bytes from https://" HOST "%s\n", size, path);
     struct bytes deb = fetch(path, size);
@@ -285,10 +389,10 @@ int main(int argc, char **argv)
     verify(elf, elf_size, elf_digest);
     CHECK(!close(fd));
     puts("Steam sealed i386 ELF SHA256 OK");
-    if (!strcmp(argv[1], "--run")) {
+    if (run) {
         install(elf);
         free(elf.p);
-        start(elf_size, elf_digest, 0);
+        return start(elf_size, elf_digest, 0);
     }
     free(elf.p);
     return 0;

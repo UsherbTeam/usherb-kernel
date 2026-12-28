@@ -6,9 +6,11 @@
 #define VFS_SLOTS 384
 #define VFS_FD_LIMIT 512
 /* Supervisor identity map after the E820 and high RAM alias tables.
-   IPC queues occupy [512,544), file tables [544,560) MiB. */
+   IPC queues occupy [512,544), file tables [544,551), the expanded
+   Home inode cache [551,560) MiB. */
 #define VFS_IPC_START   (512UL << 20)
 #define VFS_FILES_START (544UL << 20)
+#define VFS_HOME_START  (551UL << 20)
 #define VFS_IPC_END     (560UL << 20)
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
 #define VFS_SHM_END   (VFS_IPC_END + (96UL << 20))

@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/**************************************************************************
+ *
+ * Copyright 2009-2023 VMware, Inc., Palo Alto, CA., USA
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sub license, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the
+ * next paragraph) shall be included in all copies or substantial portions
+ * of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL
+ * THE COPYRIGHT HOLDERS, AUTHORS AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+ * USE OR OTHER DEALINGS IN THE SOFTWARE.
+ *
+ **************************************************************************/
+/*
+ * Copyright 1998-2021 VMware, Inc.
+ * Copyright 2012-2021 VMware, Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person
+ * obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy,
+ * modify, merge, publish, distribute, sublicense, and/or sell copies
+ * of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ */
+
+/* Adapted from Linux v6.8, drivers/gpu/drm/vmwgfx/:
+ * vmwgfx_cmd.c (vmw_supports_3d), vmwgfx_devcaps.c (vmw_devcaps_create),
+ * vmwgfx_surface.c (vmw_surface_dma_encode), device_include/svga_reg.h
+ * and svga3d_{cmd,types,devcaps}.h. Usherb uses only the legacy SVGA II
+ * FIFO, private offscreen VRAM, and kernel-constructed packets. */
+#include "fb3d.h"
+#include "runtime.h"
+#include "string.h"
+
+#define SVGA_CAP_3D 0x00004000
+#define SVGA_CAP_GBOBJECTS 0x08000000
+#define SVGA_REG_DEV_CAP 52
+#define SVGA_GMR_FRAMEBUFFER ((uint32_t)-2)
+#define SVGA_FIFO_FENCE 6
+#define SVGA_FIFO_3D_HWVERSION 7
+#define SVGA_FIFO_DEAD 16
+#define SVGA_FIFO_3D_HWVERSION_REVISED 17
+#define SVGA_FIFO_GUEST_3D_HWVERSION 288
+#define SVGA_FIFO_CAP_FENCE (1 << 0)
+#define SVGA_FIFO_CAP_3D_HWVERSION_REVISED (1 << 8)
+#define SVGA_FIFO_CAP_DEAD (1 << 10)
+#define SVGA3D_HWVERSION_WS8_B1 0x00020001
+#define SVGA3D_DEVCAP_3D 0
+
+enum {
+    SVGA_CMD_FENCE = 30,
+    SVGA_3D_CMD_SURFACE_DEFINE = 1040,
+    SVGA_3D_CMD_SURFACE_DESTROY = 1041,
+    SVGA_3D_CMD_SURFACE_DMA = 1044,
+    SVGA_3D_CMD_CONTEXT_DEFINE = 1045,
+    SVGA_3D_CMD_CONTEXT_DESTROY = 1046,
+    SVGA_3D_CMD_SETZRANGE = 1048,
+    SVGA_3D_CMD_SETRENDERSTATE = 1049,
+    SVGA_3D_CMD_SETRENDERTARGET = 1050,
+    SVGA_3D_CMD_SETVIEWPORT = 1055,
+    SVGA_3D_CMD_CLEAR = 1057,
+    SVGA_3D_CMD_SHADER_DEFINE = 1059,
+    SVGA_3D_CMD_SHADER_DESTROY = 1060,
+    SVGA_3D_CMD_SET_SHADER = 1061,
+    SVGA_3D_CMD_DRAW_PRIMITIVES = 1063,
+
+    SVGA3D_A8R8G8B8 = 2, SVGA3D_Z_D24S8 = 9, SVGA3D_BUFFER = 37,
+    SVGA3D_SURFACE_HINT_VERTEXBUFFER = 1 << 4,
+    SVGA3D_SURFACE_HINT_RENDERTARGET = 1 << 6,
+    SVGA3D_SURFACE_HINT_DEPTHSTENCIL = 1 << 7,
+    SVGA3D_WRITE_HOST_VRAM = 1, SVGA3D_READ_HOST_VRAM = 2,
+    SVGA3D_RT_DEPTH = 0, SVGA3D_RT_COLOR0 = 2,
+    SVGA3D_SHADERTYPE_VS = 1, SVGA3D_SHADERTYPE_PS = 2,
+    SVGA3D_RS_ZENABLE = 1, SVGA3D_RS_ZWRITEENABLE = 2,
+    SVGA3D_RS_BLENDENABLE = 5, SVGA3D_RS_CULLMODE = 35, SVGA3D_RS_ZFUNC = 36,
+    SVGA3D_RS_COLORWRITEENABLE = 47, SVGA3D_RS_SCISSORTESTENABLE = 55,
+    SVGA3D_FACE_NONE = 1, SVGA3D_CMP_LESSEQUAL = 4,
+    SVGA3D_CLEAR_COLOR = 1, SVGA3D_CLEAR_DEPTH = 2,
+    SVGA3D_DECLTYPE_FLOAT4 = 3, SVGA3D_DECLTYPE_D3DCOLOR = 4,
+    SVGA3D_DECLUSAGE_POSITION = 0, SVGA3D_DECLUSAGE_COLOR = 10,
+    SVGA3D_PRIMITIVE_TRIANGLELIST = 1
+};
+
+enum {
+    CTX3D = 1, COLOR3D = 1, DEPTH3D = 2, VB3D = 3, VS3D = 1, PS3D = 2,
+    VERTEX_BYTES = 20, CHECK_ROWS = 8, TARGET_ROWS = FB3D_EDGE + CHECK_ROWS,
+    TARGET_WORDS = FB3D_EDGE * TARGET_ROWS, ONE_3D = 0x3f800000,
+    VERTEX_OFFSET = 15u << 20, PIXEL_OFFSET = VERTEX_OFFSET + PAGE
+};
+
+/* display.c maps the first 16 MiB when available. Neither scratch range
+ * intersects the largest legal user mapping, even after page rounding. */
+_Static_assert(((FB_MAX_BYTES + PAGE - 1) & ~(PAGE - 1u)) <= VERTEX_OFFSET &&
+               (3 * FB3D_TRIANGLES + 6) * VERTEX_BYTES <= PAGE &&
+               PIXEL_OFFSET + TARGET_WORDS * 4 <= FB_WINDOW, "3D VRAM layout");
+
+static int fifo_dead(uint32_t caps)
+{
+    return (caps & SVGA_FIFO_CAP_DEAD) && queue[SVGA_FIFO_DEAD];
+}
+
+static int failed3d;
+
+static int render_caps(struct fb3d_frame *frame)
+{
+    frame->caps = frame->fifo_caps = frame->hw_version = frame->fence = 0;
+    if (!running || !queue) return -95; /* EOPNOTSUPP */
+    frame->caps = reg(CAPS);
+    if (!extended || first <= 4 * SVGA_FIFO_GUEST_3D_HWVERSION) return -95;
+    frame->fifo_caps = queue[Q_CAPS];
+    if (!(frame->caps & SVGA_CAP_3D) || !reserve ||
+        !(frame->fifo_caps & SVGA_FIFO_CAP_FENCE) ||
+        device.vram_bytes < FB_WINDOW) return -95;
+    if (failed3d || fifo_dead(frame->fifo_caps)) return -5;
+
+    if (frame->caps & SVGA_CAP_GBOBJECTS) {
+        /* Modern hardware reports capabilities through the selector.
+         * No MOB mappings or DirectX command buffers are requested. */
+        set(SVGA_REG_DEV_CAP, SVGA3D_DEVCAP_3D);
+        if (reg(SVGA_REG_DEV_CAP) != 1) return -95;
+        frame->hw_version = SVGA3D_HWVERSION_WS8_B1;
+    } else {
+        unsigned index = (frame->fifo_caps & SVGA_FIFO_CAP_3D_HWVERSION_REVISED)
+                         ? SVGA_FIFO_3D_HWVERSION_REVISED : SVGA_FIFO_3D_HWVERSION;
+        frame->hw_version = queue[index];
+        if (frame->hw_version < SVGA3D_HWVERSION_WS8_B1 ||
+            frame->hw_version == UINT32_MAX) return -95;
+    }
+    return 0;
+}
+
+/* [-1024,1024] / 1024 is exactly representable. Do not touch the user's
+ * SSE/x87 state or accept arbitrary floating-point bits in the kernel. */
+static uint32_t normalized(int n)
+{
+    if (!n) return 0;
+    unsigned magnitude = n < 0 ? (unsigned)-n : (unsigned)n;
+    unsigned high = 31u - (unsigned)__builtin_clz(magnitude);
+    return ((uint32_t)(n < 0) << 31) | ((117u + high) << 23) |
+           ((magnitude << (23 - high)) & 0x7fffff);
+}
+
+static void vertex3d(volatile uint32_t *v, int x, int y, int z, uint32_t rgb)
+{
+    v[0] = normalized(x);
+    v[1] = normalized(y);
+    v[2] = normalized(z);
+    v[3] = ONE_3D;
+    v[4] = rgb | 0xff000000u;
+}
+
+/* One mip level, one face. The size of each 3D header excludes the header.
+ * Count payload bytes at compile time, so contiguous packets cannot drift. */
+#define PACKET3D(id, ...) SVGA_3D_CMD_##id, sizeof((uint32_t[]){__VA_ARGS__}), __VA_ARGS__
+#define SURFACE3D(sid, flags, format, w, h) \
+    PACKET3D(SURFACE_DEFINE, sid, flags, format, 1,0,0,0,0,0, w,h,1)
+/* vmw_surface_dma_encode, specialized to a full surface and a fixed VRAM
+ * window. The suffix size and maximumOffset are bytes relative to guest.ptr. */
+#define DMA3D(offset, pitch, sid, direction, w, h) \
+    PACKET3D(SURFACE_DMA, SVGA_GMR_FRAMEBUFFER, offset, pitch, sid,0,0, \
+             direction, 0,0,0, w,h,1, 0,0,0, 12, (pitch)*(h), 0)
+#define DRAW3D(base, count) \
+    PACKET3D(DRAW_PRIMITIVES, CTX3D,2,1, \
+             SVGA3D_DECLTYPE_FLOAT4,0,SVGA3D_DECLUSAGE_POSITION,0, \
+             VB3D,base,VERTEX_BYTES,0,0, \
+             SVGA3D_DECLTYPE_D3DCOLOR,0,SVGA3D_DECLUSAGE_COLOR,0, \
+             VB3D,(base)+16,VERTEX_BYTES,0,0, \
+             SVGA3D_PRIMITIVE_TRIANGLELIST,count,UINT32_MAX,0,0,0,0)
+
+static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
+                     uint32_t fifo_caps)
+{
+    unsigned vertex_bytes = count * 3 * VERTEX_BYTES;
+    unsigned total_bytes = vertex_bytes + 6 * VERTEX_BYTES;
+    const uint32_t batch[] = {
+        PACKET3D(CONTEXT_DEFINE, CTX3D),
+        SURFACE3D(COLOR3D, SVGA3D_SURFACE_HINT_RENDERTARGET, SVGA3D_A8R8G8B8,
+                  FB3D_EDGE,TARGET_ROWS),
+        SURFACE3D(DEPTH3D, SVGA3D_SURFACE_HINT_DEPTHSTENCIL, SVGA3D_Z_D24S8,
+                  FB3D_EDGE,TARGET_ROWS),
+        SURFACE3D(VB3D, SVGA3D_SURFACE_HINT_VERTEXBUFFER, SVGA3D_BUFFER, total_bytes,1),
+        DMA3D(VERTEX_OFFSET, total_bytes, VB3D, SVGA3D_WRITE_HOST_VRAM, total_bytes,1),
+        PACKET3D(SETRENDERTARGET, CTX3D,SVGA3D_RT_COLOR0,COLOR3D,0,0),
+        PACKET3D(SETRENDERTARGET, CTX3D,SVGA3D_RT_DEPTH,DEPTH3D,0,0),
+        PACKET3D(SETZRANGE, CTX3D,0,ONE_3D),
+        PACKET3D(SETRENDERSTATE, CTX3D,
+                 SVGA3D_RS_ZENABLE,1, SVGA3D_RS_ZWRITEENABLE,1,
+                 SVGA3D_RS_ZFUNC,SVGA3D_CMP_LESSEQUAL,
+                 SVGA3D_RS_CULLMODE,SVGA3D_FACE_NONE,
+                 SVGA3D_RS_SCISSORTESTENABLE,0, SVGA3D_RS_BLENDENABLE,0,
+                 SVGA3D_RS_COLORWRITEENABLE,15),
+        /* vs_2_0: dcl_position v0, dcl_color v1, mov oPos,v0, mov oD0,v1 */
+        PACKET3D(SHADER_DEFINE, CTX3D,VS3D,SVGA3D_SHADERTYPE_VS,
+                 0xfffe0200, 0x0200001f,0x80000000,0x900f0000,
+                 0x0200001f,0x8000000a,0x900f0001,
+                 0x02000001,0xc00f0000,0x90e40000,
+                 0x02000001,0xd00f0000,0x90e40001, 0x0000ffff),
+        /* ps_2_0: dcl v0, mov oC0,v0 */
+        PACKET3D(SHADER_DEFINE, CTX3D,PS3D,SVGA3D_SHADERTYPE_PS,
+                 0xffff0200, 0x0200001f,0x80000000,0x900f0000,
+                 0x02000001,0x800f0800,0x90e40000, 0x0000ffff),
+        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,VS3D),
+        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,PS3D),
+        PACKET3D(SETVIEWPORT, CTX3D,0,0,FB3D_EDGE,TARGET_ROWS),
+        PACKET3D(CLEAR, CTX3D,SVGA3D_CLEAR_COLOR | SVGA3D_CLEAR_DEPTH,
+                 background,ONE_3D,0, 0,0,FB3D_EDGE,TARGET_ROWS),
+        PACKET3D(SETVIEWPORT, CTX3D,0,0,FB3D_EDGE,FB3D_EDGE),
+        DRAW3D(0,count),
+        PACKET3D(SETVIEWPORT, CTX3D,0,FB3D_EDGE,FB3D_EDGE,CHECK_ROWS),
+        DRAW3D(vertex_bytes,2),
+        DMA3D(PIXEL_OFFSET, 4 * FB3D_EDGE, COLOR3D, SVGA3D_READ_HOST_VRAM,
+              FB3D_EDGE,TARGET_ROWS),
+        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,UINT32_MAX),
+        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,UINT32_MAX),
+        PACKET3D(SHADER_DESTROY, CTX3D,PS3D,SVGA3D_SHADERTYPE_PS),
+        PACKET3D(SHADER_DESTROY, CTX3D,VS3D,SVGA3D_SHADERTYPE_VS),
+        PACKET3D(CONTEXT_DESTROY, CTX3D),
+        PACKET3D(SURFACE_DESTROY, VB3D),
+        PACKET3D(SURFACE_DESTROY, DEPTH3D),
+        PACKET3D(SURFACE_DESTROY, COLOR3D),
+        SVGA_CMD_FENCE, sequence
+    };
+    _Static_assert(sizeof batch < MIN_RING, "SVGA3D batch must fit an empty ring");
+    if (!empty() || sizeof batch >= device.fifo_bytes - first) return -5;
+    queue[SVGA_FIFO_GUEST_3D_HWVERSION] = SVGA3D_HWVERSION_WS8_B1;
+    publish(batch, sizeof batch / sizeof batch[0]);
+
+    /* The FIFO can drain before GPU work completes. A completed fence
+       alone also does not establish that the readback produced pixels. */
+    for (unsigned i = 0; i < 65536; ++i) {
+        if (fifo_dead(fifo_caps)) return -5;
+        if (!reg(BUSY) && queue[SVGA_FIFO_FENCE] == sequence && empty()) {
+            __asm__ volatile ("mfence" ::: "memory");
+            pending = 0;
+            return 0;
+        }
+        __asm__ volatile ("pause");
+    }
+    return -110; /* ETIMEDOUT. Leave pending set for the normal 2D drain. */
+}
+
+#undef DRAW3D
+#undef DMA3D
+#undef SURFACE3D
+#undef PACKET3D
+
+static int render_frame(struct fb3d_frame *frame)
+{
+    if (frame->count > FB3D_TRIANGLES) return -22;
+    unsigned vertex_count = frame->count * 3;
+    if (!user_ok(frame->vertices, vertex_count * sizeof(struct fb3d_vertex)) ||
+        !user_writable(frame->pixels, FB3D_BYTES)) return -14;
+    if (pending && !sync_fifo()) return -16;
+    pending = 0;
+    if (!empty()) return -5;
+    volatile uint32_t *vram3d = (volatile uint32_t *)display_pixels();
+    if (!vram3d) return -5;
+    volatile uint32_t *upload = vram3d + VERTEX_OFFSET / 4;
+    volatile uint32_t *output = vram3d + PIXEL_OFFSET / 4;
+    for (unsigned i = 0; i < vertex_count; ++i) {
+        struct fb3d_vertex v;
+        memcpy(&v, (const void *)(frame->vertices + i * sizeof v), sizeof v);
+        if (v.x < -1024 || v.x > 1024 || v.y < -1024 || v.y > 1024 ||
+            v.z < 0 || v.z > 1024) return -22;
+        vertex3d(upload + i * 5, v.x, v.y, v.z, v.rgb);
+    }
+    uint32_t sequence = queue[SVGA_FIFO_FENCE] + 1;
+    if (!sequence) sequence = 1;
+    uint32_t background = frame->background | 0xff000000u;
+    /* Draw near, then far, into the private eight-row viewport. A clear,
+       a stale buffer, or an implementation ignoring depth must all fail. */
+    uint32_t marker = background ^ (0x0080ff55u ^ (sequence & 0x7fffu));
+    uint32_t far = marker ^ 0x00ffffffu;
+    for (unsigned i = 0; i < 2; ++i) {
+        volatile uint32_t *p = upload + 5 * (vertex_count + 3 * i);
+        unsigned z = i ? 768 : 256;
+        uint32_t color = i ? far : marker;
+        vertex3d(p,      -1024,-1024,z,color);
+        vertex3d(p + 5,   1024,-1024,z,color);
+        vertex3d(p + 10,     0, 1024,z,color);
+    }
+    /* Clear old data before any DMA so a short write cannot expose a
+       previous client's frame. The marker has a nonzero alpha byte. */
+    for (unsigned i = 0; i < TARGET_WORDS; ++i) output[i] = 0;
+    int rc = submit_3d(frame->count, background, sequence, frame->fifo_caps);
+    unsigned check = (FB3D_EDGE + CHECK_ROWS / 2) * FB3D_EDGE;
+    if (rc || output[check + FB3D_EDGE / 2] != marker ||
+        output[check + 2] != background) {
+        /* Quarantine the scratch area after a failed transaction. The 2D
+           path never depends on it and can drain independently. */
+        failed3d = 1;
+        return rc ? rc : -5;
+    }
+    /* Copy only the requested image, with no stride or DMA address under
+       client control. Use byte-safe copies even on unaligned user buffers. */
+    for (unsigned i = 0; i < FB3D_EDGE * FB3D_EDGE; ++i) {
+        uint32_t pixel = output[i];
+        memcpy((void *)(frame->pixels + i * 4), &pixel, sizeof pixel);
+    }
+    frame->fence = sequence;
+    return 0;
+}
+
+int svga_render_ioctl(unsigned long arg)
+{
+    struct fb3d_frame frame;
+    if (!user_ok(arg, sizeof frame) || !user_writable(arg, sizeof frame)) return -14;
+    memcpy(&frame, (const void *)arg, sizeof frame);
+    int rc = render_caps(&frame);
+    if (!rc && frame.count) rc = render_frame(&frame);
+    memcpy((void *)arg, &frame, sizeof frame);
+    return rc;
+}

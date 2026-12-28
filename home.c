@@ -5,14 +5,17 @@
 #include "home.h"
 #include "disk_crc.h"
 #include "ide.h"
+#include "vfs.h"
+#include "runtime.h"
 #include <stdint.h>
 #include <string.h>
 
 enum {
     FILE_PAGES = 3072, MAP_PAGES = 512, PAGES = FILE_PAGES + MAP_PAGES,
-    FILES = FILE_PAGES * 3, BLOCKS = MAP_PAGES * 126, NONE = 65535,
+    EXTRA = 9 * 1024, TOTAL = PAGES + EXTRA, FILES = (FILE_PAGES + EXTRA) * 3,
+    BLOCKS = MAP_PAGES * 126, NONE = 65535,
     V1_BLOCK = 32 << 10, V2_BLOCK = 128 << 10, RESERVED_BLOCKS = 1024,
-    REG = 1, DIR = 2, NAME_BUCKETS = 16384, MAP_BUCKETS = 65536
+    REG = 1, DIR = 2, LINK = 3, NAME_BUCKETS = 32768, MAP_BUCKETS = 65536
 };
 
 /* A selector bit identifies the active copy of each metadata page.
@@ -20,8 +23,17 @@ enum {
 struct selector {
     char magic[16];
     uint64_t generation;
-    uint8_t side[PAGES / 8], reserved[36];
+    uint8_t side[PAGES / 8];
+    /* M3 only. Select the corresponding bank of the extra bitmap, which
+       is written and flushed before publishing this sector. */
+    uint32_t extra_crc;
+    uint8_t extra_bank, reserved[31];
     uint32_t crc;
+};
+struct extra_selector { uint8_t side[3 * 512]; };
+struct prefix {
+    /* At most one short physical block per inode. 0 means no short block. */
+    uint16_t logical, sectors;
 };
 struct inode {
     uint32_t parent, type, size;
@@ -38,6 +50,10 @@ struct page {
             /* Only v2 uses these words. Keep the 268-byte inode and all
                existing offsets unchanged on both versions. */
             uint16_t size_high[3];
+            /* M3 metadata in formerly unused padding. */
+            struct prefix short_block[3];
+            uint32_t pad;
+            unsigned long times[3][6];
         };
         struct block blocks[126];
     } u;
@@ -47,8 +63,11 @@ struct volume {
     struct page page[PAGES];
     struct selector active;
     unsigned dirty_count, available, retired;
-    uint8_t dirty[PAGES];
-    uint16_t changed[PAGES], free[BLOCKS], pending[BLOCKS];
+    struct extra_selector extra;
+    unsigned unused, first_free, links;
+    uint8_t dirty[TOTAL];
+    uint16_t child[FILES + 1], peer[FILES + 1];
+    uint16_t changed[TOTAL], free[BLOCKS], pending[BLOCKS];
     uint16_t names[NAME_BUCKETS], sibling[FILES + 1];
     uint16_t maps[MAP_BUCKETS], next[BLOCKS], allocated[FILES + 1];
     struct disk_crc crc_table;
@@ -64,13 +83,25 @@ _Static_assert(sizeof(struct selector) == 512 && sizeof(struct page) == 1024 &&
 _Static_assert(BLOCKS < NONE && RESERVED_BLOCKS + BLOCKS == 65536 &&
                65536 * (V1_BLOCK / 512) == HOME_V1_SECTORS &&
                65536 * (V2_BLOCK / 512) == HOME_V2_SECTORS &&
-               4 + 4 * PAGES <= RESERVED_BLOCKS * (V1_BLOCK / 512),
+               4 + 4 * PAGES <= RESERVED_BLOCKS * (V1_BLOCK / 512) &&
+               4 + 4 * TOTAL + 6 <= RESERVED_BLOCKS * (V2_BLOCK / 512) &&
+               EXTRA <= 8 * sizeof(struct extra_selector) && FILES < NONE,
                "home disk capacity");
 /* [310,315) MiB here; [315,316) MiB belongs to the ext2 cache in fs.c. */
 _Static_assert(sizeof(struct volume) <= (5u << 20), "home scratch space");
 
 static struct volume *const vol = (void *)(310UL << 20);
-static int mounted;
+/* Both M3 banks retain the M2 page offsets. Additional inode pages and
+   their selectors use the remaining reserved space before data block 0. */
+_Static_assert(EXTRA * sizeof(struct page) <= VFS_IPC_END - VFS_HOME_START,
+               "extra Home pages");
+static struct page *const extended = (void *)VFS_HOME_START;
+static int mounted, m3;
+static unsigned limit, listing_id;
+unsigned home_capacity(void) { return limit; }
+unsigned home_free_inodes(void) { return vol->unused; }
+unsigned home_listing_id(void) { return listing_id; }
+int home_extended(void) { return m3; }
 static unsigned block_bytes;
 static unsigned long file_limit;
 
@@ -78,7 +109,7 @@ unsigned home_block_size(void) { return block_bytes; }
 
 unsigned home_sectors(unsigned id)
 {
-    if (mounted <= 0 || !id || id > FILES) return 0;
+    if (mounted <= 0 || !id || id > limit) return 0;
     return vol->allocated[id] * (block_bytes / 512);
 }
 
@@ -92,9 +123,53 @@ static uint32_t checksum(const void *data, unsigned n)
     return disk_crc32(&vol->crc_table, data, n);
 }
 
+static unsigned inode_page(unsigned id)
+{
+    unsigned i = (id - 1) / 3;
+    return i < FILE_PAGES ? i : i + MAP_PAGES;
+}
+
+static struct page *metadata(unsigned i)
+{
+    return i < PAGES ? &vol->page[i] : &extended[i - PAGES];
+}
+
 static struct inode *node(unsigned id)
 {
-    return &vol->page[(id - 1) / 3].u.files[(id - 1) % 3];
+    return &metadata(inode_page(id))->u.files[(id - 1) % 3];
+}
+
+int home_is_link(unsigned id)
+{
+    return id && id <= limit && node(id)->type == LINK;
+}
+
+static struct prefix *short_block(unsigned id)
+{
+    return &metadata(inode_page(id))->u.short_block[(id - 1) % 3];
+}
+
+static unsigned long *timestamps(unsigned id)
+{
+    return metadata(inode_page(id))->u.times[(id - 1) % 3];
+}
+
+void home_times(unsigned id, unsigned long times[6])
+{
+    if (m3 && id && id <= limit) memcpy(times, timestamps(id), 6 * sizeof(long));
+}
+
+static void stamp(unsigned id, unsigned mask)
+{
+    if (!m3) return;
+    unsigned long now = runtime_realtime_ms();
+    if (!now) return;
+    unsigned long *t = timestamps(id);
+    for (unsigned i = 0; i < 3; ++i)
+        if (mask & (1u << i)) {
+            t[i * 2] = now / 1000;
+            t[i * 2 + 1] = now % 1000 * 1000000;
+        }
 }
 
 static struct block *block(unsigned b)
@@ -110,12 +185,12 @@ static void mark(unsigned page)
     }
 }
 
-static void touch(unsigned id) { mark((id - 1) / 3); }
+static void touch(unsigned id) { mark(inode_page(id)); }
 static void touch_block(unsigned b) { mark(FILE_PAGES + b / 126); }
 
 static uint16_t *size_high(unsigned id)
 {
-    return &vol->page[(id - 1) / 3].u.size_high[(id - 1) % 3];
+    return &metadata(inode_page(id))->u.size_high[(id - 1) % 3];
 }
 
 static unsigned long file_size(unsigned id)
@@ -138,14 +213,22 @@ static int failed(void)
     return -5;
 }
 
-static unsigned bank(unsigned i)
+static uint8_t *side_byte(unsigned i)
 {
-    return (vol->active.side[i / 8] >> (i % 8)) & 1;
+    return i < PAGES ? &vol->active.side[i / 8] : &vol->extra.side[(i - PAGES) / 8];
+}
+
+static unsigned bank(unsigned i) { return (*side_byte(i) >> (i % 8)) & 1; }
+
+static unsigned extra_lba(const struct selector *s)
+{
+    return 4 + 4 * TOTAL + 3 * s->extra_bank;
 }
 
 static unsigned page_lba(unsigned i)
 {
-    return 4 + 2 * (i + bank(i) * PAGES);
+    if (i < PAGES) return 4 + 2 * (i + bank(i) * PAGES);
+    return 4 + 4 * PAGES + 2 * (i - PAGES + bank(i) * EXTRA);
 }
 
 static int commit(void)
@@ -153,13 +236,20 @@ static int commit(void)
     struct selector *s = &vol->active;
     if (!vol->dirty_count) return 0;
     if (!++s->generation) return failed();
+    int extra_dirty = 0;
     for (unsigned j = 0; j < vol->dirty_count; ++j) {
         unsigned i = vol->changed[j];
-        struct page *p = &vol->page[i];
+        struct page *p = metadata(i);
         p->crc = checksum(p, sizeof(*p) - 4);
-        s->side[i / 8] ^= 1u << (i % 8);
+        *side_byte(i) ^= 1u << (i % 8);
+        if (i >= PAGES) extra_dirty = 1;
         if (ide_home_transfer(page_lba(i), 2, p, 1)) return failed();
         vol->dirty[i] = 0;
+    }
+    if (extra_dirty) {
+        s->extra_bank ^= 1;
+        s->extra_crc = checksum(&vol->extra, sizeof vol->extra);
+        if (ide_home_transfer(extra_lba(s), 3, &vol->extra, 1)) return failed();
     }
     s->crc = checksum(s, sizeof(*s) - 4);
     if (ide_home_flush() || ide_home_transfer(1 + (s->generation & 1), 1, s, 1) ||
@@ -217,26 +307,41 @@ static int suffix(unsigned id, unsigned ancestor)
 
 static int build_indexes(void)
 {
-    for (unsigned id = 1; id <= FILES; ++id) {
+    for (unsigned id = limit; id; --id) {
         struct inode *n = node(id);
         if (!n->type) {
             if (id <= 2) return -1;
+            vol->sibling[id] = vol->first_free;
+            vol->first_free = id;
+            ++vol->unused;
             continue;
         }
         unsigned long bytes = file_size(id);
         if (n->name[255] || !valid_name(n->name) ||
-            (n->type != REG && n->type != DIR) || bytes > file_limit ||
-            (n->type == DIR && bytes)) return -1;
+            (n->type != REG && n->type != DIR && !(m3 && n->type == LINK)) ||
+            bytes > file_limit || (n->type == DIR && bytes)) return -1;
+        if (n->type == LINK) {
+            if (!bytes || bytes >= 512) return -1;
+            ++vol->links;
+        }
+        if (m3) {
+            struct prefix *p = short_block(id);
+            if (p->sectors >= block_bytes / 512) return -1;
+            for (unsigned k = 1; k < 6; k += 2)
+                if (timestamps(id)[k] >= 1000000000) return -1;
+        }
         if (id <= 2) {
             if (n->parent || n->type != DIR ||
                 strcmp(n->name, id == 1 ? "home" : "tmp")) return -1;
-        } else if (!n->parent || n->parent > FILES || node(n->parent)->type != DIR)
+        } else if (!n->parent || n->parent > limit || node(n->parent)->type != DIR)
             return -1;
         uint16_t *entry = find_child(n->parent, n->name);
         if (*entry) return -1;
         *entry = id;
+        vol->peer[id] = vol->child[n->parent];
+        vol->child[n->parent] = id;
     }
-    for (unsigned id = 1; id <= FILES; ++id)
+    for (unsigned id = 1; id <= limit; ++id)
         if (node(id)->type && suffix(id, 0) < 0) return -1;
 
     memset(vol->maps, 0xff, sizeof vol->maps);
@@ -246,7 +351,7 @@ static int build_indexes(void)
             vol->free[vol->available++] = b;
             continue;
         }
-        if (m->owner > FILES || node(m->owner)->type != REG ||
+        if (m->owner > limit || (node(m->owner)->type != REG && node(m->owner)->type != LINK) ||
             (unsigned long)m->logical * block_bytes >= file_size(m->owner)) return -1;
         uint16_t *entry = find_block(m->owner, m->logical);
         if (*entry != NONE) return -1;
@@ -254,13 +359,22 @@ static int build_indexes(void)
         vol->next[b] = NONE;
         ++vol->allocated[m->owner];
     }
+    if (m3) {
+        for (unsigned id = 1; id <= limit; ++id) {
+            if (!node(id)->type) continue;
+            const struct prefix *p = short_block(id);
+            if (p->sectors && *find_block(id, p->logical) == NONE) return -1;
+            if (home_is_link(id) && vol->allocated[id] != 1) return -1;
+        }
+    }
     return vol->available ? 0 : -1;
 }
 
 int home_mount(void)
 {
     static const char tag_v1[16] = "USHERB-HOME-MAP", tag_v2[16] = "USHERB-HOME-M2";
-    mounted = 0;
+    static const char tag_v3[16] = "USHERB-HOME-M3";
+    mounted = m3 = 0;
     int sectors = ide_home_probe();
     if (sectors <= 0) return sectors;
     if (sectors != HOME_V1_SECTORS && sectors != HOME_V2_SECTORS) return -1;
@@ -274,18 +388,26 @@ int home_mount(void)
     for (unsigned j = 0; j < 2; ++j) {
         struct selector s;
         if (ide_home_transfer(1 + j, 1, &s, 0)) return -1;
-        if (memcmp(s.magic, tag, sizeof s.magic) || (s.generation & 1) != j ||
-            s.crc != checksum(&s, sizeof s - 4)) continue;
+        int extended_format = sectors == HOME_V2_SECTORS &&
+                              !memcmp(s.magic, tag_v3, sizeof s.magic);
+        if ((!extended_format && memcmp(s.magic, tag, sizeof s.magic)) ||
+            (s.generation & 1) != j || s.crc != checksum(&s, sizeof s - 4)) continue;
+        if (found && m3 != extended_format) return -1;
+        m3 = extended_format;
         if (!found || vol->active.generation < s.generation) vol->active = s;
         found = 1;
     }
     if (!found) return -1;
-    for (unsigned i = 0; i < PAGES;) {
-        unsigned end = i + 1;
-        while (end < PAGES && bank(end) == bank(i)) ++end;
-        if (ide_home_transfer(page_lba(i), 2 * (end - i), &vol->page[i], 0)) return -1;
+    limit = m3 ? FILES : FILE_PAGES * 3;
+    if (m3 && (vol->active.extra_bank > 1 ||
+               ide_home_transfer(extra_lba(&vol->active), 3, &vol->extra, 0) ||
+               vol->active.extra_crc != checksum(&vol->extra, sizeof vol->extra))) return -1;
+    for (unsigned i = 0; i < (m3 ? TOTAL : PAGES);) {
+        unsigned end = i + 1, stop = i < PAGES ? PAGES : TOTAL;
+        while (end < stop && bank(end) == bank(i)) ++end;
+        if (ide_home_transfer(page_lba(i), 2 * (end - i), metadata(i), 0)) return -1;
         for (; i < end; ++i) {
-            struct page *p = &vol->page[i];
+            struct page *p = metadata(i);
             if (p->index != i || p->crc != checksum(p, sizeof(*p) - 4)) return -1;
         }
     }
@@ -351,10 +473,12 @@ int home_list(const char *p, void (*emit)(const char *, int))
     int dir = home_ino(p);
     if (dir < 0) return dir;
     if (node(dir)->type != DIR) return -20;
-    for (unsigned i = 3; i <= FILES; ++i) {
+    for (unsigned i = vol->child[dir]; i; i = vol->peer[i]) {
         struct inode *n = node(i);
-        if (n->type && n->parent == (unsigned)dir) emit(n->name, n->type == DIR);
+        listing_id = i;
+        emit(n->name, n->type == DIR);
     }
+    listing_id = 0;
     return 0;
 }
 
@@ -366,6 +490,8 @@ static void link_name(unsigned id, unsigned parent, const char *name)
     strcpy(n->name, name);
     *find_child(parent, name) = id;
     vol->sibling[id] = 0;
+    vol->peer[id] = vol->child[parent];
+    vol->child[parent] = id;
     touch(id);
 }
 
@@ -373,17 +499,20 @@ static void unlink_name(unsigned id)
 {
     struct inode *n = node(id);
     *find_child(n->parent, n->name) = vol->sibling[id];
+    uint16_t *entry = &vol->child[n->parent];
+    while (*entry != id) entry = &vol->peer[*entry];
+    *entry = vol->peer[id];
     touch(id);
 }
 
 static uint16_t *mode_word(unsigned id)
 {
-    return &vol->page[(id-1)/3].u.modes[(id-1)%3];
+    return &metadata(inode_page(id))->u.modes[(id-1)%3];
 }
 
 unsigned home_mode(unsigned id)
 {
-    if (!id || id > FILES) return 0;
+    if (!id || id > limit) return 0;
     unsigned bits = *mode_word(id);
     if (bits & 0x8000) return bits & 07777;
     if (id == 2) return 01777;
@@ -403,38 +532,77 @@ int home_chmod(const char *p, unsigned mode)
     uint16_t value = 0x8000 | (*mode_word(id) & SESSION_DIR) | (mode & 07777);
     if (*mode_word(id) == value) return 0;
     *mode_word(id) = value;
+    stamp(id, 4);
     touch(id);
     return commit();
 }
 
-static int create_node(const char *p, int directory, unsigned mode, unsigned marker)
+/* A symlink and its text must become visible in the same commit. */
+static int write_block(unsigned id, unsigned logical, unsigned old, unsigned end);
+
+int home_utimes(const char *p, const unsigned long times[4], unsigned mask)
+{
+    int id = home_ino(p);
+    if (id < 0) return id;
+    if (!m3) return -95;
+    unsigned long *t = timestamps(id);
+    for (unsigned i = 0; i < 2; ++i)
+        if (mask & (1u << i)) {
+            t[i * 2] = times[i * 2];
+            t[i * 2 + 1] = times[i * 2 + 1];
+        }
+    stamp(id, 4);
+    touch(id);
+    return commit();
+}
+
+static int create_node(const char *p, unsigned type, unsigned mode, unsigned marker,
+                       const char *target)
 {
     unsigned parent = 0;
     const char *name = 0;
     int r = resolve(p, &parent, &name);
     if (r > 0) return -17;
     if (r != -2 || !parent) return r;
-    for (unsigned id = 3; id <= FILES; ++id) {
-        struct inode *n = node(id);
-        if (n->type) continue;
-        n->type = directory ? DIR : REG;
-        *mode_word(id) = 0x8000 | marker | (mode & 07777);
-        set_size(id, 0);
-        link_name(id, parent, name);
-        return commit();
+    unsigned id = vol->first_free;
+    if (!id || (target && vol->available <= 1)) return -28;
+    vol->first_free = vol->sibling[id];
+    --vol->unused;
+    node(id)->type = type;
+    *mode_word(id) = 0x8000 | marker | (mode & 07777);
+    set_size(id, target ? strlen(target) : 0);
+    if (m3) {
+        *short_block(id) = (struct prefix){0};
+        memset(timestamps(id), 0, 6 * sizeof(long));
+        stamp(id, 7);
     }
-    return -28;
+    if (target) {
+        ++vol->links;
+        vol->cached = 0;
+        memset(vol->buf, 0, block_bytes);
+        strcpy((char *)vol->buf, target);
+        if (write_block(id, 0, NONE, 512)) return failed();
+    }
+    link_name(id, parent, name);
+    return commit();
 }
 
 int home_create(const char *p, int directory, unsigned mode)
 {
-    return create_node(p, directory, mode, 0);
+    return create_node(p, directory ? DIR : REG, mode, 0, 0);
+}
+
+int home_symlink(const char *p, const char *target)
+{
+    if (!m3) return -95;
+    if (!*target || strlen(target) >= 512) return -22;
+    return create_node(p, LINK, 0777, 0, target);
 }
 
 int home_session_dir(const char *p, int create)
 {
     int id = home_ino(p);
-    if (id == -2 && create) return create_node(p, 1, 0700, SESSION_DIR);
+    if (id == -2 && create) return create_node(p, DIR, 0700, SESSION_DIR, 0);
     if (id < 0) return id;
     return id && node(id)->type == DIR && (*mode_word(id) & 0xc000) == 0xc000 ? 0 : -17;
 }
@@ -443,6 +611,8 @@ static void retire(unsigned b)
 {
     struct block *m = block(b);
     *find_block(m->owner, m->logical) = vol->next[b];
+    if (m3 && short_block(m->owner)->logical == m->logical)
+        short_block(m->owner)->sectors = 0;
     --vol->allocated[m->owner];
     memset(m, 0, sizeof *m);
     touch_block(b);
@@ -452,9 +622,19 @@ static void retire(unsigned b)
 
 static void discard(unsigned id, unsigned first)
 {
-    for (unsigned b = 0; b < BLOCKS; ++b) {
-        struct block *m = block(b);
-        if (m->owner == id && m->logical >= first) retire(b);
+    /* Most unlinks are tiny. Look up their logical blocks directly instead
+       of visiting every physical block on disk for each archive member. */
+    unsigned end = (file_size(id) + block_bytes - 1) / block_bytes;
+    if (end <= first + 256) {
+        for (unsigned i = first; i < end; ++i) {
+            unsigned b = *find_block(id, i);
+            if (b != NONE) retire(b);
+        }
+    } else {
+        for (unsigned b = 0; b < BLOCKS && vol->allocated[id]; ++b) {
+            struct block *m = block(b);
+            if (m->owner == id && m->logical >= first) retire(b);
+        }
     }
 }
 
@@ -464,13 +644,16 @@ static int remove_node(unsigned id, int directory)
     struct inode *n = node(id);
     if (n->type == DIR) {
         if (!directory) return -21;
-        for (unsigned i = 3; i <= FILES; ++i)
-            if (node(i)->type && node(i)->parent == id) return -39;
+        if (vol->child[id]) return -39;
     } else {
         if (directory) return -20;
         discard(id, 0);
     }
+    if (n->type == LINK) --vol->links;
     unlink_name(id);
+    vol->sibling[id] = vol->first_free;
+    vol->first_free = id;
+    ++vol->unused;
     *mode_word(id) = 0;
     set_size(id, 0);
     memset(n, 0, sizeof *n);
@@ -500,7 +683,7 @@ int home_rename(const char *old, const char *to)
     if (directory) {
         if (suffix(parent, id) >= 0) return -22;
         unsigned len = strlen(to);
-        for (unsigned i = 3; i <= FILES; ++i) {
+        for (unsigned i = 3; i <= limit; ++i) {
             if (!node(i)->type) continue;
             int extra = suffix(i, id);
             if (extra >= 0 && len + (unsigned)extra >= 512) return -36;
@@ -511,8 +694,19 @@ int home_rename(const char *old, const char *to)
         if (r) return r;
     }
     unlink_name(id);
+    stamp(id, 4);
     link_name(id, parent, name);
     return commit();
+}
+
+static unsigned stored_bytes(unsigned b)
+{
+    if (m3) {
+        struct block *m = block(b);
+        const struct prefix *p = short_block(m->owner);
+        if (p->sectors && p->logical == m->logical) return p->sectors * 512u;
+    }
+    return block_bytes;
 }
 
 static int read_block(unsigned b)
@@ -523,26 +717,52 @@ static int read_block(unsigned b)
         memset(vol->buf, 0, block_bytes);
         return 0;
     }
-    if (ide_home_transfer(data_lba(b), block_bytes / 512, vol->buf, 0) ||
-        checksum(vol->buf, block_bytes) != block(b)->crc) return failed();
+    unsigned bytes = stored_bytes(b);
+    if (ide_home_transfer(data_lba(b), bytes / 512, vol->buf, 0) ||
+        checksum(vol->buf, bytes) != block(b)->crc) return failed();
+    if (bytes < block_bytes) memset(vol->buf + bytes, 0, block_bytes - bytes);
     vol->cached = b + 1;
     return 0;
 }
 
-/* Data is never overwritten in place. The caller retains one spare free
-   block and flushes pending replacements before consuming that spare. */
-static int write_block(unsigned id, unsigned logical, unsigned old)
+/* Returns a positive inode for a link, zero for anything else. The text
+   is untrusted even after a CRC check. The VFS revalidates confinement. */
+int home_readlink(const char *p, char target[512])
+{
+    if (!m3 || mounted <= 0 || !vol->links) return 0;
+    int id = home_ino(p);
+    if (id < 0 || !home_is_link(id)) return 0;
+    unsigned b = *find_block(id, 0);
+    if (b == NONE || read_block(b)) return -5;
+    unsigned n = file_size(id);
+    memcpy(target, vol->buf, n);
+    target[n] = 0;
+    return strlen(target) == n ? id : -5;
+}
+
+/* Data is never overwritten in place. A replacement keeps one spare
+   block. M3 stores one short block per inode without writing its zero
+   suffix. Earlier formats and additional partial blocks stay full size. */
+static int write_block(unsigned id, unsigned logical, unsigned old, unsigned end)
 {
     if (!vol->available || (old == NONE && vol->available == 1)) return -28;
     unsigned b = vol->free[--vol->available];
-    if (ide_home_transfer(data_lba(b), block_bytes / 512, vol->buf, 1))
+    unsigned bytes = block_bytes;
+    struct prefix *p = short_block(id);
+    if (m3 && (!p->sectors || p->logical == logical))
+        bytes = (end + 511u) & ~511u;
+    if (ide_home_transfer(data_lba(b), bytes / 512, vol->buf, 1))
         return failed();
     if (old != NONE) retire(old);
+    if (bytes < block_bytes) {
+        *p = (struct prefix){logical, bytes / 512};
+        touch(id);
+    } else if (m3 && old != NONE) touch(id);
     struct block *m = block(b);
     ++vol->allocated[id];
     m->owner = id;
     m->logical = logical;
-    m->crc = checksum(vol->buf, block_bytes);
+    m->crc = checksum(vol->buf, bytes);
     *find_block(id, logical) = b;
     vol->next[b] = NONE;
     touch_block(b);
@@ -567,14 +787,36 @@ int home_truncate(const char *p, unsigned long size)
                 if (read_block(old)) return -5;
                 vol->cached = 0;
                 memset(vol->buf + size % block_bytes, 0, block_bytes - size % block_bytes);
-                int r = write_block(id, logical, old);
+                int r = write_block(id, logical, old, size % block_bytes);
                 if (r) return r;
             }
         }
         discard(id, (size + block_bytes - 1) / block_bytes);
     }
     set_size(id, size);
+    stamp(id, 6);
     return commit();
+}
+
+/* Adapted from Linux v6.12 fs/iomap/seek.c, GPL-2.0
+ * Copyright (C) 2017 Red Hat, Inc.
+ * Copyright (c) 2018-2021 Christoph Hellwig.
+ * https://github.com/torvalds/linux/blob/v6.12/fs/iomap/seek.c
+ * Home has no delayed allocation or page-cache extents, so find_block
+ * reports the map directly. SEEK_DATA=3 and SEEK_HOLE=4 are Linux UAPI. */
+long home_seek(const char *p, long pos, int whence)
+{
+    int id = home_ino(p);
+    if (id < 0) return id;
+    if (node(id)->type != REG || (whence != 3 && whence != 4)) return -22;
+    long size = file_size(id);
+    if (pos < 0 || pos >= size) return -6; /* ENXIO */
+    while (pos < size) {
+        unsigned logical = pos / block_bytes;
+        if ((*find_block(id, logical) == NONE) == (whence == 4)) return pos;
+        pos = (long)(logical + 1) * block_bytes;
+    }
+    return whence == 4 ? size : -6;
 }
 
 long home_read(const char *p, unsigned long offset, void *data, unsigned long bytes)
@@ -623,11 +865,30 @@ long home_write(const char *p, unsigned long offset, const void *data, unsigned 
         if (len != block_bytes && read_block(old)) return durable ? (long)durable : -5;
         vol->cached = 0;
         memcpy(vol->buf + pos, (const uint8_t *)data + done, len);
-        int r = write_block(id, logical, old);
+        unsigned end = pos + len;
+        /* An overwrite cannot discard still-live bytes after the write. */
+        if (old != NONE && end < stored_bytes(old)) end = stored_bytes(old);
+        int r = 0;
+        if (old != NONE && pos >= stored_bytes(old)) {
+            /* The previous selector cannot address sectors past the
+               stored prefix. Append there without recopying existing
+               sectors. A torn append leaves the old prefix intact. */
+            unsigned start = stored_bytes(old), rounded = (end + 511u) & ~511u;
+            if (ide_home_transfer(data_lba(old) + start / 512, (rounded - start) / 512,
+                                  vol->buf + start, 1)) {
+                failed();
+                return durable ? (long)durable : -5;
+            }
+            block(old)->crc = checksum(vol->buf, rounded);
+            short_block(id)->sectors = rounded == block_bytes ? 0 : rounded / 512;
+            touch_block(old);
+            vol->cached = old + 1;
+        } else r = write_block(id, logical, old, end);
         if (r) return durable ? (long)durable : r;
         done += len;
         offset += len;
         if (offset > file_size(id)) set_size(id, offset);
+        if (m3) { stamp(id, 6); touch(id); }
     }
     if (commit()) return durable ? (long)durable : -5;
     return done ? (long)done : -28;

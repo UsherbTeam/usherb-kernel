@@ -327,13 +327,15 @@ static const unsigned char *archive_data(const char *path, unsigned long *size)
 }
 
 #ifdef NATIVE_DESKTOP
-int pkg_approved32(const unsigned char digest[32])
+int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32])
 {
     /* Never take policy from an imported package or a writable volume. */
-    const struct native_node *n = native_find("/usr/share/usherb/approved-i386");
+    if (elf_class != 1 && elf_class != 2) return 0;
+    const struct native_node *n = native_find(elf_class == 1 ?
+        "/usr/share/usherb/approved-i386" : "/usr/share/usherb/approved-amd64");
     unsigned long bytes;
     const unsigned char *p = n ? native_load(n, &bytes) : NULL;
-    if (!p || bytes > 4096 || bytes % 32) return 0;
+    if (!p || !bytes || bytes > 32*32 || bytes % 32) return 0;
     for (unsigned i = 0; i < bytes; i += 32)
         if (!memcmp(p + i, digest, 32)) return 1;
     return 0;

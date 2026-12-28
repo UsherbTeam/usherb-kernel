@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Collect the X server, clients and multiarch runtime from signed Ubuntu packages."""
+from pathlib import Path
+import subprocess as sp
+
+LIBS = """
+libstdc++.so.6 libgcc_s.so.1 libatomic.so.1 libz.so.1 libX11.so.6 libXext.so.6
+libXfixes.so.3 libXrandr.so.2 libXi.so.6 libXrender.so.1 libXss.so.1 libXcursor.so.1
+libXtst.so.6 libXinerama.so.1 libXxf86vm.so.1 libxcb.so.1 libdbus-1.so.3
+libGL.so.1 libEGL.so.1 libasound.so.2 libpulse.so.0 libfontconfig.so.1
+libfreetype.so.6 libudev.so.1 libcurl.so.4 libvulkan.so.1 libSDL2-2.0.so.0
+""".split()
+WEB = """
+libnss3.so libnspr4.so libgtk-3.so.0 libgbm.so.1 libdrm.so.2 libcups.so.2
+libXcomposite.so.1 libXdamage.so.1 libxkbcommon.so.0 libatspi.so.0 libatk-bridge-2.0.so.0
+""".split()
+
+
+def libraries(volume, arch, roots, ident):
+    # Read DT_NEEDED directly. Never run foreign programs through the host's ldd.
+    base = Path("/usr/lib") / arch
+    paths = [base, base / "pulseaudio", base / "blas", base / "lapack"]
+    dest = "/lib32/" if ident == 1 else "/lib/x86_64-linux-gnu/"
+    pending, seen = list(roots), set()
+    while pending:
+        lib = pending.pop()
+        if lib in seen:
+            continue
+        if not lib or "/" in lib:
+            raise ValueError(f"Bad SONAME {lib!r}")
+        seen.add(lib)
+        target = next((p / lib for p in paths if (p / lib).is_file()), None)
+        if target is None:
+            raise FileNotFoundError(f"{arch} dependency {lib}")
+        blob = volume.add(target, dest + lib)
+        if blob[:4] != b"\x7fELF" or blob[4] != ident:
+            raise ValueError(f"Wrong ELF class {lib}")
+        if ident == 1:
+            volume.add(target, "/lib/i386-linux-gnu/" + lib)
+        deps = sp.check_output(["readelf", "-Wd", str(target)], text=True,
+                               env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+        pending.extend(line.split("[", 1)[1].split("]", 1)[0]
+                       for line in deps.splitlines() if "(NEEDED)" in line)
+    print("Native Linux shared libraries", arch, len(seen))
+
+
+def add_x11(volume):
+    for name in ("Xvfb", "xkbcomp"):
+        exe = Path("/usr/bin") / name
+        volume.add(exe)
+        volume.dependencies(exe)
+    session = Path("build/xsession").resolve()
+    volume.add(session, "/usr/bin/xsession")
+    volume.dependencies(session)
+    libraries(volume, "x86_64-linux-gnu", LIBS + WEB, 2)
+    libraries(volume, "i386-linux-gnu", LIBS, 1)

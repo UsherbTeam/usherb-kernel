@@ -146,6 +146,8 @@ test-display: | build
 	./build/display-test
 	$(CC) -std=c11 -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/display.c -o build/display-test-native
 	./build/display-test-native
+	$(CC) -std=c11 -O2 -Wall -Wextra tests/svga3d.c -o build/svga3d-test
+	./build/svga3d-test
 $(CHECKS): test-%: build/usherb.iso
 	python3 tests/$*.py
 

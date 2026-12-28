@@ -13,6 +13,7 @@ static inline int process_uid_at(unsigned slot) { (void)slot; return 0; }
 #ifdef NATIVE_DESKTOP
 #define RUNTIME_SLOTS 384
 unsigned runtime_umask(void);
+unsigned long runtime_realtime_ms(void);
 
 struct regs;
 /* Real, effective, saved and filesystem IDs all share the same value.

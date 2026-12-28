@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <string.h>
+#include <stddef.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
@@ -96,8 +99,40 @@ static void timeouts(int fd)
     CHECK(!close(alias));
 }
 
+/* X11 and D-Bus clients pass variable-length abstract Linux addresses. */
+static void abstract_unix(void)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX }, got;
+    memcpy(a.sun_path, "\0us\0herb", 8);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + 8;
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0), alt = socket(AF_UNIX, SOCK_STREAM, 0);
+    int cl = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(srv >= 0 && alt >= 0 && cl >= 0);
+    CHECK(!bind(srv, (struct sockaddr *)&a, len));
+    CHECK(bind(alt, (struct sockaddr *)&a, len) < 0 && errno == EADDRINUSE);
+    CHECK(!bind(alt, (struct sockaddr *)&a, len + 1));
+    CHECK(!listen(srv, 2));
+    CHECK(!connect(cl, (struct sockaddr *)&a, len));
+    int conn = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(conn >= 0);
+    socklen_t n = sizeof got;
+    CHECK(!getpeername(cl, (struct sockaddr *)&got, &n) && n == len && !memcmp(&got, &a, n));
+    n = 4;
+    memset(&got, 0xff, sizeof got);
+    CHECK(!getsockname(conn, (struct sockaddr *)&got, &n) && n == len);
+    CHECK(!memcmp(&got, &a, 4) && (unsigned char)got.sun_path[2] == 255);
+    CHECK(!close(srv));
+    srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(srv >= 0 && !bind(srv, (struct sockaddr *)&a, len));
+    char c = 0;
+    CHECK(write(cl, "X", 1) == 1 && read(conn, &c, 1) == 1 && c == 'X');
+    CHECK(!close(alt) && !close(srv) && !close(cl) && !close(conn));
+    puts("abstract AF_UNIX OK");
+}
+
 int main(void)
 {
+    abstract_unix();
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(udp >= 0 && tcp >= 0);

@@ -1,10 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Included by vfs.c only for Native. Guest links live in the supervisor's
- * file table, never on a disk that another OS might mount as trusted data.
- * Both their paths and their absolute targets belong to the desktop UID. */
+/* Included by vfs.c only for Native. M3 links are Home inodes. On older
+ * volumes keep using the supervisor table, preserving their disk format.
+ * Only the desktop UID may follow guest links, including after a reboot.
+ * VFS calls are serialized. A disk result is borrowed until next lookup. */
+static struct guest_link disk_link;
 static struct guest_link *guest_link_find(const char *p)
 {
     if (*p != '/' || (p[1] != 't' && p[1] != 'h')) return NULL;
+    if (home_extended()) {
+        int id = home_readlink(p, disk_link.target);
+        if (!id) return NULL;
+        disk_link.ino = id > 0 ? (uint32_t)id : 0;
+        return &disk_link;
+    }
     for (unsigned i = 0; i < COUNT(table->links); ++i)
         if (table->links[i].path[0] && EQ(table->links[i].path, p)) return &table->links[i];
     return NULL;
@@ -12,6 +20,8 @@ static struct guest_link *guest_link_find(const char *p)
 
 static int guest_link_below(const char *dir)
 {
+    /* Disk links already participate in home_rename and home_unlink. */
+    if (home_extended()) return 0;
     for (unsigned i = 0; i < COUNT(table->links); ++i)
         if (table->links[i].path[0] && beneath(table->links[i].path, dir)) return 1;
     return 0;
@@ -30,13 +40,21 @@ static int guest_link_create(const char *path, unsigned long src)
     if (!user_str(src, PATH)) return -EFAULT;
     const char *target = (const char *)src;
     if (!*target) return -ENOENT;
-    const char *root = guest_link_root(target);
+    int absolute = *target == '/';
+    const char *root = guest_link_root(absolute ? target : path);
     if (!root || !desktop_tree(root)) return -EACCES;
     /* Check lexical confinement now, and actual confinement after each
      * substitution during lookup. Preserve the original text for readlink.
      * A missing target is legal. No traversal of other links on creation. */
     unsigned depth = 0;
-    const char *p = target + strlen(root);
+    const char *p = target;
+    if (absolute) p += strlen(root);
+    else {
+        /* Count directories between root and the link's parent. */
+        const char *part = path + strlen(root);
+        if (*part != '/') return -EACCES;
+        while (*++part) if (*part == '/') ++depth;
+    }
     while (*p) {
         if (*p == '/') { ++p; continue; }
         const char *start = p;
@@ -52,6 +70,7 @@ static int guest_link_create(const char *path, unsigned long src)
     size_t unused;
     int type = inspect(path, &unused);
     if (type != -ENOENT) return type < 0 ? type : -EEXIST;
+    if (home_extended()) return home_symlink(path, target);
     for (unsigned i = 0; i < COUNT(table->links); ++i) {
         struct guest_link *link = &table->links[i];
         if (link->path[0]) continue;
@@ -63,21 +82,32 @@ static int guest_link_create(const char *path, unsigned long src)
     return -ENOSPC;
 }
 
-/* Restart from the designated root, folding the unconsumed suffix into a
- * single bounded scratch buffer. No recursion, even for cyclic link chains. */
+/* Linux v6.12 include/linux/namei.h (GPL-2.0) */
+#define MAXSYMLINKS 40
+
+/* Start a relative target at the link's parent, even after rename.
+ * Never normalize a ".." ahead of a nested link substitution. */
 static int guest_link_expand(const struct guest_link *link, char *scratch,
                              const char **rest, char *out, size_t *used)
 {
-    const char *root = guest_link_root(link->target);
-    if (!root || !desktop_tree(root)) return -EACCES;
-    *used = strlen(root);
-    const char *suffix = link->target + *used;
+    const char *suffix = link->target;
+    if (*suffix == '/') {
+        const char *root = guest_link_root(suffix);
+        if (!root || !desktop_tree(root)) return -EACCES;
+        *used = strlen(root);
+        suffix += *used;
+        strcpy(out, root);
+    } else {
+        while (*used > 1 && out[*used - 1] != '/') --*used;
+        if (*used > 1) --*used;
+        out[*used] = 0;
+        if (!desktop_tree(out)) return -EACCES;
+    }
     size_t n = strlen(suffix), m = strlen(*rest);
     if (*used + n + m >= PATH) return -ENAMETOOLONG;
     memmove(scratch + n, *rest, m + 1);
     memcpy(scratch, suffix, n);
     *rest = scratch;
-    strcpy(out, root);
     return 0;
 }
 

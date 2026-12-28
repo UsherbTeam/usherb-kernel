@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Test Steam update policy offline with an Ubuntu executable and a local ZIP."""
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
+import steam_client as client
+
+
+class SteamPins(unittest.TestCase):
+    @patch("builtins.print")
+    def test_digest_and_size(self, _log):
+        data = b"archive"
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as work, patch.object(client.sp, "run") as curl:
+            path = Path(work) / "download"
+            path.write_bytes(data)
+            curl.return_value.returncode = 0
+            self.assertTrue(client.acquire(path, "test.zip", len(data), digest))
+            with self.assertRaises(ValueError):
+                client.acquire(path, "test.zip", len(data) + 1, digest)
+            path.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                client.acquire(path, "test.zip", len(data), digest)
+            # Even a previous download with the right hash cannot be reused
+            # after an unsuccessful transfer.
+            path.write_bytes(data)
+            curl.return_value.returncode = 22
+            self.assertFalse(client.acquire(path, "test.zip", len(data), digest))
+
+    def collect(self, entries):
+        def generate(path, *_):
+            with zipfile.ZipFile(path, "w") as archive:
+                for name, data in entries:
+                    archive.writestr(name, data)
+            return True
+
+        with patch.object(client, "ARCHIVES", [("test.zip", 0, "")]), \
+             patch.object(client, "acquire", generate):
+            return client.collect()
+
+    def test_exact_member_only(self):
+        image = Path("/usr/bin/true").read_bytes()
+        digest = hashlib.sha256(image).hexdigest()
+        records = self.collect([
+            ("../steamrt64/steam", image), ("/steamrt64/steam", image),
+            ("unrelated/steam", image), ("steamrt64/steam.sh", image),
+            (r"steamrt64\steam", image),
+        ])
+        self.assertEqual(records, [("amd64", "steamrt64/steam", len(image), digest)])
+
+    def test_ambiguous_or_invalid(self):
+        image = Path("/usr/bin/true").read_bytes()
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.collect([("steamrt64/steam", image), (r"steamrt64\steam", image)])
+        with self.assertRaisesRegex(ValueError, "ELF"):
+            self.collect([("steamrt64/steam", bytes(64))])
+
+    def test_volume_contains_only_metadata(self):
+        original = b"a" * 64
+        volume = SimpleNamespace(files={
+            client.SHARE + "approved-i386": original,
+            "/usr/bin/steam-probe": b"guest launcher",
+        })
+        records = [
+            ("i386", "ubuntu12_32/steam", 123, "12" * 32),
+            ("amd64", "steamrt64/steam", 456, "34" * 32),
+            ("amd64", "steamrt64/steamwebhelper", 789, "56" * 32),
+        ]
+        with patch.object(client, "collect", return_value=records):
+            client.add_client(volume)
+        self.assertEqual(volume.files[client.SHARE + "approved-i386"], original + b"\x12" * 32)
+        self.assertEqual(volume.files[client.SHARE + "approved-amd64"], b"\x34" * 32 + b"\x56" * 32)
+        self.assertEqual(volume.files[client.SHARE + "steam.clients"],
+                         b"ubuntu12_32/steam 123 " + b"12" * 32 + b"\n" +
+                         b"steamrt64/steam 456 " + b"34" * 32 + b"\n")
+        self.assertEqual(volume.files["/usr/bin/steam"], volume.files["/usr/bin/steam-probe"])
+
+
+if __name__ == "__main__":
+    unittest.main()

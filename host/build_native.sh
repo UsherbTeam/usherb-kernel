@@ -5,8 +5,11 @@ set -euo pipefail
 make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
     test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
 readelf -Wl build/usherb.elf
+python3 tests/steam_pins.py
 python3 host/steam_audit.py --manifest build/steam.manifest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
+gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11
 for test in pty home resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done
@@ -52,4 +55,6 @@ mkdir -p build/en_US.utf8
 localedef --no-archive -i en_US -f UTF-8 build/en_US.utf8
 python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img
+gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/home_map.c -o build/home-map-test
+./build/home-map-test build/home.img
 python3 host/native_vm.py 6144
