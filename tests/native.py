@@ -1078,7 +1078,7 @@ if __name__ == "__main__":
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"
             subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
-            print("Steam observer KVM available:", os.access("/dev/kvm", os.R_OK | os.W_OK))
+            print("Steam observer accelerator selection:", os.getenv("USHERB_TEST_ACCEL", "auto"))
             failures = []
             baseline = {}
             for online in (True, False):

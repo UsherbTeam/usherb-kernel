@@ -291,6 +291,9 @@ jobs:
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       - name: Follow the Steam window and restart on a persistent test disk
+        # The updater is dominated by IDE transfers, like the CD installer.
+        env:
+          USHERB_TEST_ACCEL: tcg
         run: |
           status=0
           python3 -u tests/native.py steam-start || status=$?

@@ -2,6 +2,7 @@
 """Run independent Native probes, keeping each guest's logs and cwd separate."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,11 @@ BUILD = ROOT / "build"
 
 
 def run(name):
+    env = None
     if name == "install":
+        # Nested VM exits on each IDE transfer make a full CD install
+        # and sector-by-sector readback much slower on these runners.
+        env = dict(os.environ, USHERB_TEST_ACCEL="tcg")
         probe = ["tests/native_install.py"]
     elif name.startswith("steam64-"):
         probe = ["tests/steam64.py", name.removeprefix("steam64-")]
@@ -22,7 +27,7 @@ def run(name):
     start = time.monotonic()
     print(f"Starting {name}", flush=True)
     with path.open("wb") as out:
-        status = subprocess.call([sys.executable, "-u", *probe], cwd=ROOT,
+        status = subprocess.call([sys.executable, "-u", *probe], cwd=ROOT, env=env,
                                  stdout=out, stderr=subprocess.STDOUT)
     return status, time.monotonic() - start, path
 
