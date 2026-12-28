@@ -104,6 +104,7 @@ struct runtime {
 };
 
 #ifdef NATIVE_DESKTOP
+#define FAR_ROOTS 255
 #define HIGH (4UL << 30)
 /* Large sparse reservations (including browser JIT arenas) do not
    allocate physical RAM until user pages are touched. */
@@ -139,6 +140,7 @@ struct space {
 #ifdef NATIVE_DESKTOP
     _Alignas(PAGE) word shared[SHM_SLOTS][SHM_TABLES];
     _Alignas(PAGE) word directory[DIRECTORIES];
+    word wide[FAR_ROOTS]; /* fits the unused tail of the final directory page */
 #else
     word shared[SHM_SLOTS][WINDOW / PAGE];
 #endif
@@ -416,6 +418,8 @@ static word native_entry(word frame, unsigned mode)
     return META(mode) | (frame ? private_entry(frame, mode, 0) : 0);
 }
 
+#include "farvm.inc"
+
 static int extended32(word addr)
 {
     return maps.compat && addr >= EXT32_START && addr < SHM_USER;
@@ -459,6 +463,11 @@ static void install_low64(void)
 static volatile word *leaf(word addr)
 {
     if (addr >= FIRST && addr < LAST) return &ptes[(addr - FIRST) / PAGE];
+    if (wide_address(addr)) {
+        word unit;
+        word *p = wide_find(addr, &unit);
+        return unit == PAGE ? p : NULL;
+    }
     if (!sparse(addr)) return NULL;
     word dir = *directory_entry(addr);
     if (!dir) return NULL;
@@ -590,7 +599,8 @@ int runtime_fault(word addr, word error)
 {
     /* Never fix up a protection violation or a reserved-bit fault. */
     if (!initialized || (error & (1 | 8))) return 0;
-    volatile word *p = leaf(addr);
+    unsigned mask = (error & 2) ? WRITE : (error & 16) ? EXEC : (READ | WRITE | EXEC);
+    volatile word *p = wide_address(addr) ? wide_touch(addr, mask) : leaf(addr);
     if (!p || (*p & 1)) return 0;
     unsigned mode = MODE(*p);
     if (!(mode & ALLOCATED) || !(mode & 7) ||
@@ -604,12 +614,13 @@ int runtime_fault(word addr, word error)
    to the caller instead of faulting halfway through a kernel memcpy. */
 static int native_access(word addr, word size, unsigned mask)
 {
-    word limit = addr >= HIGH ? TOP : extended32(addr) ? SHM_USER :
+    int wide = wide_address(addr);
+    word limit = wide ? FAR_END : addr >= HIGH ? TOP : extended32(addr) ? SHM_USER :
                  low64(addr) ? LOW64_END : LAST;
     if (addr < FIRST || addr >= limit || size > limit - addr ||
         size > (available + maps.resident) * PAGE) return 0;
     for (word a = addr & ~(word)(PAGE - 1); a < addr + size; a += PAGE) {
-        volatile word *p = leaf(a);
+        volatile word *p = wide ? wide_touch(a, mask) : leaf(a);
         if (!p || !(MODE(*p) & mask) || !populate(p)) return 0;
     }
     return 1;
@@ -626,6 +637,11 @@ static void release_leaves(volatile word *table, word count)
 
 static void release_private(void)
 {
+    for (unsigned i = 0; i < FAR_ROOTS; ++i) {
+        wide_free(far_root[i], FAR_UNIT);
+        far_root[i] = 0;
+    }
+    wide_install();
     release_leaves(ptes, PAGES);
     for (word i = 0; i < DIRECTORIES; ++i) {
         word table = spaces[VM_SLOT].directory[i] & PHYSICAL;
@@ -671,6 +687,8 @@ static void copy_private(unsigned slot)
 {
     struct space *child = &spaces[slot];
     const struct space *parent = &spaces[VM_SLOT];
+    for (unsigned i = 0; i < FAR_ROOTS; ++i)
+        child->wide[i] = wide_copy(parent->wide[i], FAR_UNIT);
     copy_leaves(low_tables[slot], ptes, PAGES);
     for (word i = 0; i < DIRECTORIES; ++i) {
         word source = parent->directory[i] & PHYSICAL;
@@ -711,6 +729,7 @@ static void install_space(void)
     word *video = (word *)(l3[FB_USER >> 30] & mask);
     struct space *s = &spaces[VM_SLOT];
 #ifdef NATIVE_DESKTOP
+    wide_install();
     l3[EXT32_START >> 30] = (word)s->directory | 7;
     set_low64(video);
     for (word i = EXT32_COUNT; i < LOW64_INDEX; i += 512)
@@ -1144,7 +1163,7 @@ static const struct mapping *shared_range(word addr, word size)
 static int user_access(word addr, word size, unsigned mask)
 {
 #ifdef NATIVE_DESKTOP
-    if (addr < LAST || sparse(addr))
+    if (addr < LAST || sparse(addr) || wide_address(addr))
         return native_access(addr, size, mask);
 #endif
     if (addr >= FB_USER && addr - FB_USER < FB_WINDOW) {
@@ -1546,6 +1565,13 @@ static long remap_private(word addr, word old, word length, word flags)
    Like MADV_DONTNEED, it keeps the mapping and zero-fills the next fault. */
 static long advise(word addr, word length, word how)
 {
+    if (wide_address(addr)) {
+        if (addr % PAGE || length > FAR_END - addr) return -EINVAL;
+        if (how <= 3 || (how >= 14 && how <= 17)) return 0;
+        if (how != 4 && how != 8) return -EINVAL;
+        record_peak(maps.resident);
+        return wide_change(addr, length, WIDE_DISCARD, 0);
+    }
     if (addr % PAGE || !native_range(addr, length)) return -EINVAL;
     if (how <= 3 || how == 14 || how == 15 || how == 16 || how == 17) return 0;
     if (how != 4 && how != 8) return -EINVAL;
@@ -1629,7 +1655,7 @@ static void diagnostic_trap(word pc, unsigned vector, unsigned error, word addre
         }
     }
     unsigned area = vector != 14 ? 0 : !address ? 1 : address < PAGE ? 2 :
-                    address < 65536 ? 3 : address >= TOP ? 4 : 5;
+                    address < 65536 ? 3 : address >= TOP && !wide_address(address) ? 4 : 5;
     process_vm_trap(vector, error, area, library);
 }
 #endif
@@ -1651,6 +1677,19 @@ static long map_private(word hint, word length, word prot, word flags,
     if (!(flags & MAP_PRIVATE) || (flags & ~supported)) return -ENOSYS;
     if (!length || (prot & ~7UL) || offset % PAGE) return -EINVAL;
 #ifdef NATIVE_DESKTOP
+    /* Support both the MAP_NORESERVE and ordinary anonymous reservations
+       used for V8 and PartitionAlloc. Fixed mappings in the existing ABI
+       stay in their original arena. The i386 layout is unchanged. */
+    if (!maps.compat && (flags & MAP_ANONYMOUS) &&
+        (wide_address(hint) || (length >= (1UL << 30) &&
+         !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_32BIT))))) {
+        if ((flags & MAP_32BIT) && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+            hint = 0;
+        else {
+            if (flags & MAP_FIXED) record_peak(maps.resident);
+            return wide_map(hint, length, prot, flags);
+        }
+    }
     if (length > TOP - HIGH) return -ENOMEM;
 #else
     if (length > MAP_END - MAP_START) return -ENOMEM;
@@ -1809,7 +1848,8 @@ long runtime_sigaltstack(word set, word get, word sp)
                pages. Validate the actual writable frame on every delivery. */
             /* Wine places its alternate signal stack in the same private
                low mapping as its TEB. Keep the final 64 KiB guard intact. */
-            word limit = next.base >= HIGH ? TOP : low64(next.base) ? LOW64_END : LAST;
+            word limit = wide_address(next.base) ? FAR_END : next.base >= HIGH ?
+                         TOP : low64(next.base) ? LOW64_END : LAST;
             if (next.base < FIRST || next.base >= limit ||
                 next.size > limit - next.base) return -EFAULT;
         }
@@ -2008,8 +2048,8 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
        unblocked. Negative results name the terminating signal. */
     if (!a.handler) return -(int)sig;
     if (!(a.flags & 0x04000000UL) || !native_access(a.handler, 1, EXEC) ||
-        !native_access(a.restorer, 1, EXEC) || r->rsp > TOP ||
-        r->rip >= TOP || r->cs != 0x23 || r->ss != 0x1b) return -11;
+        !native_access(a.restorer, 1, EXEC) || (r->rsp > TOP && !wide_address(r->rsp - 1)) ||
+        (r->rip >= TOP && !wide_address(r->rip)) || r->cs != 0x23 || r->ss != 0x1b) return -11;
 
     /* Only the interrupted stack has a SysV red zone to preserve. Keep
        handler RSP at 16n+8 with a 64-byte aligned floating-point image. */
@@ -2317,6 +2357,8 @@ static word resource_maximum(unsigned resource)
 #endif
     };
 #ifdef NATIVE_DESKTOP
+    if (!maps.compat && (resource == 2 || resource == 9))
+        return FAR_END - FAR_BASE + maximum[resource];
     if (resource == 5) return total_frames * PAGE;
 #endif
     return maximum[resource];
@@ -2584,8 +2626,9 @@ static long robust64(unsigned nr, word tid_or_head, word b, word c)
    unmapped pages and read-only locks even though CR0.WP is clear. */
 static int robust_range(word addr, word bytes, int write)
 {
-    if (!addr || addr >= SHM_TOP || bytes > SHM_TOP - addr) return 0;
-    if (addr >= SHM_USER && !sparse(addr)) {
+    word end = wide_address(addr) ? FAR_END : SHM_TOP;
+    if (!addr || addr >= end || bytes > end - addr) return 0;
+    if (addr >= SHM_USER && !sparse(addr) && !wide_address(addr)) {
         const struct mapping *m = shared_range(addr, bytes);
         return m && (m->prot & (write ? WRITE : READ | WRITE));
     }
@@ -3275,6 +3318,10 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 10:
 #ifdef NATIVE_DESKTOP
         if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
+        if (wide_address(a)) {
+            if (c & ~7UL) return -EINVAL;
+            return wide_change(a, b, WIDE_PROTECT, META(FAR_MODE | c));
+        }
         if (a >= HIGH && a < TOP) return change_pages(a, b, c, 0);
 #endif
         if (a >= SHM_USER) return change_shm(a, b, c, 0);
@@ -3290,6 +3337,10 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 #endif
     case 11:
 #ifdef NATIVE_DESKTOP
+        if (wide_address(a)) {
+            record_peak(maps.resident);
+            return wide_change(a, b, WIDE_SET, 0);
+        }
         if (a >= HIGH && a < TOP) return change_pages(a, b, 0, 1);
 #endif
         if (a == FB_USER && maps.fb_length) {

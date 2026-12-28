@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -86,6 +87,79 @@ static void wait_ok(pid_t pid)
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+/* Reserve the full x64 V8 cage plus both guards and the alignment
+ * slop used by its POSIX allocator. Use an unaligned address hint so
+ * both trims are observable even when the map starts out empty. */
+static void wide_browser_mapping(const char *program)
+{
+    const size_t gib = 1UL << 30, align = 4 * gib, span = 1376 * gib;
+    const size_t extra = align - PAGE;
+    const int anon = MAP_PRIVATE | MAP_ANONYMOUS;
+    struct sysinfo before, after;
+    CHECK(!sysinfo(&before));
+    void *start = (void *)(1024 * gib + 2 * PAGE);
+    unsigned char *p = mmap(start, span + extra, PROT_NONE,
+                            anon | MAP_NORESERVE, -1, 0);
+    CHECK(p == start);
+    uintptr_t base = ((uintptr_t)p + align - 1) & ~(align - 1);
+    size_t prefix = base - (uintptr_t)p;
+    CHECK(prefix > 0 && prefix < extra);
+    CHECK(!munmap(p, prefix));
+    p = (unsigned char *)base;
+    CHECK(!munmap(p + span, extra - prefix));
+    CHECK(!sysinfo(&after) && before.freeram <= after.freeram + (1UL << 20));
+    CHECK(mmap(p, span, PROT_NONE, RESERVE, -1, 0) == MAP_FAILED && errno == EEXIST);
+    inaccessible(base);
+    inaccessible(base + span - PAGE);
+    /* Touch adjacent pages straddling a PML4 boundary. Check syscall
+     * pre-fault and hardware page faults against the same permissions. */
+    unsigned char *mid = (unsigned char *)(1536 * gib - PAGE);
+    CHECK(!mprotect(mid, 3 * PAGE, RW));
+    CHECK(syscall(SYS_write, sink, mid, 2 * PAGE) == 2 * PAGE);
+    mid[0] = 17;
+    mid[PAGE] = 23;
+    mid[2 * PAGE] = 42;
+    CHECK(!mprotect(mid, 3 * PAGE, PROT_NONE));
+    inaccessible((uintptr_t)mid + PAGE);
+    CHECK(!mprotect(mid, 3 * PAGE, RW));
+    CHECK(mid[0] == 17 && mid[PAGE] == 23 && mid[2 * PAGE] == 42);
+    CHECK(!madvise(mid + PAGE, PAGE, MADV_DONTNEED));
+    CHECK(mid[0] == 17 && !mid[PAGE] && mid[2 * PAGE] == 42);
+    mid[PAGE] = 81;
+    CHECK(mmap(mid + PAGE, PAGE, RW, FIXED, -1, 0) == mid + PAGE);
+    CHECK(mid[0] == 17 && !mid[PAGE] && mid[2 * PAGE] == 42);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
+        mid[0] = 55;
+        CHECK(!munmap(mid + PAGE, 2 * PAGE));
+        execl(program, program, "--clean", (char *)NULL);
+        CHECK(0);
+    }
+    wait_ok(pid);
+    CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
+    CHECK(!munmap(mid + PAGE, PAGE));
+    CHECK(mprotect(mid, 3 * PAGE, PROT_NONE) == -1 && errno == ENOMEM);
+    CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
+    CHECK(mmap(mid + PAGE, PAGE, RW, RESERVE, -1, 0) == mid + PAGE);
+    CHECK(!mid[PAGE]);
+    /* Ordinary PartitionAlloc-style aligned pool, without NORESERVE. */
+    unsigned char *pool = mmap(NULL, 64 * gib - PAGE, PROT_NONE, anon, -1, 0);
+    CHECK(pool != MAP_FAILED);
+    size_t skip = (-(uintptr_t)pool) & (32 * gib - 1);
+    CHECK(!mprotect(pool + skip, 32 * gib, RW));
+    pool[skip] = 70;
+    pool[skip + 32 * gib - 1] = 71;
+    CHECK(pool[skip] == 70 && pool[skip + 32 * gib - 1] == 71);
+    CHECK(!munmap(pool, 64 * gib - PAGE));
+    CHECK(!munmap(p, span));
+    inaccessible((uintptr_t)mid);
+    CHECK(!sysinfo(&after) && before.freeram <= after.freeram + (2UL << 20));
+    CHECK(mmap((void *)((1UL << 47) - PAGE), 2 * PAGE, RW, FIXED, -1, 0) == MAP_FAILED);
+    puts("guest V8-size 1376 GiB and PartitionAlloc-size sparse maps OK");
+}
+
 int main(int argc, char **argv)
 {
     CHECK(getuid() == DESKTOP_UID && sizeof(void *) == 8);
@@ -93,9 +167,11 @@ int main(int argc, char **argv)
     CHECK(sink >= 0);
     inaccessible(DATA);
     inaccessible(START);
+    inaccessible((1536UL << 30) - PAGE);
     if (argc == 2 && !strcmp(argv[1], "--clean")) return 0;
     CHECK(argc == 1);
     resize_mapping();
+    wide_browser_mapping(argv[0]);
     protected_page((uintptr_t)MNT_POOL_MIB << 20);
     protected_page((uintptr_t)NATIVE_SPACES_MIB << 20);
     protected_page((uintptr_t)NATIVE_DISK_ALIAS_GIB << 30);

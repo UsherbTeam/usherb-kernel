@@ -1,0 +1,214 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Large anonymous x86-64 mappings. Browser allocators reserve aligned
+ * regions much larger than physical RAM. A non-present entry, at ANY
+ * level, describes a uniform range of untouched pages. A present page
+ * directory only exists where we need finer permissions or real data.
+ * PML4[0], including every physical alias, is outside this allocator. */
+#define FAR_UNIT (1UL << 39)
+#define FAR_BASE FAR_UNIT
+#define FAR_END ((FAR_ROOTS + 1UL) * FAR_UNIT)
+#define FAR_MODE (ANONYMOUS | ALLOCATED)
+#define far_root (spaces[VM_SLOT].wide)
+_Static_assert(FAR_ROOTS == 255 && FAR_END == (1UL << 47), "canonical user range");
+
+static int wide_address(word addr)
+{
+    return !maps.compat && addr >= FAR_BASE && addr < FAR_END;
+}
+
+static word *wide_table(word entry)
+{
+    return (word *)frame_alias(entry & PHYSICAL);
+}
+
+/* Mirror only lower-half user slots. The CPU may also set the accessed
+ * bit in the installed copy. We never use that bit for accounting. */
+static void wide_install(void)
+{
+    word *root = (word *)(cr3() & PHYSICAL);
+    memcpy(root + 1, far_root, sizeof far_root);
+}
+
+static word *wide_find(word addr, word *unit)
+{
+    *unit = FAR_UNIT;
+    word *p = &far_root[addr / FAR_UNIT - 1];
+    while (*unit > PAGE && (*p & PHYSICAL)) {
+        *unit /= 512;
+        p = &wide_table(*p)[(addr / *unit) & 511];
+    }
+    return p;
+}
+
+static word *wide_split(word *p)
+{
+    word frame = take_frame();
+    word *table = (word *)frame_alias(frame);
+    for (unsigned i = 0; i < 512; ++i) table[i] = *p;
+    *p = frame | 7;
+    ++maps.tables;
+    return table;
+}
+
+/* Return a real leaf only when the requested access is allowed. No
+ * table allocation for a guard page, a gap or a denied write. */
+static volatile word *wide_touch(word addr, unsigned mask)
+{
+    word unit;
+    word *p = wide_find(addr, &unit);
+    if (!(MODE(*p) & mask)) return NULL;
+    if (unit == PAGE) return p;
+    unsigned required = 1; /* data frame */
+    for (word n = unit; n > PAGE; n /= 512) ++required;
+    if (required > available) return NULL;
+    int root = unit == FAR_UNIT;
+    do {
+        unit /= 512;
+        p = &wide_split(p)[(addr / unit) & 511];
+    } while (unit > PAGE);
+    if (root) wide_install();
+    return p;
+}
+
+static void wide_free(word entry, word unit)
+{
+    if (!(entry & PHYSICAL)) return;
+    if (unit == PAGE) {
+        --maps.resident;
+    } else {
+        const word *table = wide_table(entry);
+        for (unsigned i = 0; i < 512; ++i)
+            if (table[i] & PHYSICAL) wide_free(table[i], unit / 512);
+        --maps.tables;
+    }
+    give_frame(entry & PHYSICAL);
+}
+
+/* runtime_fork reserves maps.tables + maps.resident frames first.
+ * Only real directory pages and resident data are charged and copied. */
+static word wide_copy(word entry, word unit)
+{
+    if (!(entry & PHYSICAL)) return entry;
+    word frame = take_frame();
+    if (unit == PAGE) {
+        copy_bytes(frame_alias(frame), frame_alias(entry & PHYSICAL), PAGE);
+        return native_entry(frame, MODE(entry));
+    }
+    const word *src = wide_table(entry);
+    word *dst = (word *)frame_alias(frame);
+    for (unsigned i = 0; i < 512; ++i)
+        dst[i] = wide_copy(src[i], unit / 512);
+    return frame | 7;
+}
+
+enum wide_op { WIDE_SET, WIDE_PROTECT, WIDE_DISCARD };
+
+/* With need != NULL this is a read-only preflight, including virtual
+ * splits of compressed entries. On failure the original map is intact.
+ * Offsets are relative to one directory entry and page aligned. */
+static int wide_edit(word *p, word unit, word from, word to, enum wide_op op,
+                     word value, word *need)
+{
+    word e = *p;
+    if (op != WIDE_SET && !e) return -ENOMEM;
+    int uniform = unit == PAGE || !(e & PHYSICAL);
+    if (op == WIDE_SET && e == value) return 0;
+    if (op == WIDE_PROTECT && uniform && MODE(e) == MODE(value)) return 0;
+    if (op == WIDE_DISCARD && !(e & PHYSICAL)) return 0;
+    if (!from && to == unit && (uniform || op == WIDE_SET)) {
+        if (need) return 0;
+        if (op == WIDE_PROTECT) {
+            *p = native_entry(e & PHYSICAL, MODE(value));
+        } else {
+            wide_free(e, unit);
+            *p = op == WIDE_DISCARD ? META(MODE(e)) : value;
+        }
+        return 0;
+    }
+    if (unit == PAGE) return -EINVAL;
+    word *table = NULL;
+    if (e & PHYSICAL) table = wide_table(e);
+    else if (need) ++*need;
+    else table = wide_split(p);
+    word sub = unit / 512;
+    for (word i = from / sub; i * sub < to; ++i) {
+        word offset = i * sub;
+        word left = from > offset ? from - offset : 0;
+        word right = to - offset < sub ? to - offset : sub;
+        int rc = wide_edit(table ? table + i : &e, sub, left, right, op, value, need);
+        if (rc < 0) return rc;
+    }
+    /* Collapse identical absent children after a split is undone. This
+     * also releases the final page-table page after a partial munmap. */
+    if (!need && table && !(table[0] & PHYSICAL)) {
+        unsigned i = 1;
+        while (i < 512 && table[i] == table[0]) ++i;
+        if (i == 512) {
+            word frame = *p & PHYSICAL;
+            *p = table[0];
+            give_frame(frame);
+            --maps.tables;
+        }
+    }
+    return 0;
+}
+
+static long wide_change(word addr, word length, enum wide_op op, word value)
+{
+    if (addr % PAGE) return -EINVAL;
+    if (!length) return op == WIDE_SET ? -EINVAL : 0;
+    if (!wide_address(addr) || length > FAR_END - addr) return -ENOMEM;
+    word end = addr + ((length + PAGE - 1) & ~(word)(PAGE - 1));
+    word need = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (word a = addr; a < end;) {
+            word offset = a % FAR_UNIT;
+            word next = a - offset + FAR_UNIT;
+            if (next > end) next = end;
+            int rc = wide_edit(&far_root[a / FAR_UNIT - 1], FAR_UNIT,
+                               offset, offset + next - a, op, value, pass ? NULL : &need);
+            if (rc < 0) return rc;
+            a = next;
+        }
+        if (!pass && need > available) return -ENOMEM;
+    }
+    wide_install();
+    flush();
+    return 0;
+}
+
+/* Search in compressed units and never scan a multi-TiB hole by page. */
+static word wide_space(word start, word end, word span)
+{
+    word a = start;
+    while (span <= end - start && a < end) {
+        word unit;
+        word entry = *wide_find(a, &unit);
+        a = a - a % unit + unit;
+        if (a > end) a = end;
+        if (entry) start = a;
+        if (a - start >= span) return start;
+    }
+    return 0;
+}
+
+static long wide_map(word hint, word length, word prot, word flags)
+{
+    if (length > FAR_END - FAR_BASE) return -ENOMEM;
+    word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
+    word addr = hint - hint % PAGE;
+    int fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
+    if (fixed && addr != hint) return -EINVAL;
+    if (!wide_address(addr) || span > FAR_END - addr) {
+        if (fixed) return -ENOMEM;
+        addr = 0;
+    }
+    if (flags & MAP_FIXED_NOREPLACE) {
+        if (!wide_space(addr, addr + span, span)) return -EEXIST;
+    } else if (!fixed && (!addr || !wide_space(addr, addr + span, span))) {
+        addr = wide_space(FAR_BASE, FAR_END, span);
+        if (!addr) return -ENOMEM;
+    }
+    long rc = wide_change(addr, span, WIDE_SET, META(FAR_MODE | prot));
+    return rc < 0 ? rc : (long)addr;
+}
