@@ -38,9 +38,22 @@ sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essent
 runtime=(libstdc++6 libgcc-s1 libatomic1 zlib1g libx11-6 libxext6 libxfixes3
          libxrandr2 libxi6 libxrender1 libxss1 libxcursor1 libxtst6 libxinerama1
          libxxf86vm1 libxcb1 libdbus-1-3 libgl1 libegl1 libasound2t64 libpulse0
-         libfontconfig1 libfreetype6 libudev1 libcurl4t64 libvulkan1 libsdl2-2.0-0)
+         libfontconfig1 libfreetype6 libudev1 libcurl4t64 libvulkan1 libsdl2-2.0-0
+         libice6 libsm6 libx11-xcb1 libxcb-res0 libopenal1 libgtk2.0-0t64
+         libglx-mesa0 libegl-mesa0 libgl1-mesa-dri)
+# Some i386 packages are no longer published for every Ubuntu release.
+# Never substitute a package from another distribution or ELF class.
+media=(libnm0 libpipewire-0.3-0t64)
+for library in "${media[@]}"; do
+  candidate=$(LC_ALL=C apt-cache policy "$library:i386" | awk '/Candidate:/ {print $2}')
+  if [[ -n "$candidate" && "$candidate" != '(none)' ]]; then
+    media+=("$library:i386")
+  else
+    echo "::warning::No i386 candidate for $library in this release"
+  fi
+done
 sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
-  mesa-utils libglx-mesa0 libegl-mesa0 libgl1-mesa-dri \
+  mesa-utils "${media[@]}" \
   libibus-1.0-5 xvfb x11-apps xfonts-base libegl-dev libgles-dev x11-xkb-utils libx11-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \
   libcups2t64 libxcomposite1 libxdamage1 libatspi2.0-0t64 libatk-bridge2.0-0t64 \
   "${runtime[@]}" "${runtime[@]/%/:i386}"

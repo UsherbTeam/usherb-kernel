@@ -110,7 +110,7 @@ def resources():
         vm.run("threadscale", "threadscale OK", timeout=90)
         vm.run("sockscale", "sockscale OK", timeout=60)
         vm.run("desktopuser --test", "desktopuser OK", timeout=60)
-        vm.run("desktopuser --exec-test", "desktopuser exec OK", timeout=90)
+        vm.run("desktopuser --exec-test", "desktopuser exec OK", timeout=135)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
@@ -180,6 +180,7 @@ def observe_steam(vm, download=False, reuse=False):
     next_frame = 0
     deadline = time.monotonic() + (300 if download else 45)
     watching = False
+    client_started = False
     monitor = HomeProgress(Path("data.raw")) if download else None
     while time.monotonic() < deadline:
         if monitor is not None:
@@ -205,6 +206,11 @@ def observe_steam(vm, download=False, reuse=False):
             watching = True
             # The signed updater fetches about 500 MiB, then unpacks it.
             deadline = time.monotonic() + 1200
+        if download and not client_started and b"Starting Valve client on Usherb" in log:
+            # Valve currently migrates from ubuntu12 (i386) to steamrt64.
+            # The latter can download a second update before starting CEF.
+            client_started = True
+            deadline = max(deadline, time.monotonic() + 1200)
         if log.endswith(PROMPT) or (download and b"native exit /usr/bin/steam status=" in log):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
@@ -224,6 +230,16 @@ def observe_steam(vm, download=False, reuse=False):
         print("Steam updated ELF selected:", b"Starting Valve client on Usherb" in log)
         print("Observer ended at timeout:", time.monotonic() >= deadline)
         print("Valve update manifest received:", b"Downloaded new manifest:" in log)
+    if download or reuse:
+        import re
+        # The installer's message has the same prefix. Require a message
+        # from the real amd64 executable itself, not just our exec attempt.
+        launches = re.findall(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)", log)
+        print("Valve amd64 startup count", len(launches), flush=True)
+        for line in log.splitlines():
+            if line.startswith((b"steam-probe:", b"steam:", b"FATAL:", b"Starting Valve ",
+                                b"X11 mapped window", b"Steam requested restart")):
+                print("Steam stage", line[:220].decode("ascii", "replace"), flush=True)
     suffix = "cached" if reuse else "download" if download else "probe"
     save_frame(vm, "native-steam-" + suffix)
     # Only the probe fetches the installer. The updater itself always checks
@@ -265,6 +281,11 @@ def observe_steam(vm, download=False, reuse=False):
     if time.monotonic() >= deadline:
         scheduler_snapshot(vm)
     print("Steam UI and login: UNCONFIRMED")
+    if download or reuse:
+        if b"FATAL: Steam cannot run." in log or b"Fatal Assertion Failed" in log:
+            raise AssertionError("Steam reported a fatal initialization failure")
+        if not launches:
+            raise AssertionError("Steam failed to start its updated amd64 executable")
     if b"User fault" in log:
         raise AssertionError("A Valve process faulted in the test VM")
     if download or reuse:
@@ -288,7 +309,7 @@ def check_valve_libraries():
             raise AssertionError("Some libraries were not resolved")
         print("Valve bootstrap dependencies resolved in Usherb.")
         vm.run("desktopuser --test", "desktopuser OK", timeout=60)
-        vm.run("desktopuser --exec-test", "installed ELF integrity OK", timeout=90)
+        vm.run("desktopuser --exec-test", "24 MiB amd64 snapshot integrity OK", timeout=135)
         vm.run("desktopuser --lib32 /usr/bin/elf32pie && echo guest32-ok", "guest32-ok", timeout=40)
         observe_steam(vm)
 

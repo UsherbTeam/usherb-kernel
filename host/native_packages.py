@@ -137,6 +137,10 @@ def collect():
     volume.add(BUILD / "installed64", "/usr/bin/installed64")
     volume.files["/usr/share/usherb/approved-amd64"] = hashlib.sha256(
         volume.files["/usr/bin/installed64"]).digest()
+    # Boundary test for immutable Home files. This is the same inert test
+    # program with zero padding, never an arbitrary user-supplied digest.
+    volume.files["/usr/share/usherb/approved-amd64"] += hashlib.sha256(
+        volume.files["/usr/bin/installed64"].ljust(24 << 20, b"\0")).digest()
     from steam_client import add_client
     add_client(volume)
     from x11_runtime import add_x11

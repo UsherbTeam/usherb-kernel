@@ -42,7 +42,7 @@ class SteamPins(unittest.TestCase):
             return True
 
         with patch.object(client, "ARCHIVES", [("test.zip", 0, "")]), \
-             patch.object(client, "acquire", generate):
+             patch.object(client, "acquire", generate), patch("builtins.print"):
             return client.collect()
 
     def test_exact_member_only(self):
@@ -61,6 +61,27 @@ class SteamPins(unittest.TestCase):
             self.collect([("steamrt64/steam", image), (r"steamrt64\steam", image)])
         with self.assertRaisesRegex(ValueError, "ELF"):
             self.collect([("steamrt64/steam", bytes(64))])
+
+    def test_runtime_logger(self):
+        image = Path("/usr/bin/true").read_bytes()
+        name = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/"
+        target = name + "libexec/steam-runtime-tools-0/srt-logger"
+        records = self.collect([
+            (name + "bin/srt-logger", b"../libexec/steam-runtime-tools-0/srt-logger"),
+            (name + "libexec/srt-logger", image),
+            (target, image),
+        ])
+        self.assertEqual(records, [("amd64", target, len(image), hashlib.sha256(image).hexdigest())])
+        self.assertEqual(self.collect([(name + "bin/srt-logger", image)]), [])
+        self.assertEqual(self.collect([(target, b"#!/bin/bash\n" + bytes(64))]), [])
+
+    def test_webhelper_size(self):
+        image = Path("/usr/bin/true").read_bytes().ljust(24 << 20, b"\0")
+        name = "steamrt64/steamwebhelper"
+        digest = hashlib.sha256(image).hexdigest()
+        self.assertEqual(self.collect([(name, image)]), [("amd64", name, len(image), digest)])
+        self.assertEqual(self.collect([(name, image + b"\0")]), [])
+        self.assertEqual(self.collect([("steamrt64/steam", image)]), [])
 
     def test_shell_snapshots(self):
         name = "steamrt64/steamwebhelper.sh"

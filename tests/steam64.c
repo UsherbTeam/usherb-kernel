@@ -41,6 +41,11 @@ int main(int argc, char **argv)
         CHECK(!lstat(dirs[i], &st) && S_ISDIR(st.st_mode) && st.st_uid == DESKTOP_UID);
     }
     CHECK(!mkdir(ROOT, 0700) && !mkdir(ROOT "/steamrt64", 0700));
+    /* Model a previously updated installation, including the two
+       spellings used for the links on opposite sides of its restart. */
+    CHECK(!mkdir(DESKTOP_HOME "/.steam", 0700) || errno == EEXIST);
+    CHECK(!symlink(ROOT "/", DESKTOP_HOME "/.steam/root"));
+    CHECK(!symlink(ROOT, DESKTOP_HOME "/.steam/steam"));
     int dst = open(CLIENT, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
     CHECK(dst >= 0);
     off_t copied = 0;

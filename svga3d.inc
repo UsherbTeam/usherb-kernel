@@ -332,12 +332,19 @@ static int render_frame(struct fb3d_frame *frame)
     for (unsigned i = 0; i < TARGET_WORDS; ++i) output[i] = 0;
     int rc = submit_3d(frame->count, background, sequence);
     unsigned check = (FB3D_EDGE + CHECK_ROWS / 2) * FB3D_EDGE;
-    if (rc || output[check + FB3D_EDGE / 2] != marker ||
-        output[check + 2] != background) {
+    if (!rc && (output[check + FB3D_EDGE / 2] != marker ||
+                output[check + 2] != background)) rc = -5;
+    /* The clear and every vertex carry alpha 255, the pixel shader passes
+       it through and blending is disabled. A zero left by the pre-DMA wipe
+       proves an incomplete copy, even if the hidden depth probe passed.
+       Validate the whole visible image before touching caller memory. */
+    for (unsigned i = 0; !rc && i < FB3D_EDGE * FB3D_EDGE; ++i)
+        if ((output[i] >> 24) != 255) rc = -5;
+    if (rc) {
         /* Quarantine the scratch area after a failed transaction. The 2D
            path never depends on it and can drain independently. */
         failed3d = 1;
-        return rc ? rc : -5;
+        return rc;
     }
     /* Copy only the requested image, with no stride or DMA address under
        client control. Use byte-safe copies even on unaligned user buffers. */

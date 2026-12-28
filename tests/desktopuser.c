@@ -179,7 +179,10 @@ static int exec_child(int signal_fd)
 {
     CHECK(identity());
     CHECK(probe_exec(-1, "", AT_EMPTY_PATH) == -1 && errno == EBADF);
-    int fd = open(PROBE, O_RDONLY | O_CLOEXEC);
+    int fd = memfd_create("normal-limit", MFD_CLOEXEC);
+    CHECK(fd >= 0 && ftruncate(fd, (16 << 20) + 1) == -1 && errno == EFBIG);
+    CHECK(!close(fd));
+    fd = open(PROBE, O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0 && probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);
     CHECK(!close(fd));
     fd = memfd_create("truncated", MFD_ALLOW_SEALING | MFD_CLOEXEC);
@@ -207,7 +210,7 @@ static int exec_child(int signal_fd)
     return failed(__LINE__);
 }
 
-static int installed_test(const char *source, int amd64)
+static int installed_test(const char *source, int amd64, off_t padded)
 {
     char path[128], data[8192];
     snprintf(path, sizeof path, DESKTOP_HOME "/test-elf-%d", getpid());
@@ -216,7 +219,11 @@ static int installed_test(const char *source, int amd64)
     CHECK(src >= 0 && fd >= 0);
     ssize_t n;
     while ((n = read(src, data, sizeof data)) > 0) CHECK(write(fd, data, n) == n);
-    CHECK(!n && !close(src) && !access(path, X_OK));
+    CHECK(!n && !close(src));
+    /* Extend the small verified ELF with a sparse zero tail. The builder
+     * pins its exact padded digest without shipping a large fixture. */
+    if (padded) CHECK(!ftruncate(fd, padded));
+    CHECK(!access(path, X_OK));
     pid_t pid = fork();
     CHECK(pid >= 0);
     char *args[] = {path, NULL};
@@ -229,6 +236,11 @@ static int installed_test(const char *source, int amd64)
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (padded) {
+        CHECK(!ftruncate(fd, padded + 1));
+        CHECK(execve(path, args, env) < 0 && errno == ENOEXEC);
+        CHECK(!ftruncate(fd, padded));
+    }
     CHECK(write(fd, "!", 1) == 1 && !close(fd));
     CHECK(access(path, X_OK) < 0 && errno == EACCES);
     CHECK(execve(path, args, env) < 0 && errno == EACCES);
@@ -255,8 +267,10 @@ static int exec_test(void)
     char mark;
     CHECK(read(p[0], &mark, 1) == 1 && mark == 'Y');
     close(p[0]);
-    CHECK(!installed_test(PROBE, 0));
-    CHECK(!installed_test("/usr/bin/installed64", 1));
+    CHECK(!installed_test(PROBE, 0, 0));
+    CHECK(!installed_test("/usr/bin/installed64", 1, 0));
+    CHECK(!installed_test("/usr/bin/installed64", 1, 24 << 20));
+    puts("24 MiB amd64 snapshot integrity OK");
     puts("desktopuser exec OK");
     return 0;
 }

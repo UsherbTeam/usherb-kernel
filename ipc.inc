@@ -9,6 +9,7 @@ enum {
     SHM_PAGE = 4096,
 #ifdef NATIVE_DESKTOP
     SHM_COUNT = 256, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
+    HOME_SNAPSHOT_MAX = 24 << 20,
     SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 320,
 #else
     SHM_COUNT = 16, SHM_MAX = 4 << 20, SHM_BASE = 288 << 20,
@@ -393,11 +394,13 @@ static unsigned shm_conflict(const struct shared_file *m, unsigned first, unsign
     return 0;
 }
 
-static int shm_resize(struct file *f, size_t length)
+/* Only an internal executable snapshot can exceed a userspace SHM
+ * window. Keep descriptor growth and SysV append limits independent. */
+static int shm_resize_bounded(struct file *f, size_t length, size_t limit)
 {
     if (!f) return -EBADF;
     if (f->kind != SHM_NODE || !(f->flags & 3) || (long)length < 0) return -EINVAL;
-    if (length > SHM_MAX) return -EFBIG;
+    if (length > limit || length > SHM_BYTES) return -EFBIG;
     struct shared_file *m = &ipc->shared[f->shm];
     if (m->length == length) return 0;
     if (m->seals & (length < m->length ? 2 : 4)) return -EPERM;
@@ -430,8 +433,14 @@ static int shm_resize(struct file *f, size_t length)
     return 0;
 }
 
+static int shm_resize(struct file *f, size_t length)
+{
+    return shm_resize_bounded(f, length, SHM_MAX);
+}
+
 #ifdef NATIVE_DESKTOP
 #include "sha256.h"
+_Static_assert(HOME_SNAPSHOT_MAX <= SHM_BYTES, "Home executable snapshot fits the IPC pool");
 /* The UID 1000 session can execute only a release-pinned ELF binary from
  * its own home directory. No setuid bits, fallback scripts or mutable
  * executable mapping. Copy and hash the exact bytes that launch will use. */
@@ -446,15 +455,19 @@ int vfs_installed32(const char *path)
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes)
 {
     if (!vfs_installed32(path) || home_stat(path, bytes)) return -EACCES;
-    if (!*bytes || *bytes > SHM_MAX) return -ENOEXEC;
+    if (!*bytes || *bytes > HOME_SNAPSHOT_MAX) return -ENOEXEC;
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->open || m->maps) continue;
         *m = (struct shared_file){0};
         struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
-        TRY(shm_resize(&temp, *bytes));
+        TRY(shm_resize_bounded(&temp, *bytes, HOME_SNAPSHOT_MAX));
         unsigned char *copy = (void *)shm_address(id);
         if (home_read(path, 0, copy, *bytes) != (long)*bytes) return -EIO;
+        /* The amd64 Steam Web Helper exceeds 16 MiB. This private extent
+         * has no fd or user PTE. Retain the existing i386/script bounds
+         * and require the same digest and loader checks at every size. */
+        if (*bytes > SHM_MAX && memcmp(copy, "\177ELF\002\001", 6)) return -ENOEXEC;
         SHA256_HASH hash;
         Sha256Calculate(copy, *bytes, &hash);
         unsigned kind;

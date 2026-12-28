@@ -189,9 +189,14 @@ static void layout(void)
     }
     const char *links[] = { USERHOME "/.steam/steam", USERHOME "/.steam/root" };
     for (size_t i = 0; i < 2; ++i) {
-        char buf[256];
+        /* Valve rewrites both links to the same absolute directory with
+         * a trailing slash. Check the exact length and spelling, including
+         * an extra byte of headroom to catch truncated, longer targets. */
+        char buf[sizeof(ROOT) + 1];
         CHECK(!symlink(ROOT, links[i]) || errno == EEXIST);
-        CHECK(readlink(links[i], buf, sizeof buf) == (ssize_t)sizeof(ROOT) - 1 &&
+        ssize_t n = readlink(links[i], buf, sizeof buf);
+        CHECK((n == (ssize_t)sizeof(ROOT) - 1 ||
+               (n == (ssize_t)sizeof(ROOT) && buf[sizeof(ROOT) - 1] == '/')) &&
               !memcmp(buf, ROOT, sizeof(ROOT) - 1));
     }
 }
@@ -361,6 +366,13 @@ int main(int argc, char **argv)
           elf_size && elf_size <= IMAGE_LIMIT);
     puts("Steam on Usherb (UID 1000). Experimental. Do not enter credentials.");
     if (run) {
+        /* Breakpad uses an absolute /tmp/dumps even with TMPDIR set.
+         * Cover both direct launches and forks from the X11 session. */
+        CHECK(!syscall(USHERB_PRIVATE_TMP));
+        CHECK(!mkdir("/tmp/dumps", 0700) || errno == EEXIST);
+        struct stat st;
+        CHECK(!lstat("/tmp/dumps", &st) && S_ISDIR(st.st_mode) &&
+              st.st_uid == getuid() && !(st.st_mode & 0077));
         layout();
         if (exists(EXECUTABLE64) || exists(EXECUTABLE))
             return start(elf_size, elf_digest, 1);

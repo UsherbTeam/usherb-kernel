@@ -59,9 +59,12 @@ PROGRAMS = {
     "steamrt64/steam", "steamrt64/steamwebhelper", "steamrt64/steam_monitor",
     "steamrt64/steam-launch-wrapper", "steamrt64/reaper", "steamrt64/gamelauncher",
 }
-PV = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/bin/"
-PROGRAMS.update(PV + p for p in (
-    "pressure-vessel-wrap", "pressure-vessel-unruntime", "srt-logger",
+PV = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/"
+# bin/srt-logger is a 43-byte relative link in both pinned releases.
+# Pin only the known ELF member, never follow a path supplied by a ZIP.
+PROGRAMS.add(PV + "libexec/steam-runtime-tools-0/srt-logger")
+PROGRAMS.update(PV + "bin/" + p for p in (
+    "pressure-vessel-wrap", "pressure-vessel-unruntime",
     "steam-runtime-check-requirements", "steam-runtime-supervisor",
     "steam-runtime-launch-client", "steam-runtime-launcher-service",
 ))
@@ -136,7 +139,7 @@ def inspect(work, name, data):
         return
     digest = hashlib.sha256(data).hexdigest()
     print("Steam update ELF", arch, name, len(data), digest)
-    if name.endswith(("/steam", "/steamwebhelper")):
+    if name.endswith(("/steam", "/steamwebhelper", "/srt-logger")):
         for line in info.splitlines():
             if line.strip().startswith(("LOAD ", "Type:", "Entry point")) or "NEEDED" in line:
                 print(line.strip())
@@ -190,11 +193,17 @@ def collect():
                         raise ValueError(f"Duplicate Valve ZIP member: {name}")
                     seen.add(name)
                     low, high = (8, 65536) if name in SCRIPTS else (52, 16 << 20)
+                    # A pinned amd64 steamwebhelper can exceed a 16 MiB
+                    # SHM window. Its larger snapshot is kernel-only.
+                    if name == "steamrt64/steamwebhelper":
+                        high = 24 << 20
                     if not low <= member.file_size <= high:
                         print("Skipping unsupported program size", name, member.file_size)
                         continue
                     record = inspect(work, name, archive.read(member))
                     if record:
+                        if member.file_size > 16 << 20 and record[0] != "amd64":
+                            raise ValueError(f"Oversized non-amd64 helper: {name}")
                         records.add(record)
     for arch, libs in needed.items():
         if libs:

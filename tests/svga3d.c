@@ -10,7 +10,7 @@ static uint32_t pixels[FB3D_BYTES / 4];
 static struct fb3d_vertex vertices[3 * FB3D_TRIANGLES];
 static struct fb3d_frame frame;
 static unsigned selected, devcap, batches, updates;
-enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, NO_FENCE };
+enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE };
 static enum behavior behavior;
 
 int user_ok(unsigned long addr, unsigned long bytes)
@@ -89,6 +89,12 @@ static void consume(void)
                     uint32_t *probe = vram + (15u << 18) + 15 * frame.count;
                     assert(probe[2] == 0x3e800000 && probe[17] == 0x3f400000);
                     assert(probe[4] != background && probe[4] != probe[19]);
+                    /* Leave a hole in the visible frame while writing both
+                       check pixels and completing the device fence. */
+                    for (unsigned k = 0; k < b[10] * b[11]; ++k) {
+                        if (behavior == PARTIAL_READBACK && k == 128 * 256 + 7) continue;
+                        target[k] = background;
+                    }
                     target[0] = 0xffabcdef;
                     target[260 * 256 + 2] = background;
                     target[260 * 256 + 128] = probe[behavior == BAD_DEPTH ? 19 : 4];
@@ -204,12 +210,14 @@ int main(void)
     for (behavior = NO_READBACK; behavior <= NO_FENCE; ++behavior) {
         failed3d = 0; /* simulate a fresh guest */
         pixels[0] = 0;
+        pixels[128 * 256 + 7] = 0x19387f4c;
         assert(request() == (behavior == NO_FENCE ? -110 : -5));
         assert(!frame.fence && !pixels[0] && failed3d);
+        assert(pixels[128 * 256 + 7] == 0x19387f4c);
         assert(request() == -5);
         assert(svga_update(0,0,800,600));
     }
-    assert(updates == 3 && batches == 5);
+    assert(updates == 4 && batches == 6);
     puts("SVGA3D mocked FIFO packet, fence, readback and 2D fallback checks passed");
     return 0;
 }

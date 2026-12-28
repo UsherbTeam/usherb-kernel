@@ -187,7 +187,7 @@ jobs:
     # Let the updater run independently. Its clean VM never gets the audit
     # executables, so both OTA runs must use the guest's own installation.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -201,7 +201,19 @@ jobs:
       - name: Assemble a clean diagnostic machine without preinstalled Valve files
         run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Follow the Steam window and restart on a persistent test disk
-        run: python3 -u tests/native.py steam-start
+        run: |
+          status=0
+          python3 -u tests/native.py steam-start || status=$?
+          for stage in first client download; do
+            frame="build/native-steam-$stage.png"
+            if [[ -s "$frame" ]]; then
+              convert "$frame" -crop 800x600+240+96 +repage "build/xclient-$stage.png"
+              if [[ $(stat -c %s "build/xclient-$stage.png") -lt 190000 ]]; then
+                base64 -w 2048 "build/xclient-$stage.png" | sed "s/^/QMP-steam-$stage /"
+              fi
+            fi
+          done
+          exit "$status"
       - name: Save disposable Steam display diagnostics
         if: always()
         uses: actions/upload-artifact@v7

@@ -9,9 +9,11 @@ libXfixes.so.3 libXrandr.so.2 libXi.so.6 libXrender.so.1 libXss.so.1 libXcursor.
 libXtst.so.6 libXinerama.so.1 libXxf86vm.so.1 libxcb.so.1 libdbus-1.so.3
 libGL.so.1 libEGL.so.1 libasound.so.2 libpulse.so.0 libfontconfig.so.1
 libfreetype.so.6 libudev.so.1 libcurl.so.4 libvulkan.so.1 libSDL2-2.0.so.0
+libICE.so.6 libSM.so.6 libX11-xcb.so.1 libxcb-res.so.0 libopenal.so.1
+libgtk-x11-2.0.so.0 libGLX_mesa.so.0 libEGL_mesa.so.0
 """.split()
 WEB = """
-libibus-1.0.so.5 libnss3.so libnspr4.so libgtk-3.so.0 libgbm.so.1 libdrm.so.2 libcups.so.2
+libibus-1.0.so.5 libnss3.so libsmime3.so libnspr4.so libgtk-3.so.0 libgbm.so.1 libdrm.so.2 libcups.so.2
 libXcomposite.so.1 libXdamage.so.1 libxkbcommon.so.0 libatspi.so.0 libatk-bridge-2.0.so.0
 """.split()
 
@@ -57,10 +59,23 @@ def add_x11(volume):
     # X clients must be able to load GLVND's vendor libraries with dlopen.
     # This is explicitly the software renderer for the isolated X server.
     # The VMware FIFO path is a separate device with separate tests.
-    arch = "x86_64-linux-gnu"
-    driver = Path("/usr/lib") / arch / "dri/swrast_dri.so"
-    volume.add(driver)
-    volume.dependencies(driver)
     volume.tree("/usr/share/glvnd/egl_vendor.d", "*mesa*.json")
-    libraries(volume, arch, LIBS + WEB + ["libGLX_mesa.so.0", "libEGL_mesa.so.0"], 2)
-    libraries(volume, "i386-linux-gnu", LIBS, 1)
+    for arch, ident in (("x86_64-linux-gnu", 2), ("i386-linux-gnu", 1)):
+        base = Path("/usr/lib") / arch
+        driver = base / "dri/swrast_dri.so"
+        data = volume.add(driver)
+        if data[:4] != b"\x7fELF" or data[4] != ident:
+            raise ValueError(f"{arch} Mesa driver has wrong ELF class")
+        # Follow the DRI driver's own dependency tree using the right
+        # multiarch directory. A 32-bit process cannot use the 64-bit DSO.
+        dynamic = sp.check_output(["readelf", "-Wd", driver], text=True,
+                                  env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+        roots = LIBS + (WEB if ident == 2 else [])
+        roots.extend(line.split("[", 1)[1].split("]", 1)[0]
+                     for line in dynamic.splitlines() if "(NEEDED)" in line)
+        for lib in ("libnm.so.0", "libpipewire-0.3.so.0"):
+            if ident == 2 or (base / lib).is_file():
+                roots.append(lib)
+            else:
+                print(f"::warning::{arch} runtime unavailable for {lib}")
+        libraries(volume, arch, roots, ident)
