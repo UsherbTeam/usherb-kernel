@@ -51,6 +51,50 @@ static int layout_tests(void)
 }
 #endif
 
+/* Send the same root-directed activation request used by X11 clients,
+ * then verify the server's actual focus and both property types. */
+static int wait_property(Display *d, Window w, Atom prop, Atom expected, long value)
+{
+    for (unsigned attempt = 0; attempt < 160; ++attempt) {
+        Atom type;
+        int format;
+        unsigned long n, after;
+        unsigned char *data = NULL;
+        int ok = XGetWindowProperty(d, w, prop, 0, 2, False, expected, &type,
+                                    &format, &n, &after, &data) == Success &&
+                 type == expected && format == 32 && !after && data &&
+                 n == (expected == XA_WINDOW ? 1UL : 2UL) && *(long *)data == value;
+        if (data) XFree(data);
+        if (ok) return 1;
+        usleep(25000);
+    }
+    return 0;
+}
+
+static int activate_test(Display *d, Window target, Window other)
+{
+    Window root = DefaultRootWindow(d), focus;
+    Atom state = XInternAtom(d, "WM_STATE", False);
+    Atom active = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
+    if (!wait_property(d, target, state, state, NormalState) ||
+        !wait_property(d, root, active, XA_WINDOW, other)) return 0;
+    XEvent event = {0};
+    event.xclient.type = ClientMessage;
+    event.xclient.window = target;
+    event.xclient.display = d;
+    event.xclient.message_type = active;
+    event.xclient.format = 32;
+    event.xclient.data.l[0] = 1;
+    event.xclient.data.l[1] = server_time(d);
+    if (!XSendEvent(d, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &event) ||
+        !wait_property(d, root, active, XA_WINDOW, target)) return 0;
+    int revert;
+    XGetInputFocus(d, &focus, &revert);
+    if (focus != target) return 0;
+    XSetInputFocus(d, other, RevertToPointerRoot, CurrentTime);
+    return wait_property(d, root, active, XA_WINDOW, other);
+}
+
 static int input_client(void)
 {
 #ifdef NATIVE_DIAGNOSTICS
@@ -71,6 +115,8 @@ static int input_client(void)
     XMapWindow(peer, other);
     XSetInputFocus(peer, other, RevertToPointerRoot, CurrentTime);
     XSync(peer, False);
+    if (!activate_test(peer, target, other)) return 116;
+    puts("X11 WM_STATE, activation request and focus tracking OK");
     puts("X11 input target ready");
     int stage = 0;
     for (;;) {
@@ -91,6 +137,8 @@ static int input_client(void)
             XSetInputFocus(peer, field, RevertToParent, (Time)event.xclient.data.l[1]);
             XGetInputFocus(peer, &focus, &revert);
             if (focus != field) return 110;
+            if (!wait_property(peer, root, XInternAtom(peer, "_NET_ACTIVE_WINDOW", False),
+                               XA_WINDOW, dialog)) return 118;
             stage = 5;
             puts("X11 WM_TAKE_FOCUS timestamp and child focus OK");
         }
@@ -132,6 +180,17 @@ static int input_client(void)
                 XSelectInput(peer, field, KeyPressMask | KeyReleaseMask);
                 XSelectInput(peer, dialog, ButtonPressMask | ButtonReleaseMask);
                 XSelectInput(peer, other, KeyPressMask | KeyReleaseMask);
+#ifdef NATIVE_DIAGNOSTICS
+                Atom type = XInternAtom(peer, "_NET_WM_WINDOW_TYPE_DIALOG", False);
+                XChangeProperty(peer, dialog, XInternAtom(peer, "_NET_WM_WINDOW_TYPE", False),
+                                XA_ATOM, 32, PropModeReplace, (unsigned char *)&type, 1);
+                XSizeHints limits = {.flags = PMinSize | PMaxSize,
+                    .min_width = 240, .max_width = 240, .min_height = 160, .max_height = 160};
+                XSetWMNormalHints(peer, dialog, &limits);
+                XWindowAttributes attr;
+                if (!XGetWindowAttributes(peer, dialog, &attr) ||
+                    classify_window(peer, dialog, &attr) != (2 << 8 | 7)) return 117;
+#endif
                 XMapWindow(peer, field);
                 XMapWindow(peer, dialog);
                 XSetInputFocus(peer, other, RevertToPointerRoot, CurrentTime);

@@ -299,6 +299,13 @@ def runtime_abi(events):
     print("SteamRT IPv4 (pid, nr, type, target, errno)", list(Counter(
         (p, opt & 1023, opt >> 10 & 3, ("-", "local", "any", "other")[opt >> 12 & 3], -rc)
         for p, nr, rc, opt in events if nr == 0x7f07).items())[-40:])
+    scopes = ("?", "steam", "home", "tmp", "session", "shm", "dev", "vartmp", "host", "run",
+              "usr", "proc", "sys", "etc", "var", "opt", "abs", "rel")
+    print("SteamRT filesystem (nr, scope, destination, errno)", Counter(
+        ((0, 257, 21, 90, 86, 254)[opt >> 10], scopes[(opt >> 5) & 31],
+         scopes[opt & 31] if opt & 31 else "-", -rc)
+        for _, nr, rc, opt in events if nr == 0x7f15 and opt >> 10 < 6
+        and ((opt >> 5) & 31) < len(scopes) and (opt & 31) < len(scopes)).most_common(36))
     print("SteamRT local TCP (pid, nr, endpoint ID, errno)", [
         (p, opt & 1023, opt >> 10, -rc) for p, nr, rc, opt in events if nr == 0x7f14][-32:])
     print("SteamRT startup (deciseconds, pid, event, detail)", [
@@ -370,8 +377,15 @@ def steam_issue(line):
                    "Failed to initialize Steam", "Failed to start Steam", "CEF initialized",
                    "Failed to initialize browser",
                    "Steamwebhelper is not responding", "steamwebhelper is not responding",
-                   "Waiting for Steam web helper", "Not connected to Steam", "WebHelper",
-                   "SteamWebHelper", "SteamClientWebHelper", "CefInitialize", "SteamShutdown",
+                   "Started webhelper process", "Timed out waiting for webhelper init",
+                   "Failed creating offscreen shared JS context", "Failed to connect to master html process",
+                   "a critical Steam component, is not responding", "SteamUI thread frame stalled for:",
+                   "CWebSocketConnection (steamUI): failed to reach open state",
+                   "CWebSocketConnection (clientdll): failed to reach open state",
+                   "Websocket connection from:", "Failed to connect to websocket", "FirstPaint",
+                   "RunSteamPlatform appears to have stalled", "ReapProcess: waitid failed:",
+                   "Waiting for Steam web helper", "Not connected to Steam",
+                   "SteamWebHelper", "SteamClientWebHelper", "WebHelper", "CefInitialize", "SteamShutdown",
                    "Failed to connect to Steam", "Failed to connect to localhost", "Connection refused",
                    "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_RESET", "ERR_NAME_NOT_RESOLVED",
                    "ERR_INTERNET_DISCONNECTED", "ERR_TIMED_OUT", "ERR_CERT_AUTHORITY_INVALID",
@@ -455,7 +469,8 @@ def steam_disk_logs(disk):
         for name in ("bootstrap_log.txt", "console-linux.txt", "console_log.txt",
                      "webhelper-linux.txt", "cef_log.txt", "webhelper.txt", "steamwebhelper.log",
                      "steamui_system.txt", "steamui_html.txt", "connection_log.txt", "browser_log.txt",
-                     "steamui_log.txt", "webhelper_js.txt"):
+                     "steamui_log.txt", "webhelper_js.txt", "steamui.txt", "transport_client.txt",
+                     "transport_steamui.txt"):
             path = "/home/guest/.local/share/Steam/logs/" + name
             # This disposable VM never accepts input from a real Steam user.
             # Only print a few startup diagnostics, never the entire logs.
@@ -494,7 +509,9 @@ def steam_disk_logs(disk):
             if sites:
                 print("Steam browser source locations", sites[:20])
             hits = [msg for line in lines if (msg := steam_issue(line))]
-            for line in hits[-24:]:
+            # Keep first-seen startup milestones even if a repeated
+            # browser warning would push them out of the last 24 lines.
+            for line in list(dict.fromkeys(hits))[:64]:
                 print("Steam runtime", line)
     return records
 
@@ -592,7 +609,10 @@ def observe_steam(vm, download=False, reuse=False):
         launches = steam_start_count(log)
         print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
-            if re.fullmatch(rb"(?:X11 Steam candidate [0-9]+x[0-9]+ title [01] geometry [01]|X11 mapped window [0-9]+x[0-9]+|X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
+            if re.fullmatch(rb"(?:X11 Steam candidate [0-9]+x[0-9]+ title [01] geometry [01]|"
+                            rb"X11 Steam metadata [0-9]+x[0-9]+ type [0-6] flags [0-9]{1,3} owner [0-9]{1,5}|"
+                            rb"X11 mapped window [0-9]+x[0-9]+|"
+                            rb"X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
                 print("Steam stage", line.decode())
             elif line.startswith((b"User fault vector", b"X11 local peer verified",
                                   b"X11 pathname peer verified", b"X11 server and pixel readback OK")):

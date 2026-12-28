@@ -1612,28 +1612,55 @@ void task_tick(struct regs *r)
 #ifdef NATIVE_DESKTOP
 /* This VM contains no user profile. Resolve only a closed list of
    known startup components to numeric IDs. Never trace arbitrary paths. */
+static unsigned name_scope(word addr)
+{
+    static const char *const roots[] = {
+        "/home/guest/.local/share/Steam", "/home/guest", "/tmp", "/run/user/1000",
+        "/dev/shm", "/dev", "/var/tmp", "/run/host", "/run", "/usr", "/proc", "/sys",
+        "/etc", "/var", "/opt"
+    };
+    if (!user_str(addr, 512)) return 0;
+    const char *p = (const char *)addr;
+    for (unsigned i = 0; i < sizeof roots / sizeof roots[0]; ++i) {
+        size_t n = strlen(roots[i]);
+        if (!strncmp(p, roots[i], n) && (!p[n] || p[n] == '/')) return i + 1;
+    }
+    return *p == '/' ? 16 : 17;
+}
+
 static void launch_outcome(unsigned nr, word arg, long rc)
 {
     static const char *const names[] = {
-        "steam", "steamwebhelper", "steamwebhelper.sh", "steamsysinfo", "steam_monitor",
-        "dirname", "bash", "sh", "pv-locale-gen", "env", "steamui.so",
-        "steamclient.so", "libcef.so", "steam.pipe", "steam.pid", "steam.lock",
-        "steamerrorreporter", "libX11.so.6", "libGL.so.1", "libGLX.so.0",
-        "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform",
+        "steam", "steamwebhelper", "steamwebhelper.sh", "steamsysinfo", "steam_monitor", "dirname",
+        "bash", "sh", "pv-locale-gen", "env", "steamui.so", "steamclient.so", "libcef.so",
+        "steam.pipe", "steam.pid", "steam.lock", "steamerrorreporter", "libX11.so.6", "libGL.so.1",
+        "libGLX.so.0", "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform",
         "ld.so.cache", "machine-id", "steam-runtime-launch-client", "readlink",
-        "steam-runtime-launcher-service", "steam-runtime-supervisor",
-        "dash", "gldriverquery", "xdg-open", "steamerrorreporter64", "bootstrap_log.txt",
-        "console-linux.txt", "logs", "package", "steam_client_steamrt64.installed",
-        "steam_client_steamrt64.manifest", "root", "dumps", "steam_client_metrics.bin",
-        "steam.token", "steam.pid.lock", "crashhandler.so", "steamrt64", "distro-info",
-        "SingletonLock", "SingletonCookie", "SingletonSocket", "htmlcache", "Local State",
-        "steam-runtime-system-info", "steam-runtime-check-requirements", "lsb_release",
-        "xdg-settings", "xdg-mime", "uname", "cat", "which", "id", "gsettings",
+        "steam-runtime-launcher-service", "steam-runtime-supervisor", "dash", "gldriverquery",
+        "xdg-open", "steamerrorreporter64", "bootstrap_log.txt", "console-linux.txt", "logs",
+        "package", "steam_client_steamrt64.installed", "steam_client_steamrt64.manifest", "root",
+        "dumps", "steam_client_metrics.bin", "steam.token", "steam.pid.lock", "crashhandler.so",
+        "steamrt64", "distro-info", "SingletonLock", "SingletonCookie", "SingletonSocket",
+        "htmlcache", "Local State", "steam-runtime-system-info", "steam-runtime-check-requirements",
+        "lsb_release", "xdg-settings", "xdg-mime", "uname", "cat", "which", "id", "gsettings",
         "systemctl", "zenity", "logger", "ldconfig.real", "x86_64-linux-gnu-exec",
         "steam-launch-wrapper", "steam-runtime-launcher-interface-0", "steam.sh",
         "steam-runtime-launcher-service-0", "steam-runtime-input-monitor",
-        "steam-runtime-identify-library-abi", "steam-runtime-steam-remote",
-        "steam-runtime-dialog-ui", "steam-runtime-tools", "x86_64-linux-gnu-wflinfo"
+        "steam-runtime-identify-library-abi", "steam-runtime-steam-remote", "steam-runtime-dialog-ui",
+        "steam-runtime-tools", "x86_64-linux-gnu-wflinfo", "xdg-user-dir", "xdg-desktop-menu",
+        "xdg-icon-resource", "xdg-screensaver", "steam-runtime-launcher-interface", "dbus-send",
+        "dbus-launch", "busctl", "gdbus", "gio", "flatpak", "vulkaninfo", "glxinfo", "xrandr",
+        "xprop", "lsb-release", "basename", "stat", "realpath", "getconf", "sed", "grep", "head",
+        "tail", "mkdir", "hostname", "xdg-email", "steam-runtime-identify-architecture",
+        "steam-runtime-check-abi", "gsettings-desktop-schemas", "update-desktop-database",
+        "steam-runtime-tools-0", "x86_64-linux-gnu-check-va-api", "x86_64-linux-gnu-check-vdpau",
+        "steam-runtime-check-abi-compat", "steam-runtime-check", "steam-runtime-inspect-library",
+        "steam-runtime-system-info-0", "steam-runtime-check-requirements-0", "steam-runtime-dialog",
+        "pidof", "ps", "osslsigncode", "lspci", "lsusb", "scout-on-soldier",
+        "steam-runtime-identify-library", "bwrap", "steam-runtime-logger", "systemd-run", "ldconfig",
+        "desktop-file-install", "steamdeps", "sleep", "timeout", "xset", "xdg-open-generic",
+        "xdg-settings-generic", "steam-runtime-bwrap", "steam-runtime-launcher",
+        "x86_64-linux-gnu-capsule-capture-libs"
     };
     if (!user_str(arg, 512)) return;
     const char *base = (const char *)arg;
@@ -1754,10 +1781,13 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f14;
+    int extra = nr >= 0x7c01 && nr <= 0x7f15;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
-    if (nr == 0x7f14) {
+    static unsigned paths;
+    if (nr == 0x7f15) {
+        if (paths++ >= 1024) return;
+    } else if (nr == 0x7f14) {
         if (peers++ >= 256) return;
     } else if (nr == 0x7f11) {
         if (failures++ >= 64) return;
@@ -1920,6 +1950,12 @@ void syscall_dispatch(struct regs *r)
             *b = (struct burst){(unsigned)current.pid, 0, nr, rc};
         unsigned repeats = ++b->repeats;
         if (repeats <= 8) diagnostic(current.pid, 0x7ff5, rc, nr);
+        if (repeats <= 3 && (nr == 257 || nr == 21 || nr == 90 || nr == 86 || nr == 254)) {
+            unsigned op = nr == 257 ? 1 : nr == 21 ? 2 : nr == 90 ? 3 : nr == 86 ? 4 : 5;
+            unsigned src = name_scope(nr == 257 || nr == 254 ? r->rsi : r->rdi);
+            unsigned dst = nr == 86 ? name_scope(r->rsi) : 0;
+            diagnostic(current.pid, 0x7f15, rc, (op << 10) | (src << 5) | dst);
+        }
         /* Only ABI flags, object type and presence of a child stack.
            No raw pointers, fds, host names or command lines. */
         if ((nr == 9 || nr == 56 || nr == 285) && repeats <= 8) {

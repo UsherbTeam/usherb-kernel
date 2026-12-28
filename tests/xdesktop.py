@@ -57,6 +57,9 @@ def run_input(vm, width, height):
     x, y = left + 440 * cw // 800, top + 320 * ch // 600
     wait("input target", lambda f: b"X11 input target ready" in data and
          pixel(f, x - 10, y, width) == 0x22688f, 90)
+    if b"X11 WM_STATE, activation request and focus tracking OK" not in data:
+        raise AssertionError("X11 activation was not acknowledged")
+    print(f"X11 {width}x{height} root-directed activation and focus OK", flush=True)
     shared = b"X11 shared frame ready" in data
     wire = b"X11 wire frame ready" in data
     if (shared, wire) != (width != 800, width == 800):

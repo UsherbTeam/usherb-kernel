@@ -329,7 +329,10 @@ static int focus_pointer_window(Display *d)
     return consume;
 }
 
+#include "x_activation.h"
+
 #ifdef NATIVE_DIAGNOSTICS
+#include "../tests/x_window_info.inc"
 /* Xlib may prefer an abstract address, but the Steam Runtime also
    needs to bind the named filesystem socket into Bubblewrap. */
 static int named_display(const char *display, pid_t pid)
@@ -394,7 +397,9 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
             Window w = children[i];
             XWindowAttributes a;
             if (!XGetWindowAttributes(d, w, &a) || a.map_state != IsViewable ||
-                a.class != InputOutput || a.width < 450 || a.height < 270 ||
+                a.class != InputOutput) continue;
+            window_info(d, w, &a);
+            if (a.width < 450 || a.height < 270 ||
                 a.x < 0 || a.y < 0 || a.x + a.width + 2 * a.border_width > DESKTOP_W ||
                 a.y + a.height + 2 * a.border_width > DESKTOP_H) continue;
             int named = login_title(d, w, title) || login_title(d, w, XA_WM_NAME);
@@ -526,10 +531,8 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
 #ifdef USHERB_SRT_AUDIT
     if (test_requested && !dropped_events(d)) return 1;
 #endif
-    if (s) {
-        XSelectInput(d, DefaultRootWindow(d), SubstructureNotifyMask);
-        XFlush(d);
-    }
+    struct activation ctx;
+    if (s) activation_open(d, &ctx);
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
@@ -582,10 +585,7 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
             while (XPending(d)) {
                 XEvent event;
                 XNextEvent(d, &event);
-                if (event.type == MapNotify && !event.xmap.override_redirect) {
-                    place_window(d, event.xmap.window);
-                    dirty = 1;
-                }
+                if (activation_event(d, &ctx, &event)) dirty = 1;
                 if (damage && event.type == base + XDamageNotify) dirty = 1;
             }
             if (dirty) {
