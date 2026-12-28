@@ -4,6 +4,9 @@
 /* Private x86-64 ABI for a single irreversible session transition.
  * No numeric identity is supplied by the calling program. */
 #define USHERB_ENTER_DESKTOP 0x55534455
+/* Same irreversible transition, preserving just a validated YDE channel. */
+#define USHERB_ENTER_WINDOW 0x55534456
+#define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)
 #define DESKTOP_UID 1000
 #define DESKTOP_HOME "/home/guest"
 #define DESKTOP_TMP "/tmp/guest"

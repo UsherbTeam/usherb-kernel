@@ -274,7 +274,8 @@ static int launch(char *program, int amd64, int bootstrap)
         "USER=desktop", "LOGNAME=desktop", "LANG=en_US.UTF-8", "DISPLAY=:0",
         "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11",
         "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT,
-        amd64 ? "LD_LIBRARY_PATH=" ROOT "/steamrt64:/lib/x86_64-linux-gnu:/lib32" :
+        /* The first amd64 transition release shares CEF with ubuntu12_64. */
+        amd64 ? "LD_LIBRARY_PATH=" ROOT "/steamrt64:" ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32" :
         bootstrap ? "LD_LIBRARY_PATH=/lib32" :
         "LD_LIBRARY_PATH=" ROOT "/ubuntu12_32:" ROOT "/ubuntu12_32/panorama:/lib32:"
             ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu", NULL

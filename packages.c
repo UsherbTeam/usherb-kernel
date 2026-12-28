@@ -330,8 +330,10 @@ static const unsigned char *archive_data(const char *path, unsigned long *size)
 int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32])
 {
     /* Never take policy from an imported package or a writable volume. */
-    if (elf_class != 1 && elf_class != 2) return 0;
-    const struct native_node *n = native_find(elf_class == 1 ?
+    /* 0 is reserved for verified, immutable shell snapshots. */
+    if (elf_class > 2) return 0;
+    const struct native_node *n = native_find(!elf_class ?
+        "/usr/share/usherb/approved-shell" : elf_class == 1 ?
         "/usr/share/usherb/approved-i386" : "/usr/share/usherb/approved-amd64");
     unsigned long bytes;
     const unsigned char *p = n ? native_load(n, &bytes) : NULL;

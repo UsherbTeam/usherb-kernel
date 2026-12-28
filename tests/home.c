@@ -156,6 +156,11 @@ static void prepare(void)
 
     int tmp = open(SAVED "/discard", O_WRONLY | O_CREAT | O_EXCL, 0600);
     CHECK(tmp >= 0);
+    if (extended) {
+        CHECK(fallocate(tmp, 0, 0, block_size + 42) == 0);
+        CHECK(available() == before - 4);
+        CHECK(ftruncate(tmp, 1) == 0 && available() == before - 3);
+    }
     CHECK(write(tmp, tail, sizeof tail) == (ssize_t)sizeof tail);
     CHECK(close(tmp) == 0);
     CHECK(available() == before - 3);

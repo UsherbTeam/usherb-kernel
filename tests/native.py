@@ -88,9 +88,12 @@ def resources():
         if image.read(len(before)) != before:
             raise AssertionError("Mismatched volume was modified")
     with session() as vm:
-        fb = vm.run("fbtest 3d; echo fb-rc=$?", "SVGA3D unavailable", timeout=35)
-        if "fb-rc=1" not in fb.splitlines():
+        fb = vm.run("fbtest 3d; echo fb-rc=$?", "fb-rc=1", timeout=35)
+        if not any(line.startswith("SVGA3D unavailable caps=") for line in fb.splitlines()):
             raise AssertionError("Unexpected SVGA3D status on QEMU")
+        gl = vm.run("svga-gl; echo gl-rc=$?", "gl-rc=77", timeout=35)
+        if "svga-gl unavailable" not in gl:
+            raise AssertionError("Unexpected SVGA3D client status on QEMU")
         vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("elf32test", "elf32test OK", timeout=35)
         vm.run("elf32check", "elf32check OK", timeout=45)
@@ -148,6 +151,7 @@ def multilib():
         vm.run("desktopuser --lib32 /usr/bin/inet32 --offline", "inet32 offline OK", timeout=60)
         vm.run("sockopts", "sockopts OK", timeout=45)
         vm.run("desktopuser --lib32 /usr/bin/sockopts32", "sockopts OK", timeout=45)
+        vm.run("desktopuser /usr/bin/guest_scripttest", "guest script exec OK", timeout=60)
         vm.run("pthreadcancel", "pthreadcancel OK", timeout=45)
         (MACHINE.parent / "pthreadcancel-ok").touch()
         (MACHINE.parent / "ipc32-ok").touch()
@@ -212,7 +216,10 @@ def observe_steam(vm, download=False, reuse=False):
     trace = Path("trace.bin").read_bytes()[offset:]
     seen = [(p, nr-32768, status) for p, nr, status, _ in
             struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]) if 32768 <= nr < 33280]
-    if len(seen) < 10:
+    if reuse and updated:
+        if b"Steam Client launched with:" not in log and b"Startup - " not in log:
+            raise AssertionError("Reused Steam client did not reach its startup message")
+    elif len(seen) < 10:
         raise AssertionError("No sustained i386 execution from the Valve package")
     print("Steam i386 bootstrap entered the kernel", len(seen), "times")
     print("Steam i386 last calls", seen[-20:])
@@ -719,7 +726,9 @@ if __name__ == "__main__":
             application("firefox", direct=True)
         elif sys.argv[1:] == ["x11"]:
             with session() as vm:
-                vm.run("xsession; echo x11-rc=$?", "X11 server and pixel readback OK", timeout=90)
+                out = vm.run("xsession; echo x11-rc=$?", "X11 server and pixel readback OK", timeout=90)
+                if "x11-rc=0" not in out.splitlines():
+                    raise AssertionError("X11 server cleanup failed")
         elif sys.argv[1:] == ["steam-start"]:
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"

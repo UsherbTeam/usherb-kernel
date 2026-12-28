@@ -229,6 +229,25 @@ static void extraction(void)
     CHECK(dir >= 0 && !mkdirat(dir, "lib", 0700));
     int fd = openat(dir, "data", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0 && write(fd, "ok", 2) == 2);
+    CHECK(!syscall(324, fd, 0, 0, 1, 1024, 0)); /* fallocate above 4 GiB */
+    struct stat64 large;
+    CHECK(!fstat64(fd, &large) && large.st_size == (1LL << 32) + 1024);
+    CHECK(!ftruncate(fd, 2));
+    struct flock64 high = {.l_type = F_WRLCK, .l_start = 1LL << 32, .l_len = 8};
+    CHECK(!syscall(221, fd, 13, &high)); /* F_SETLK64 */
+    pid_t parent = getpid(), child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(!syscall(221, fd, 12, &high) && high.l_pid == parent);
+        CHECK(high.l_type == F_WRLCK && high.l_start == (1LL << 32) && high.l_len == 8);
+        struct flock legacy = {.l_type = F_WRLCK};
+        CHECK(syscall(55, fd, 5, &legacy) == -1 && errno == EOVERFLOW);
+        CHECK(syscall(221, fd, 13, &high) == -1 && errno == EAGAIN);
+        _exit(0);
+    }
+    reaped(child);
+    high.l_type = F_UNLCK;
+    CHECK(!syscall(221, fd, 13, &high));
     CHECK(!symlinkat("../data", dir, "lib/alias"));
     CHECK(symlinkat("../../../etc", dir, "lib/escape") == -1 && errno == EACCES);
     CHECK(!symlinkat("./lib/alias", dir, "tmp"));

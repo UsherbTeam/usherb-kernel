@@ -62,6 +62,15 @@ class SteamPins(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ELF"):
             self.collect([("steamrt64/steam", bytes(64))])
 
+    def test_shell_snapshots(self):
+        name = "steamrt64/steamwebhelper.sh"
+        data = b"#!/usr/bin/env bash\nexit 0\n"
+        self.assertEqual(self.collect([(name, data)]),
+                         [("shell", name, len(data), hashlib.sha256(data).hexdigest())])
+        for bad in (b"#!/bin/unknown\n", data + b"\0", data + b"echo $BASH_SOURCE\n",
+                    data + b"#" * 65536):
+            self.assertEqual(self.collect([(name, bad)]), [])
+
     def test_volume_contains_only_metadata(self):
         original = b"a" * 64
         volume = SimpleNamespace(files={
@@ -72,11 +81,14 @@ class SteamPins(unittest.TestCase):
             ("i386", "ubuntu12_32/steam", 123, "12" * 32),
             ("amd64", "steamrt64/steam", 456, "34" * 32),
             ("amd64", "steamrt64/steamwebhelper", 789, "56" * 32),
+            ("shell", "steamrt64/steamwebhelper.sh", 24, "78" * 32),
         ]
         with patch.object(client, "collect", return_value=records):
             client.add_client(volume)
         self.assertEqual(volume.files[client.SHARE + "approved-i386"], original + b"\x12" * 32)
         self.assertEqual(volume.files[client.SHARE + "approved-amd64"], b"\x34" * 32 + b"\x56" * 32)
+        self.assertEqual(volume.files[client.SHARE + "approved-shell"],
+                         hashlib.sha256(client.TEST_SCRIPT).digest() + b"\x78" * 32)
         self.assertEqual(volume.files[client.SHARE + "steam.clients"],
                          b"ubuntu12_32/steam 123 " + b"12" * 32 + b"\n" +
                          b"steamrt64/steam 456 " + b"34" * 32 + b"\n")

@@ -3,6 +3,12 @@
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/XTest.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <poll.h>
+#include "desktop_surface.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -29,39 +35,174 @@ static int check(Display *d)
     return !ok;
 }
 
+
+_Static_assert(sizeof(struct desktop_surface) == USHERB_WINDOW_BYTES, "YDE wire size");
+
+static void stop(pid_t pid)
+{
+    if (pid <= 0) return;
+    if (kill(pid, SIGTERM) && errno == ESRCH) { waitpid(pid, NULL, WNOHANG); return; }
+    for (int i = 0; i < 50; i++) {
+        int rc = waitpid(pid, NULL, WNOHANG);
+        if (rc == pid || (rc < 0 && errno == ECHILD)) return;
+        usleep(20000);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+/* Only events routed by the desktop to this one surface reach XTEST.
+ * The server has no physical input device or framebuffer descriptor. */
+static int input(Display *d, int fd)
+{
+    struct input_event ev[64];
+    ssize_t n = read(fd, ev, sizeof ev);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    if (n <= 0 || n % sizeof ev[0]) return 1;
+    static int x, y;
+    for (int i = 0; i < n / (ssize_t)sizeof ev[0]; ++i) {
+        struct input_event e = ev[i];
+        if (e.type == EV_SYN && e.code == SYN_CONFIG) return 1;
+        if (e.type == EV_ABS && e.code == ABS_X) x = e.value;
+        if (e.type == EV_ABS && e.code == ABS_Y) y = e.value;
+        if (e.type == EV_SYN && e.code == SYN_REPORT)
+            XTestFakeMotionEvent(d, 0, x, y, CurrentTime);
+        if (e.type == EV_KEY) {
+            unsigned button = e.code == BTN_LEFT ? 1 : e.code == BTN_MIDDLE ? 2 :
+                              e.code == BTN_RIGHT ? 3 : 0;
+            if (button) XTestFakeButtonEvent(d, button, !!e.value, CurrentTime);
+            else if (e.code && e.code <= 247)
+                XTestFakeKeyEvent(d, e.code + 8, !!e.value, CurrentTime);
+        }
+        if (e.type == EV_REL && e.code == REL_WHEEL) {
+            unsigned button = e.value > 0 ? 4 : 5;
+            XTestFakeButtonEvent(d, button, True, CurrentTime);
+            XTestFakeButtonEvent(d, button, False, CurrentTime);
+        }
+    }
+    XFlush(d);
+    return 0;
+}
+
+static int mirror(Display *d, struct desktop_surface *s)
+{
+    Window root = DefaultRootWindow(d);
+    XImage *img = XGetImage(d, root, 0, 0, DESKTOP_W, DESKTOP_H, AllPlanes, ZPixmap);
+    if (!img) return -1;
+    if (img->bits_per_pixel != 32 || img->bytes_per_line != DESKTOP_W * 4 ||
+        img->byte_order != LSBFirst || img->red_mask != 0xff0000 ||
+        img->green_mask != 0xff00 || img->blue_mask != 0xff) {
+        XDestroyImage(img);
+        return -1;
+    }
+    if (!s->sequence || memcmp(s->pixels, img->data, sizeof s->pixels)) {
+        desktop_begin(s);
+        memcpy(s->pixels, img->data, sizeof s->pixels);
+        desktop_end(s);
+    }
+    XDestroyImage(img);
+    return 0;
+}
+
+static int application(Display *d, struct desktop_surface *s, int fd, int steam)
+{
+    int event, error, maj, min;
+    if (fd >= 0 && !XTestQueryExtension(d, &event, &error, &maj, &min)) {
+        fputs("XTEST extension unavailable\n", stderr);
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (!pid) {
+        if (steam)
+            execl("/usr/bin/steam-probe", "steam-probe", "--run", NULL);
+        else
+            execl("/usr/bin/xclock", "xclock", "-geometry", "800x600+0+0",
+                  "-bg", "#102235", "-fg", "#abbbee", "-update", "1", NULL);
+        perror("X client");
+        _exit(126);
+    }
+    int result = 0;
+    for (;;) {
+        int status;
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+        if (rc == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        if (rc < 0 && errno != EINTR) return 1;
+        if (s && mirror(d, s)) { result = 1; break; }
+        struct pollfd p = {fd, POLLIN, 0};
+        if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 && input(d, fd)) break;
+    }
+    stop(pid);
+    return result;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
     setbuf(stdout, NULL);
-    if (getuid() == 0) {
-        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession", NULL);
+    int window = argc == 3 && !strcmp(argv[1], "--window");
+    int steam = (window && !strcmp(argv[2], "steam")) ||
+                (argc == 2 && !strcmp(argv[1], "--steam"));
+    if (argc != 1 && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
+    struct desktop_surface *surface = NULL;
+    int fd = -1;
+    if (window) {
+        int image = desktop_fd(DESKTOP_SURFACE_FD), pipefd = desktop_fd(DESKTOP_INPUT_FD);
+        if (syscall(USHERB_ENTER_WINDOW, image, pipefd) != 0) {
+            perror("X11 window handoff");
+            return 1;
+        }
+        /* Drop the privileged launch environment too. */
+        if (clearenv() || setenv(DESKTOP_SURFACE_FD, "3", 1) ||
+            setenv(DESKTOP_INPUT_FD, "4", 1) ||
+            setenv("HOME", DESKTOP_HOME, 1) || setenv("USER", "desktop", 1) ||
+            setenv("LOGNAME", "desktop", 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
+            setenv("XDG_RUNTIME_DIR", DESKTOP_TMP, 1) || setenv("TMPDIR", DESKTOP_TMP, 1) ||
+            desktop_attach(&surface, &fd) != 1) {
+            fputs("X11 private surface unavailable\n", stderr);
+            return 1;
+        }
+    } else if (getuid() == 0) {
+        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
+              steam ? "--steam" : (char *)NULL, (char *)NULL);
         perror("desktopuser");
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
+    const char *display = steam ? ":0" : ":1";
+    if (setenv("DISPLAY", display, 1)) return 1;
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
-        execl("/usr/bin/Xvfb", "Xvfb", ":0", "-nolisten", "tcp", "-nolock",
+        execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-nolock",
               "-noreset", "-screen", "0", "800x600x24", "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
     int result = 1, status;
-    for (int i = 0; i < 250; i++) {
+    for (int i = 0; i < 300; i++) {
         usleep(100000);
         if (waitpid(pid, &status, WNOHANG) == pid) {
             fprintf(stderr, "Xvfb exited with wait status %d\n", status);
             return 1;
         }
-        Display *d = XOpenDisplay(":0");
+        Display *d = XOpenDisplay(display);
         if (!d) continue;
+        struct ucred peer;
+        socklen_t len = sizeof peer;
+        int sock = ConnectionNumber(d);
+        if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
+            len != sizeof peer || peer.uid != DESKTOP_UID || peer.pid != pid ||
+            fcntl(sock, F_SETFD, FD_CLOEXEC)) {
+            fputs("Unexpected X server identity\n", stderr);
+            XCloseDisplay(d);
+            break;
+        }
         result = check(d);
+        if (!result && (steam || window))
+            result = application(d, surface, fd, steam);
         XCloseDisplay(d);
         break;
     }
-    if (result) fprintf(stderr, "%s: no X11 pixel readback\n", argv[0]);
-    kill(pid, SIGTERM);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    stop(pid);
     return result;
 }

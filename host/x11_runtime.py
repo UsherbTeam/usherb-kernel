@@ -11,7 +11,7 @@ libGL.so.1 libEGL.so.1 libasound.so.2 libpulse.so.0 libfontconfig.so.1
 libfreetype.so.6 libudev.so.1 libcurl.so.4 libvulkan.so.1 libSDL2-2.0.so.0
 """.split()
 WEB = """
-libnss3.so libnspr4.so libgtk-3.so.0 libgbm.so.1 libdrm.so.2 libcups.so.2
+libibus-1.0.so.5 libnss3.so libnspr4.so libgtk-3.so.0 libgbm.so.1 libdrm.so.2 libcups.so.2
 libXcomposite.so.1 libXdamage.so.1 libxkbcommon.so.0 libatspi.so.0 libatk-bridge-2.0.so.0
 """.split()
 
@@ -45,10 +45,12 @@ def libraries(volume, arch, roots, ident):
 
 
 def add_x11(volume):
-    for name in ("Xvfb", "xkbcomp"):
+    for name in ("Xvfb", "xkbcomp", "xclock"):
         exe = Path("/usr/bin") / name
         volume.add(exe)
         volume.dependencies(exe)
+    volume.tree("/usr/share/fonts/X11/misc")
+    volume.tree("/usr/share/X11/app-defaults", "XClock*")
     session = Path("build/xsession").resolve()
     volume.add(session, "/usr/bin/xsession")
     volume.dependencies(session)

@@ -423,7 +423,7 @@ int vfs_installed32(const char *path)
     if (process_uid() != DESKTOP_UID || !runtime_has_nx() ||
         !beneath(path, DESKTOP_HOME) || !desktop_tree(path)) return 0;
     int id = home_ino(path);
-    return id > 0 && (home_mode(id) & 06100u) == 0100u;
+    return id > 0 && !home_is_link(id) && (home_mode(id) & 06100u) == 0100u;
 }
 
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes)
@@ -440,9 +440,14 @@ int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long 
         if (home_read(path, 0, copy, *bytes) != (long)*bytes) return -EIO;
         SHA256_HASH hash;
         Sha256Calculate(copy, *bytes, &hash);
-        if (*bytes < 20 || memcmp(copy, "\177ELF", 4) || copy[5] != 1 ||
-            (copy[4] != 1 && copy[4] != 2) ||
-            !pkg_approved_elf(copy[4], hash.bytes)) return -EACCES;
+        unsigned kind;
+        if (*bytes >= 20 && !memcmp(copy, "\177ELF", 4) &&
+            (copy[4] == 1 || copy[4] == 2) && copy[5] == 1)
+            kind = copy[4];
+        else if (*bytes >= 2 && *bytes <= 65536 && copy[0] == '#' && copy[1] == '!')
+            kind = 0;
+        else return -EACCES;
+        if (!pkg_approved_elf(kind, hash.bytes)) return -EACCES;
         /* No descriptor exposes this slot. Caller immediately pins it
            before the first operation that can allocate another object. */
         m->seals = 15;

@@ -39,7 +39,9 @@ static int inherit_channel(int fd, const char *name)
 static int linux_open(int i)
 {
     struct native_window *w = &native[i];
-    int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    /* MFD_NOEXEC_SEAL for channels shared with the UID 1000 X server. */
+    int guest = i == NATIVE_STEAM || i == NATIVE_X;
+    int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING | (guest ? 8 : 0));
     size_t bytes = sizeof(struct desktop_surface);
     int input[2] = {-1, -1};
     struct desktop_surface *surface = MAP_FAILED;
@@ -59,6 +61,11 @@ static int linux_open(int i)
         char path[64];
         const char *name = linux_names[i];
         snprintf(path, sizeof path, "/usr/bin/%.*s", LINUX_NAME, name);
+        if (guest) {
+            execl("/usr/bin/xsession", "xsession", "--window", name, (char *)NULL);
+            perror("/usr/bin/xsession");
+            _exit(127);
+        }
         if (i >= NATIVE_PLOT) {
             /* Only wlserver may map the desktop channel. The Qt client
              * inherits a private Wayland socket from wlrun. */

@@ -105,7 +105,7 @@ static int has_siblings(void)
 }
 
 #ifdef NATIVE_DESKTOP
-static long enter_desktop(void)
+static long enter_desktop(int surface, int input)
 {
     /* A vfork child still sees its parent's VM until the first exec. A
      * session may not keep privileged children, shared pages or open files. */
@@ -114,7 +114,7 @@ static long enter_desktop(void)
     for (unsigned i = 1; i < SLOTS; ++i)
         if (tasks[i].state != FREE && tasks[i].leader == i && tasks[i].parent == active)
             return -16;
-    int rc = vfs_enter_desktop();
+    int rc = vfs_enter_desktop(surface, input);
     if (rc < 0) return rc;
     runtime_unmap_shared();
     desktop_user[active] = 1;
@@ -659,16 +659,14 @@ static long select_read(word n, word rd, word wr, word ex, word time, int nano)
     return status;
 }
 
-/* Linux-style argv insertion for the two interpreters in this image.
- * Never pass a script through -c or trust a path from the archive. */
-static const char *script_shell(const char *path)
+/* Match only the two installed interpreters, never an arbitrary path
+ * supplied in an archive or a script. */
+static const char *script_shell(const unsigned char *file, unsigned long bytes)
 {
     static const char *const lines[] = {
         "#!/bin/bash\n", "#!/usr/bin/bash\n", "#!/usr/bin/env bash\n",
         "#!/bin/sh\n", "#!/usr/bin/sh\n", "#!/usr/bin/env sh\n"
     };
-    unsigned long bytes;
-    const unsigned char *file = pkg_lookup(path, &bytes);
     if (!file || bytes < 2 || bytes > (1UL << 20) || file[0] != '#' || file[1] != '!')
         return NULL;
     for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; ++i) {
@@ -722,13 +720,54 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
         }
     }
     if (!argc || (fd >= 0 && !*vec[0][0])) return -22;
-    const char *interpreter = shell || fd >= 0 ? NULL : script_shell(path);
+    const char *interpreter = NULL, *snapshot = NULL;
+    if (!shell && fd < 0) {
+        unsigned long bytes = 0;
+        const unsigned char *file;
+#ifdef NATIVE_DESKTOP
+        size_t length = strlen(path);
+        if (length > 3 && !strcmp(path + length - 3, ".sh") && vfs_installed32(path)) {
+            /* The same UID, NX, execute-bit and snapshot policy used by
+             * installed ELF, but with a separate script digest list. */
+            int id = vfs_snapshot32(path, &file, &bytes);
+            if (id < 0) return id;
+            if (bytes > 64 * 1024) return -7;
+            interpreter = script_shell(file, bytes);
+            if (!interpreter) return -13;
+            /* Keep argument and environment storage disjoint. Also check
+             * launch_bash's complete stack string budget before exec. */
+            size_t extra = sizeof("/bin/bash") + strlen(interpreter) + 1 +
+                           sizeof("-c") + bytes + 1 + length + 1;
+            if (argc + 3 >= MAX_ARGS || bytes + 1 > capacity - used ||
+                used - (strlen(vec[0][0]) + 1) + extra > capacity) return -7;
+            /* No allocations or scheduling between snapshot and copy.
+             * The interpreter must never reopen a mutable script by name. */
+            memcpy(values + used, file, bytes);
+            values[used + bytes] = 0;
+            snapshot = values + used;
+            if (strlen(snapshot) != bytes) return -13;
+        } else
+#endif
+        {
+            file = pkg_lookup(path, &bytes);
+            interpreter = script_shell(file, bytes);
+        }
+    }
     if (interpreter) {
-        if (argc + 1 >= MAX_ARGS) return -7;
-        for (unsigned i = argc; i > 1; --i) vec[0][i] = vec[0][i - 1];
+        /* Immutable packages retain normal script argv insertion. For
+         * a guest snapshot use exactly its verified bytes as one argument,
+         * followed by the original path ($0) and separate positional args.
+         * No path or user argument is ever interpolated into shell code. */
+        unsigned added = snapshot ? 3 : 1;
+        if (argc + added >= MAX_ARGS) return -7;
+        for (unsigned i = argc; i > 1; --i) vec[0][i + added - 1] = vec[0][i - 1];
         vec[0][0] = interpreter;
-        vec[0][1] = path;
-        ++argc;
+        if (snapshot) {
+            vec[0][1] = "-c";
+            vec[0][2] = snapshot;
+        }
+        vec[0][added] = path;
+        argc += added;
         shell = 1;
     } else if (shell && argc == 1) vec[0][argc++] = "--noediting";
     char previous[512];
@@ -871,7 +910,10 @@ static long invoke(struct regs *r)
     long rc;
     switch (nr) {
 #ifdef NATIVE_DESKTOP
-    case USHERB_ENTER_DESKTOP: return enter_desktop();
+    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1);
+    case USHERB_ENTER_WINDOW:
+        if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
+        return enter_desktop((int)a, (int)b);
 #endif
     case SYS_ONLINE: return process_uid() ? -1 : online_call(a, b, c);
     case 7: return poll_read(a, b, (int)c < 0 ? FOREVER : (unsigned)c);

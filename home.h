@@ -31,6 +31,7 @@ int home_create(const char *p, int directory, unsigned mode);
 int home_unlink(const char *p, int directory);
 int home_rename(const char *old, const char *to);
 int home_truncate(const char *p, unsigned long size);
+int home_allocate(const char *p, unsigned long offset, unsigned long length);
 long home_read(const char *p, unsigned long offset, void *data, unsigned long bytes);
 long home_write(const char *p, unsigned long offset, const void *data, unsigned long bytes);
 int home_list(const char *p, void (*emit)(const char *, int));

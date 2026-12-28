@@ -188,8 +188,22 @@ long vfs_compat_utimes(unsigned nr, unsigned long a, unsigned long b,
     }
 }
 
-/* Linux x86-64 POSIX process locks. An open home file cannot be unlinked
-   or replaced while referenced. Its inode is preserved across rename. */
+/* Adapted from Linux v6.12 fs/open.c, vfs_fallocate, GPL-2.0-only
+ * Copyright (C) 1991, 1992  Linus Torvalds
+ * https://github.com/torvalds/linux/blob/v6.12/fs/open.c
+ * Only ordinary space reservation is supported on Home. */
+static long file_allocate(struct file *file, unsigned mode, long offset, long len)
+{
+    if (offset < 0 || len <= 0) return -EINVAL;
+    if (mode) return -EOPNOTSUPP;
+    if (!(file->flags & 3)) return -EBADF;
+    if (!may_change(file->path)) return -EACCES;
+    if (len > INT64_MAX - offset) return -EFBIG;
+    return home_allocate(file->path, offset, len);
+}
+
+/* POSIX process locks. An open home file cannot be unlinked or replaced
+   while referenced. Its inode is preserved across rename. */
 enum { GETLK = 5, SETLK = 6, SETLKW = 7, RDLCK = 0, WRLCK = 1, UNLCK = 2,
        ENOLCK = 37, EOVERFLOW = 75 };
 struct linux_flock {
@@ -251,14 +265,9 @@ static int replace_range(struct record_lock wanted)
     return 0;
 }
 
-static long record_lock(struct file *file, int cmd, unsigned long arg)
+static long record_lock_op(struct file *file, int cmd, struct linux_flock *value)
 {
-    if (!file) return -EBADF;
-    if (file->kind != FILE_NODE || !home_path(file->path)) return -EOPNOTSUPP;
-    struct linux_flock l;
-    if (!user_ok(arg, sizeof l) || (cmd == GETLK && !user_writable(arg, sizeof l)))
-        return -EFAULT;
-    memcpy(&l, (const void *)arg, sizeof l);
+    struct linux_flock l = *value;
     if (l.type < RDLCK || l.type > UNLCK || (cmd == GETLK && l.type == UNLCK))
         return -EINVAL;
     if (cmd != GETLK && ((l.type == RDLCK && (file->flags & 3) == 1) ||
@@ -303,6 +312,71 @@ static long record_lock(struct file *file, int cmd, unsigned long arg)
         l.start = conflict->first;
         l.length = conflict->end == infinity ? 0 : (long)(conflict->end - conflict->first);
     }
-    memcpy((void *)arg, &l, sizeof l);
+    *value = l;
+    return 0;
+}
+
+static long record_lock(struct file *file, int cmd, unsigned long arg)
+{
+    if (!file) return -EBADF;
+    if (file->kind != FILE_NODE || !home_path(file->path)) return -EOPNOTSUPP;
+    struct linux_flock l;
+    if (!user_ok(arg, sizeof l) || (cmd == GETLK && !user_writable(arg, sizeof l)))
+        return -EFAULT;
+    memcpy(&l, (const void *)arg, sizeof l);
+    TRY(record_lock_op(file, cmd, &l));
+    if (cmd == GETLK) memcpy((void *)arg, &l, sizeof l);
+    return 0;
+}
+
+/* Adapted from Linux v6.12 fs/fcntl.c, GPL-2.0
+ * Copyright (C) 1991, 1992  Linus Torvalds
+ * https://github.com/torvalds/linux/blob/v6.12/fs/fcntl.c
+ * Linux i386 flock and flock64 use 4-byte alignment. The syscall number
+ * alone does not determine the wire layout. fcntl64 accepts both. */
+struct flock32 {
+    int16_t type, whence;
+    int32_t start, length, pid;
+};
+struct flock64_32 {
+    int16_t type, whence;
+    int64_t start, length;
+    int32_t pid;
+} __attribute__((packed, aligned(4)));
+_Static_assert(sizeof(struct flock32) == 16 && sizeof(struct flock64_32) == 24,
+               "i386 lock layout");
+
+long vfs_compat_lock(int fd, unsigned cmd, unsigned long arg)
+{
+    struct file *file = get(fd);
+    if (!file) return -EBADF;
+    if (file->kind != FILE_NODE || !home_path(file->path)) return -EOPNOTSUPP;
+    int wide = cmd >= 12 && cmd <= 14;
+    if (wide) cmd -= 12 - GETLK;
+    if (cmd < GETLK || cmd > SETLKW) return -EINVAL;
+    size_t size = wide ? sizeof(struct flock64_32) : sizeof(struct flock32);
+    if (!user_ok(arg, size) || (cmd == GETLK && !user_writable(arg, size))) return -EFAULT;
+    struct linux_flock l;
+    if (wide) {
+        struct flock64_32 fl;
+        memcpy(&fl, (const void *)arg, sizeof fl);
+        l = (struct linux_flock){fl.type, fl.whence, 0, fl.start, fl.length, fl.pid, 0};
+    } else {
+        struct flock32 fl;
+        memcpy(&fl, (const void *)arg, sizeof fl);
+        l = (struct linux_flock){fl.type, fl.whence, 0, fl.start, fl.length, fl.pid, 0};
+    }
+    TRY(record_lock_op(file, cmd, &l));
+    if (cmd != GETLK) return 0;
+    if (wide) {
+        struct flock64_32 fl = {l.type, l.whence, l.start, l.length, l.pid};
+        memcpy((void *)arg, &fl, sizeof fl);
+    } else {
+        /* fixup_compat_flock: the start must fit. Saturate long ranges. */
+        if (l.start > INT32_MAX) return -EOVERFLOW;
+        if (l.length > INT32_MAX) l.length = INT32_MAX;
+        struct flock32 fl = {l.type, l.whence, l.start, l.length, l.pid};
+        memcpy((void *)arg, &fl, sizeof fl);
+    }
     return 0;
 }

@@ -82,6 +82,32 @@ static void tree(void)
     assert(!home_stat(SAVED "/1", &size) && !size);
 }
 
+static void allocation(void)
+{
+    const char *path = SAVED "/1";
+    unsigned long before = home_free(), size;
+    unsigned char bytes[513];
+    unsigned stride = home_block_size();
+    data_sectors = 0;
+    assert(home_allocate(path, 0, 8UL << 30) == -28);
+    assert(home_free() == before && !home_stat(path, &size) && !size);
+    assert(!home_allocate(path, 100, 2 * stride));
+    assert(!home_allocate(path, 0, stride));
+    assert(home_free() == before - 3UL * stride && !data_sectors);
+    assert(home_mount() == 1 && !home_stat(path, &size) && size == 100 + 2 * stride);
+    assert(home_seek(path, 0, 3) == -6);
+    memset(bytes, 0xaa, sizeof bytes);
+    assert(home_read(path, 0, bytes, sizeof bytes) == sizeof bytes);
+    for (unsigned i = 0; i < sizeof bytes; ++i) assert(!bytes[i]);
+    assert(home_write(path, stride + 257, "x", 1) == 1);
+    assert(home_seek(path, 0, 3) == stride);
+    assert(!home_allocate(path, stride + 1, 2000));
+    assert(home_mount() == 1 && home_free() == before - 3UL * stride);
+    assert(home_read(path, stride, bytes, sizeof bytes) == sizeof bytes);
+    for (unsigned i = 0; i < sizeof bytes; ++i) assert(bytes[i] == (i == 257 ? 'x' : 0));
+    assert(!home_truncate(path, 0) && home_free() == before);
+}
+
 static void tail(void)
 {
     unsigned char bytes[1536];
@@ -123,7 +149,8 @@ int main(int argc, char **argv)
     scratch(extended, EXTRA * sizeof *extended);
     assert(home_mount() == 1 && home_extended());
     tree();
+    allocation();
     tail();
-    puts("Home M3: 14001 files, remount, short writes and interrupted commit OK");
+    puts("Home M3: 14001 files, remount, preallocation, short writes and interrupted commit OK");
     return 0;
 }

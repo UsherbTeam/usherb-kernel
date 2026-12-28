@@ -22,7 +22,7 @@ int process_uid_at(unsigned slot);
 int runtime_private_vm(void);
 int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
-int vfs_enter_desktop(void);
+int vfs_enter_desktop(int surface, int input);
 /* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {
     int signo, error, code, padding;

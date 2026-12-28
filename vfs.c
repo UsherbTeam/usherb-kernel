@@ -347,8 +347,23 @@ static struct file *free_file(void)
 }
 
 #ifdef NATIVE_DESKTOP
-int vfs_enter_desktop(void)
+int vfs_enter_desktop(int surface, int input)
 {
+    /* Only the launcher may opt into the YDE handoff. No device, named
+       FIFO, regular file or inherited stdio crosses this uid transition.
+       Never accept a resizable or executable shared surface. */
+    struct file *frame = NULL, *events = NULL;
+    if (surface != -1 || input != -1) {
+        frame = get(surface);
+        events = get(input);
+        if (!frame || frame->kind != SHM_NODE || (frame->flags & 3) != 2 ||
+            !events || events->kind != PIPE_NODE || (events->flags & 3) ||
+            !(events->flags & NONBLOCK) || fifo_meta(events->pipe)->ino)
+            return -EACCES;
+        const struct shared_file *object = &ipc->shared[frame->shm];
+        if (object->length != USHERB_WINDOW_BYTES || (object->seals & 7) != 7 ||
+            !memfd_noexec(frame)) return -EACCES;
+    }
     if (!home_path(DESKTOP_HOME)) return -ENODEV;
     /* Check both before creating either. A pre-existing unmarked path
        belongs to the administrator, including on an older volume. */
@@ -370,7 +385,12 @@ int vfs_enter_desktop(void)
     *out = (struct file){ .kind = TTY_NODE, .flags = 1, .refs = 2 };
     strcpy(in->path, "/dev/null");
     strcpy(out->path, "/dev/console");
+    if (frame) { ++frame->refs; ++events->refs; }
     vfs_close_all();
+    if (frame) {
+        current.fd[3] = (struct descriptor){ frame, 0 };
+        current.fd[4] = (struct descriptor){ events, 0 };
+    }
     current.fd[0] = (struct descriptor){ in, 0 };
     current.fd[1] = current.fd[2] = (struct descriptor){ out, 0 };
     strcpy(current.cwd, DESKTOP_HOME);
@@ -1884,7 +1904,12 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #endif
         return shm_resize(file, b);
     case 157: return proc_prctl(a, b); /* per-thread name */
-    case 285: return shm_allocate(file, b, c, d); /* fallocate */
+    case 285: /* fallocate */
+#ifdef NATIVE_DESKTOP
+        if (file && file->kind == FILE_NODE && home_path(file->path))
+            return file_allocate(file, b, c, d);
+#endif
+        return shm_allocate(file, b, c, d);
     case 213: return (int)a > 0 ? epoll_open(0) : -EINVAL;
     case 233: return epoll_control(fd, b, c, d);
     case 284: return event_open(a, 0);

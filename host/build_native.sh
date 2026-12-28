@@ -6,11 +6,14 @@ make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
     test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
 readelf -Wl build/usherb.elf
 python3 tests/steam_pins.py
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -o build/svga-gl
+gcc -O2 -Wall -Wextra tests/svga_gl.c -o build/svga-gl-test
+./build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
-gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11
-for test in pty home resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
+gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst
+for test in pty home guest_script resources lock memfd pair wake urandom fdcookie sigchld spawn stackattrs; do
   gcc -O2 -pthread -Wall -Wextra -fno-pie -no-pie tests/$test.c -o build/${test}test
 done
 gcc -Os -fno-builtin -mgeneral-regs-only -mno-red-zone -fno-pie -no-pie -Wall -Wextra \

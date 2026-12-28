@@ -47,8 +47,7 @@ struct page {
         struct {
             struct inode files[3];
             uint16_t modes[3];
-            /* Only v2 uses these words. Keep the 268-byte inode and all
-               existing offsets unchanged on both versions. */
+            /* M2 and M3 retain the original 268-byte inode and offsets. */
             uint16_t size_high[3];
             /* M3 metadata in formerly unused padding. */
             struct prefix short_block[3];
@@ -279,12 +278,23 @@ static uint16_t *find_child(unsigned parent, const char *name)
     return entry;
 }
 
+/* M3 reserves physical space without exposing the previous owner's bytes.
+   NONE cannot be an inode number. In an unwritten mapping it replaces the
+   owner, and the unused data CRC field carries the inode until first write.
+   The complete metadata page, including these fields, still has a CRC. */
+static unsigned block_owner(const struct block *m)
+{
+    return m->owner == NONE ? m->crc : m->owner;
+}
+
+static int hole(unsigned b) { return b == NONE || block(b)->owner == NONE; }
+
 static uint16_t *find_block(unsigned id, unsigned logical)
 {
     uint16_t *entry = &vol->maps[(id * 49157u + logical) % MAP_BUCKETS];
     while (*entry != NONE) {
         struct block *b = block(*entry);
-        if (b->owner == id && b->logical == logical) break;
+        if (block_owner(b) == id && b->logical == logical) break;
         entry = &vol->next[*entry];
     }
     return entry;
@@ -351,19 +361,21 @@ static int build_indexes(void)
             vol->free[vol->available++] = b;
             continue;
         }
-        if (m->owner > limit || (node(m->owner)->type != REG && node(m->owner)->type != LINK) ||
-            (unsigned long)m->logical * block_bytes >= file_size(m->owner)) return -1;
-        uint16_t *entry = find_block(m->owner, m->logical);
+        unsigned id = block_owner(m);
+        if (!id || id > limit || (node(id)->type != REG && node(id)->type != LINK) ||
+            (m->owner == NONE && (!m3 || node(id)->type != REG)) ||
+            (unsigned long)m->logical * block_bytes >= file_size(id)) return -1;
+        uint16_t *entry = find_block(id, m->logical);
         if (*entry != NONE) return -1;
         *entry = b;
         vol->next[b] = NONE;
-        ++vol->allocated[m->owner];
+        ++vol->allocated[id];
     }
     if (m3) {
         for (unsigned id = 1; id <= limit; ++id) {
             if (!node(id)->type) continue;
             const struct prefix *p = short_block(id);
-            if (p->sectors && *find_block(id, p->logical) == NONE) return -1;
+            if (p->sectors && hole(*find_block(id, p->logical))) return -1;
             if (home_is_link(id) && vol->allocated[id] != 1) return -1;
         }
     }
@@ -610,10 +622,11 @@ int home_session_dir(const char *p, int create)
 static void retire(unsigned b)
 {
     struct block *m = block(b);
-    *find_block(m->owner, m->logical) = vol->next[b];
-    if (m3 && short_block(m->owner)->logical == m->logical)
-        short_block(m->owner)->sectors = 0;
-    --vol->allocated[m->owner];
+    unsigned id = block_owner(m);
+    *find_block(id, m->logical) = vol->next[b];
+    if (m3 && short_block(id)->logical == m->logical)
+        short_block(id)->sectors = 0;
+    --vol->allocated[id];
     memset(m, 0, sizeof *m);
     touch_block(b);
     vol->pending[vol->retired++] = b;
@@ -633,7 +646,7 @@ static void discard(unsigned id, unsigned first)
     } else {
         for (unsigned b = 0; b < BLOCKS && vol->allocated[id]; ++b) {
             struct block *m = block(b);
-            if (m->owner == id && m->logical >= first) retire(b);
+            if (block_owner(m) == id && m->logical >= first) retire(b);
         }
     }
 }
@@ -701,6 +714,7 @@ int home_rename(const char *old, const char *to)
 
 static unsigned stored_bytes(unsigned b)
 {
+    if (hole(b)) return 0;
     if (m3) {
         struct block *m = block(b);
         const struct prefix *p = short_block(m->owner);
@@ -713,7 +727,7 @@ static int read_block(unsigned b)
 {
     if (vol->cached == b + 1) return 0;
     vol->cached = 0;
-    if (b == NONE) {
+    if (hole(b)) {
         memset(vol->buf, 0, block_bytes);
         return 0;
     }
@@ -770,6 +784,39 @@ static int write_block(unsigned id, unsigned logical, unsigned old, unsigned end
     return 0;
 }
 
+/* fallocate(mode=0). Reserve every missing block or leave the map and
+   file size untouched on ENOSPC. Written blocks retain all their data. */
+int home_allocate(const char *p, unsigned long offset, unsigned long length)
+{
+    int id = home_ino(p);
+    if (id < 0) return id;
+    if (node(id)->type != REG) return -21;
+    if (!m3) return -95;
+    if (!length) return -22;
+    if (offset >= file_limit || length > file_limit - offset) return -27;
+    unsigned first = offset / block_bytes;
+    unsigned end = (offset + length + block_bytes - 1) / block_bytes;
+    unsigned needed = 0;
+    for (unsigned logical = first; logical < end; ++logical)
+        if (*find_block(id, logical) == NONE && ++needed >= vol->available)
+            return -28;
+    if (!needed && offset + length <= file_size(id)) return 0;
+    for (unsigned logical = first; logical < end; ++logical) {
+        uint16_t *entry = find_block(id, logical);
+        if (*entry != NONE) continue;
+        unsigned b = vol->free[--vol->available];
+        *block(b) = (struct block){NONE, logical, id};
+        *entry = b;
+        vol->next[b] = NONE;
+        ++vol->allocated[id];
+        touch_block(b);
+    }
+    if (offset + length > file_size(id)) set_size(id, offset + length);
+    stamp(id, 6);
+    touch(id);
+    return commit();
+}
+
 int home_truncate(const char *p, unsigned long size)
 {
     int id = home_ino(p);
@@ -783,7 +830,7 @@ int home_truncate(const char *p, unsigned long size)
         if (size % block_bytes) {
             unsigned logical = size / block_bytes;
             unsigned old = *find_block(id, logical);
-            if (old != NONE) {
+            if (!hole(old)) {
                 if (read_block(old)) return -5;
                 vol->cached = 0;
                 memset(vol->buf + size % block_bytes, 0, block_bytes - size % block_bytes);
@@ -813,7 +860,7 @@ long home_seek(const char *p, long pos, int whence)
     if (pos < 0 || pos >= size) return -6; /* ENXIO */
     while (pos < size) {
         unsigned logical = pos / block_bytes;
-        if ((*find_block(id, logical) == NONE) == (whence == 4)) return pos;
+        if (hole(*find_block(id, logical)) == (whence == 4)) return pos;
         pos = (long)(logical + 1) * block_bytes;
     }
     return whence == 4 ? size : -6;
@@ -833,7 +880,7 @@ long home_read(const char *p, unsigned long offset, void *data, unsigned long by
         unsigned pos = offset % block_bytes, len = block_bytes - pos;
         if (len > bytes - done) len = bytes - done;
         unsigned b = *find_block(id, offset / block_bytes);
-        if (b == NONE) memset((uint8_t *)data + done, 0, len);
+        if (hole(b)) memset((uint8_t *)data + done, 0, len);
         else {
             if (read_block(b)) return done ? (long)done : -5;
             memcpy((uint8_t *)data + done, vol->buf + pos, len);
@@ -867,9 +914,9 @@ long home_write(const char *p, unsigned long offset, const void *data, unsigned 
         memcpy(vol->buf + pos, (const uint8_t *)data + done, len);
         unsigned end = pos + len;
         /* An overwrite cannot discard still-live bytes after the write. */
-        if (old != NONE && end < stored_bytes(old)) end = stored_bytes(old);
+        if (end < stored_bytes(old)) end = stored_bytes(old);
         int r = 0;
-        if (old != NONE && pos >= stored_bytes(old)) {
+        if (!hole(old) && pos >= stored_bytes(old)) {
             /* The previous selector cannot address sectors past the
                stored prefix. Append there without recopying existing
                sectors. A torn append leaves the old prefix intact. */

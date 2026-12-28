@@ -6,6 +6,7 @@ extern long runtime_futex32(unsigned nr, word a, word b, word c, word d, word e,
 extern long runtime_clock32(unsigned nr, word a, word b, word c);
 extern long runtime_sigaction32(word sig, word action, word old, word size);
 extern long runtime_robust32(unsigned nr, word a, word b, word c);
+extern long vfs_compat_lock(int fd, unsigned cmd, word arg);
 extern long vfs_compat_utimes(unsigned nr, word a, word b, word c, word d);
 extern long vfs_compat_statfs(unsigned nr, word a, word b, word c);
 extern long vfs_legacy_stat(unsigned nr, word arg, word dst);
@@ -310,7 +311,12 @@ static long invoke32(struct regs *r)
         if (b != 0x5401 && b != 0x540f && b != 0x5413 && b != 0x541b &&
             b != 0x5421 && b != 0x5429 && b != 0x802c542a) return -25;
         return vfs_call(16, a, b, c, 0, 0, 0);
-    case 55: case 221: /* No struct flock or flock64 conversion yet. */
+    case 324: return vfs_call(285, a, b, (d << 32) | c, (f << 32) | e, 0, 0);
+    case 55: case 221:
+        if ((b >= 5 && b <= 7) || (b >= 12 && b <= 14)) {
+            if (nr == 55 && b >= 12) return -22;
+            return file_result32((int)a, vfs_compat_lock((int)a, b, c));
+        }
         if (b > 4 && b != 1030 && b != 1033 && b != 1034) return -38;
         return vfs_call(72, a, b, c, 0, 0, 0);
     case 63: return vfs_call(33, a, b, 0, 0, 0, 0);

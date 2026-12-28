@@ -2,7 +2,7 @@
 """Pin Linux Steam updates for unprivileged execve on the Native guest.
 
 Valve's updater still authenticates and installs the release in the guest.
-The image builder only reads named ELF members, never executes them or
+The image builder only reads named members, never executes them or
 extracts an archive tree, and distributes only hashes and sizes.
 """
 import hashlib
@@ -35,6 +35,8 @@ ARCHIVES = (
      "42e06107381c439efe2e323e34e3394cbe21e176f9483cb738da797f231371f0"),
     ("runtime_steamrt_ubuntu12.zip.e9edd7325258d74533681f158780da72e5c1c333", 127613727,
      "05c77fe295f385c0f6a877580976fba51093d2ea9fb1e4268d14e44cf5ffa1ee"),
+    ("bins_misc_steamrt_ubuntu12.zip.baa75862df05243875fbc0f5d9c52c6ad9ca704d", 1080650,
+     "67b6d63efa3a70500c5668cf71d78b3bf7046133ee8700b1371c1a1680317a8a"),
     # steam_client_steamrt64, version 1797911173
     ("steam_steamrt64.zip.8ea5134e47f09fa0112c21f401feed6c8c56f576", 4597279,
      "e8a89d1984cf7a8e5ab27d6311d465bd15e82f2b635f087ebac7be0c39b177ef"),
@@ -62,6 +64,21 @@ PROGRAMS.update(PV + p for p in (
     "steam-runtime-check-requirements", "steam-runtime-supervisor",
     "steam-runtime-launch-client", "steam-runtime-launcher-service",
 ))
+SCRIPTS = {
+    "steamrt64/pv-run.sh", "steamrt64/steamwebhelper.sh",
+    "steamrt64/pv-runtime/steam-runtime-steamrt.sh",
+    "ubuntu12_64/steamwebhelper.sh", "ubuntu12_64/steamwebhelper_sniper_wrap.sh",
+}
+SHEBANG = tuple(b"#!" + path + b"\n" for path in (
+    b"/bin/bash", b"/usr/bin/bash", b"/usr/bin/env bash",
+    b"/bin/sh", b"/usr/bin/sh", b"/usr/bin/env sh",
+))
+# Harmless local fixture for tests/guest_script.c, including literal shell
+# metacharacters and an empty argument. It never evaluates its inputs.
+TEST_SCRIPT = b"""#!/bin/bash
+[[ $EUID == 1000 && $# == 3 && $1 == "$0" && $2 == '$HOME; $(exit 9)' && -z $3 ]] || exit 4
+exit 23
+"""
 ABI = {
     (1, 3): ("i386", "/lib/ld-linux.so.2"),
     (2, 62): ("amd64", "/lib64/ld-linux-x86-64.so.2"),
@@ -88,6 +105,23 @@ def acquire(path, name, size, sha2):
 
 
 def inspect(work, name, data):
+    if name in SCRIPTS:
+        # A detached snapshot has $0 and positional arguments, but bash
+        # cannot populate BASH_SOURCE with a trustworthy path to the script.
+        if (len(data) > 65536 or not data.startswith(SHEBANG) or b"\0" in data
+                or b"BASH_SOURCE" in data):
+            print("Skipping unsupported shell helper", name, len(data),
+                  "shebang accepted:", data.startswith(SHEBANG),
+                  "uses BASH_SOURCE:", b"BASH_SOURCE" in data)
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        print("Steam update script", name, len(data), digest)
+        return "shell", name, len(data), digest
+    if name.startswith(PV) and data[:4] != b"\x7fELF":
+        # Some pressure-vessel entries are scripts or link placeholders,
+        # not ELF executables. They are never approved under an ELF name.
+        print("Skipping non-ELF runtime entry", name, len(data))
+        return
     if data[:4] != b"\x7fELF" or data[5:7] != b"\x01\x01":
         raise ValueError(f"Expected a little-endian ELF program: {name}")
     arch, loader = ABI[data[4], int.from_bytes(data[18:20], "little")]
@@ -120,12 +154,13 @@ def collect():
                 seen = set()
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
-                    if name not in PROGRAMS:
+                    if name not in PROGRAMS and name not in SCRIPTS:
                         continue
                     if name in seen:
                         raise ValueError(f"Duplicate Valve ZIP member: {name}")
                     seen.add(name)
-                    if not 52 <= member.file_size <= 16 << 20:
+                    low, high = (8, 65536) if name in SCRIPTS else (52, 16 << 20)
+                    if not low <= member.file_size <= high:
                         print("Skipping unsupported program size", name, member.file_size)
                         continue
                     record = inspect(work, name, archive.read(member))
@@ -136,7 +171,9 @@ def collect():
 
 def add_client(volume):
     records = collect()
-    for arch in ("i386", "amd64"):
+    volume.files[SHARE + "test-script"] = TEST_SCRIPT
+    volume.files[SHARE + "approved-shell"] = hashlib.sha256(TEST_SCRIPT).digest()
+    for arch in ("i386", "amd64", "shell"):
         key = SHARE + "approved-" + arch
         original = volume.files.get(key, b"")
         digests = {bytes.fromhex(row[3]) for row in records if row[0] == arch}
