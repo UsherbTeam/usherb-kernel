@@ -1135,6 +1135,9 @@ if __name__ == "__main__":
                     raise
                 if "x11-rc=0" not in out.splitlines():
                     raise AssertionError("X11 server cleanup failed")
+        elif sys.argv[1:] == ["steam-runtime"]:
+            import steam_runtime
+            steam_runtime.test(session)
         elif sys.argv[1:] == ["steam-start"]:
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"

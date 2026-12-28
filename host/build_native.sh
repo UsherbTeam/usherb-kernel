@@ -19,6 +19,11 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-pro
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 xflags=()
 if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 ]]; then xflags+=(-DNATIVE_DIAGNOSTICS); fi
+if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then
+  xflags+=(-DUSHERB_SRT_AUDIT)
+  gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_home.c -o build/steam-home
+  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -nostartfiles tests/steam_window.c -o build/steam-window -lX11
+fi
 gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/guest_interp.c -o build/guest_interp
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -pthread tests/guest_hardlinks.c -o build/guest_hardlinks

@@ -1695,7 +1695,7 @@ static int group_blocks(unsigned group, word bit)
 /* Return 1 when handled, 0 to use the normal process disposition. Keep
  * stop/continue, child reports and NPTL cancellation on their own paths.
  * Signals with unusual default actions need explicit process semantics. */
-int runtime_queue_blocked(unsigned group, unsigned thread, unsigned sig)
+int runtime_queue_async(unsigned group, unsigned thread, unsigned sig)
 {
     if (!group || group >= RUNTIME_SLOTS || !sig || sig > 64) return 0;
     switch (sig) {
@@ -1705,12 +1705,17 @@ int runtime_queue_blocked(unsigned group, unsigned thread, unsigned sig)
     word bit = 1UL << (sig - 1);
     struct runtime *p = &spaces[group].state;
     struct signal_queue *q = &p->signals;
+    /* pv-adverb installs a SIGTERM handler to forward termination to
+       its main child. A caught signal needs the target's user frame
+       even when no thread masks it. Do not validate user addresses in
+       the sender's address space. deliver_one checks them on delivery. */
+    int caught = p->actions[sig-1].handler > 1 && !spaces[p->vm].memory.compat;
     if (thread < RUNTIME_SLOTS) {
         struct thread_state *t = &threads[thread];
         if (!t->tid || t->owner != group) return -ESRCH;
-        if (!(t->mask & bit)) return 0;
+        if (!(t->mask & bit) && !caught) return 0;
         q = &t->signals;
-    } else if (!group_blocks(group, bit)) return 0;
+    } else if (!caught && !group_blocks(group, bit)) return 0;
     if (p->actions[sig-1].handler == 1) return 1;
     if (sig < 32 && (q->bits & bit)) return 1;
     unsigned uid = process_uid();

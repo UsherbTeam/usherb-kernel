@@ -125,7 +125,7 @@ jobs:
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       - name: Probe private filesystems and the distribution Bubblewrap binary
-        run: python3 tests/native_batch.py hardlinks srt-current srt-bridge mountns bwrap capture interp lowvm namespaces
+        run: python3 tests/native_batch.py steam-runtime srt-current srt-bridge mountns bwrap capture interp lowvm namespaces hardlinks
 
   session-checks:
     # Exercise account installation and guest services independently of

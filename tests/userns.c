@@ -16,6 +16,8 @@
 #include <sys/ioctl.h>
 #include <linux/nsfs.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -404,6 +406,35 @@ static void *set_reaper(void *unused)
     return NULL;
 }
 
+/* A worker starts the process, but its leader remains alive. Do not
+   coalesce the two death signals: the leader waits for the child to
+   confirm that it consumed the first one before exiting. */
+static void *spawn_watcher(void *arg)
+{
+    int *pipefd = arg;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(pipefd[0]);
+        sigset_t mask;
+        CHECK(!sigemptyset(&mask) && !sigaddset(&mask, SIGTERM));
+        CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
+        int fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+        CHECK(fd >= 0 && !prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0));
+        for (int i = 0; i < 2; ++i) {
+            CHECK(write(pipefd[1], "r", 1) == 1);
+            struct pollfd event = {fd, POLLIN, 0};
+            struct signalfd_siginfo info;
+            CHECK(poll(&event, 1, 5000) == 1);
+            CHECK(read(fd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGTERM);
+        }
+        _exit(44);
+    }
+    char c;
+    CHECK(read(pipefd[0], &c, 1) == 1);
+    return NULL;
+}
+
 /* Model pv-adverb: one supervisor, an intermediate launcher, and its
    worker. Gate each transition with pipes, never a timing assumption. */
 static void reaper_test(const char *self)
@@ -469,6 +500,18 @@ static void reaper_test(const char *self)
     CHECK(waitpid(-1, &status, WNOHANG) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 43);
     CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
 #endif
+    launcher = fork();
+    CHECK(launcher >= 0);
+    if (!launcher) {
+        int fds[2];
+        CHECK(!pipe(fds) && !pthread_create(&helper, NULL, spawn_watcher, fds));
+        CHECK(!pthread_join(helper, NULL));
+        close(fds[1]);
+        CHECK(read(fds[0], &c, 1) == 1);
+        _exit(0);
+    }
+    wait_ok(launcher);
+    CHECK(waitpid(-1, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 44);
     CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) && !is_reaper());
     printf("guest subreaper %zu OK\n", 8 * sizeof(void *));
 }

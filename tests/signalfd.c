@@ -129,6 +129,26 @@ int main(void)
     fd = signalfd(-1, &one, SFD_NONBLOCK);
     CHECK(fd >= 0 && !kill(pid, SIGUSR1) && !close(fd) && !caught);
     CHECK(!sigprocmask(SIG_UNBLOCK, &one, NULL) && caught == SIGUSR1);
+    /* Unlike the blocked descriptor route, a handled SIGTERM must
+       interrupt a live child and run in its own address space. */
+    int ready[2];
+    CHECK(!pipe(ready));
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(ready[0]);
+        caught = 0;
+        if (sigaction(SIGTERM, &action, NULL) || sigemptyset(&one) ||
+            sigaddset(&one, SIGTERM) || sigprocmask(SIG_UNBLOCK, &one, NULL) ||
+            write(ready[1], "r", 1) != 1) _exit(4);
+        for (int i = 0; i < 80 && !caught; ++i) usleep(25000);
+        _exit(caught == SIGTERM ? 42 : 5);
+    }
+    char ready_byte;
+    CHECK(!close(ready[1]) && read(ready[0], &ready_byte, 1) == 1 && !close(ready[0]));
+    CHECK(!kill(child, SIGTERM));
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    puts("guest directed termination handler OK");
 #endif
     CHECK(!sigprocmask(SIG_SETMASK, &old, NULL));
     puts("signalfd OK");

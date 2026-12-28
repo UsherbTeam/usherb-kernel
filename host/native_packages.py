@@ -206,6 +206,8 @@ def collect():
     already_present = loader in volume.files
     volume.add(loader)
     add_client(volume)
+    if os.getenv("USHERB_SRT_AUDIT") == "1":
+        volume.add(BUILD / "steam-window", "/usr/bin/steam-window")
     if not already_present:
         del volume.files[loader]
     # SteamRT scripts require GNU realpath --no-symlinks and util-linux

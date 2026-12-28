@@ -380,6 +380,35 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
     return result;
 }
 
+#ifdef USHERB_SRT_AUDIT
+/* Disposable image only. Launch the same Valve container manager as
+   the updater, replacing its client argument with an X11 ABI test.
+   No client package, account, network or special privilege is required. */
+static int runtime_window(void)
+{
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (!pid) {
+        const char *root = DESKTOP_HOME "/.local/share/Steam";
+        if (chdir(root) || setenv("TMPDIR", "/tmp", 1) ||
+            setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
+            setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
+            setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);
+        execl(DESKTOP_HOME "/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/"
+              "pressure-vessel/libexec/steam-runtime-tools-0/srt-client-container",
+              "srt-client-container", "--", "/run/host/usr/bin/steam-window", (char *)NULL);
+        perror("srt-client-container");
+        _exit(126);
+    }
+    int status;
+    pid_t result;
+    do result = waitpid(pid, &status, 0); while (result < 0 && errno == EINTR);
+    if (result != pid) return 1;
+    fprintf(stderr, "SteamRT container wait status %d\n", status);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
@@ -387,6 +416,13 @@ int main(int argc, char **argv)
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
+#ifdef USHERB_SRT_AUDIT
+    int probe = argc == 2 && !strcmp(argv[1], "--steamrt-probe");
+    if (probe) {
+        if (getuid() != DESKTOP_UID) return 2;
+        steam = 1; /* Use the client's :0 display with GLX enabled. */
+    }
+#endif
     if (argc != 1 && !glinfo && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
@@ -495,6 +531,11 @@ int main(int argc, char **argv)
             }
             result = rc < 0 || !WIFEXITED(status) || WEXITSTATUS(status);
         }
+#ifdef USHERB_SRT_AUDIT
+        if (probe) {
+            if (!result) result = runtime_window();
+        } else
+#endif
         if (!result && (steam || window))
             result = application(d, surface, fd, steam);
         XCloseDisplay(d);

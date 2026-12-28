@@ -688,7 +688,7 @@ static long send_signal(int target, unsigned sig)
         if (!sig) return 0;
 #ifdef NATIVE_DESKTOP
         /* Permission and target checks above apply equally to signalfd. */
-        int queued = runtime_queue_blocked(i, SLOTS, sig);
+        int queued = runtime_queue_async(i, SLOTS, sig);
         if (queued < 0) { failure = queued; continue; }
         if (queued) { ++hits; continue; }
 #endif
@@ -1106,7 +1106,7 @@ static long thread_signal(int pid, int tid, unsigned sig)
 #ifdef NATIVE_DESKTOP
         /* NPTL's reserved SIGCANCEL must never become a group kill. */
         if (pid && sig == 32) return runtime_queue_cancel(i);
-        int queued = runtime_queue_blocked(tasks[i].leader, i, sig);
+        int queued = runtime_queue_async(tasks[i].leader, i, sig);
         if (queued) return queued < 0 ? queued : 0;
 #endif
         return sig ? send_signal(tgid, sig) : 0;
