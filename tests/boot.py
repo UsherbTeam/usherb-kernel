@@ -250,7 +250,13 @@ class Console:
 
 @contextmanager
 def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", network=None, prefer_kvm=False, vmport=False):
-    use_kvm = prefer_kvm and os.access("/dev/kvm", os.R_OK | os.W_OK)
+    # Native CI probes actual VM creation once per runner. Local callers
+    # keep their requested accelerator and the normal TCG fallback.
+    accel = os.getenv("USHERB_TEST_ACCEL")
+    if accel not in (None, "kvm", "tcg"):
+        raise ValueError(f"Unknown USHERB_TEST_ACCEL {accel!r}")
+    use_kvm = (accel == "kvm" if accel else
+               prefer_kvm and os.access("/dev/kvm", os.R_OK | os.W_OK))
     args = [
         "qemu-system-x86_64", "-machine", "pc,vmport=on" if vmport else "pc,vmport=off",
         "-vga", video, "-accel", "kvm" if use_kvm else "tcg",

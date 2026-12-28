@@ -19,6 +19,14 @@ MACHINE = ROOT / "build/native"
 @contextmanager
 def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False,
             system=None, credentials=None, first=True, as_user=False, negative=False):
+    # An explicit disk, registration or negative-login test must still
+    # exercise its own original state. Never write the enrolled base.
+    seed = os.getenv("USHERB_TEST_SEED")
+    reuse = seed and system is None and credentials is None and first and not negative
+    if reuse:
+        base = Path(seed)
+        user, root = (base / "credentials").read_bytes().splitlines()
+        credentials, first = (user, root), False
     args = (["-netdev", "user,id=nat0", "-device", "e1000,netdev=nat0,id=nic0"]
             if nat else ["-nic", "none"])
     args += ["-debugcon", "file:trace.bin"]
@@ -27,6 +35,8 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
         if name == "Home" and not path.exists():
             continue
         mode = "snapshot=on"
+        if reuse and name == "Usherb":
+            path = base / "system.raw"
         if system and name == "Usherb":
             path, mode = system, "cache=writeback"
         if home and name == "Home":
@@ -77,6 +87,28 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
                 print("Process setup", [e for e in events if e[1] in (56,57,59,80,293,290) and e[2] != -4096][-60:])
                 print("Failed calls", sorted({e[1:] for e in events if -4096 < e[2] < 0 and
                       e[2] != -2})[:50], flush=True)
+
+
+def prepare_seed():
+    """Enroll one disposable system disk using the real guest installer."""
+    import accounts
+    env = Path(os.environ["GITHUB_ENV"])
+    directory = Path(tempfile.mkdtemp(prefix="usherb-seed-", dir=os.environ["RUNNER_TEMP"]))
+    system = directory / "system.raw"
+    subprocess.run(["cp", "--sparse=always", MACHINE / "Usherb-flat.vmdk", system], check=True)
+    creds = accounts.password(), accounts.password()
+    with session(system=system, credentials=creds) as vm:
+        accounts.send(vm, b"halt")
+        vm.expect(b"Usherb halted.\r\n", timeout=40)
+    system.chmod(0o400)
+    # The private directory is under the job's runner temp, outside every
+    # upload path. Only its path, never a password, goes into GITHUB_ENV.
+    with (directory / "credentials").open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o400)
+        stream.write(b"\n".join(creds))
+    with env.open("a") as out:
+        print("USHERB_TEST_SEED=" + str(directory), file=out)
+    print("Enrolled test disk ready for independent read-only snapshots")
 
 
 def resources():
@@ -853,7 +885,9 @@ def versions():
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
-        if sys.argv[1:] == ["accounts"]:
+        if sys.argv[1:] == ["prepare-seed"]:
+            prepare_seed()
+        elif sys.argv[1:] == ["accounts"]:
             import accounts
             accounts.test(session, MACHINE)
             (MACHINE.parent / "accounts-ok").touch()

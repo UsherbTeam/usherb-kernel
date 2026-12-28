@@ -41,59 +41,25 @@ jobs:
             case "$drive" in *-flat.vmdk) continue ;; esac
             qemu-img info -f vmdk "$drive"
           done
-      - name: Install from CD, verify refusal cases and boot the installed disk
+      - name: Install from CD, verify refusal cases and test first login on separate disks
         id: installation
-        run: python3 -u tests/native_install.py
-      - name: Verify the interactive installer, login and unprivileged user after reboot
-        id: accounts
-        run: python3 -u tests/native.py accounts
+        run: python3 tests/native_batch.py install accounts prepare-seed
       - name: Verify the session bus, Proton launcher and user namespaces
-        id: services
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: |
-          failed=0
-          python3 -u tests/native.py bus || failed=1
-          python3 -u tests/native.py namespaces || failed=1
-          python3 -u tests/native.py mountns || failed=1
-          python3 -u tests/native.py interp || failed=1
-          python3 -u tests/native.py hardlinks || failed=1
-          python3 -u tests/native.py bwrap || failed=1
-          python3 -u tests/native.py lowvm || failed=1
-          python3 -u tests/native.py valve-wine || failed=1
-          python3 -u tests/native.py wine-pe || failed=1
-          python3 -u tests/native.py wine-game || failed=1
-          exit "$failed"
+        run: python3 tests/native_batch.py wine-game hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
       - name: Check the X server, real X11 desktop client and both Linux ABIs
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         id: smoke
-        run: |
-          failed=0
-          python3 tests/native.py x11 && python3 tests/native.py xwindow || failed=1
-          python3 tests/native.py glinfo || failed=1
-          python3 tests/native.py multilib || failed=1
-          exit "$failed"
-      - name: Execute each distribution ELF in Usherb without networking
-        id: versions
-        run: python3 tests/native.py
-      - name: Check RAM above 4 GiB, System V IPC and persistent storage
+        run: python3 tests/native_batch.py multilib x11 xwindow glinfo
+      - name: Verify RAM, storage, offline ELF versions, both shells, QHD cursor and Qt
         if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
-        id: resources
-        run: python3 tests/native.py resources
-      - name: Verify uShell 2, classic mode, QHD VMMouse and PS/2 hit targets
-        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
-        id: theme
-        run: python3 tests/native.py theme
-      - name: Install and operate a Qt 6 Widgets application on the standalone guest
-        id: counter
-        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
-        run: python3 tests/native.py counter
+        id: desktop
+        run: python3 tests/native_batch.py resources theme versions counter
       - name: Exercise guest graphics with real input and capture the screen
         if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
-        run: |
-          failed=0
-          printf '%s\n' network firefox-web windows steam-fetch firefox-browse qt-window firefox firefox-url kate dolphin konsole window-exit | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          cat build/{network,firefox-web,windows,steam-fetch,firefox-browse,qt-window,kate,dolphin,konsole,firefox,firefox-url,window-exit}.log
-          exit "$failed"
+        run: >-
+          python3 tests/native_batch.py firefox-browse network firefox-web windows steam-fetch
+          qt-window firefox firefox-url kate dolphin konsole window-exit
       - name: Save actual desktop frames
         if: always()
         uses: actions/upload-artifact@v7
@@ -112,14 +78,14 @@ jobs:
           python3 host/native_report.py
           cp -r build/native/{qt-notices,usherb.tar.gz,SOURCES.txt,native-checks.txt} build/native-setup/
       - name: Save uShell 2 screenshot
-        if: ${{ !cancelled() && steps.theme.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.desktop.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           path: build/ushell2.png
           archive: false
           retention-days: 14
       - name: Publish the tested VMware preview with per-app results
-        if: ${{ success() && !inputs.diagnostics && steps.report.outcome == 'success' && steps.theme.outcome == 'success' && steps.versions.outcome == 'success' && steps.resources.outcome == 'success' }}
+        if: ${{ success() && !inputs.diagnostics && steps.report.outcome == 'success' && steps.desktop.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: usherb-native-vmware-${{ steps.image.outputs.version }}
@@ -152,13 +118,10 @@ jobs:
         run: bash host/native_deps.sh
       - name: Build the diagnostic image without the installer
         run: USHERB_SRT_AUDIT=1 NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Enroll disposable snapshot base
+        run: python3 -u tests/native.py prepare-seed
       - name: Probe private filesystems and the distribution Bubblewrap binary
-        run: |
-          failed=0
-          for probe in hardlinks mountns bwrap srt-current srt-bridge capture interp lowvm namespaces; do
-            python3 -u tests/native.py "$probe" || failed=1
-          done
-          exit "$failed"
+        run: python3 tests/native_batch.py hardlinks srt-current srt-bridge mountns bwrap capture interp lowvm namespaces
 
   session-checks:
     # Exercise account installation and guest services independently of
@@ -176,14 +139,10 @@ jobs:
         run: bash host/native_deps.sh
       - name: Build a fresh standalone system with service diagnostics
         run: NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Enroll disposable snapshot base
+        run: python3 -u tests/native.py prepare-seed
       - name: Check first boot, session bus and namespace isolation
-        run: |
-          failed=0
-          python3 -u tests/native_install.py || failed=1
-          for probe in accounts bus namespaces mountns hardlinks bwrap interp lowvm valve-wine wine-pe wine-game; do
-            python3 -u tests/native.py "$probe" || failed=1
-          done
-          exit "$failed"
+        run: python3 tests/native_batch.py install accounts wine-game hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
 
   valve-wine:
     runs-on: ubuntu-24.04
@@ -262,22 +221,18 @@ jobs:
             export USHERB_ELF_AUDIT="$RUNNER_TEMP/valve.elf"
           fi
           NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
-      - name: Verify X11 in a private desktop session
+      - name: Enroll disposable snapshot base
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
-        run: python3 tests/native.py x11
-      - name: Exercise guest TCP, DNS and HTTPS
+        run: python3 -u tests/native.py prepare-seed
+      - name: Verify X11 in a private desktop session and exercise guest TCP, DNS and HTTPS
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
-        run: python3 tests/native.py network
+        run: python3 tests/native_batch.py network x11
       - name: Check i386 IPC, robust locks and the signed Valve bootstrap
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' && steps.valve.outcome == 'success' }}
-        run: |
-          failed=0
-          python3 tests/native.py valve || failed=1
-          python3 tests/native.py multilib || failed=1
-          exit "$failed"
+        run: python3 tests/native_batch.py multilib valve
       - name: Verify the original Valve amd64 client entrypoints offline
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' && steps.valve.outcome == 'success' }}
-        run: python3 tests/steam64.py
+        run: python3 tests/native_batch.py steam64
       - name: Capture application startup and input with guest diagnostics
         if: ${{ !cancelled() && steps.diagnostic.outcome == 'success' }}
         env:
@@ -286,9 +241,7 @@ jobs:
           readelf -Wl /usr/lib/firefox/libxul.so
           readelf -W --dyn-syms /usr/lib/firefox/{firefox-bin,libxul.so} | grep gMozCrashReason || true
           failed=0
-          tests=(firefox-web windows firefox-browse qt-window kpty firefox firefox-url window-exit)
-          printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          for probe in "${tests[@]}"; do cat "build/$probe.log"; done
+          python3 tests/native_batch.py firefox-browse windows firefox-web qt-window kpty firefox firefox-url window-exit || failed=1
           # Lossless frames from fresh disposable profiles.
           for app in firefox-web firefox-browse firefox-second firefox-back address-first address-second unfocused-second unfocused-first unfocused-local unpainted-local unpainted-first unpainted-second windows windows-failed exit-failed qt-window qt-failed firefox-before firefox-address firefox-input firefox-url; do
             frame="build/native-$app.png"
@@ -323,6 +276,8 @@ jobs:
         run: bash host/native_deps.sh
       - name: Assemble a clean diagnostic machine without preinstalled Valve files
         run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Enroll disposable snapshot base
+        run: python3 -u tests/native.py prepare-seed
       - name: Follow the Steam window and restart on a persistent test disk
         run: |
           status=0
