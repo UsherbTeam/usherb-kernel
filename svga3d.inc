@@ -65,12 +65,12 @@
 #define SVGA_GMR_FRAMEBUFFER ((uint32_t)-2)
 #define SVGA_FIFO_FENCE 6
 #define SVGA_FIFO_3D_HWVERSION 7
-#define SVGA_FIFO_DEAD 16
 #define SVGA_FIFO_3D_HWVERSION_REVISED 17
+#define SVGA_FIFO_3D_CAPS 32
 #define SVGA_FIFO_GUEST_3D_HWVERSION 288
+#define SVGA3D_FIFO_CAPS_RECORD_DEVCAPS 0x100
 #define SVGA_FIFO_CAP_FENCE (1 << 0)
 #define SVGA_FIFO_CAP_3D_HWVERSION_REVISED (1 << 8)
-#define SVGA_FIFO_CAP_DEAD (1 << 10)
 #define SVGA3D_HWVERSION_WS8_B1 0x00020001
 #define SVGA3D_DEVCAP_3D 0
 
@@ -121,9 +121,23 @@ _Static_assert(((FB_MAX_BYTES + PAGE - 1) & ~(PAGE - 1u)) <= VERTEX_OFFSET &&
                (3 * FB3D_TRIANGLES + 6) * VERTEX_BYTES <= PAGE &&
                PIXEL_OFFSET + TARGET_WORDS * 4 <= FB_WINDOW, "3D VRAM layout");
 
-static int fifo_dead(uint32_t caps)
+/* On pre-GBOBJECTS devices capabilities are variable-length FIFO records
+ * in dwords. Check the entire record before accessing a pair. Register 16
+ * (SVGA_FIFO_DEAD) contains arbitrary host data, not a device error bit. */
+static int legacy_3d_enabled(void)
 {
-    return (caps & SVGA_FIFO_CAP_DEAD) && queue[SVGA_FIFO_DEAD];
+    unsigned end = SVGA_FIFO_GUEST_3D_HWVERSION;
+    for (unsigned pos = SVGA_FIFO_3D_CAPS; pos < end; ) {
+        unsigned length = queue[pos];
+        if (length < 2 || length > end - pos) return 0;
+        if (queue[pos + 1] == SVGA3D_FIFO_CAPS_RECORD_DEVCAPS) {
+            if (length & 1) return 0;
+            for (unsigned i = pos + 2; i < pos + length; i += 2)
+                if (queue[i] == SVGA3D_DEVCAP_3D) return queue[i + 1] == 1;
+        }
+        pos += length;
+    }
+    return 0;
 }
 
 static int failed3d;
@@ -138,7 +152,7 @@ static int render_caps(struct fb3d_frame *frame)
     if (!(frame->caps & SVGA_CAP_3D) || !reserve ||
         !(frame->fifo_caps & SVGA_FIFO_CAP_FENCE) ||
         device.vram_bytes < FB_WINDOW) return -95;
-    if (failed3d || fifo_dead(frame->fifo_caps)) return -5;
+    if (failed3d) return -5;
 
     if (frame->caps & SVGA_CAP_GBOBJECTS) {
         /* Modern hardware reports capabilities through the selector.
@@ -151,7 +165,7 @@ static int render_caps(struct fb3d_frame *frame)
                          ? SVGA_FIFO_3D_HWVERSION_REVISED : SVGA_FIFO_3D_HWVERSION;
         frame->hw_version = queue[index];
         if (frame->hw_version < SVGA3D_HWVERSION_WS8_B1 ||
-            frame->hw_version == UINT32_MAX) return -95;
+            frame->hw_version == UINT32_MAX || !legacy_3d_enabled()) return -95;
     }
     return 0;
 }
@@ -194,8 +208,7 @@ static void vertex3d(volatile uint32_t *v, int x, int y, int z, uint32_t rgb)
              VB3D,(base)+16,VERTEX_BYTES,0,0, \
              SVGA3D_PRIMITIVE_TRIANGLELIST,count,UINT32_MAX,0,0,0,0)
 
-static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
-                     uint32_t fifo_caps)
+static int submit_3d(unsigned count, uint32_t background, uint32_t sequence)
 {
     unsigned vertex_bytes = count * 3 * VERTEX_BYTES;
     unsigned total_bytes = vertex_bytes + 6 * VERTEX_BYTES;
@@ -255,7 +268,6 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
     /* The FIFO can drain before GPU work completes. A completed fence
        alone also does not establish that the readback produced pixels. */
     for (unsigned i = 0; i < 65536; ++i) {
-        if (fifo_dead(fifo_caps)) return -5;
         if (!reg(BUSY) && queue[SVGA_FIFO_FENCE] == sequence && empty()) {
             __asm__ volatile ("mfence" ::: "memory");
             pending = 0;
@@ -271,12 +283,21 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
 #undef SURFACE3D
 #undef PACKET3D
 
+/* Use ordinary user buffers. Exclude both display aliases explicitly,
+   including callers holding a separate, valid framebuffer mapping. */
+static int render_memory(unsigned long addr, unsigned long bytes, int writing)
+{
+    if (!addr || bytes > UINTPTR_MAX - addr ||
+        (addr < FB_KERNEL + FB_WINDOW && addr + bytes > FB_USER)) return 0;
+    return writing ? user_writable(addr, bytes) : user_ok(addr, bytes);
+}
+
 static int render_frame(struct fb3d_frame *frame)
 {
     if (frame->count > FB3D_TRIANGLES) return -22;
     unsigned vertex_count = frame->count * 3;
-    if (!user_ok(frame->vertices, vertex_count * sizeof(struct fb3d_vertex)) ||
-        !user_writable(frame->pixels, FB3D_BYTES)) return -14;
+    if (!render_memory(frame->vertices, vertex_count * sizeof(struct fb3d_vertex), 0) ||
+        !render_memory(frame->pixels, FB3D_BYTES, 1)) return -14;
     if (pending && !sync_fifo()) return -16;
     pending = 0;
     if (!empty()) return -5;
@@ -309,7 +330,7 @@ static int render_frame(struct fb3d_frame *frame)
     /* Clear old data before any DMA so a short write cannot expose a
        previous client's frame. The marker has a nonzero alpha byte. */
     for (unsigned i = 0; i < TARGET_WORDS; ++i) output[i] = 0;
-    int rc = submit_3d(frame->count, background, sequence, frame->fifo_caps);
+    int rc = submit_3d(frame->count, background, sequence);
     unsigned check = (FB3D_EDGE + CHECK_ROWS / 2) * FB3D_EDGE;
     if (rc || output[check + FB3D_EDGE / 2] != marker ||
         output[check + 2] != background) {
@@ -331,10 +352,18 @@ static int render_frame(struct fb3d_frame *frame)
 int svga_render_ioctl(unsigned long arg)
 {
     struct fb3d_frame frame;
-    if (!user_ok(arg, sizeof frame) || !user_writable(arg, sizeof frame)) return -14;
+    if (!render_memory(arg, sizeof frame, 0) ||
+        !render_memory(arg, sizeof frame, 1)) return -14;
     memcpy(&frame, (const void *)arg, sizeof frame);
     int rc = render_caps(&frame);
-    if (!rc && frame.count) rc = render_frame(&frame);
+    if (!rc && frame.count) {
+        /* Do not overwrite part of the returned tile with status fields. */
+        if (frame.pixels >= arg ? frame.pixels - arg < sizeof frame
+                                : arg - frame.pixels < FB3D_BYTES)
+            rc = -22;
+        else
+            rc = render_frame(&frame);
+    }
     memcpy((void *)arg, &frame, sizeof frame);
     return rc;
 }

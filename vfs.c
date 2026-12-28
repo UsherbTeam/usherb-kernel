@@ -40,7 +40,8 @@ enum {
 };
 enum kind {
     FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, URANDOM_NODE, COMMAND, LINK_NODE, PIPE_NODE,
-    PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE, INET_NODE
+    PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE, INET_NODE,
+    RENDER_NODE
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
        RDHUP = 0x2000 };
@@ -516,6 +517,7 @@ static const char *const commands[] = {
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }
 static int framebuffer(const char *p) { return EQ(p, "/dev/fb0"); }
+static int render_device(const char *p) { return EQ(p, USHERB_3D_DEVICE); }
 static int urandom(const char *p) { return EQ(p, "/dev/urandom"); }
 static int fd_dir(const char *p) { return EQ(p, "/dev/fd") || EQ(p, "/proc/self/fd"); }
 
@@ -642,7 +644,7 @@ static int is_directory(const char *p)
 #endif
     if (input_child(p)) return input_device(p) >= 0 ? -ENOTDIR : -ENOENT;
     size_t unused;
-    if (tty_device(p) || framebuffer(p) || urandom(p) || command(p) || package_file(p, &unused))
+    if (tty_device(p) || framebuffer(p) || render_device(p) || urandom(p) || command(p) || package_file(p, &unused))
         return -ENOTDIR;
     return archive_only ? -ENOENT : status(fs_is_dir(p));
 }
@@ -683,6 +685,17 @@ static int resolve(int at, const char *p, char *out, int how)
         }
 #endif
         if (n == 1 && *start == '.') continue;
+#ifdef NATIVE_DESKTOP
+        /* Some Linux tools (notably xkbcomp) hardcode /tmp instead of
+           honouring TMPDIR. Keep their entire namespace in the marked
+           user directory. The explicit /tmp/guest spelling stays valid. */
+        if (process_private_tmp() && EQ(out, "/tmp") &&
+            !(n == 5 && !memcmp(start, "guest", 5)) &&
+            !(n == 2 && !memcmp(start, "..", 2))) {
+            strcpy(out, DESKTOP_TMP);
+            used = sizeof(DESKTOP_TMP) - 1;
+        }
+#endif
         if (n == 2 && !memcmp(start, "..", 2)) {
 #ifdef NATIVE_DESKTOP
             if (followed && (EQ(out, DESKTOP_HOME) || EQ(out, DESKTOP_TMP))) return -EACCES;
@@ -719,6 +732,7 @@ static int resolve(int at, const char *p, char *out, int how)
         }
     }
 #ifdef NATIVE_DESKTOP
+    if (process_private_tmp() && EQ(out, "/tmp")) strcpy(out, DESKTOP_TMP);
     if (!desktop_visible(out)) return -EACCES;
 #endif
     return 0;
@@ -786,6 +800,7 @@ static int inspect(const char *path, size_t *size)
     /* Reserve the device name even without a display: O_CREAT must never
      * fall through to the data disk. Merely looking up fb0 does not switch modes. */
     if (framebuffer(path)) return display_ready() ? FB_NODE : -ENODEV;
+    if (render_device(path)) return display_vmware() ? RENDER_NODE : -ENODEV;
     if (command(path)) return COMMAND;
 #ifdef NATIVE_DESKTOP
     if (home_path(path)) {
@@ -897,6 +912,12 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
         else
 #endif
         TRY(status(fs_write(p, "")));
+    }
+    if (type == RENDER_NODE) {
+        /* Only the desktop controls the lifetime and mode of the display.
+           This fd holds no reference to scanout, even after dup or fork. */
+        if ((flags & (3 | TRUNC)) != 2) return -EACCES;
+        if (!display_active()) return -ENODEV;
     }
     if (type == FB_NODE) {
         /* One display reference per open description, shared by dup and fork. */
@@ -1046,6 +1067,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     }
 #endif
     if (!count && !(writing && f->kind == SOCKET_NODE)) return 0;
+    if (f->kind == RENDER_NODE) return -EINVAL;
     if (f->kind == FB_NODE) return fb_transfer(f, (unsigned char *)buf, count, writing);
 #ifdef NATIVE_DESKTOP
     if (pt_fd(f)) return pt_io(f, buf, count, writing);
@@ -1173,7 +1195,8 @@ static long vectored(int fd, unsigned long p, size_t count, int writing)
 
 static int unseekable(const struct file *f)
 {
-    return f->kind == TTY_NODE || f->kind == PIPE_NODE || f->kind == INPUT_NODE ||
+    return f->kind == RENDER_NODE || f->kind == TTY_NODE ||
+           f->kind == PIPE_NODE || f->kind == INPUT_NODE ||
            f->kind == SOCKET_NODE || f->kind == INET_NODE || f->kind == EPOLL_NODE || f->kind == EVENT_NODE;
 }
 
@@ -1269,6 +1292,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
     case URANDOM_NODE: s.mode = 0020444; s.rdev = 0x109; s.blksize = 4096; break;
     case FB_NODE: s.mode = 0020666; s.rdev = 29u << 8; s.blksize = 4096; break;
+    case RENDER_NODE: s.mode = 0020666; s.rdev = (240u << 8) | 1; break;
     case PIPE_NODE:
         s.mode = 0010600; s.dev = 2; s.blksize = 4096;
 #ifdef NATIVE_DESKTOP
@@ -1454,6 +1478,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         emit("ptmx", 0); emit("pts", 1);
 #endif
         if (display_ready()) emit("fb0", 0);
+        if (display_vmware()) emit("usherb3d", 0);
         emit("stdin", 0); emit("stdout", 0); emit("stderr", 0);
     }
     return 0;
@@ -1491,6 +1516,7 @@ static void emit_entry(const char *name, int is_dir)
 #endif
     if (listing.in_dev) {
         if (EQ(name, "fb0")) device = "/dev/fb0";
+        if (EQ(name, "usherb3d")) device = USHERB_3D_DEVICE;
         if (EQ(name, "null")) device = "/dev/null";
         if (EQ(name, "urandom")) device = "/dev/urandom";
         for (unsigned i = 0; i < COUNT(terminals); ++i)
@@ -1684,6 +1710,14 @@ static long terminal(int fd, unsigned request, unsigned long arg)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    if (f->kind == RENDER_NODE) {
+        /* No fbdev mode, drawing, memory mapping or raw command interface.
+           Kernel execution is serialized with display_release and modesets. */
+        if (request != USHERB_FB_3D) return -ENOTTY;
+        if ((f->flags & 3) != 2) return -EBADF;
+        if (!display_active()) return -ENODEV;
+        return svga_render_ioctl(arg);
+    }
     if (request == 0x5421) { /* FIONBIO */
         int on;
         if (!user_ok(arg, sizeof on)) return -EFAULT;
@@ -1984,7 +2018,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (process_uid() && (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE))
             return -EACCES;
         if (process_uid() && (b & 2) && !desktop_tree(p) && kind != NULL_NODE &&
-            kind != PIPE_NODE && kind != SHM_NODE && !proc_can_name(p)) return -EACCES;
+            kind != PIPE_NODE && kind != SHM_NODE && kind != RENDER_NODE &&
+            !proc_can_name(p)) return -EACCES;
 #endif
         if ((b & 1) && kind != DIR_NODE && kind != COMMAND &&
             !(kind == PACKAGE_NODE && pkg_exec(p))) {
@@ -2018,7 +2053,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (fifo_find(path) || guest_link_find(path)) return -EEXIST;
         if (pt_child(path)) return pt_device(path) ? -EEXIST : -EROFS;
 #endif
-        if (target || tty_device(path) || framebuffer(path) || urandom(path) || command(path) ||
+        if (target || tty_device(path) || framebuffer(path) || render_device(path) || urandom(path) || command(path) ||
             virtual_dir(path) || package_file(path, &unused)) return -EEXIST;
 #ifdef NATIVE_DESKTOP
         if (home_path(path)) return home_create(path, 1, b & ~runtime_umask());
@@ -2034,7 +2069,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #ifdef NATIVE_DESKTOP
         if (pt_child(path)) return pt_device(path) ? -EACCES : -ENOENT;
 #endif
-        if (target || tty_device(path) || framebuffer(path) || urandom(path) || command(path))
+        if (target || tty_device(path) || framebuffer(path) || render_device(path) || urandom(path) || command(path))
             return -EACCES;
         size_t unused;
         if (package_file(path, &unused)) return -EROFS;

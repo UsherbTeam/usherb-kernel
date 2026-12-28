@@ -16,7 +16,7 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session(home=None, video="vmware", expect_home=True, nat=False):
+def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False):
     args = (["-netdev", "user,id=nat0", "-device", "e1000,netdev=nat0,id=nic0"]
             if nat else ["-nic", "none"])
     args += ["-debugcon", "file:trace.bin"]
@@ -28,7 +28,7 @@ def session(home=None, video="vmware", expect_home=True, nat=False):
         if home and name == "Home":
             path, mode = home, "cache=writeback"
         args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
-    with boot(None, video=video, iso=None, network=args,
+    with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         banner = vm.expect(timeout=70)
         if "recovery console" in banner or "Package archive is invalid" in banner:
@@ -94,6 +94,7 @@ def resources():
         gl = vm.run("svga-gl; echo gl-rc=$?", "gl-rc=77", timeout=35)
         if "svga-gl unavailable" not in gl:
             raise AssertionError("Unexpected SVGA3D client status on QEMU")
+        vm.run("svga-guest", "svga-guest isolation OK", timeout=60)
         vm.run("fbtest info", "800x600 32bpp BGRX stride=3200")
         vm.run("elf32test", "elf32test OK", timeout=35)
         vm.run("elf32check", "elf32check OK", timeout=45)
@@ -161,7 +162,9 @@ def multilib():
 def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
-    cmd = "steam-probe --run" if download or reuse else "desktopuser --lib32 /opt/audit/steam"
+    # Use the X server for the primary online path, recheck client integrity
+    # directly on the same Home disk after a cold offline reboot.
+    cmd = "xsession --steam" if download else "steam-probe --run" if reuse else "desktopuser --lib32 /opt/audit/steam"
     offset = Path("trace.bin").stat().st_size
     vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
     vm.process.stdin.flush()
@@ -724,6 +727,11 @@ if __name__ == "__main__":
             application("firefox", online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
+        elif sys.argv[1:] == ["xwindow"]:
+            from xdesktop import run_xclock
+            with session() as vm:
+                run_xclock(vm)
+            (MACHINE.parent / "xwindow-ok").touch()
         elif sys.argv[1:] == ["x11"]:
             with session() as vm:
                 out = vm.run("xsession; echo x11-rc=$?", "X11 server and pixel readback OK", timeout=90)
@@ -733,9 +741,10 @@ if __name__ == "__main__":
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"
             subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
-            with session(disk, nat=True) as vm:
+            print("Steam observer KVM available:", os.access("/dev/kvm", os.R_OK | os.W_OK))
+            with session(disk, nat=True, prefer_kvm=True) as vm:
                 observe_steam(vm, download=True)
-            with session(disk) as vm:
+            with session(disk, prefer_kvm=True) as vm:
                 observe_steam(vm, reuse=True)
             print("Steam offline executable reuse OK")
         elif sys.argv[1:] == ["steam-fetch"]:

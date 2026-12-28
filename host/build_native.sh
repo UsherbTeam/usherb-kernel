@@ -6,6 +6,7 @@ make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
     test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
 readelf -Wl build/usherb.elf
 python3 tests/steam_pins.py
+gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/svga_guest.c -o build/svga-guest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -o build/svga-gl
 gcc -O2 -Wall -Wextra tests/svga_gl.c -o build/svga-gl-test
 ./build/svga-gl-test

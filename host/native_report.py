@@ -47,6 +47,8 @@ def report():
               + ("PASS" if (BUILD / "qt-window-ok").is_file() else "UNCONFIRMED"),
               "Early close and unsaved editor data     "
               + ("PASS" if (BUILD / "window-exit-ok").is_file() else "UNCONFIRMED"),
+              "Ubuntu X clock in a desktop window     "
+              + ("PASS" if (BUILD / "xwindow-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
               + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
               "Steam is not bundled. The optional steam-probe does not test login or gameplay.",

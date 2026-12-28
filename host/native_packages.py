@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("svga-gl", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+    for binary in ("svga-guest", "svga-gl", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",

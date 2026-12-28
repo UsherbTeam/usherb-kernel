@@ -244,9 +244,11 @@ class Console:
 
 
 @contextmanager
-def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", network=None):
+def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", network=None, prefer_kvm=False):
+    use_kvm = prefer_kvm and os.access("/dev/kvm", os.R_OK | os.W_OK)
     args = [
-        "qemu-system-x86_64", "-machine", "pc", "-vga", video, "-accel", "tcg", "-cpu", "qemu64,+rdrand", "-m", memory,
+        "qemu-system-x86_64", "-machine", "pc", "-vga", video, "-accel", "kvm" if use_kvm else "tcg",
+        "-cpu", "host" if use_kvm else "qemu64,+rdrand", "-m", memory,
         "-boot", "order=d" if iso else "order=c", "-display", "none",
         "-monitor", "none", "-serial", "stdio",
         "-qmp", "unix:monitor.sock,server=on,wait=off",

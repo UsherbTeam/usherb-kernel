@@ -5,6 +5,7 @@
 
 #ifdef NATIVE_DESKTOP
 int process_uid(void);
+int process_private_tmp(void);
 #else
 static inline int process_uid(void) { return 0; }
 static inline int process_uid_at(unsigned slot) { (void)slot; return 0; }

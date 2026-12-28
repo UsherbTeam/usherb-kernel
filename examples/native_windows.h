@@ -173,7 +173,8 @@ static void native_request_close(int i)
      * a close target. Coalesce early clicks, then issue one normal close.
      * A client may still need its window to display a Save dialog. */
     struct native_window *w = &native[i];
-    w->pending_close = w->status != NULL;
+    /* X11 has a close target in the supervisor before the client maps. */
+    w->pending_close = w->status != NULL && i != NATIVE_X && i != NATIVE_STEAM;
     if (!w->pending_close) linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
 }
 

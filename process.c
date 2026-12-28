@@ -81,6 +81,7 @@ int process_uid_at(unsigned slot)
     return desktop_user[tasks[slot].leader] ? DESKTOP_UID : 0;
 }
 int process_uid(void) { return process_uid_at(active); }
+int process_private_tmp(void) { return desktop_user[current.leader] == 2; }
 #endif
 static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
@@ -910,6 +911,11 @@ static long invoke(struct regs *r)
     long rc;
     switch (nr) {
 #ifdef NATIVE_DESKTOP
+    case USHERB_PRIVATE_TMP:
+        if (process_uid() != DESKTOP_UID) return -1;
+        if (has_siblings()) return -16;
+        desktop_user[current.leader] = 2;
+        return 0;
     case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1);
     case USHERB_ENTER_WINDOW:
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;

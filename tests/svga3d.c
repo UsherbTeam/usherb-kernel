@@ -142,6 +142,9 @@ int main(void)
     assert(normalized(-1024) == 0xbf800000 && normalized(0) == 0);
     assert(normalized(1024) == 0x3f800000 && normalized(1) == 0x3a800000);
     assert(svga_render_ioctl(0) == -14);
+    assert(svga_render_ioctl(UINTPTR_MAX - 2) == -14);
+    assert(svga_render_ioctl(FB_USER) == -14);
+    assert(svga_render_ioctl(FB_KERNEL) == -14);
     assert(request() == -95);
     port = 0x1050;
     device = (struct svga_info){0,0,sizeof ring,sizeof vram};
@@ -160,6 +163,18 @@ int main(void)
     assert(request() == -95);
     ring[4] |= 1 << 8;
     ring[17] = 0x20001;
+    ring[4] |= 1 << 10;
+    ring[16] = UINT32_MAX; /* reserved for arbitrary host data */
+    ring[32] = 257;
+    assert(request() == -95);
+    ring[32] = 3;
+    ring[33] = 0x100;
+    assert(request() == -95);
+    ring[32] = 4;
+    ring[34] = 0;
+    ring[35] = 0;
+    assert(request() == -95);
+    ring[35] = 1;
     assert(!request() && !frame.fence && !batches);
     registers[CAPS] |= SVGA_CAP_GBOBJECTS;
     assert(request() == -95);
@@ -175,6 +190,8 @@ int main(void)
     frame.count = FB3D_TRIANGLES;
     assert(request() == -14);
     frame.vertices = (uintptr_t)vertices;
+    frame.pixels = (uintptr_t)&frame;
+    assert(request() == -22);
     frame.pixels = (uintptr_t)pixels;
     vertices[0].x = -1025;
     assert(request() == -22 && !batches);

@@ -72,7 +72,10 @@ EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
     if (dpy != DISPLAY) return egl_fail(EGL_BAD_DISPLAY);
     if (display_fd < 0) {
         struct fb3d_frame caps = {0};
-        int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+        /* Desktop clients only use the render node. A standalone root
+           diagnostic can own the display while running from the console. */
+        int fd = open(USHERB_3D_DEVICE, O_RDWR | O_CLOEXEC);
+        if (fd < 0 && !geteuid()) fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
         if (fd < 0) return egl_fail(EGL_NOT_INITIALIZED);
         if (ioctl(fd, USHERB_FB_3D, &caps)) {
             close(fd);

@@ -38,29 +38,34 @@ jobs:
             case "$drive" in *-flat.vmdk) continue ;; esac
             qemu-img info -f vmdk "$drive"
           done
-      - name: Check X11 in the release image
-        run: python3 tests/native.py x11
+      - name: Check the X server, real X11 desktop client and both Linux ABIs
+        id: smoke
+        run: |
+          failed=0
+          python3 tests/native.py x11 && python3 tests/native.py xwindow || failed=1
+          python3 tests/native.py multilib || failed=1
+          exit "$failed"
       - name: Execute each distribution ELF in Usherb without networking
         id: versions
         run: python3 tests/native.py
       - name: Check RAM above 4 GiB, System V IPC and persistent storage
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         id: resources
         run: python3 tests/native.py resources
       - name: Verify uShell 2, its wallpaper and classic mode
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         id: theme
         run: python3 tests/native.py theme
       - name: Install and operate a Qt 6 Widgets application on the standalone guest
         id: counter
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         run: python3 tests/native.py counter
       - name: Exercise guest graphics with real input and capture the screen
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         run: |
           failed=0
-          printf '%s\n' network firefox-web windows steam-fetch firefox-browse qt-window firefox firefox-url multilib kate dolphin konsole window-exit | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
-          cat build/{network,firefox-web,windows,steam-fetch,firefox-browse,qt-window,kate,dolphin,konsole,firefox,firefox-url,multilib,window-exit}.log
+          printf '%s\n' network firefox-web windows steam-fetch firefox-browse qt-window firefox firefox-url kate dolphin konsole window-exit | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
+          cat build/{network,firefox-web,windows,steam-fetch,firefox-browse,qt-window,kate,dolphin,konsole,firefox,firefox-url,window-exit}.log
           exit "$failed"
       - name: Save actual desktop frames
         if: always()
@@ -74,7 +79,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Record actual application probe results
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         id: report
         run: python3 host/native_report.py
       - name: Save uShell 2 screenshot

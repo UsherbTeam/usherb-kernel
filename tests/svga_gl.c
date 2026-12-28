@@ -8,11 +8,14 @@
 #include <unistd.h>
 #include "../fb3d.h"
 
-static int enabled, draws, complete;
+static int enabled, draws, complete, render_open = 1, raw_opens;
+static uid_t mock_geteuid(void) { return 1000; }
 static int mock_open(const char *path, int flags)
 {
-    assert(!strcmp(path, "/dev/fb0") && (flags & O_RDWR));
-    return 17;
+    assert(flags & O_RDWR);
+    if (!strcmp(path, "/dev/fb0")) { ++raw_opens; return 17; }
+    assert(!strcmp(path, USHERB_3D_DEVICE));
+    return render_open ? 17 : -1;
 }
 
 static int mock_close(int fd) { assert(fd == 17); return 0; }
@@ -34,10 +37,12 @@ static int mock_ioctl(int fd, unsigned long op, struct fb3d_frame *f)
     return 0;
 }
 
+#define geteuid mock_geteuid
 #define open mock_open
 #define close mock_close
 #define ioctl mock_ioctl
 #include "../examples/svga_egl.c"
+#undef geteuid
 #undef open
 #undef close
 #undef ioctl
@@ -48,6 +53,10 @@ int main(void)
     assert(!eglInitialize(d, NULL, NULL));
     assert(eglGetError() == EGL_NOT_INITIALIZED && eglGetError() == EGL_SUCCESS);
     enabled = 1;
+    render_open = 0;
+    assert(!eglInitialize(d, NULL, NULL) && !raw_opens);
+    assert(eglGetError() == EGL_NOT_INITIALIZED);
+    render_open = 1;
     assert(eglInitialize(d, NULL, NULL));
     EGLConfig cfg;
     EGLint n;

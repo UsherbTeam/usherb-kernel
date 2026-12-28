@@ -95,6 +95,30 @@ static int mirror(Display *d, struct desktop_surface *s)
         XDestroyImage(img);
         return -1;
     }
+    if (!s->sequence) {
+        /* Do not report the X server's empty background as an app frame. */
+        const unsigned *pixels = (const unsigned *)img->data;
+        unsigned index = 1;
+        while (index < DESKTOP_W*DESKTOP_H && pixels[index] == pixels[0]) ++index;
+        if (index == DESKTOP_W*DESKTOP_H) { XDestroyImage(img); return 0; }
+        Window p, r, *children = NULL;
+        unsigned n = 0;
+        int viewable = 0;
+        if (XQueryTree(d, root, &r, &p, &children, &n)) {
+            for (unsigned i = 0; i < n; ++i) {
+                XWindowAttributes attr;
+                if (XGetWindowAttributes(d, children[i], &attr) &&
+                    attr.map_state == IsViewable && attr.class == InputOutput &&
+                    attr.width > 1 && attr.height > 1) {
+                    viewable = 1;
+                    fprintf(stderr, "X11 mapped window %dx%d\n", attr.width, attr.height);
+                    break;
+                }
+            }
+        }
+        if (children) XFree(children);
+        if (!viewable) { XDestroyImage(img); return 0; }
+    }
     if (!s->sequence || memcmp(s->pixels, img->data, sizeof s->pixels)) {
         desktop_begin(s);
         memcpy(s->pixels, img->data, sizeof s->pixels);
@@ -102,6 +126,40 @@ static int mirror(Display *d, struct desktop_surface *s)
     }
     XDestroyImage(img);
     return 0;
+}
+
+static void close_windows(Display *d)
+{
+    Atom protocols = XInternAtom(d, "WM_PROTOCOLS", False);
+    Atom close = XInternAtom(d, "WM_DELETE_WINDOW", False);
+    Window root, parent, *children = NULL;
+    unsigned n = 0;
+    if (!XQueryTree(d, DefaultRootWindow(d), &root, &parent, &children, &n)) return;
+    for (unsigned i = 0; i < n; ++i) {
+        XEvent e = {0};
+        e.xclient.type = ClientMessage;
+        e.xclient.window = children[i];
+        e.xclient.message_type = protocols;
+        e.xclient.format = 32;
+        e.xclient.data.l[0] = close;
+        e.xclient.data.l[1] = CurrentTime;
+        XSendEvent(d, children[i], False, NoEventMask, &e);
+    }
+    if (children) XFree(children);
+    XFlush(d);
+}
+
+static void stop_group(pid_t leader)
+{
+    if (leader <= 1 || getpgrp() == leader) return;
+    for (int i = 0; i < 80; ++i) {
+        waitpid(leader, NULL, WNOHANG);
+        if (kill(-leader, 0) < 0 && errno == ESRCH) return;
+        if (i == 40) kill(-leader, SIGTERM);
+        usleep(30000);
+    }
+    kill(-leader, SIGKILL);
+    while (waitpid(leader, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 static int application(Display *d, struct desktop_surface *s, int fd, int steam)
@@ -114,6 +172,7 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
+        if (setpgid(0, 0)) { perror("X client process group"); _exit(126); }
         if (steam)
             execl("/usr/bin/steam-probe", "steam-probe", "--run", NULL);
         else
@@ -122,17 +181,25 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         perror("X client");
         _exit(126);
     }
+    if (setpgid(pid, pid) && getpgid(pid) != pid) {
+        stop(pid);
+        return 1;
+    }
     int result = 0;
     for (;;) {
         int status;
         pid_t rc = waitpid(pid, &status, WNOHANG);
-        if (rc == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        if (rc == pid) {
+            stop_group(pid);
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
         if (rc < 0 && errno != EINTR) return 1;
         if (s && mirror(d, s)) { result = 1; break; }
         struct pollfd p = {fd, POLLIN, 0};
         if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 && input(d, fd)) break;
     }
-    stop(pid);
+    close_windows(d);
+    stop_group(pid);
     return result;
 }
 
@@ -168,25 +235,47 @@ int main(int argc, char **argv)
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
+    if (syscall(USHERB_PRIVATE_TMP) != 0) { perror("private /tmp"); return 1; }
     const char *display = steam ? ":0" : ":1";
     if (setenv("DISPLAY", display, 1)) return 1;
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC)) return 1;
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
-        execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-nolock",
+        close(ready[0]);
+        char notify[32];
+        snprintf(notify, sizeof notify, "%d", ready[1]);
+        if (fcntl(ready[1], F_SETFD, 0)) _exit(126);
+        /* X.Org -displayfd notifies us once the local sockets and
+           keyboard are ready. Unlike -nolock this also works as uid 1000. */
+        execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
+    close(ready[1]);
     int result = 1, status;
-    for (int i = 0; i < 300; i++) {
-        usleep(100000);
+    char line[2] = {0};
+    unsigned bytes = 0;
+    for (int i = 0; i < 600; i++) {
+        struct pollfd note = { ready[0], POLLIN, 0 };
+        int n = poll(&note, 1, 100);
+        if (n < 0 && errno == EINTR) continue;
         if (waitpid(pid, &status, WNOHANG) == pid) {
             fprintf(stderr, "Xvfb exited with wait status %d\n", status);
             return 1;
         }
+        if (!n) continue;
+        if (n < 0) break;
+        ssize_t got = read(ready[0], line + bytes, sizeof line - bytes);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        bytes += (unsigned)got;
+        if (bytes < sizeof line) continue;
+        if (line[0] != display[1] || line[1] != '\n') break;
         Display *d = XOpenDisplay(display);
-        if (!d) continue;
+        if (!d) { fputs("XOpenDisplay failed after server readiness\n", stderr); break; }
         struct ucred peer;
         socklen_t len = sizeof peer;
         int sock = ConnectionNumber(d);
@@ -203,6 +292,7 @@ int main(int argc, char **argv)
         XCloseDisplay(d);
         break;
     }
+    close(ready[0]);
     stop(pid);
     return result;
 }

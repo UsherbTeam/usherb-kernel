@@ -121,6 +121,15 @@ static int verify(void)
     void *result;
     CHECK(!pthread_create(&thread, NULL, worker, &st));
     CHECK(!pthread_join(thread, &result) && result == &st);
+    /* X11 needs writable hard-coded /tmp paths. These must stay inside
+       the same private subtree as an explicit TMPDIR. */
+    CHECK(!syscall(USHERB_PRIVATE_TMP));
+    snprintf(path, sizeof path, DESKTOP_TMP "/other-%d", (int)getpid());
+    fd = open(target, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && !close(fd));
+    CHECK(!stat(path, &st) && st.st_uid == DESKTOP_UID);
+    CHECK(!unlink(path) && stat(target, &st) < 0 && errno == ENOENT);
+    CHECK(open("/home/desktop", O_RDONLY | O_DIRECTORY) < 0);
     puts("desktopuser OK");
     return 0;
 }

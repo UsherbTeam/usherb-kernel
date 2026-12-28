@@ -7,6 +7,7 @@ extracts an archive tree, and distributes only hashes and sizes.
 """
 import hashlib
 import os
+import shutil
 from pathlib import Path
 import subprocess as sp
 import tempfile
@@ -142,8 +143,36 @@ def inspect(work, name, data):
     return arch, name, len(data), digest
 
 
+def inspect_dependencies(work, archive, member, name, needed):
+    """Report dependencies of libraries loaded at runtime, never execute them."""
+    directory, _, soname = name.rpartition("/")
+    if directory not in ("steamrt64", "ubuntu12_32", "ubuntu12_64"):
+        return
+    if soname not in ("steamui.so", "steamclient.so", "libcef.so", "friendsui.so",
+                      "vgui2_s.so", "libaudio.so", "libvideo.so", "chromehtml.so"):
+        return
+    if not 52 <= member.file_size <= 512 << 20:
+        return
+    obj = work / "dependency.so"
+    with archive.open(member) as src:
+        head = src.read(32)
+        # Some bridge payloads are symbolic links to the previous runtime.
+        if head[:4] != b"\x7fELF" or head[5:7] != b"\x01\x01":
+            return
+        arch, _ = ABI[head[4], int.from_bytes(head[18:20], "little")]
+        with obj.open("wb") as out:
+            out.write(head)
+            shutil.copyfileobj(src, out)
+    info = sp.check_output(["readelf", "-Wd", obj], text=True,
+                           env=dict(os.environ, LC_ALL="C"))
+    needed[arch].update(line.split("[", 1)[1].split("]", 1)[0]
+                        for line in info.splitlines() if "(NEEDED)" in line)
+    obj.unlink()
+
+
 def collect():
     records = set()
+    needed = {"i386": set(), "amd64": set()}
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         path = work / "archive.zip"
@@ -155,6 +184,7 @@ def collect():
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
                     if name not in PROGRAMS and name not in SCRIPTS:
+                        inspect_dependencies(work, archive, member, name, needed)
                         continue
                     if name in seen:
                         raise ValueError(f"Duplicate Valve ZIP member: {name}")
@@ -166,6 +196,9 @@ def collect():
                     record = inspect(work, name, archive.read(member))
                     if record:
                         records.add(record)
+    for arch, libs in needed.items():
+        if libs:
+            print("Steam library DT_NEEDED", arch, *sorted(libs))
     return sorted(records)
 
 

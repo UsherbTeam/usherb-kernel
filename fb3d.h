@@ -3,7 +3,11 @@
 #define USHERB_FB3D_H
 #include <stdint.h>
 
-/* _IOWR('U', 2, struct fb3d_frame), on a writable /dev/fb0 fd.
+/* The render node only exists on VMware SVGA II and requires an existing
+ * display owner. It cannot change video modes, map or read scanout. */
+#define USHERB_3D_DEVICE "/dev/usherb3d"
+
+/* _IOWR('U', 2, struct fb3d_frame), on an O_RDWR render fd or writable /dev/fb0.
  * Zero triangles queries capabilities only. Success on a nonempty frame
  * means that a device fence and the hidden depth test both passed. */
 #define USHERB_FB_3D 0xc0285502u
