@@ -247,6 +247,7 @@ int tty_ready(void) {
             return 1;
         }
         if (c == 3 || c == 21) {
+            if (!tty_echo) memset(tty.line, 0, sizeof tty.line);
             tty.end = 0;
             console_write(c == 3 ? "^C\n" : "^U\n");
             tty.line[tty.end++] = '\n';
@@ -256,6 +257,7 @@ int tty_ready(void) {
         if (c == '\n' || c == 4) {
             console_putc('\n');
             if (tty.full) {
+                if (!tty_echo) memset(tty.line, 0, sizeof tty.line);
                 console_write("Input too long. Line discarded.\n");
                 tty.end = 0;
             }

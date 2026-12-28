@@ -120,6 +120,24 @@ static void enroll(int root)
     explicit_bzero(&work, sizeof work);
 }
 
+static void records(int install)
+{
+    char data[512], disk[512];
+    snprintf(data, sizeof data, "root:x:0:0:root:/home/desktop:/bin/bash\n"
+             "%s:x:1000:1000:Desktop:" DESKTOP_HOME ":/bin/bash\n", user);
+    if (install) save("/etc/passwd", data, 0);
+    load("/etc/passwd", disk, sizeof disk);
+    if (strcmp(data, disk)) stopped("Incorrect account names on the system disk.");
+    snprintf(data, sizeof data, "root:x:0:\n%s:x:1000:\n", user);
+    if (install) save("/etc/group", data, 0);
+    load("/etc/group", disk, sizeof disk);
+    if (strcmp(data, disk)) stopped("Incorrect groups on the system disk.");
+    load("/etc/machine-id", disk, sizeof disk);
+    if (strlen(disk) != 33 || strspn(disk, "0123456789abcdef") != 32 ||
+        disk[32] != '\n' || strspn(disk, "0") == 32)
+        stopped("Invalid machine ID on the system disk.");
+}
+
 static void setup(void)
 {
     puts("\n  Usherb Native   |   System installation\n"
@@ -142,11 +160,7 @@ static void setup(void)
     for (int i = 0; i < 16; ++i) snprintf(data + 2*i, 3, "%02x", id[i]);
     strcpy(data + 32, "\n");
     save("/etc/machine-id", data, 0);
-    snprintf(data, sizeof data, "root:x:0:0:root:/home/desktop:/bin/bash\n"
-             "%s:x:1000:1000:Desktop:" DESKTOP_HOME ":/bin/bash\n", user);
-    save("/etc/passwd", data, 0);
-    snprintf(data, sizeof data, "root:x:0:\n%s:x:1000:\n", user);
-    save("/etc/group", data, 0);
+    records(1);
     snprintf(data, sizeof data, "root:%s" TAIL "%s:%s" TAIL, hashes[1], user, hashes[0]);
     save(SHADOW, data, 1);
     explicit_bzero(data, sizeof data);
@@ -180,6 +194,7 @@ int main(void)
     if (getuid() || geteuid()) return 1;
     setbuf(stdout, NULL);
     accounts();
+    records(0);
     int root = 0;
     for (;;) {
         char name[LOGIN_MAX + 1], pass[PASS_MAX + 1] = {0};

@@ -22,9 +22,10 @@ if [[ @NATIVE_DESKTOP@ = 1 ]]; then
         [[ -d "$d" ]] || mkdir "$d"
     done
     umask "$saved_umask"
-    # This is the last stage on Native. A failed login must never fall
-    # through to the development image's unauthenticated Bash.
-    exec /usr/bin/usherb-login
-    exit 111
+    # Keep stage 2 as a trusted parent. runit treats status 111 as a
+    # restart request, which could give a stale console process access
+    # to the next login. Always shut down when this session ends.
+    /usr/bin/usherb-login
+    exit 0
 fi
 exec /bin/bash --noprofile --norc --noediting -i

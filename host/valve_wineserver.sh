@@ -51,6 +51,7 @@ cat >wine/.git/info/sparse-checkout <<'PATHS'
 /include/
 /tools/config.guess
 /tools/config.sub
+/tools/make_requests
 /tools/install-sh
 /aclocal.m4
 /configure.ac
@@ -95,6 +96,11 @@ autoconf
     --without-mingw --without-x --without-freetype --without-vulkan \
     > ../configure.log 2>&1 || { tail -100 ../configure.log >&2; exit 1; }
 ./config.status include/config.h
+# Valve's make/rules-wine-requests.mk regenerates all three headers from
+# server/protocol.def on top of the checked-in protocol version. The stored
+# headers alone predate Proton's CPU topology requests in this revision.
+perl tools/make_requests
+grep -q '^struct cpu_topology_override' include/wine/server_protocol.h
 # Use Valve's source list and Unicode path definitions. The Unix compile
 # definitions match tools/makedep.c. This build never substitutes a host Wine.
 cat >../component.mk <<'RULES'

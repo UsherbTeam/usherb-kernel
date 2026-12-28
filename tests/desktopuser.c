@@ -15,7 +15,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "../desktop.h"
+#include "../examples/desktop_account.h"
 #include "../online.h"
 
 static int failed(int line)
@@ -298,7 +298,9 @@ int main(int argc, char **argv)
     CHECK(identity());
     if (exec) return exec_test();
     /* Never forward root's environment, Wayland descriptors or X11 settings. */
-    char *env[] = { "HOME=" DESKTOP_HOME, "USER=desktop", "LOGNAME=desktop",
+    struct desktop_account account;
+    CHECK(!desktop_account_read(&account));
+    char *env[] = { "HOME=" DESKTOP_HOME, account.user, account.logname,
                     "TMPDIR=" DESKTOP_TMP, "XDG_RUNTIME_DIR=" DESKTOP_TMP,
                     "PATH=/usr/bin:/bin", "SHELL=/bin/bash", "LANG=C",
                     lib32 ? "LD_LIBRARY_PATH=/lib32" : NULL, NULL };

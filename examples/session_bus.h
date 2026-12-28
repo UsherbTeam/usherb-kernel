@@ -16,7 +16,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "../desktop.h"
+#include "desktop_account.h"
 
 #define SESSION_KEY "DBUS_SESSION_BUS_ADDRESS="
 
@@ -54,6 +54,8 @@ static int bus_stop(pid_t pid)
 
 static pid_t bus_tool(char **args, char *env_address, int *reader)
 {
+    struct desktop_account account;
+    if (desktop_account_read(&account)) return -1;
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return -1;
     pid_t parent = getpid(), pid = fork();
@@ -65,7 +67,7 @@ static pid_t bus_tool(char **args, char *env_address, int *reader)
         char *env[] = {
             "PATH=/usr/bin:/bin", "HOME=" DESKTOP_HOME, "LANG=C",
             "XDG_RUNTIME_DIR=" DESKTOP_TMP, "TMPDIR=" DESKTOP_TMP,
-            "USER=desktop", "LOGNAME=desktop", env_address, NULL
+            account.user, account.logname, env_address, NULL
         };
         execve(args[0], args, env);
         perror(args[0]);

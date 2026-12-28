@@ -27,6 +27,7 @@ jobs:
       - name: Assemble a standalone VMware machine
         id: image
         env:
+          NATIVE_INSTALL_TARGET: build/install.iso
           NATIVE_DIAGNOSTICS: ${{ inputs.diagnostics && '1' || '0' }}
         run: |
           echo "version=$(python3 host/version.py)" >> "$GITHUB_OUTPUT"
@@ -40,6 +41,9 @@ jobs:
             case "$drive" in *-flat.vmdk) continue ;; esac
             qemu-img info -f vmdk "$drive"
           done
+      - name: Install from CD, verify refusal cases and boot the installed disk
+        id: installation
+        run: python3 -u tests/native_install.py
       - name: Verify the interactive installer, login and unprivileged user after reboot
         id: accounts
         run: python3 -u tests/native.py accounts
@@ -96,7 +100,9 @@ jobs:
       - name: Record actual application probe results
         if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         id: report
-        run: python3 host/native_report.py
+        run: |
+          python3 host/native_report.py
+          cp -r build/native/{qt-notices,usherb.tar.gz,SOURCES.txt,native-checks.txt} build/native-setup/
       - name: Save uShell 2 screenshot
         if: ${{ !cancelled() && steps.theme.outcome == 'success' }}
         uses: actions/upload-artifact@v7
@@ -110,6 +116,16 @@ jobs:
         with:
           name: usherb-native-vmware-${{ steps.image.outputs.version }}
           path: build/native/
+          compression-level: 4
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the tested VMware installer and marked blank disk
+        if: ${{ success() && !inputs.diagnostics && steps.installation.outcome == 'success' && steps.report.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: usherb-native-installer-${{ steps.image.outputs.version }}
+          path: build/native-setup/
           compression-level: 4
           if-no-files-found: error
           retention-days: 14

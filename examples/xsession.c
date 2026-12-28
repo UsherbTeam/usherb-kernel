@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "../desktop.h"
+#include "desktop_account.h"
 
 /* A bridged display owns one desktop. Describe its usable client area
  * in EWMH coordinates so clients can place transient windows even without
@@ -289,23 +289,27 @@ int main(int argc, char **argv)
             return 1;
         }
         /* Drop the privileged launch environment too. */
-        if (clearenv() || setenv(DESKTOP_SURFACE_FD, "3", 1) ||
+        struct desktop_account account;
+        if (clearenv() || desktop_account_read(&account) ||
+            setenv(DESKTOP_SURFACE_FD, "3", 1) ||
             setenv(DESKTOP_INPUT_FD, "4", 1) ||
-            setenv("HOME", DESKTOP_HOME, 1) || setenv("USER", "desktop", 1) ||
-            setenv("LOGNAME", "desktop", 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
+            setenv("HOME", DESKTOP_HOME, 1) || setenv("USER", account.user + strlen("USER="), 1) ||
+            setenv("LOGNAME", account.logname + strlen("LOGNAME="), 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
             setenv("XDG_RUNTIME_DIR", DESKTOP_TMP, 1) || setenv("TMPDIR", DESKTOP_TMP, 1) ||
             desktop_attach(&surface, &fd) != 1) {
             fputs("X11 private surface unavailable\n", stderr);
             return 1;
         }
-    } else if (getuid() == 0) {
+    }
+    int handoff = desktop_prepare_launch();
+    if (handoff < 0 || (handoff && window)) { perror("private /tmp"); return 1; }
+    if (handoff) {
         execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
               steam ? "--steam" : glinfo ? "--glinfo" : (char *)NULL, (char *)NULL);
         perror("desktopuser");
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
-    if (syscall(USHERB_PRIVATE_TMP) != 0) { perror("private /tmp"); return 1; }
     const char *display = steam ? ":0" : glinfo ? ":2" : ":1";
     if ((steam || glinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;

@@ -20,8 +20,8 @@ def send(vm, data):
 
 def require_hidden(vm, value, prompt):
     send(vm, value)
-    result = vm.expect(prompt, timeout=100)
-    if value.decode() in result:
+    result = vm.expect(prompt, timeout=100, sensitive=True)
+    if any(value[i:i+7].decode() in result for i in range(len(value)-6)):
         raise AssertionError("Password was echoed")
 
 
@@ -90,6 +90,7 @@ def test(session, machine):
         for cmd, expected in (
                 (b"id -u", "1000"),
                 (b"echo $USER", USER),
+                (b"desktopuser /usr/bin/id -un", USER),
                 (b"echo $HOME", "/home/guest"),
                 (b"if read pw < /etc/shadow; then echo exposed; else echo protected; fi", "protected"),
                 (b"if echo hi > /etc/passwd; then echo changed; else echo protected; fi", "protected"),
@@ -107,4 +108,7 @@ def test(session, machine):
         vm.expect(b"native exit /usr/bin/svga-window status=19712\r\n", timeout=60)
         send(vm, b"")
         vm.expect(prompt, timeout=30)
+        send(vm, b"sleep 60 & exit 111")
+        tail = vm.expect(b"Usherb halted.\r\n", timeout=45)
+        assert "usherb login:" not in tail and "recovery console" not in tail
     print("Installer rejected invalid credentials, protected secrets and kept UID 1000 after restart")

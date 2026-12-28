@@ -272,12 +272,14 @@ static size_t hash_program(const char *path, char digest[65])
 
 static int launch(char *program, int amd64, int bootstrap, char *bus_env)
 {
+    struct desktop_account account;
+    CHECK(!desktop_account_read(&account));
     char *args[] = {program, NULL};
     /* desktopuser dropped inherited credentials and descriptors. Keep root's
      * session environment out of the child, including loader overrides. */
     char *env[] = {
         "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
-        "USER=desktop", "LOGNAME=desktop", "LANG=en_US.UTF-8", "DISPLAY=:0",
+        account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
         "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11", bus_env,
         "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT,
@@ -363,7 +365,9 @@ int main(int argc, char **argv)
         puts("steam-probe --check | --run  verify installer or start Steam");
         return 2;
     }
-    if (!getuid()) {
+    int handoff = desktop_prepare_launch();
+    CHECK(handoff >= 0);
+    if (handoff) {
         execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/steam-probe",
               run ? "--run" : "--check", NULL);
         perror("desktopuser");
@@ -384,7 +388,6 @@ int main(int argc, char **argv)
     if (run) {
         /* Breakpad uses an absolute /tmp/dumps even with TMPDIR set.
          * Cover both direct launches and forks from the X11 session. */
-        CHECK(!syscall(USHERB_PRIVATE_TMP));
         CHECK(!mkdir("/tmp/dumps", 0700) || errno == EEXIST);
         struct stat st;
         CHECK(!lstat("/tmp/dumps", &st) && S_ISDIR(st.st_mode) &&

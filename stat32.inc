@@ -54,9 +54,13 @@ long vfs_legacy_stat(unsigned nr, unsigned long arg, unsigned long dst)
     TRY(file_info(path, &s, nr == 107));
     if (s.ino > UINT32_MAX || s.size > INT32_MAX || s.blocks > UINT32_MAX ||
         s.links > UINT16_MAX) return -75; /* EOVERFLOW */
+    /* Linux v6.12 include/linux/highuid.h (high2lowuid/high2lowgid).
+       Never truncate e.g. namespace ID 65536 to legacy UID 0. */
     struct stat_32 result = {
         .dev = s.dev, .ino = s.ino, .mode = s.mode, .links = s.links,
-        .uid = s.uid, .gid = s.gid, .rdev = s.rdev, .size = s.size,
+        .uid = s.uid > UINT16_MAX ? 65534 : s.uid,
+        .gid = s.gid > UINT16_MAX ? 65534 : s.gid,
+        .rdev = s.rdev, .size = s.size,
         .blksize = s.blksize, .blocks = s.blocks
     };
     for (unsigned i = 0; i < 6; ++i) result.times[i] = s.times[i];

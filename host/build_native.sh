@@ -3,7 +3,7 @@
 # Image-builder entry point for a clean checkout after native_deps.sh.
 set -euo pipefail
 make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
-    test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so
+    test-display build/usherb.iso build/empty.img build/qpa/libqusherb.so ${NATIVE_INSTALL_TARGET:-}
 readelf -Wl build/usherb.elf
 python3 tests/steam_pins.py
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/usherb-login.c -o build/usherb-login -lcrypt

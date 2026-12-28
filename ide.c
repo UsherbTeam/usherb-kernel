@@ -420,7 +420,27 @@ int ide_flush(int slave)
 extern uint32_t bash_bytes, package_bytes;
 static const uint8_t *const empty = (const void *)(196UL << 20);
 static const uint8_t *const image = (const void *)(352UL << 20);
+#ifdef NATIVE_DESKTOP
+/* The Native CD must refuse even a pristine target from the other bundle. */
+static const uint8_t target[SECTOR] = "USHERB-NATIVE-TARGET-1";
+
+static int install_guest(void)
+{
+    /* An explicit guest check before the first ATA access. The exact
+       target size, marker and full blank-disk scan remain mandatory. */
+    unsigned a, b, c, d;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!(c & (1u << 31))) return 0;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                      : "a"(0x40000000), "c"(0));
+    uint32_t vendor[] = {b, c, d};
+    return !memcmp(vendor, "VMwareVMware", 12) ||
+           !memcmp(vendor, "KVMKVMKVM\0\0\0", 12) ||
+           !memcmp(vendor, "TCGTCGTCGTCG", 12);
+}
+#else
 static const uint8_t target[SECTOR] = "USHERB-VM-TARGET-1";
+#endif
 
 /* fs_mount() validates the in-memory ext2 source. No normal disk writes. */
 int ide_transfer(int slave, unsigned lba, unsigned count, void *data, int write)
@@ -449,7 +469,14 @@ static int images_valid(void)
         return 0;
     uint32_t blocks;
     memcpy(&blocks, pvd + 80, sizeof blocks);
-    return blocks >= 17 && blocks <= package_bytes / 2048 && fs_mount() == 0;
+    if (blocks < 17 || blocks > package_bytes / 2048 || fs_mount()) return 0;
+#ifdef NATIVE_DESKTOP
+    /* Never install a preconfigured account database or an ext2 image
+       missing the mandatory first-start login marker from mkfs.sh. */
+    char shadow[FS_MAX_FILE + 1];
+    if (fs_read("/etc/shadow", shadow) || strcmp(shadow, "!Usherb-Setup-v1!\n")) return 0;
+#endif
+    return 1;
 }
 
 /* Compare every byte, in 1 MiB chunks. A NULL source denotes all zeros. */
@@ -500,6 +527,9 @@ static int write_verified(unsigned lba, unsigned count, const uint8_t *source)
 
 int ide_install_prepared(void)
 {
+#ifdef NATIVE_DESKTOP
+    if (!install_guest()) return -1;
+#endif
     if (!images_valid() || drive_sectors(0) != VM_SECTORS ||
         !matches(0, 1, target) || !matches(1, VM_SECTORS - 1, NULL) ||
         drive_sectors(0) != VM_SECTORS || !matches(0, 1, target))

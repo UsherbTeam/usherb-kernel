@@ -37,6 +37,13 @@ bump-patch:
 build/usherb_version.h: VERSION host/version.py | build
 	python3 host/version.py --header > $@
 
+# Switching build modes must rebuild the login policy, kernel and disk.
+# Only keep the current stamp so switching back invalidates prior outputs.
+MODE_STAMP := build/.mode-$(if $(filter 1,$(NATIVE_DESKTOP)),native,console)-$(if $(filter 1,$(NATIVE_DIAGNOSTICS)),debug,release)
+$(MODE_STAMP): | build
+	rm -f build/.mode-*
+	touch $@
+
 build/kernel.o build/runtime.o: build/usherb_version.h
 
 build/%.o: %.c Makefile | build
@@ -165,6 +172,8 @@ INSTALL_OBJECTS := $(filter-out build/ide.o build/kernel.o,$(OBJECTS)) \
 build/setup-%.o: %.c Makefile build/usherb_version.h | build
 	$(CC) $(CFLAGS) -DUSHERB_INSTALLER -c $< -o $@
 
+build/setup-ide.o build/setup-kernel.o build/setup-installer.o: $(MODE_STAMP)
+
 build/install64.elf: $(INSTALL_OBJECTS) link.ld
 	$(LD) -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --build-id=none -nostdlib -T link.ld -o $@ $(INSTALL_OBJECTS)
 
@@ -206,3 +215,5 @@ build/qpa/libqusherb.so: examples/usherb.cpp examples/desktop_surface.h examples
 	mkdir -p build/qpa
 	cd build/qpa && /usr/lib/qt5/bin/qmake ../../examples/usherb.pro && $(MAKE)
 	test -s $@
+
+$(OBJECTS) build/tools.o build/yde build/packages.tar build/empty.img: $(MODE_STAMP)

@@ -37,30 +37,41 @@ class Console:
                 raise RuntimeError(response)
             return response["return"]
 
-    def expect(self, end=PROMPT, timeout=15):
+    def expect(self, end=PROMPT, timeout=15, *, sensitive=False):
         data = bytearray()
         deadline = time.monotonic() + timeout
         stream = self.process.stdout
         while not data.endswith(end):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+                if sensitive:
+                    raise TimeoutError(f"waiting for {end!r} during hidden input")
                 raise TimeoutError(f"waiting for {end!r}, received {data[-1024:]!r}")
             chunk = os.read(stream.fileno(), 4096)
             if not chunk:
+                if sensitive:
+                    raise RuntimeError("VM terminated during hidden input")
                 raise RuntimeError(f"VM terminated: {data[-1024:]!r}")
             data.extend(chunk)
         output = data.decode("ascii", "replace").replace("\r", "")
-        print(output, end="", flush=True)
+        if not sensitive:
+            print(output, end="", flush=True)
         return output
 
-    def run(self, cmd, result="", cwd="/", timeout=15):
+    def run(self, cmd, result="", cwd="/", timeout=15, *, session_bus=False):
         self.process.stdin.write(cmd.encode("ascii") + b"\n")
         self.process.stdin.flush()
         output = self.expect(f"root@usherb:{cwd}# ".encode(), timeout=timeout)
         # Check complete output lines, so echoed input cannot pass as a result.
         if "recovery console" in output or "CPU fault vector=" in output:
             raise AssertionError("Bash left user mode unexpectedly")
-        if "Function not implemented" in output or "pgrp pipe" in output:
+        diagnostics = output
+        if session_bus:
+            # dbus-daemon 1.14 also requests an optional watch to reload its
+            # immutable XML configuration. Keep every other diagnostic fatal.
+            import re
+            diagnostics = re.sub(r"(?m)^dbus-daemon\[[0-9]+\]: Cannot initialize inotify: Function not implemented$", "", output)
+        if "Function not implemented" in diagnostics or "pgrp pipe" in diagnostics:
             raise AssertionError(f"unhandled shell operation: {output!r}")
         if result and result not in output.splitlines()[1:-1]:
             raise AssertionError(f"{cmd!r}: missing line {result!r} in {output!r}")

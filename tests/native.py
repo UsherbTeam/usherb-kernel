@@ -838,12 +838,12 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["bus"]:
             with session() as vm:
                 out = vm.run("desktopuser /usr/bin/desktopbus --check",
-                             "D-Bus session OK (UID 1000, ListNames)", timeout=50)
+                             "D-Bus session OK (UID 1000, ListNames)", timeout=50, session_bus=True)
                 if "D-Bus session stopped" not in out.splitlines():
                     raise AssertionError("D-Bus did not shut down")
                 (MACHINE.parent / "dbus-ok").touch()
                 vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/proton-check",
-                       "Valve Proton 11 launcher, prefix lock and Wine environment OK", timeout=100)
+                       "Valve Proton 11 launcher, prefix lock and Wine environment OK", timeout=100, session_bus=True)
                 (MACHINE.parent / "proton-launcher-ok").touch()
         elif sys.argv[1:] == ["resources"]:
             resources()

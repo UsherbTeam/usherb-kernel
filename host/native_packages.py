@@ -166,7 +166,7 @@ def collect():
                  "install", "find", "xargs", "flock", "sort", "tr", "uniq", "wc",
                  "cp", "ln", "mv", "chmod", "sha256sum", "cmp", "tar", "xz",
                  "gzip", "bzip2", "zstd", "timeout", "date", "diff", "rmdir", "file",
-                 "mkfifo", "du", "getconf", "nproc", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
+                 "mkfifo", "du", "getconf", "nproc", "sleep", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
         path = Path("/usr/bin") / name
         blob = volume.add(path)
         if not blob.startswith(b"\x7fELF\x02\x01"):

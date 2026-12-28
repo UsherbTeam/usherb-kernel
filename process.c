@@ -380,8 +380,14 @@ static void finish(int status)
     if (!leader) {
         runtime_unmap_shared();
         vfs_close_all();
+#ifdef NATIVE_DESKTOP
+        /* Recovery has no authentication. Never enter it after runit
+           terminates or faults on a machine with local accounts. */
+        console_write("\nPID 1 exited. Usherb halted.\n");
+#else
         console_write("\nPID 1 exited. Usherb recovery console.\n");
         shell_run();
+#endif
         machine_halt();
     }
     for (unsigned i = 1; i < task_end; ++i) {
