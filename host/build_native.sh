@@ -67,4 +67,4 @@ python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img
 gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/home_map.c -o build/home-map-test
 ./build/home-map-test build/home.img
-python3 host/native_vm.py 6144
+python3 host/native_vm.py "${NATIVE_RAM_MIB:-8192}"

@@ -36,8 +36,11 @@ enum {
 #ifdef NATIVE_DESKTOP
 #define SHM_USER (3UL << 30)
     SHM_BASE = VFS_IPC_END, SHM_END = VFS_SHM_END,
-    SHM_SLOTS = 64, WINDOW = 16 << 20, SHM_TABLES = WINDOW >> 21,
+    SHM_SLOTS = 256, WINDOW = 16 << 20, SHM_TABLES = WINDOW >> 21,
+    SHM_BANK = (1 << 30) / WINDOW,
+#define SHM_LIMIT (maps.compat ? SHM_BANK : SHM_SLOTS)
 #else
+#define SHM_LIMIT SHM_SLOTS
     SHM_USER = 324 << 20, SHM_BASE = 288 << 20,
     SHM_END = 304 << 20, SHM_SLOTS = 6, WINDOW = 4 << 20,
 #endif
@@ -126,7 +129,8 @@ _Static_assert(sizeof(struct space) * RUNTIME_SLOTS <= (6UL << 20), "page table 
 _Static_assert(FB_MAX_BYTES <= FB_WINDOW && FB_USER % (2UL << 20) == 0 &&
                FB_WINDOW % (2UL << 20) == 0 &&
                (FB_USER >> 30) == ((FB_USER + FB_WINDOW - 1) >> 30), "framebuffer window");
-_Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0, "whole L2 slots");
+_Static_assert(PAGES % 512 == 0 && WINDOW % (2UL << 20) == 0 &&
+               SHM_USER % WINDOW == 0, "whole L2 slots");
 #ifndef NATIVE_DESKTOP
 _Static_assert((480UL << 20) + RUNTIME_SLOTS * (LAST - FIRST) <= FB_USER,
                "supervisor identity map");
@@ -247,8 +251,13 @@ static void update(word i, word dirty)
 #define PHYSICAL 0x000ffffffffff000UL
 _Static_assert(SPACE_LIMIT <= NATIVE_NET_MIB * (1UL << 20), "network and page tables overlap");
 #define FRAME_FIRST ((NATIVE_NET_MIB + NATIVE_NET_SIZE_MIB) * (1UL << 20))
-_Static_assert(SHM_USER == (3UL << 30) && (word)SHM_USER + SHM_SLOTS * WINDOW == HIGH &&
-               sizeof(spaces[0].shared) == PAGE, "one private directory for shared mappings");
+/* Keep the original one-GiB bank for both ABIs. Additional x86-64
+   directories follow the private area without moving any existing mmap. */
+#define SHM_TOP (TOP + (word)(SHM_SLOTS - SHM_BANK) * WINDOW)
+_Static_assert(SHM_USER + SHM_BANK * WINDOW == HIGH && TOP % (1UL << 30) == 0 &&
+               SHM_SLOTS % SHM_BANK == 0 && SHM_SLOTS >= SHM_BANK &&
+               sizeof(spaces[0].shared) == PAGE * (SHM_SLOTS / SHM_BANK),
+               "one private directory per shared GiB");
 #define FRAME_END   LOW_PTES_START
 _Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame pool");
 #define FRAME_COUNT ((FRAME_END - FRAME_FIRST) / PAGE)
@@ -265,7 +274,7 @@ _Static_assert(FRAME_FIRST < FRAME_END && FRAME_END % PAGE == 0, "native frame p
    mapping window and the high-RAM kernel alias have independent PDPT
    entries, even for equal numeric virtual and physical addresses. */
 #define EXT_ALIAS (64UL << 30)
-_Static_assert(EXT_ALIAS >= TOP, "upper RAM alias must stay outside the user range");
+_Static_assert(EXT_ALIAS >= SHM_TOP, "upper RAM alias must stay outside the user range");
 #define EXT_FIRST (4UL << 30)
 #define EXT_END   (20UL << 30)
 #define EXT_BLOCKS ((EXT_END - EXT_FIRST) / BLOCK)
@@ -466,7 +475,7 @@ void runtime_moz_fault(word rip, void (*hex)(word))
     unsigned used = 0;
     for (unsigned i = 0; i < SHM_SLOTS; ++i) used += !!maps.shared[i].length;
     console_write(" shared_slots="); hex(used);
-    console_write(" shared_limit="); hex(SHM_SLOTS);
+    console_write(" shared_limit="); hex(SHM_LIMIT);
     console_write(" full_slot_failures="); hex(maps.shared_full);
     console_write(" free_frames="); hex(available);
     word reason = 0;
@@ -646,6 +655,8 @@ static void install_space(void)
     /* PDPT slot 3 is above i386 private mappings and below HIGH.
        The RAM backing the objects is never directly user accessible. */
     l3[SHM_USER >> 30] = (word)s->shared | 7;
+    for (unsigned i = SHM_BANK; i < SHM_SLOTS; i += SHM_BANK)
+        l3[(TOP >> 30) + i / SHM_BANK - 1] = (word)s->shared[i] | 7;
 #else
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {
         word index = (SHM_USER + i * WINDOW) >> 21;
@@ -706,6 +717,16 @@ static int resize_shm_tables(unsigned i, word length)
 }
 #endif
 
+static void sync_shm(void)
+{
+#ifdef NATIVE_DESKTOP
+    /* The current VM's directories are already installed. */
+    flush();
+#else
+    install_space();
+#endif
+}
+
 static void unmap_shm(unsigned i)
 {
     struct mapping *m = &maps.shared[i];
@@ -715,7 +736,6 @@ static void unmap_shm(unsigned i)
     resize_shm_tables(i, 0);
 #endif
     *m = (struct mapping){0};
-    install_space();
     vfs_shm_put(id);
 }
 
@@ -726,7 +746,14 @@ int runtime_private_vm(void) { return vm_refs[VM_SLOT] == 1; }
 void runtime_unmap_shared(void)
 {
     runtime_unmap_fb();
-    for (unsigned i = 0; i < SHM_SLOTS; ++i) unmap_shm(i);
+    /* No task switch or user access until every alias has been dropped. */
+    int changed = 0;
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+        if (!maps.shared[i].length) continue;
+        unmap_shm(i);
+        changed = 1;
+    }
+    if (changed) sync_shm();
 }
 
 static long map_fb(word length, word prot, word flags, int fd, word offset)
@@ -769,7 +796,7 @@ static void fill_shm_pages(struct space *s, unsigned i)
 static void install_shm_pages(unsigned i)
 {
     fill_shm_pages(&spaces[VM_SLOT], i);
-    install_space();
+    sync_shm();
 }
 
 #ifdef NATIVE_DESKTOP
@@ -811,6 +838,20 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
 }
 #endif
 
+/* Both banks and the gap are window-aligned. Reject the gap explicitly
+   so a private mapping cannot alias a shared slot in the kernel. */
+static word shm_slot(word addr)
+{
+    if (addr < SHM_USER) return SHM_SLOTS;
+#ifdef NATIVE_DESKTOP
+    if (addr >= HIGH) {
+        if (maps.compat || addr < TOP || addr >= SHM_TOP) return SHM_SLOTS;
+        return SHM_BANK + (addr - TOP) / WINDOW;
+    }
+#endif
+    return (addr - SHM_USER) / WINDOW;
+}
+
 /* One retained object reference per mmap, independent of the originating
    descriptor. The backing may move while the virtual addresses stay put. */
 static long map_shared(word length, word prot, word flags, int fd, word offset)
@@ -834,8 +875,8 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (physical < SHM_BASE || physical >= SHM_END || physical % PAGE ||
         bytes > WINDOW || bytes > SHM_END - physical) return -EIO;
     word i = 0;
-    while (i < SHM_SLOTS && maps.shared[i].length) ++i;
-    if (i == SHM_SLOTS) {
+    while (i < SHM_LIMIT && maps.shared[i].length) ++i;
+    if (i == SHM_LIMIT) {
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
         /* Syscall recording can fill before a later cross-site transition.
            Distinguish an exhausted per-process window from absent RAM. */
@@ -849,6 +890,9 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     vfs_shm_ref(id);
     maps.shared[i] = (struct mapping){physical + offset, length, prot, id, readonly};
     install_shm_pages(i);
+#ifdef NATIVE_DESKTOP
+    if (i >= SHM_BANK) return TOP + (i - SHM_BANK) * WINDOW;
+#endif
     return SHM_USER + i * WINDOW;
 }
 
@@ -863,11 +907,10 @@ static int full_shm_length(const struct mapping *m, word length)
  * through a separate descriptor since the original fd was closed. */
 static long remap_shm(word addr, word old_length, word length, word flags)
 {
-    if (addr < SHM_USER || addr - SHM_USER >= SHM_SLOTS * WINDOW)
-        return -ENOSYS; /* private, anonymous and framebuffer mappings */
-    if ((addr - SHM_USER) % WINDOW || (flags & ~1UL) || !length || !old_length)
+    word i = shm_slot(addr);
+    if (i >= SHM_SLOTS) return -ENOSYS; /* private and framebuffer mappings */
+    if (addr % WINDOW || (flags & ~1UL) || !length || !old_length)
         return -EINVAL;
-    unsigned i = (addr - SHM_USER) / WINDOW;
     struct mapping *m = &maps.shared[i];
     if (!full_shm_length(m, old_length)) return -EFAULT;
     if (length > WINDOW) return -ENOMEM;
@@ -885,12 +928,14 @@ static long remap_shm(word addr, word old_length, word length, word flags)
 
 static long change_shm(word addr, word length, word prot, int unmap)
 {
-    word i = (addr - SHM_USER) / WINDOW;
-    if (i >= SHM_SLOTS || (addr - SHM_USER) % WINDOW) return -EINVAL;
+    word i = shm_slot(addr);
+    if (i >= SHM_SLOTS || addr % WINDOW) return -EINVAL;
     struct mapping *m = &maps.shared[i];
     if (!full_shm_length(m, length)) return -EINVAL;
-    if (unmap) unmap_shm(i);
-    else {
+    if (unmap) {
+        unmap_shm(i);
+        sync_shm();
+    } else {
         if (prot & ~(word)(READ | WRITE)) return -13;
         if ((prot & WRITE) && m->readonly) return -13; /* EACCES */
         if ((prot & WRITE) && !vfs_shm_writable(m->id)) return -EPERM;
@@ -902,18 +947,17 @@ static long change_shm(word addr, word length, word prot, int unmap)
 
 static const struct mapping *shared_range(word addr, word size)
 {
-    if (addr < SHM_USER) return NULL;
-    word i = (addr - SHM_USER) / WINDOW;
+    word i = shm_slot(addr);
     if (i >= SHM_SLOTS) return NULL;
     const struct mapping *m = &maps.shared[i];
-    word off = (addr - SHM_USER) % WINDOW;
+    word off = addr % WINDOW;
     return off < m->length && size <= m->length - off ? m : NULL;
 }
 
 static int user_access(word addr, word size, unsigned mask)
 {
 #ifdef NATIVE_DESKTOP
-    if (addr >= HIGH || addr < LAST || extended32(addr))
+    if ((addr >= HIGH && addr < TOP) || addr < LAST || extended32(addr))
         return native_access(addr, size, mask);
 #endif
     if (addr >= FB_USER && addr - FB_USER < FB_WINDOW) {
@@ -949,7 +993,7 @@ int user_str(word addr, word max)
            Only shared objects and the framebuffer can end mid-page. */
         word n = PAGE - addr % PAGE;
 #ifdef NATIVE_DESKTOP
-        if (addr >= LAST && addr < HIGH && !extended32(addr)) n = 1;
+        if (addr >= LAST && (addr < HIGH || addr >= TOP) && !extended32(addr)) n = 1;
 #else
         if (addr >= LAST) n = 1;
 #endif
@@ -1966,7 +2010,7 @@ static word futex_key(word addr, int private)
 {
     const struct mapping *m = private ? NULL : shared_range(addr, 4);
     if (m) {
-        word physical = m->physical + (addr - SHM_USER) % WINDOW;
+        word physical = m->physical + addr % WINDOW;
 #ifdef NATIVE_DESKTOP
         return vfs_shm_key(m->id, physical);
 #else
@@ -2149,22 +2193,68 @@ long runtime_futex32(unsigned nr, word a, word b, word c, word d, word e, word f
 }
 #endif
 
+static unsigned sys_tasks(void)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
+        if (threads[i].tid) ++n;
+    return n;
+}
+
+#ifdef NATIVE_DESKTOP
+/* Only frames in the allocator can satisfy a private mmap. Keep the
+   disjoint memfd/SysV pool out of both totals, even when it is idle. */
+void runtime_memory(word *total, word *free_bytes)
+{
+    *total = total_frames * PAGE;
+    *free_bytes = available * PAGE;
+}
+
+/* Linux v6.12 kernel/sys.c, compat_sysinfo and COMPAT_SYSCALL_DEFINE1(sysinfo)
+   Copyright (C) 1991, 1992 Linus Torvalds, GPL-2.0. Adapted to an allocator
+   with 4 KiB frames, byte counters and no swap or HIGHMEM zones. */
+struct compat_sysinfo {
+    int32_t uptime;
+    uint32_t loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+    uint16_t procs, pad;
+    uint32_t totalhigh, freehigh, mem_unit;
+    char _f[20 - 2 * sizeof(uint32_t) - sizeof(int)];
+};
+_Static_assert(sizeof(struct compat_sysinfo) == 64 &&
+               offsetof(struct compat_sysinfo, mem_unit) == 52, "i386 sysinfo");
+
+long runtime_sysinfo32(word addr)
+{
+    word total, free_bytes;
+    runtime_memory(&total, &free_bytes);
+    struct compat_sysinfo info = {0};
+    info.uptime = uptime_ms() / 1000;
+    info.procs = sys_tasks();
+    /* Linux keeps byte units if possible, otherwise scales all fields
+       together. A 32-bit task must not see an 8 GiB guest wrap at 4 GiB. */
+    info.mem_unit = total > UINT32_MAX ? PAGE : 1;
+    info.totalram = total / info.mem_unit;
+    info.freeram = free_bytes / info.mem_unit;
+    info.sharedram = vfs_shm_used_bytes() / info.mem_unit;
+    return put(addr, &info, sizeof info);
+}
+#endif
+
 static long sys_info(word addr)
 {
     /* Offsets in x86-64 struct sysinfo, including the two alignment gaps. */
     word info[14] = {0};
     info[0] = uptime_ms() / 1000;
 #ifdef NATIVE_DESKTOP
-    info[4] = total_frames * PAGE;
-    info[5] = available * PAGE;
+    runtime_memory(&info[4], &info[5]);
+    info[6] = vfs_shm_used_bytes();
 #else
     info[4] = LAST - FIRST;
     info[5] = MAP_START - maps.heap;
     for (word i = (MAP_START - FIRST) / PAGE; i < (MAP_END - FIRST) / PAGE; ++i)
         if (!current.pages[i]) info[5] += PAGE;
 #endif
-    for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
-        if (threads[i].tid) ++info[10];
+    info[10] = sys_tasks();
     info[13] = 1;
     return put(addr, info, sizeof info);
 }
@@ -2587,22 +2677,22 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 10:
 #ifdef NATIVE_DESKTOP
         if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
-        if (a >= HIGH) return change_pages(a, b, c, 0);
+        if (a >= HIGH && a < TOP) return change_pages(a, b, c, 0);
 #endif
         if (a >= SHM_USER) return change_shm(a, b, c, 0);
         return change_pages(a, b, c, 0);
 #ifdef NATIVE_DESKTOP
     case 67: { /* shmdt */
-        if (a < SHM_USER || a - SHM_USER >= SHM_SLOTS * WINDOW || (a - SHM_USER) % WINDOW)
-            return -EINVAL;
-        const struct mapping *m = &maps.shared[(a - SHM_USER) / WINDOW];
+        word i = shm_slot(a);
+        if (i >= SHM_SLOTS || a % WINDOW) return -EINVAL;
+        const struct mapping *m = &maps.shared[i];
         if (!m->length) return -EINVAL;
         return change_shm(a, m->length, 0, 1);
     }
 #endif
     case 11:
 #ifdef NATIVE_DESKTOP
-        if (a >= HIGH) return change_pages(a, b, 0, 1);
+        if (a >= HIGH && a < TOP) return change_pages(a, b, 0, 1);
 #endif
         if (a == FB_USER && maps.fb_length) {
             if (b != maps.fb_length &&

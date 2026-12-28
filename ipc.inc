@@ -8,7 +8,7 @@
 enum {
     SHM_PAGE = 4096,
 #ifdef NATIVE_DESKTOP
-    SHM_COUNT = 256, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
+    SHM_COUNT = 512, SHM_MAX = 16 << 20, SHM_BASE = VFS_IPC_END,
     HOME_SNAPSHOT_MAX = 24 << 20,
     SHM_BYTES = VFS_SHM_END - VFS_IPC_END, NSOCK = 320,
 #else
@@ -402,18 +402,37 @@ static unsigned shm_pages(size_t n)
     return (n + SHM_PAGE - 1) / SHM_PAGE;
 }
 
-/* Return zero for a fit or the next possible start. Jump past entire
- * occupied extents instead of probing every 4 KiB page in the pool. */
+#ifdef NATIVE_DESKTOP
+/* The same object may be mapped many times. Count its physical pages once,
+   including a final partial page and any live mappings past close(). */
+unsigned long vfs_shm_used_bytes(void)
+{
+    unsigned long pages = 0;
+    for (unsigned i = 0; i < SHM_COUNT; ++i) {
+        const struct shared_file *m = &ipc->shared[i];
+        if (m->open || m->maps) pages += shm_pages(m->length);
+    }
+    return pages * SHM_PAGE;
+}
+#endif
+
+/* Return zero for a fit or a later candidate. Step over adjacent extents
+   in one pass. Object IDs are not necessarily in physical order, so the
+   caller must recheck a moved candidate against earlier entries. */
 static unsigned shm_conflict(const struct shared_file *m, unsigned first, unsigned pages)
 {
     if (first > SHM_PAGES - pages) return SHM_PAGES;
+    unsigned next = first;
     for (unsigned i = 0; i < SHM_COUNT; ++i) {
         const struct shared_file *other = &ipc->shared[i];
         if (other == m || (!other->open && !other->maps) || !other->length) continue;
         unsigned end = other->first + shm_pages(other->length);
-        if (other->first < first + pages && first < end) return end;
+        if (other->first < next + pages && next < end) {
+            next = end;
+            if (next > SHM_PAGES - pages) return SHM_PAGES;
+        }
     }
-    return 0;
+    return next == first ? 0 : next;
 }
 
 /* Only an internal executable snapshot can exceed a userspace SHM

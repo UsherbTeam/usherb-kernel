@@ -8,6 +8,7 @@ import vmware as vm
 BUILD = Path(__file__).resolve().parents[1] / "build"
 DEST = BUILD / "native"
 MIB = 1024 * 1024
+DEFAULT_RAM = 8192
 
 
 def descriptor(name, cid):
@@ -27,8 +28,9 @@ def descriptor(name, cid):
     (DEST / (name + ".vmdk")).write_text(desc, encoding="ascii")
 
 
-def build(memory):
-    if memory not in (3072, 6144):
+def build(memory=DEFAULT_RAM):
+    # All presets fit the kernel's physical limit, including the PCI hole.
+    if memory not in (3072, 4096, 6144, DEFAULT_RAM, 12288, 16384):
         raise ValueError(memory)
     DEST.mkdir()
     with (DEST / "Usherb-flat.vmdk").open("xb") as disk:
@@ -70,4 +72,4 @@ def build(memory):
 
 
 if __name__ == "__main__":
-    build(int(sys.argv[1]))
+    build(int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_RAM)

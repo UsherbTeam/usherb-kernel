@@ -13,7 +13,8 @@
 #define VFS_HOME_START  (551UL << 20)
 #define VFS_IPC_END     (560UL << 20)
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
-#define VFS_SHM_END   (VFS_IPC_END + (96UL << 20))
+#define VFS_SHM_END   (VFS_IPC_END + (192UL << 20))
+unsigned long vfs_shm_used_bytes(void);
 int vfs_is_home(int fd);
 unsigned long vfs_shm_key(int id, unsigned long physical);
 /* A private copy must retain this restriction independently of its fd. */

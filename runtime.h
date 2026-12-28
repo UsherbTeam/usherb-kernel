@@ -15,6 +15,8 @@ static inline int process_uid_at(unsigned slot) { (void)slot; return 0; }
 #define RUNTIME_SLOTS 384
 unsigned runtime_umask(void);
 unsigned long runtime_realtime_ms(void);
+void runtime_memory(unsigned long *total, unsigned long *free_bytes);
+long runtime_sysinfo32(unsigned long addr);
 
 struct regs;
 /* Real, effective, saved and filesystem IDs all share the same value.

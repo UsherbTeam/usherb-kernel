@@ -11,9 +11,9 @@
    must agree on their extent even when IPC or task capacity changes. */
 #define NATIVE_DISK_END_MIB 2880
 #define NATIVE_DISK_ALIAS_GIB 80
-#define NATIVE_SPACES_MIB 660
-#define NATIVE_SPACES_SIZE_MIB 84
-#define NATIVE_NET_MIB 744
+#define NATIVE_SPACES_MIB 752
+#define NATIVE_SPACES_SIZE_MIB 92
+#define NATIVE_NET_MIB (NATIVE_SPACES_MIB + NATIVE_SPACES_SIZE_MIB)
 #define NATIVE_NET_SIZE_MIB 32
 #endif
 

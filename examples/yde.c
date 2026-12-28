@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "../vmmouse.h"
 #include "yde_gfx.h"
 #include "ushell2_wall.h"
 #include "linuxapps.h"
@@ -1081,18 +1082,6 @@ static void draw_window(int id, int focused)
             utf(w->x + 22, w->y + TITLE + 18 + i * 34, about[i], 40, i ? TEXT : ACCENT, !i);
 }
 
-static void draw_cursor(void)
-{
-    static const char *const shape[] = {
-        "#", "##", "#o#", "#oo#", "#ooo#", "#oooo#", "#ooooo#", "#oooooo#",
-        "#ooooooo#", "#oooo####", "#oo#o#", "#o# #o#", "##  #o#", "     ##"
-    };
-    for (int j = 0; j < COUNT(shape); ++j)
-        for (int i = 0; shape[j][i]; ++i)
-            if (shape[j][i] != ' ')
-                put(mx + i, my + j, shape[j][i] == '#' ? 0x0b0c12 : 0xffffff, 255);
-}
-
 static int qt_first(void) { return sel / QT_ROWS * QT_ROWS; }
 
 static void draw_qt_menu(void)
@@ -1241,7 +1230,6 @@ static void ui_draw(void)
             text(menu_x + 50, y + 10, items[i].label, TEXT, 0);
         }
     }
-    draw_cursor();
 }
 
 static void app_open(int id)
@@ -1492,22 +1480,33 @@ static int click(unsigned code)
     return ACT_NONE;
 }
 
-static void ui_move(int x, int y, int wheel)
+/* Positions, hit tests and client coordinates are all in framebuffer
+ * pixels. Moving the pointer alone does not invalidate the scene. */
+static int ui_move(int x, int y, int wheel)
 {
-    mx = clamp(mx + x, 0, W - 1);
-    my = clamp(my + y, 0, H - 1);
+    int action = u2 ? u2_action() : -1;
+    int changed = 0;
+    mx = x;
+    my = y;
     int top = top_win();
     if (drag >= 0) {
-        win[drag].x = clamp(mx - dx, 0, W - win[drag].w);
-        win[drag].y = clamp(my - dy, u2 ? U2_BAR : BAR, H - win[drag].h);
+        struct win *w = &win[drag];
+        int left = clamp(mx - dx, 0, W - w->w);
+        int upper = clamp(my - dy, u2 ? U2_BAR : BAR, H - w->h);
+        changed = left != w->x || upper != w->y;
+        w->x = left;
+        w->y = upper;
     } else if (menu) {
-        int row = menu_row();
+        int before = sel, row = menu_row();
         if (wheel) menu_step(wheel > 0 ? -1 : 1);
         else if (row >= 0) sel = row;
+        changed = sel != before;
     } else if (top >= LOCAL_APPS && (in_client(&win[top]) ||
                owner[BTN_LEFT] || owner[BTN_MIDDLE] || owner[BTN_RIGHT])) {
         client_event(top-LOCAL_APPS, EV_REL, wheel ? REL_WHEEL : REL_X, wheel);
     }
+    /* The second theme's panel highlight and tooltip follow the mouse. */
+    return changed || action >= 0 || (u2 && u2_action() >= 0);
 }
 
 static void cycle_focus(void)
@@ -1611,8 +1610,10 @@ static int ui_key(const struct input_event *event)
 }
 
 static uint32_t *front, *previous;
-static size_t front_bytes;
-static int presented;
+static size_t front_bytes, front_stride;
+static int presented, cursor_x, cursor_y;
+static int dropped[2];
+static struct { int pending, x, y; } motion;
 static int keyboard = -1, mouse = -1;
 
 static void release(void)
@@ -1677,9 +1678,10 @@ static int acquire(void)
     }
     if (ioctl(fd, FBIOGET_FSCREENINFO, &f) ||
         v.xres != (unsigned)W || v.yres != (unsigned)H || v.xoffset || v.yoffset ||
-        v.bits_per_pixel != 32 || f.line_length != (unsigned)W * 4 ||
-        f.smem_len < (size_t)W * H * 4 || v.red.offset != 16 ||
+        v.bits_per_pixel != 32 || f.line_length < (unsigned)W * 4 || (f.line_length & 3) ||
+        f.smem_len < (size_t)f.line_length * H || v.red.offset != 16 ||
         v.green.offset != 8 || v.blue.offset) goto done;
+    front_stride = f.line_length / sizeof *front;
     front_bytes = f.smem_len;
     p = mmap(NULL, front_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 done:
@@ -1687,18 +1689,73 @@ done:
     if (p == MAP_FAILED) return -1;
     front = p;
     presented = 0;
+    cursor_x = cursor_y = -1;
+    motion.pending = dropped[0] = dropped[1] = 0;
     keyboard = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     mouse = open("/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    /* A fresh descriptor after wlrun must negotiate again. PS/2 remains
+     * relative if the VMware absolute protocol is unavailable. */
+    if (mouse >= 0) (void)ioctl(mouse, USHERB_MOUSE_ABSOLUTE, 0);
     return keyboard < 0 || mouse < 0 ? -1 : 0;
+}
+
+/* Keep both RAM canvases cursor-free. Compare in cacheable memory and
+ * touch only the changed span of a hardware scanline, never its padding.
+ * Full composition swaps the canvases; a single client updates in place. */
+static void present_row(int x, int y, int width, int keep)
+{
+    size_t base = (size_t)y * W + x;
+    const uint32_t *src = pix + base;
+    uint32_t *old = previous + base;
+    int first = 0, end = width;
+    if (presented) {
+        if (!memcmp(src, old, width * sizeof *src)) return;
+        while (first < end && src[first] == old[first]) ++first;
+        while (end > first && src[end-1] == old[end-1]) --end;
+    }
+    size_t bytes = (end - first) * sizeof *src;
+    if (keep) memcpy(old + first, src + first, bytes);
+    memcpy(front + (size_t)y * front_stride + x + first, src + first, bytes);
+}
+
+/* Restore or paint one clipped sprite from the most recent composed scene.
+ * A QHD pointer move now touches at most two 9x14 patches, even over a
+ * running client. The hotspot is exactly the pixel used by click(). */
+static void cursor_patch(int x, int y, int paint)
+{
+    static const char shape[][10] = {
+        "#", "##", "#o#", "#oo#", "#ooo#", "#oooo#", "#ooooo#", "#oooooo#",
+        "#ooooooo#", "#oooo####", "#oo#o#", "#o# #o#", "##  #o#", "     ##"
+    };
+    uint32_t row[sizeof shape[0] - 1];
+    int width = W - x < COUNT(row) ? W - x : COUNT(row);
+    for (int j = 0; j < COUNT(shape) && y+j < H; ++j) {
+        memcpy(row, previous + (size_t)(y+j)*W + x, width * sizeof *row);
+        if (paint) {
+            for (int i = 0; i < width && shape[j][i]; ++i) {
+                if (shape[j][i] == '#') row[i] = 0x0b0c12;
+                if (shape[j][i] == 'o') row[i] = 0xffffff;
+            }
+        }
+        memcpy(front + (size_t)(y+j)*front_stride + x, row, width * sizeof *row);
+    }
+}
+
+static void present_cursor(int scene_changed)
+{
+    if (!presented) return;
+    if (cursor_x != mx || cursor_y != my) {
+        if (cursor_x >= 0) cursor_patch(cursor_x, cursor_y, 0);
+        cursor_x = mx;
+        cursor_y = my;
+    } else if (!scene_changed) return;
+    cursor_patch(mx, my, 1);
 }
 
 static void show(void)
 {
     ui_draw();
-    /* Compare in ordinary memory instead of reading back uncached VRAM. */
-    for (int y = 0; y < H; ++y)
-        if (!presented || memcmp(previous + y * W, pix + y * W, W * 4))
-            memcpy(front + y * W, pix + y * W, W * 4);
+    for (int y = 0; y < H; ++y) present_row(0, y, W, 0);
     uint32_t *tmp = previous;
     previous = pix;
     pix = tmp;
@@ -1720,15 +1777,8 @@ static void show_client(int id)
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&native[i].surface->sequence, __ATOMIC_RELAXED) != native[i].sequence)
         return; /* next completed frame will cause another update */
-    draw_cursor();
-    size_t bytes = APP_WIDTH * sizeof *src;
-    for (int row = 0; row < APP_HEIGHT; ++row) {
-        int at = base + row * W;
-        if (memcmp(previous + at, pix + at, bytes)) {
-            memcpy(previous + at, pix + at, bytes);
-            memcpy(front + at, pix + at, bytes);
-        }
-    }
+    for (int row = 0; row < APP_HEIGHT; ++row)
+        present_row(w->x + 1, w->y + TITLE + 1 + row, APP_WIDTH, 1);
 }
 #endif
 
@@ -1770,34 +1820,64 @@ static int launch(char *const argv[])
     return 0;
 }
 
+/* VMware reports the active mode's pixel coordinates, while PS/2 reports
+ * signed deltas. One evdev packet can span multiple read() calls. Commit
+ * the complete position before routing a button in that same packet. */
+static void pointer_axis(int horizontal, int absolute, int value)
+{
+    if (!motion.pending) {
+        motion.x = mx;
+        motion.y = my;
+        motion.pending = 1;
+    }
+    int *axis = horizontal ? &motion.x : &motion.y;
+    int limit = horizontal ? W : H;
+    long next = (absolute ? 0L : (long)*axis) + value;
+    *axis = next < 0 ? 0 : next >= limit ? limit - 1 : (int)next;
+}
+
+static int commit_motion(void)
+{
+    if (!motion.pending) return 0;
+    motion.pending = 0;
+    if (mx == motion.x && my == motion.y) return 0;
+    return ui_move(motion.x, motion.y, 0);
+}
+
 static int drain(int fd)
 {
-    static int dropped[2];
-    int *lost = &dropped[fd == mouse];
+    int pointer = fd == mouse;
+    int *lost = &dropped[pointer];
     struct input_event e[32];
     int forwarded = 0, desktop_changed = 0;
-    ssize_t n;
-    while ((n = read(fd, e, sizeof e)) > 0) {
-        int x = 0, y = 0;
+    /* A continuous motion stream must still give the screen a turn.
+     * Four batches cover one kernel queue, including partial reports. */
+    for (int batch = 0; batch < 4; ++batch) {
+        ssize_t n = read(fd, e, sizeof e);
+        if (n <= 0) break;
         for (int i = 0; i < (int)(n / sizeof e[0]); ++i) {
             unsigned type = e[i].type, code = e[i].code;
             int value = e[i].value;
             if (type == EV_SYN && code == SYN_DROPPED) {
                 desktop_changed = 1;
                 *lost = 1;
-                x = y = 0;
+                if (pointer) motion.pending = 0;
                 release_input();
                 alts = 0;
             } else if (*lost) {
                 *lost = !(type == EV_SYN && code == SYN_REPORT);
-            } else if (type == EV_REL && code == REL_X) x += value;
-            else if (type == EV_REL && code == REL_Y) y += value;
-            else {
-                /* Deliver a single position for the two axes of a packet,
-                 * before any button transition at that position. */
-                if (x || y) { ui_move(x, y, 0); x = y = 0; }
-                if (type == EV_REL && code == REL_WHEEL) ui_move(0, 0, value);
+            } else if (pointer && type == EV_ABS && (code == ABS_X || code == ABS_Y)) {
+                pointer_axis(code == ABS_X, 1, value);
+            } else if (pointer && type == EV_REL && (code == REL_X || code == REL_Y)) {
+                pointer_axis(code == REL_X, 0, value);
+            } else {
+                if (pointer && (type == EV_KEY || (type == EV_SYN && code == SYN_REPORT) ||
+                                (type == EV_REL && code == REL_WHEEL)))
+                    desktop_changed |= commit_motion();
+                if (pointer && type == EV_REL && code == REL_WHEEL)
+                    desktop_changed |= ui_move(mx, my, value);
                 if (type == EV_KEY) {
+                    if (pointer && value == 1) present_cursor(0);
                     int action = ui_key(&e[i]);
                     if (action == ACT_FORWARDED) forwarded = 1;
                     else if (action == ACT_NONE) desktop_changed = 1;
@@ -1805,9 +1885,8 @@ static int drain(int fd)
                 }
             }
         }
-        if (x || y) ui_move(x, y, 0);
     }
-    return fd == keyboard && forwarded && !desktop_changed ? ACT_FORWARDED : ACT_NONE;
+    return (pointer || forwarded) && !desktop_changed ? ACT_FORWARDED : ACT_NONE;
 }
 
 static int tick(void)
@@ -1903,17 +1982,19 @@ int main(int argc, char **argv)
         else
 #endif
         if (repaint || changed) show();
+        present_cursor(repaint || changed);
         struct pollfd p[4] = {
             { keyboard, POLLIN, 0 }, { mouse, POLLIN, 0 }, { serial, POLLIN, 0 },
             { out_fd, POLLIN, 0 }
         };
         int delay = u2 && u2_flash ? 180 : u2 && !menu && top_win() == TERM ? 540 : 1000;
-        repaint = poll(p, 4, visible ? 16 : delay);
-        if (repaint < 0) {
+        repaint = 0;
+        if (poll(p, 4, visible ? 16 : delay) < 0) {
             if (errno == EINTR) continue;
             result = 1;
             break;
         }
+        repaint = p[2].revents || p[3].revents;
         if (p[2].revents) {
             char c;
             ssize_t n = read(serial, &c, 1);
@@ -1934,13 +2015,10 @@ int main(int argc, char **argv)
         for (int i = 0; i < 2 && running; ++i) {
             if (!p[i].revents) continue;
             int action = drain(p[i].fd);
-            /* Ordinary client keystrokes leave the desktop unchanged.
-             * Avoid a full repaint between press and release. A concurrent
-             * mouse or terminal update still requires composition. */
-            if (action == ACT_FORWARDED) {
-                if (repaint == 1) repaint = 0;
-                continue;
-            }
+            /* Client keystrokes and cursor-only movement leave the scene
+             * unchanged. Never suppress concurrent work on another fd. */
+            if (action == ACT_FORWARDED) continue;
+            repaint = 1;
             if (action == ACT_NONE) continue;
             if (action == ACT_EXIT) running = 0;
             else {

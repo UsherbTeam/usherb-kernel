@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -21,7 +22,7 @@
     } \
 } while (0)
 
-enum { SLOTS = 64, LAST = SLOTS - 1, PAGE = 4096, SMALL = 1 << 20, WINDOW = 16 << 20 };
+enum { SLOTS = 256, LAST = SLOTS - 1, PAGE = 4096, SMALL = 512 << 10, WINDOW = 16 << 20 };
 
 static int create(size_t length, int seals)
 {
@@ -54,7 +55,7 @@ static void share(unsigned char **p, int fd)
     if (!pid) {
         full(fd);
         for (int i = 0; i < LAST; ++i) {
-            CHECK(p[i][0] == i + 1 && p[i][SMALL - 1] == 128 + i);
+            CHECK(p[i][0] == i + 1 && p[i][SMALL - 1] == (unsigned char)(128 + i));
             p[i][0] += 64;
         }
         /* Only the child releases a slot. Use it to view the last page
@@ -66,7 +67,7 @@ static void share(unsigned char **p, int fd)
         volatile unsigned char *shared = p[LAST];
         shared[WINDOW - 1] = 0x6d;
         CHECK(alias[PAGE - 1] == 0x6d);
-        /* Exit with all 64 slots occupied to exercise teardown. */
+        /* Exit with all slots occupied to exercise teardown. */
         _exit(0);
     }
     int status;
@@ -75,7 +76,8 @@ static void share(unsigned char **p, int fd)
     CHECK(done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     full(fd);
     for (int i = 0; i < LAST; ++i)
-        CHECK(p[i][0] == i + 65 && p[i][SMALL - 1] == 128 + i);
+        CHECK(p[i][0] == (unsigned char)(i + 65) &&
+              p[i][SMALL - 1] == (unsigned char)(128 + i));
     CHECK(p[LAST][WINDOW - 1] == 0x6d);
 }
 
@@ -137,16 +139,28 @@ int main(void)
 {
     grow_mapped();
     unsigned char *p[SLOTS];
+    /* Exercise the same growth and shared futex path across the 4 GiB
+       boundary without creating another object for each retained mapping. */
+    int hold = create(PAGE, 0);
+    for (int i = 0; i < 63; ++i) p[i] = map(hold, PAGE);
+    grow_mapped();
+    for (int i = 0; i < 63; ++i) CHECK(!munmap(p[i], PAGE));
+    CHECK(!close(hold));
     const int fixed = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
     for (int i = 0; i < LAST; ++i) {
         int fd = create(SMALL, fixed);
         p[i] = map(fd, SMALL);
-        CHECK((uintptr_t)p[i] == (3UL << 30) + (size_t)i * WINDOW);
+        uintptr_t expected = i < 64 ? (3UL << 30) + (size_t)i * WINDOW :
+                                      (48UL << 30) + (size_t)(i - 64) * WINDOW;
+        CHECK((uintptr_t)p[i] == expected);
         CHECK(!close(fd));
         p[i][0] = i + 1;
         p[i][SMALL - 1] = 128 + i;
     }
 
+    /* Even discounting all aliases, the physical data exceeds the old 96 MiB. */
+    struct sysinfo info;
+    CHECK(!sysinfo(&info) && info.sharedram * info.mem_unit >= (size_t)LAST * SMALL);
     /* Allocate last so there is contiguous backing for in-place growth. */
     int fd = create(PAGE, F_SEAL_SHRINK);
     unsigned char *last = map(fd, PAGE);
@@ -192,7 +206,7 @@ int main(void)
         CHECK(!close(fd));
     }
     for (int i = 0; i < SLOTS; ++i)
-        CHECK(p[i][0] == i + 1 && !munmap(p[i], PAGE));
+        CHECK(p[i][0] == (unsigned char)(i + 1) && !munmap(p[i], PAGE));
     puts("shmwindow OK");
     return 0;
 }

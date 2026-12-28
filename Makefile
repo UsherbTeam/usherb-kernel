@@ -99,7 +99,7 @@ $(QT_CLIENTS): build/%: examples/%.cpp examples/qtwindow.cpp examples/qtwindow.h
 build/wlrun: examples/wlrun.c examples/desktop_surface.h Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/yde: examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
+build/yde: vmmouse.h examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lpng16 -lz
 
 build/packages.tar: build/yde examples/ushell2.png
@@ -142,6 +142,8 @@ test: $(CHECKS)
 .PHONY: test-display
 test-abi: test-display
 test-display: | build
+	$(CC) -std=c11 -O2 -Wall -Wextra tests/vmmouse.c -o build/vmmouse-test
+	./build/vmmouse-test
 	$(CC) -std=c11 -O2 -Wall -Wextra tests/display.c -o build/display-test
 	./build/display-test
 	$(CC) -std=c11 -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/display.c -o build/display-test-native

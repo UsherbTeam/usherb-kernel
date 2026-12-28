@@ -90,8 +90,25 @@ static int proc_is_dir(const struct proc_view *v)
     return !*v->leaf || (!v->task && EQ(v->leaf, "/task"));
 }
 
+#ifdef NATIVE_DESKTOP
+/* Linux kernel/sysctl.c and include/linux/highuid.h. The overflow
+ * identifiers are independent of the uid/gid of the calling task. */
+static int proc_kernel_dir(const char *p)
+{
+    return EQ(p, "/proc/sys") || EQ(p, "/proc/sys/kernel");
+}
+
+static int proc_overflow_id(const char *p)
+{
+    return EQ(p, "/proc/sys/kernel/overflowuid") || EQ(p, "/proc/sys/kernel/overflowgid");
+}
+#endif
+
 static int proc_dir(const char *p)
 {
+#ifdef NATIVE_DESKTOP
+    if (proc_kernel_dir(p)) return 1;
+#endif
     struct proc_view v;
     return proc_lookup(p, &v) && proc_is_dir(&v);
 }
@@ -106,7 +123,9 @@ static int proc_own_maps(const struct proc_view *v)
 static int proc_kind(const char *p)
 {
 #ifdef NATIVE_DESKTOP
-    if (EQ(p, "/proc/cpuinfo")) return PROC_NODE;
+    if (proc_kernel_dir(p)) return DIR_NODE;
+    if (EQ(p, "/proc/cpuinfo") || EQ(p, "/proc/meminfo") || proc_overflow_id(p))
+        return PROC_NODE;
 #endif
     struct proc_view v;
     if (!proc_lookup(p, &v)) return -ENOENT;
@@ -203,7 +222,9 @@ static void proc_list(int tgid, void (*emit)(const char *, int))
         first += 2;
 #ifdef NATIVE_DESKTOP
         emit("cpuinfo", 0);
-        ++first;
+        emit("meminfo", 0);
+        emit("sys", 1);
+        first += 3;
 #endif
     }
     for (unsigned slot = 0; slot < VFS_SLOTS; ++slot) {
@@ -230,6 +251,14 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
 {
     struct proc_view v;
     if (EQ(p, "/proc")) { proc_list(0, emit); return 1; }
+#ifdef NATIVE_DESKTOP
+    if (EQ(p, "/proc/sys")) { emit("kernel", 1); return 1; }
+    if (EQ(p, "/proc/sys/kernel")) {
+        emit("overflowuid", 0);
+        emit("overflowgid", 0);
+        return 1;
+    }
+#endif
     if (!proc_lookup(p, &v) || !proc_is_dir(&v)) return 0;
     if (*v.leaf) proc_list(v.pid, emit);
     else {
@@ -314,6 +343,45 @@ static int proc_can_name(const char *p)
 #ifdef NATIVE_DESKTOP
 #include "cpuinfo.inc"
 
+/* Linux v6.12 fs/proc/meminfo.c, GPL-2.0. Adapt show_val_kb and the
+   corresponding meminfo_proc_show fields to this kernel's byte counters.
+   Fixed-width fields keep the read cursor stable if free RAM changes. */
+static char *proc_value_kb(char *p, const char *name, unsigned long bytes)
+{
+    p = proc_text(p, name);
+    unsigned long kb = bytes >> 10;
+    char *end = p + 8;
+    memset(p, ' ', 8);
+    do {
+        *--end = '0' + kb % 10;
+        kb /= 10;
+    } while (kb && end > p);
+    return proc_text(p + 8, " kB\n");
+}
+
+static long proc_meminfo(struct file *f, char *buf, size_t count)
+{
+    /* The physical map ends at 20 GiB, so every KiB value fits 8 digits. */
+    unsigned long total, free_bytes;
+    runtime_memory(&total, &free_bytes);
+    char text[8 * 28], *p = text;
+    p = proc_value_kb(p, "MemTotal:       ", total);
+    p = proc_value_kb(p, "MemFree:        ", free_bytes);
+    p = proc_value_kb(p, "MemAvailable:   ", free_bytes); /* no reclaimable cache */
+    p = proc_value_kb(p, "Buffers:        ", 0);
+    p = proc_value_kb(p, "Cached:         ", 0);
+    p = proc_value_kb(p, "SwapTotal:      ", 0);
+    p = proc_value_kb(p, "SwapFree:       ", 0);
+    p = proc_value_kb(p, "Shmem:          ", vfs_shm_used_bytes());
+    size_t n = p - text;
+    if (f->pos >= n) return 0;
+    n -= f->pos;
+    if (n > count) n = count;
+    memcpy(buf, text + f->pos, n);
+    f->pos += n;
+    return n;
+}
+
 /* For its initial thread glibc's pthread_getattr_np searches /proc/self/maps
  * for the range containing __libc_stack_end. Only the main stack is exported.
  * The runtime walks the current VM in ascending order, including lazy pages. */
@@ -371,6 +439,17 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
 #ifdef NATIVE_DESKTOP
     if (EQ(f->path, "/proc/cpuinfo")) return writing ? -EROFS : proc_cpuinfo(f, buf, count);
+    if (EQ(f->path, "/proc/meminfo")) return writing ? -EROFS : proc_meminfo(f, buf, count);
+    if (proc_overflow_id(f->path)) {
+        static const char id[] = "65534\n";
+        if (writing) return -EROFS;
+        if (f->pos >= sizeof(id) - 1) return 0;
+        size_t left = sizeof(id) - 1 - f->pos;
+        if (count > left) count = left;
+        memcpy(buf, id + f->pos, count);
+        f->pos += count;
+        return count;
+    }
 #endif
     struct proc_view v;
     if (!proc_lookup(f->path, &v) || generation[v.slot] != f->proc_tag) return -ENOENT;

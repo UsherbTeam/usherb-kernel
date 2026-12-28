@@ -2,6 +2,8 @@
 /* Both i8042 ports share one data register. Interrupts only wake the
    CPU. A single polling loop routes bytes to evdev or the text console. */
 #include "input.h"
+#include "display.h"
+#include "vmmouse.h"
 #include "kernel.h"
 #include "rtl8139.h"
 #include "runtime.h"
@@ -13,8 +15,9 @@ enum {
     KEYBOARD, MOUSE, DEVICES,
     EAGAIN = 11, EFAULT = 14, EBUSY = 16, ENODEV = 19, EINVAL = 22, ENOTTY = 25,
     DATA = 0x60, STATUS = 0x64, FULL = 1, BUSY = 2, AUX = 0x20, ERROR = 0xc0,
-    EV_SYN = 0, EV_KEY = 1, EV_REL = 2, SYN_REPORT = 0, SYN_DROPPED = 3,
-    REL_X = 0, REL_Y = 1, BTN_LEFT = 0x110, BTN_RIGHT = 0x111, BTN_MIDDLE = 0x112,
+    EV_SYN = 0, EV_KEY = 1, EV_REL = 2, EV_ABS = 3, SYN_REPORT = 0, SYN_DROPPED = 3,
+    REL_X = 0, REL_Y = 1, REL_WHEEL = 8, ABS_X = 0, ABS_Y = 1,
+    BTN_LEFT = 0x110, BTN_RIGHT = 0x111, BTN_MIDDLE = 0x112,
     KEY_BYTES = 768 / 8, QUEUE = 128
 };
 
@@ -179,38 +182,61 @@ static void keyboard_byte(uint8_t byte)
     emit(s, ms, EV_SYN, SYN_REPORT, 0);
 }
 
-static void mouse_byte(uint8_t byte)
+/* Motion precedes button changes, even on a click that also moves to a
+   different pixel. An absolute report always carries both coordinates. */
+static void mouse_report(int absolute, int x, int y, int wheel, unsigned flags)
 {
     static const unsigned buttons[] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
     struct stream *s = &streams[MOUSE];
-    if (!s->open || (!packet_size && !(byte & 8))) return;
-    packet[packet_size++] = byte;
-    if (packet_size != 3) return;
-    packet_size = 0;
-    unsigned flags = packet[0];
-    /* Each axis is signed nine-bit; discard overflow independently.
-       Positive PS/2 Y points up. Linux screen coordinates point down. */
-    int dx = (flags & 64) ? 0 : packet[1] - ((flags & 16) ? 256 : 0);
-    int dy = (flags & 128) ? 0 : ((flags & 32) ? 256 : 0) - packet[2];
     unsigned changed = 0;
     for (unsigned i = 0; i < 3; ++i)
         if (pressed(s, buttons[i]) != (int)((flags >> i) & 1)) changed |= 1u << i;
-    if (!dx && !dy && !changed) return;
+    if (!absolute && !x && !y && !wheel && !changed) return;
     unsigned long ms = net_millis();
-    reserve(s, ms, 6); /* up to two axes, three buttons and SYN_REPORT */
-    if (dx) emit(s, ms, EV_REL, REL_X, dx);
-    if (dy) emit(s, ms, EV_REL, REL_Y, dy);
+    reserve(s, ms, 6 + !!wheel);
+    if (absolute) {
+        emit(s, ms, EV_ABS, ABS_X, x);
+        emit(s, ms, EV_ABS, ABS_Y, y);
+    } else {
+        if (x) emit(s, ms, EV_REL, REL_X, x);
+        if (y) emit(s, ms, EV_REL, REL_Y, y);
+    }
+    if (wheel) emit(s, ms, EV_REL, REL_WHEEL, wheel);
     for (unsigned i = 0; i < 3; ++i)
         if (changed & (1u << i)) key(s, ms, buttons[i], (flags >> i) & 1);
     emit(s, ms, EV_SYN, SYN_REPORT, 0);
 }
 
+#include "vmmouse.inc"
+
+static void mouse_byte(uint8_t byte)
+{
+    if (!active(MOUSE) || (!packet_size && !(byte & 8))) return;
+    packet[packet_size++] = byte;
+    if (packet_size != 3) return;
+    packet_size = 0;
+    if (vm_mouse.active) {
+        vm_mouse.pending = 1; /* PS/2 signals data, never a second motion */
+        return;
+    }
+    unsigned flags = packet[0];
+    /* Each axis is signed nine-bit; discard overflow independently.
+       Positive PS/2 Y points up. Linux screen coordinates point down. */
+    int dx = (flags & 64) ? 0 : packet[1] - ((flags & 16) ? 256 : 0);
+    int dy = (flags & 128) ? 0 : ((flags & 32) ? 256 : 0) - packet[2];
+    mouse_report(0, dx, dy, 0, flags);
+}
+
+#ifdef USHERB_VMMOUSE_TEST
+static uint8_t in8(uint16_t port);
+#else
 static uint8_t in8(uint16_t port)
 {
     uint8_t v;
     __asm__ volatile ("inb %1,%0" : "=a"(v) : "Nd"(port) : "memory");
     return v;
 }
+#endif
 
 static int send_byte(uint16_t port, uint8_t value)
 {
@@ -231,7 +257,7 @@ static void pump(int capture_mouse)
 {
     for (unsigned i = 0; i < 64; ++i) {
         uint8_t status = in8(STATUS);
-        if (status == 0xff || !(status & FULL)) return;
+        if (status == 0xff || !(status & FULL)) break;
         uint8_t byte = in8(DATA);
         if (status & ERROR) {
             if (status & AUX) packet_size = 0;
@@ -243,6 +269,7 @@ static void pump(int capture_mouse)
             if (capture_mouse) mouse_byte(byte);
         } else keyboard_byte(byte);
     }
+    if (capture_mouse) vm_drain();
 }
 
 int input_tty_char(void)
@@ -295,6 +322,7 @@ static int set_mode(uint8_t mode)
 static void stop_mouse(void)
 {
     mouse_irq(0);
+    vm_stop();
     pump(0);
     mouse_command(0xf5); /* reporting off */
     if (set_mode(saved_mode)) send_byte(STATUS, 0xae);
@@ -396,6 +424,8 @@ static long copy_result(unsigned long arg, const void *value, unsigned size, uns
 long input_ioctl(int device, unsigned request, unsigned long arg)
 {
     if (!active(device)) return -ENODEV;
+    if (device == MOUSE && request == USHERB_MOUSE_ABSOLUTE) return vm_start();
+    int absolute = device == MOUSE && vm_mouse.active;
     /* All supported evdev commands copy out. user_writable checks both
        the user address range and page permissions for the actual copy. */
     if ((request & 0xc000ff00u) != 0x80004500u) return -ENOTTY;
@@ -403,6 +433,7 @@ long input_ioctl(int device, unsigned request, unsigned long arg)
     const unsigned version = 0x10001;
     const uint16_t id[4] = {0x11, device + 1, 1, 1}; /* BUS_I8042 */
     const char *name = device == MOUSE ? "Usherb PS/2 Mouse" : "Usherb PS/2 Keyboard";
+    if (absolute) name = "Usherb VMware VMMouse";
     uint8_t bits[KEY_BYTES] = {0};
     switch (request & 0xff) {
     case 0x01: /* EVIOCGVERSION */
@@ -423,6 +454,7 @@ long input_ioctl(int device, unsigned request, unsigned long arg)
         bit_set(bits, EV_SYN);
         bit_set(bits, EV_KEY);
         if (device == MOUSE) bit_set(bits, EV_REL);
+        if (absolute) bit_set(bits, EV_ABS);
         break;
     case 0x20 + EV_KEY:
         if (device == MOUSE) {
@@ -442,8 +474,23 @@ long input_ioctl(int device, unsigned request, unsigned long arg)
         if (device == MOUSE) {
             bit_set(bits, REL_X);
             bit_set(bits, REL_Y);
+            if (absolute) bit_set(bits, REL_WHEEL);
         }
         break;
+    case 0x20 + EV_ABS:
+        if (absolute) {
+            bit_set(bits, ABS_X);
+            bit_set(bits, ABS_Y);
+        }
+        break;
+    case 0x40 + ABS_X:
+    case 0x40 + ABS_Y: { /* EVIOCGABS */
+        if (!absolute) return -EINVAL;
+        unsigned axis = request & 1;
+        int maximum = (axis == ABS_X ? display_width() : display_height()) - 1;
+        int32_t info[6] = {vm_pixel(axis), 0, maximum, 0, 0, 0};
+        return copy_result(arg, info, sizeof info, limit) < 0 ? -EFAULT : 0;
+    }
     default:
         return -ENOTTY;
     }

@@ -54,6 +54,111 @@ def glass(rgb):
                for n in (16, 8, 0))
 
 
+def run_absolute(vm, modes):
+    """Use QEMU's real VMware backdoor interface and PS/2 notification path."""
+    old_mode = vm.screenshot()[:2]
+    for w, h in modes:
+        launch(vm, f"ushell2 {w}x{h}")
+        mice = vm.qmp("query-mice")
+        assert any(m["current"] and m["absolute"] for m in mice), mice
+        check_large_pointer(vm, w, h, absolute=True)
+        serial_exit(vm, old_mode)
+        mice = vm.qmp("query-mice")
+        assert not any(m["current"] and m["absolute"] for m in mice), mice
+
+
+def check_large_pointer(vm, w, h, absolute=False):
+    """Match the visible tip to real hit targets and catch stale cursor pixels."""
+    x, y = w - 80, h - 60
+
+    def rgb(frame, px, py):
+        offset = 3 * (py * w + px)
+        return int.from_bytes(frame[offset:offset+3], "big")
+
+    def tip(frame, px, py):
+        return (rgb(frame, px, py) == 0x0b0c12 and
+                rgb(frame, px+1, py+2) == 0xffffff and
+                rgb(frame, px+2, py+2) == 0x0b0c12)
+
+    def verify(label, predicate):
+        try:
+            return until(vm, label, predicate, (w, h))
+        except AssertionError:
+            save_frame(vm, f"ushell2-pointer-failure-{h}p")
+            raise
+
+    def axes(px, py):
+        # QMP uses [0,32767], VMMouse [0,65535]. Target framebuffer pixels.
+        return [{"type": "abs", "data": {"axis": name, "value": round(pos*32767/(size-1))}}
+                for name, pos, size in (("x", px, w), ("y", py, h))]
+
+    def move(tx, ty):
+        nonlocal x, y
+        if absolute:
+            vm.qmp("input-send-event", events=axes(tx, ty))
+            x, y = tx, ty
+            if (tx, ty) == (w-1, h-1):
+                return verify("clipped last pixel", lambda f: rgb(f, tx, ty) == 0x0b0c12)
+        while (x, y) != (tx, ty):
+            dx = max(-94, min(94, tx-x))
+            dy = max(-94, min(94, ty-y))
+            vm.qmp("input-send-event", events=[
+                {"type": "rel", "data": {"axis": "x", "value": dx}},
+                {"type": "rel", "data": {"axis": "y", "value": dy}}])
+            x, y = x+dx, y+dy
+            time.sleep(.095)
+        return verify(f"visible pointer at {x},{y}", lambda frame: tip(frame, x, y))
+
+    def button(down):
+        vm.qmp("input-send-event", events=(axes(x, y) if absolute else []) + [
+            {"type": "btn", "data": {"button": "left", "down": down}}])
+        time.sleep(.18)
+
+    # The lower right wallpaper should be restored exactly, not painted
+    # with a guessed background colour or the backing-store cursor.
+    move(x, y)
+    original = move(x-21, y)
+    region = [(w-80+i, h-60+j) for i in range(10) for j in range(14)]
+    verify("initial pointer erased", lambda f: not tip(f, w-80, h-60))
+    move(w-80, h-60)
+    move(w-80, h-82)
+    verify("desktop restored after cursor", lambda frame:
+           all(rgb(frame, a, b) == rgb(original, a, b) for a, b in region))
+
+    if absolute:
+        move(0, 0)
+        move(w-1, h-1)
+
+    # Adjacent pixels belong to different workspaces. A stale hit position
+    # or a hotspot at the centre of the sprite will select the wrong one.
+    for target, active in ((48, 58), (47, 38)):
+        move(target, 10)
+        button(True)
+        button(False)
+        verify(f"workspace hit at x={target}", lambda frame: rgb(frame, active, 10) == ACTIVE)
+
+    # Drag across the central terminal by a non-square vector. Verify its
+    # border both while held and after moving the released cursor away.
+    left, top = (w-490)//2, (h-386)//2+6
+    move(w//2, h//2)
+    button(True)
+    move(w//2+69, h//2-43)
+    button(False)
+    move(w//2+106, h//2+8)
+    verify("terminal moved by pointer delta", lambda f:
+           rgb(f, left+69, top-43+96) == RIM and rgb(f, left, top+96) != RIM)
+    device = "vmmouse" if absolute else "ps2"
+    save_frame(vm, f"ushell2-pointer-{device}-{h}p")
+    # Far right panel slot switches themes. Wait for the pointer itself
+    # before clicking, independent of the number of input or video frames.
+    move(w-11, 10)
+    button(True)
+    button(False)
+    verify("far right theme control", lambda f: rgb(f, 23, 17) == ACCENT)
+    print(f"{device} pointer pixels, restoration, one-pixel hit boundary, drag and theme OK at {w}x{h}",
+          flush=True)
+
+
 def run_ushell2(vm, svga=False):
     vm.run("type -P ushell2", "/usr/bin/ushell2")
     old_mode = vm.screenshot()[:2]
@@ -130,6 +235,7 @@ def run_ushell2(vm, svga=False):
             at(x+(w-1280)//2, y+(h-720)//2) == ink for x, y, ink in shell[3:] + logo)
     until(vm, "large uShell 2", large, (w, h))
     save_frame(vm, f"ushell2-{h}p")
+    check_large_pointer(vm, w, h)
     serial_exit(vm, old_mode)
 
 

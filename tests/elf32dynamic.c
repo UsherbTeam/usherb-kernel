@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/statfs.h>
+#include <sys/mman.h>
+#include <sys/sysinfo.h>
+#include <stdlib.h>
 #include <sys/syscall.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -17,6 +20,29 @@ int main(int argc, char **argv)
     /* Check that the loader set up TLS before returning to main. */
     errno = 0;
     if (close(-1) != -1 || errno != EBADF) return 3;
+    /* Linux scales all memory fields together once byte counts overflow
+       i386. Verify against the same physical pool exported by procfs. */
+    struct sysinfo ram;
+    _Static_assert(sizeof ram == 64, "i386 sysinfo");
+    char line[29] = {0};
+    int proc = open("/proc/meminfo", O_RDONLY);
+    if (proc < 0 || read(proc, line, 28) != 28 || close(proc) || sysinfo(&ram)) return 9;
+    unsigned long long total = (unsigned long long)ram.totalram * ram.mem_unit;
+    if (!total || total != (strtoull(line + 16, NULL, 10) << 10) ||
+        ram.mem_unit != (total > UINT32_MAX ? 4096U : 1U) ||
+        ram.freeram > ram.totalram || !ram.procs) return 10;
+    /* The additional x86-64 windows cannot wrap into i386 private memory. */
+    int pool = memfd_create("compat", MFD_CLOEXEC);
+    if (pool < 0 || ftruncate(pool, 4096)) return 11;
+    void *view[64];
+    for (unsigned i = 0; i < 64; ++i) {
+        view[i] = mmap(NULL, 4096, PROT_READ, MAP_SHARED, pool, 0);
+        if ((uintptr_t)view[i] != (3UL << 30) + (i << 24)) return 12;
+    }
+    if (mmap(NULL, 4096, PROT_READ, MAP_SHARED, pool, 0) != MAP_FAILED ||
+        errno != ENOMEM || close(pool)) return 13;
+    for (unsigned i = 0; i < 64; ++i) if (munmap(view[i], 4096)) return 14;
+    printf("i386 application RAM %llu MiB\n", total >> 20);
     puts("elf32dynamic OK");
     /* An i386 installer must be able to see the full free space on Home.
      * Compare the old syscall and the glibc 64-bit path and FD interfaces. */

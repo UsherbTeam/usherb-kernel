@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <pthread.h>
 #include <poll.h>
 #include <sys/select.h>
@@ -131,7 +133,27 @@ static void desktop_channels(void)
     puts("Desktop pipe, socket and epoll capacity passed.");
 }
 
-int main(void)
+static size_t meminfo_total(void)
+{
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    char text[512];
+    size_t used = 0;
+    for (;;) {
+        CHECK(used + 19 < sizeof text);
+        ssize_t n = read(fd, text + used, 19);
+        CHECK(n >= 0);
+        if (!n) break;
+        used += n;
+    }
+    text[used] = 0;
+    CHECK(!close(fd));
+    CHECK(!strncmp(text, "MemTotal:", 9) && strstr(text, "\nMemFree:") &&
+          strstr(text, "\nMemAvailable:") && strstr(text, "\nShmem:"));
+    return strtoul(text + 9, NULL, 10) << 10;
+}
+
+int main(int argc, char **argv)
 {
     desktop_channels();
     shared();
@@ -155,10 +177,18 @@ int main(void)
     CHECK(sysinfo(&info) == 0);
     size_t total = info.totalram * info.mem_unit;
     printf("Usable application pool: %zu MiB\n", total >> 20);
-    CHECK(total >= (3UL << 30));
+    size_t configured = argc == 2 ? strtoul(argv[1], NULL, 10) : 6144;
+    CHECK(configured >= 3072 && configured <= 16384);
+    CHECK(total == meminfo_total());
+    if (argc == 2) CHECK(total <= (configured << 20));
+    /* On the default 8 GiB machine this requires at least 5 GiB of actual
+       usable frames. A truncated 32-bit physical count cannot pass. */
+    CHECK(total >= ((configured - 3072) << 20));
+    CHECK(info.mem_unit == 1 && info.freeram <= total && info.procs > 0);
+    size_t before = info.freeram;
     /* Populate more than the low-memory-only pool. Verify data after
        crossing into high physical memory, plus a sparse high virtual page. */
-    size_t range = 6UL << 30, populated = 1600UL << 20;
+    size_t range = 6UL << 30, populated = (configured < 6144 ? 512UL : 1600UL) << 20;
     volatile uint32_t *p = mmap(NULL, range, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(p != MAP_FAILED);
@@ -166,7 +196,10 @@ int main(void)
     for (size_t i = 0; i < populated / 4; i += 1024) p[i] = i / 1024 + 1;
     for (size_t i = 0; i < populated / 4; i += 1024) CHECK(p[i] == i / 1024 + 1);
     CHECK(p[range / 4 - 1] == 100);
+    CHECK(!sysinfo(&info) && info.totalram == total && info.freeram + populated <= before + (16UL << 20));
+    size_t committed = info.freeram;
     CHECK(!munmap((void *)p, range));
+    CHECK(!sysinfo(&info) && info.freeram + (16UL << 20) >= committed + populated);
     puts("High RAM readback and sparse 6 GiB mapping passed.");
     return 0;
 }

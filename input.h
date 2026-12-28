@@ -2,7 +2,8 @@
 #ifndef USHERB_INPUT_H
 #define USHERB_INPUT_H
 
-/* 0 = translated PS/2 keyboard, 1 = relative PS/2 mouse. The VFS owns
+/* 0 = translated PS/2 keyboard, 1 = PS/2 mouse (vmmouse.h
+   permits opting in to absolute reports). The VFS owns
    the open file descriptions and validates the read buffer. Close each
    session once, when its last file reference goes away. */
 int input_open(int device);

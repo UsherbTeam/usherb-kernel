@@ -31,6 +31,8 @@ jobs:
         run: |
           echo "version=$(python3 host/version.py)" >> "$GITHUB_OUTPUT"
           bash host/build_native.sh
+          test "$(cat build/native/RAM)" = 8192
+          grep -Fx 'memsize = "8192"' build/native/Usherb.vmx
           python3 host/native_sources.py
           cp -r build/qt-notices build/native/
           cp "$RUNNER_TEMP/usherb.tar.gz" build/native/
@@ -53,7 +55,7 @@ jobs:
         if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         id: resources
         run: python3 tests/native.py resources
-      - name: Verify uShell 2, its wallpaper and classic mode
+      - name: Verify uShell 2, classic mode, QHD VMMouse and PS/2 hit targets
         if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.smoke.outcome == 'success' }}
         id: theme
         run: python3 tests/native.py theme

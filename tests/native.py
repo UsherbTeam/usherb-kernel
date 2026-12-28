@@ -17,7 +17,7 @@ MACHINE = ROOT / "build/native"
 
 
 @contextmanager
-def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False):
+def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False):
     args = (["-netdev", "user,id=nat0", "-device", "e1000,netdev=nat0,id=nic0"]
             if nat else ["-nic", "none"])
     args += ["-debugcon", "file:trace.bin"]
@@ -29,7 +29,7 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
         if home and name == "Home":
             path, mode = home, "cache=writeback"
         args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
-    with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm,
+    with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm, vmport=vmport,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         banner = vm.expect(timeout=70)
         if "recovery console" in banner or "Package archive is invalid" in banner:
@@ -117,13 +117,18 @@ def resources():
         vm.run("desktopuser --test", "desktopuser OK", timeout=60)
         vm.run("desktopuser --exec-test", "desktopuser exec OK", timeout=135)
         vm.run("sigchldtest", "sigchldtest OK", timeout=40)
+        vm.run("read u < /proc/sys/kernel/overflowuid && read g < /proc/sys/kernel/overflowgid"
+               " && echo $u/$g", "65534/65534")
+        vm.run("if (echo 0 > /proc/sys/kernel/overflowuid) 2>/dev/null; then echo rw; "
+               "else echo readonly; fi", "readonly")
         vm.run("fdcookietest", "fdcookietest OK", timeout=40)
         vm.run("urandomtest", "urandomtest OK", timeout=40)
         vm.run("pairtest", "pairtest OK", timeout=40)
         vm.run("waketest", "waketest OK", timeout=40)
         vm.run("memfdtest", "memfdtest OK", timeout=40)
         vm.run("locktest", "locktest OK", timeout=40)
-        vm.run("resourcestest", "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
+        vm.run(f"resourcestest {(MACHINE / 'RAM').read_text().strip()}",
+               "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
 
 def multilib():
@@ -513,7 +518,8 @@ def enter_location(vm, scheme, path, label):
     time.sleep(1)
     print("Firefox location input", label, "painted text pixels", ink)
     save_frame(vm, "native-firefox-address" if label == "local" else "native-address-" + label)
-    key(vm, "ret")
+    vm.qmp("send-key", keys=[{"type": "qcode", "data": "ret"}], **{"hold-time": 80})
+    time.sleep(.15)
 
 
 def check_navigation(vm):
@@ -909,13 +915,17 @@ if __name__ == "__main__":
                 vm.run("kptytest --no-utmp", "kptytest OK", timeout=50)
                 vm.run("kptytest", "kptytest OK", timeout=55)
         elif sys.argv[1:] == ["theme"]:
-            from ushell2 import run_ushell2
+            from ushell2 import run_absolute, run_ushell2
             with session() as vm:
                 run_ushell2(vm, svga=True)
             # Exercise QHD on the very same disks with a device that reports
             # enough horizontal pixels. QEMU SVGA II caps width at 2368.
             with session(video="std") as vm:
                 run_ushell2(vm)
+            with session(video="std", vmport=True) as vm:
+                run_absolute(vm, [(2560, 1440), (1280, 720)])
+            with session(video="vmware", vmport=True) as vm:
+                run_absolute(vm, [(1920, 1080)])
         elif sys.argv[1:] == ["counter"]:
             from qt6 import run_counter
             with session() as vm:
