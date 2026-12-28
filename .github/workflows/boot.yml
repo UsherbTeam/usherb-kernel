@@ -151,7 +151,8 @@ jobs:
               echo "$pkg/noble" >> notices/source-versions
             fi
           done
-          (cd sources && apt-get source --only-source --download-only $(sort -u ../notices/source-versions))
+          mapfile -t required < <(sort -u notices/source-versions)
+          (cd sources && bash ../host/ci_apt_install.sh --source-download "${required[@]}")
       - name: Upload matching sources
         uses: actions/upload-artifact@v7
         with:

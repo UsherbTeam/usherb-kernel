@@ -13,7 +13,12 @@ echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/usherb-mozilla.gpg] https://pa
   sudo tee /etc/apt/sources.list.d/usherb-mozilla.list
 printf 'Package: firefox\nPin: origin packages.mozilla.org\nPin-Priority: 1001\n' |
   sudo tee /etc/apt/preferences.d/usherb-mozilla
-sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+# Only the publishing job builds the source manifest. Disposable
+# diagnostics do not run apt-cache showsrc or publish a machine.
+case "${GITHUB_JOB:-}" in
+  mount-tree|session-checks|valve-wine|firefox-diagnostics|steam-update) ;;
+  *) sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources ;;
+esac
 # A mirror can rotate Packages between the signed Release and index requests.
 # APT's per-file retries don't cover that case. Fetch a complete new set of
 # signed indexes and require success before installing anything.

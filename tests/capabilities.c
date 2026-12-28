@@ -82,7 +82,7 @@ int main(void)
             CHECK(write(ready[1], "x", 1) == 1);
             close(ready[1]);
             poll(NULL, 0, 15000);
-            write(result[1], "!", 1);
+            CHECK(write(result[1], "!", 1) == 1);
             _exit(1);
         }
         close(result[1]);

@@ -16,29 +16,69 @@ static void dma_out32(uint16_t port, uint32_t value)
     __asm__ volatile ("outl %0,%1" :: "a"(value), "d"(port) : "memory");
 }
 
-/* No firmware redirection or manual enabling of PCI bus master. Accept
-   only the TCG virtual CPU with QEMU's PIIX3 and IDE disk model, legacy
+static uint32_t enabled_device;
+
+static void dma_master(uint16_t command)
+{
+    /* A word write does not touch the PCI status W1C bits. */
+    __asm__ volatile ("outw %0,%1" :: "a"(command), "d"((uint16_t)0xcfc) : "memory");
+}
+
+static void dma_restore(void)
+{
+    if (!enabled_device) return;
+    uint32_t saved = pci_in(0xcf8);
+    pci_address(enabled_device | 4);
+    dma_master(pci_in(0xcfc) & ~4u);
+    pci_address(saved);
+    enabled_device = 0;
+}
+
+/* Accept only the TCG virtual CPU with QEMU's PIIX3 and IDE disk model, legacy
    secondary channel and the IRQ15 line already masked by the kernel. */
 static uint16_t qemu_bmide(uint32_t device, const uint16_t *id)
 {
     uint32_t a, b, c, d;
     __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
                       : "a"(0x40000000u), "c"(0));
-    if (b != 0x54474354 || c != 0x43544743 || d != 0x47435447 ||
-        !(id[49] & 0x100) || id[27] != 0x5145 || id[28] != 0x4d55 ||
-        id[29] != 0x2048 || id[30] != 0x4152 || !(in8(0xa1) & 0x80))
+    if (a < 0x40000000 || b != 0x54474354 || c != 0x43544743 || d != 0x47435447)
         return 0;
+    if (!(id[49] & 0x100) || id[27] != 0x5145 || id[28] != 0x4d55 ||
+        id[29] != 0x2048 || id[30] != 0x4152 || !(in8(0xa1) & 0x80)) {
+        console_write("Home PIO: disk or IRQ mask.\n");
+        return 0;
+    }
     pci_address(device);
     if (pci_in(0xcfc) != 0x70108086) return 0;
     pci_address(device | 4);
-    if ((pci_in(0xcfc) & 5) != 5) return 0;
+    uint16_t command = pci_in(0xcfc);
+    if (!(command & 1)) return 0;
     pci_address(device | 8);
     if ((pci_in(0xcfc) >> 8) != 0x010180) return 0;
     pci_address(device | 0x20);
     uint32_t bar = pci_in(0xcfc);
-    if (bar < 0x1001 || bar > 0xfff1 || (bar & 15) != 1) return 0;
+    if (bar < 0x1001 || bar > 0xfff1 || (bar & 15) != 1) {
+        console_write("Home PIO: no assigned bus master registers.\n");
+        return 0;
+    }
     uint16_t port = (bar & ~15u) + 8;
-    if ((in8(port) & 1) || (in8(port + 2) & 1)) return 0;
+    if ((in8(port) & 1) || (in8(port + 2) & 1) ||
+        (in8(port - 8) & 1) || (in8(port - 6) & 1)) {
+        console_write("Home PIO: bus master busy.\n");
+        return 0;
+    }
+    /* SeaBIOS normally has CONFIG_ATA_DMA=n and may assign BAR4
+       without enabling the Bus Master bit. Both channels are idle.
+       Only change this one bit on the verified emulated controller. */
+    if (!(command & 4)) {
+        pci_address(device | 4);
+        dma_master(command | 4);
+        enabled_device = device;
+        if ((pci_in(0xcfc) & 5) != 5) {
+            dma_restore();
+            return 0;
+        }
+    }
     return port;
 }
 
@@ -84,6 +124,7 @@ static int home_dma(void *data, unsigned sectors, int write)
     out8(SECONDARY + 0x206, 2);
     __asm__ volatile ("mfence" ::: "memory");
     if (status != 4 || (ata & 0xe9) != 0x40 || (stopped & 3)) {
+        dma_restore();
         home_writable = 0;
         home_limit = 0;
         console_write("Home DMA transfer failed. Volume disabled.\n");

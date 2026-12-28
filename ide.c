@@ -328,6 +328,7 @@ int ide_home_probe(void)
     uint8_t tag[SECTOR];
     home_writable = home_pio32 = 0;
 #ifdef NATIVE_DIAGNOSTICS
+    dma_restore();
     dma_port = 0;
 #endif
     home_block = 1;
@@ -353,6 +354,9 @@ int ide_home_probe(void)
            before enabling a single write. */
         memset(tag, 0xff, sizeof tag);
         if (ide_home_transfer(0, 1, tag, 0) || memcmp(tag, expected, SECTOR)) {
+#ifdef NATIVE_DIAGNOSTICS
+            dma_restore();
+#endif
             home_limit = 0;
             return -1;
         }
@@ -360,6 +364,7 @@ int ide_home_probe(void)
 #ifdef NATIVE_DIAGNOSTICS
     if (dma_port) {
         if (ide_home_transfer(0, 8, sample, 0) || memcmp(sample, reference, sizeof reference)) {
+            dma_restore();
             home_limit = 0;
             return -1;
         }

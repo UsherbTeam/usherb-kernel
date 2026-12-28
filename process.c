@@ -396,6 +396,9 @@ static struct child_info child_info(unsigned slot, int status)
 
 #ifdef NATIVE_DIAGNOSTICS
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option);
+#ifdef NATIVE_DESKTOP
+static void send_recent_calls(unsigned event);
+#endif
 #endif
 static long send_signal(int target, unsigned sig);
 
@@ -509,6 +512,10 @@ static void finish_group(int status, int drained)
     unsigned leader = current.leader;
 #ifdef NATIVE_DESKTOP
 #ifdef NATIVE_DIAGNOSTICS
+    if (leader && !drained && status && process_mntns()) {
+        diagnostic(current.pid, 0x7f11, -(long)((status >> 8) & 255), owner.pid);
+        send_recent_calls(0x7f12);
+    }
     if (leader) diagnostic(owner.pid, 0x7ff6, 0, (unsigned)status);
 #endif
     if (!drained) publish_fs();
@@ -1653,7 +1660,8 @@ void process_vm_shared(unsigned child, unsigned units)
 }
 
 /* CEF workers are forked after the updater has consumed the main
-   trace. Keep a numeric history per task and emit it only on a trap.
+   trace. Keep a numeric history per task and emit it on a trap or
+   unsuccessful group exit in a private mount namespace.
    Do not capture paths, addresses, I/O payloads, or arbitrary arguments. */
 enum { RECENT_CALLS = 32 };
 static struct call_tail {
@@ -1712,20 +1720,32 @@ static void remember_call(long nr, long rc, const struct regs *r)
     h->ring[h->count++ % RECENT_CALLS] = sample;
 }
 
-void process_vm_trap(unsigned vector, unsigned error, unsigned address_class, unsigned library)
+static void send_recent_calls(unsigned event)
 {
     const struct call_tail *h = &call_tails[active];
     if (h->pid == current.pid && process_mntns()) {
         unsigned begin = h->count > RECENT_CALLS ? h->count - RECENT_CALLS : 0;
         for (unsigned i = begin; i < h->count; ++i) {
             struct call_sample s = h->ring[i % RECENT_CALLS];
-            diagnostic(current.pid, 0x7f0f, -(long)s.error, s.nr);
+            diagnostic(current.pid, event, -(long)s.error, s.nr);
         }
     }
+}
+
+void process_vm_trap(unsigned vector, unsigned error, unsigned address_class, unsigned library)
+{
+    send_recent_calls(0x7f0f);
     diagnostic(current.pid, 0x7f04, -(long)(vector + 1),
                (library << 8) | (address_class << 5) | (error & 31));
 }
 #endif
+
+static void emit_diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
+{
+    uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
+    for (unsigned i = 0; i < sizeof(record); ++i)
+        __asm__ volatile ("outb %0,$0xe9" :: "a"(((const unsigned char *)record)[i]));
+}
 
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
@@ -1734,10 +1754,16 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f10;
+    int extra = nr >= 0x7c01 && nr <= 0x7f14;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
-    static unsigned shares, recent;
-    if (nr == 0x7f0f) {
+    static unsigned shares, recent, failed_calls, failures, peers;
+    if (nr == 0x7f14) {
+        if (peers++ >= 256) return;
+    } else if (nr == 0x7f11) {
+        if (failures++ >= 64) return;
+    } else if (nr == 0x7f12) {
+        if (failed_calls++ >= 2048) return;
+    } else if (nr == 0x7f0f) {
         if (recent++ >= 512) return;
     } else if (nr == 0x7f0e) {
         if (shares++ >= 512) return;
@@ -1782,9 +1808,10 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
         } else if (!event && launches++ >= 2048) return;
         if (!event && nr != 0x7ff8 && nr != 0x7ff9 && nr != 157) option = 0;
     }
-    uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
-    for (unsigned i = 0; i < sizeof(record); ++i)
-        __asm__ volatile ("outb %0,$0xe9" :: "a"(((const unsigned char *)record)[i]));
+    if (nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7f07 || nr == 0x7f10 ||
+        nr == 0x7f0b || nr == 0x7f04)
+        emit_diagnostic(pid, 0x7f13, 0, (net_millis() / 100) & 65535);
+    emit_diagnostic(pid, nr, status, option);
 }
 #endif
 
@@ -1930,12 +1957,29 @@ void syscall_dispatch(struct regs *r)
         extern unsigned vfs_diag_ip_type(int);
         unsigned type = vfs_diag_ip_type((int)r->rdi);
         if (type && rc != BLOCKED) {
-            unsigned target = 0;
+            unsigned target = 0, port = 0;
             if ((nr == 49 || nr == 42) && r->rdx >= 16 && user_ok(r->rsi, 16)) {
                 /* Address class only. Never log the port or IP address. */
                 unsigned char *p = (unsigned char *)r->rsi;
-                if (p[0] == 2 && !p[1])
+                if (p[0] == 2 && !p[1]) {
                     target = p[4] == 127 ? 1 : (p[4] | p[5] | p[6] | p[7]) ? 3 : 2;
+                    if (target == 1) port = (p[2] << 8) | p[3];
+                }
+            }
+            if (type == 1 && !rc && (nr == 49 || nr == 50)) {
+                extern unsigned vfs_diag_listener_port(int);
+                port = vfs_diag_listener_port((int)r->rdi);
+            }
+            if (type == 1 && port) {
+                /* Match loopback requests to listeners using opaque,
+                   boot-local ordinals. No address or port in the trace. */
+                static unsigned ports[32];
+                for (unsigned i = 0; i < 32; ++i) {
+                    if (ports[i] && ports[i] != port) continue;
+                    ports[i] = port;
+                    diagnostic(current.pid, 0x7f14, rc, nr | ((i + 1) << 10));
+                    break;
+                }
             }
             diagnostic(current.pid, 0x7f07, rc, nr | (type << 10) | (target << 12));
         }

@@ -1452,6 +1452,15 @@ int vfs_is_tmpfs(int fd)
 #ifdef NATIVE_DIAGNOSTICS
 /* Classify only known file-backed code. Never publish an address, file
    name, memory content or an instruction stream. */
+unsigned vfs_diag_listener_port(int fd)
+{
+    const struct file *f = get(fd);
+    unsigned char ip[4];
+    unsigned port = 0;
+    if (!f || f->kind != INET_NODE || inet_name(f->inet.id, 0, ip, &port)) return 0;
+    return (ip[0] == 127 || !(ip[0] | ip[1] | ip[2] | ip[3])) ? port : 0;
+}
+
 unsigned vfs_diag_ip_type(int fd)
 {
     const struct file *f = get(fd);

@@ -299,6 +299,18 @@ def runtime_abi(events):
     print("SteamRT IPv4 (pid, nr, type, target, errno)", list(Counter(
         (p, opt & 1023, opt >> 10 & 3, ("-", "local", "any", "other")[opt >> 12 & 3], -rc)
         for p, nr, rc, opt in events if nr == 0x7f07).items())[-40:])
+    print("SteamRT local TCP (pid, nr, endpoint ID, errno)", [
+        (p, opt & 1023, opt >> 10, -rc) for p, nr, rc, opt in events if nr == 0x7f14][-32:])
+    print("SteamRT startup (deciseconds, pid, event, detail)", [
+        (stamp, p, {0x7ff7: "exec", 0x7ff6: "exit", 0x7f07: "inet", 0x7f10: "ping",
+                    0x7f0b: "reserve", 0x7f04: "trap"}.get(nr, "?"),
+         opt & 1023 if nr == 0x7f07 else opt)
+        for i, (p, event, _, stamp) in enumerate(events[:-1]) if event == 0x7f13
+        for pid, nr, _, opt in (events[i+1],) if p == pid][-56:])
+    for tid, pid, status in [(p, opt, -rc) for p, nr, rc, opt in events if nr == 0x7f11][-12:]:
+        print("SteamRT calls before exit (tid, pid, code, nr/detail/errno)", tid, pid, status,
+              [(opt & 1023, opt >> 10, -rc) for p, nr, rc, opt in events
+               if nr == 0x7f12 and p == tid][-32:])
     for pid in sorted({p for p, nr, _, _ in events if nr == 0x7f04})[:4]:
         order = []
         for p, nr, rc, opt in events:
@@ -355,6 +367,19 @@ def steam_issue(line):
                    "Response: gpu_topology", "Saving response to:", "browser_subprocess_path",
                    "appid(steamsysinfo)", "appid(cefwebhelper)", "CefCrashReportingEnabled()",
                    "Failed to initialize CEF", "Missing X server", "The display server is missing",
+                   "Failed to initialize Steam", "Failed to start Steam", "CEF initialized",
+                   "Failed to initialize browser",
+                   "Steamwebhelper is not responding", "steamwebhelper is not responding",
+                   "Waiting for Steam web helper", "Not connected to Steam", "WebHelper",
+                   "SteamWebHelper", "SteamClientWebHelper", "CefInitialize", "SteamShutdown",
+                   "Failed to connect to Steam", "Failed to connect to localhost", "Connection refused",
+                   "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_RESET", "ERR_NAME_NOT_RESOLVED",
+                   "ERR_INTERNET_DISCONNECTED", "ERR_TIMED_OUT", "ERR_CERT_AUTHORITY_INVALID",
+                   "Failed to initialize graphics", "GPU process isn't usable", "GPU process launch failed",
+                   "Failed to create GL context", "No matching fbConfigs", "GLXBadFBConfig",
+                   "Timed out waiting", "timed out waiting", "Watchdog", "Received shutdown",
+                   "Exiting due to", "Shutting down", "Browser process", "SSL handshake",
+                   "WebSocket", "websocket", "Fatal Error", "Unhandled Exception",
                    "GPU process exited unexpectedly", "Failed to move to new namespace",
                    "Failed to unshare", "No usable sandbox", "Sending zygote magic failed",
                    "rc >= 0 || errno == EINTR", "process.IsValid()", "boot_pid",
@@ -379,7 +404,7 @@ def steam_issue(line):
                    "Failed to create",
                    "InitializeSandbox() called with multiple threads", "Out of memory",
                    "re-launching steam in SteamRT runtime", "ReexecToLauncher",
-                   "Failed to load steamui.so", "Fatal Assertion Failed", "assertion failed",
+                   "Failed to load steamui.so", "Failed to load steamui", "Failed to launch", "Fatal Assertion Failed", "assertion failed",
                    "X Error of failed request", "undefined symbol", "cannot open shared object file",
                    "error while loading shared libraries", "child terminated by signal",
                    "Failed to load module", "Failed to connect to the bus"):
@@ -428,7 +453,9 @@ def steam_disk_logs(disk):
                     sizes[path] = int(m.group(1))
         print("Steam installed resources (bytes)", sizes)
         for name in ("bootstrap_log.txt", "console-linux.txt", "console_log.txt",
-                     "webhelper-linux.txt", "cef_log.txt", "webhelper.txt", "steamwebhelper.log"):
+                     "webhelper-linux.txt", "cef_log.txt", "webhelper.txt", "steamwebhelper.log",
+                     "steamui_system.txt", "steamui_html.txt", "connection_log.txt", "browser_log.txt",
+                     "steamui_log.txt", "webhelper_js.txt"):
             path = "/home/guest/.local/share/Steam/logs/" + name
             # This disposable VM never accepts input from a real Steam user.
             # Only print a few startup diagnostics, never the entire logs.
@@ -622,7 +649,7 @@ def observe_steam(vm, download=False, reuse=False):
     print("Steam process exits (pid, wait status)", [(p, opt) for p, opt in statuses.items()
           if opt or any(pid == p for pid, _ in stages)][-48:])
     runtime_abi(events)
-    for pid in [p for p, k in stages if k in (1, 5)][-3:]:
+    for pid in dict.fromkeys([p for p, k in stages if k in (1, 5)][-7:]):
         print("Valve command failures", pid,
               [(opt, rc) for p, nr, rc, opt in events if nr == 0x7ff5 and p == pid][-28:])
     print("Steam private runtime failures (pid, syscall, errno)", Counter(

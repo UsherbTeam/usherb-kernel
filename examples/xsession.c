@@ -735,8 +735,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "X11 display %s starting (server pid %d)\n", display, pid);
     int result = 1, status;
     char line[2] = {0};
-    unsigned bytes = 0;
-    for (int i = 0; i < 600; i++) {
+    size_t bytes = 0;
+    for (int i = 0; i < 600 && bytes < sizeof line; i++) {
         struct pollfd note = { ready[0], POLLIN, 0 };
         int n = poll(&note, 1, 100);
         if (n < 0 && errno == EINTR) continue;
@@ -748,8 +748,8 @@ int main(int argc, char **argv)
         if (n < 0) break;
         ssize_t got = read(ready[0], line + bytes, sizeof line - bytes);
         if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) break;
-        bytes += (unsigned)got;
+        if (got <= 0 || (size_t)got > sizeof line - bytes) break;
+        bytes += (size_t)got;
         if (bytes < sizeof line) continue;
         if (line[0] != display[1] || line[1] != '\n') break;
         fputs("X11 server ready, opening local display\n", stderr);
