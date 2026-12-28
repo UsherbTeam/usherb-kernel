@@ -58,7 +58,8 @@ void vfs_thread(unsigned slot);
 void vfs_switch(unsigned leader_slot);
 /* A blocking retry must still refer to the same open description. */
 unsigned long vfs_fd_token(int fd);
-/* Drop SCM_RIGHTS held by a blocked syscall on completion or task exit.
+/* Clear any held SCM_RIGHTS, FIFO open or queued SysV semaphore wait
+ * on completion, timeout, interruption or task exit.
  * Use the calling thread's scheduler slot, not its shared fd-table slot. */
 void vfs_release_send(unsigned slot);
 void vfs_exec(void);

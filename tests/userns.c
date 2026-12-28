@@ -244,10 +244,44 @@ static void net_tree(void)
     puts("guest network namespaces OK");
 }
 
+static void namespace_columns(const char *path, int tgid, int tid, int inner)
+{
+    char text[1024], match[80];
+    int fd = file(path, O_RDONLY);
+    unsigned used = 0;
+    for (;;) {
+        ssize_t got = read(fd, text + used, 13);
+        CHECK(got >= 0);
+        if (!got) break;
+        used += got;
+        CHECK(used + 13 < sizeof text);
+    }
+    text[used] = 0;
+    CHECK(!close(fd));
+    const char *suffix = inner ? "\t1" : "";
+    snprintf(match, sizeof match, "\nNStgid:\t%d%s\n", tgid, suffix);
+    CHECK(strstr(text, match));
+    snprintf(match, sizeof match, "\nNSpid:\t%d%s\n", tid, suffix);
+    CHECK(strstr(text, match));
+}
+
+static void *thread_columns(void *unused)
+{
+    (void)unused;
+    int tid = syscall(SYS_gettid);
+    CHECK(tid != getpid());
+    namespace_columns("/proc/thread-self/status", getpid(), tid, 0);
+    return NULL;
+}
+
 static void pid_tree(void)
 {
     int pair[2], yes = 1;
     pid_t outside = getpid();
+    namespace_columns(SELF "status", outside, outside, 0);
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, thread_columns, NULL));
+    CHECK(!pthread_join(thread, NULL));
     ino_t initial = namespace_id(SELF "ns/pid");
     CHECK(syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EPERM);
     CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
@@ -274,6 +308,7 @@ static void pid_tree(void)
         CHECK(open(name, O_RDONLY) == -1);
         CHECK(!access("/proc/1/status", F_OK));
         CHECK(!access("/proc/self/task/1/status", F_OK));
+        namespace_columns("/proc/self/task/1/status", 1, 1, 0);
         ino_t ns = namespace_id(SELF "ns/pid");
         CHECK(ns != initial && ns == namespace_id("/proc/1/ns/pid"));
         int nfd = file(SELF "ns/pid", O_RDONLY);
@@ -282,6 +317,8 @@ static void pid_tree(void)
         put(SELF "gid_map", "1000 1000 1\n", 0);
         put(SELF "uid_map", "1000 1000 1\n", 0);
         CHECK(send(pair[1], "B", 1, MSG_NOSIGNAL) == 1);
+        char reply;
+        CHECK(recv(pair[1], &reply, 1, 0) == 1 && reply == 'Y');
         struct ucred peer;
         socklen_t len = sizeof peer;
         CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.pid == 0);
@@ -289,6 +326,7 @@ static void pid_tree(void)
         CHECK(inner >= 0);
         if (!inner) {
             CHECK(getpid() == 1 && !getppid() && namespace_id(SELF "ns/pid") != ns);
+            namespace_columns(SELF "status", 1, 1, 0);
             _exit(0);
         }
         CHECK(inner > 1);
@@ -336,6 +374,14 @@ static void pid_tree(void)
         CHECK(cm->cmsg_len == CMSG_LEN(sizeof u));
         memcpy(&u, CMSG_DATA(cm), sizeof u);
         CHECK(u.pid == pid && u.uid == DESKTOP_UID && u.gid == DESKTOP_UID);
+        if (!i) {
+            char path[80];
+            snprintf(path, sizeof path, "/proc/%d/status", pid);
+            namespace_columns(path, pid, pid, 1);
+            snprintf(path, sizeof path, "/proc/%d/task/%d/status", pid, pid);
+            namespace_columns(path, pid, pid, 1);
+            CHECK(send(pair[0], "Y", 1, MSG_NOSIGNAL) == 1);
+        }
     }
     wait_ok(pid);
     char c;

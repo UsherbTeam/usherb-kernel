@@ -2,8 +2,7 @@
 /* Per-identity SysV IPC for Qt's QSharedMemory and QSystemSemaphore.
    Use the same physical extent allocator and map reference counts as memfd.
    A deleted ID cannot refer to a newly created segment in the same slot. */
-enum { IPC_NEW = 01000, IPC_ONLY = 02000, IPC_NOWAIT = 04000, SEM_UNDO = 010000,
-       SEM_BATCH = 32 };
+enum { IPC_NEW = 01000, IPC_ONLY = 02000, IPC_NOWAIT = 04000, SEM_UNDO = 010000 };
 enum { SHM_DESTROY = 01000 };
 struct segment {
     int id, key, pid, mode, uid, last;
@@ -203,14 +202,18 @@ static long sem_status(const struct sem_set *s, unsigned long target)
 
 static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned long value)
 {
+    struct sem_wait *wait = &ipc->sem_waits[process_slot()];
+    int retry = nr == 65 && id && wait->id == id;
+    if (nr == 65) wait->id = 0;
     int index = id & 1023;
-    if (!id || index >= SEM_SETS || ipc->sems[index].id != id) return -EINVAL;
+    if (!id || index >= SEM_SETS || ipc->sems[index].id != id)
+        return retry ? -43 : -EINVAL; /* EIDRM for a waiter after IPC_RMID */
     struct sem_set *s = &ipc->sems[index];
     if (s->uid != process_uid()) return -EACCES;
     if (nr == 66) { /* semctl */
         n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }
-        if ((n == 2 || n == 11 || n == 12 || n == 13) && !(s->mode & 0400)) return -EACCES;
+        if ((n == 2 || (n >= 11 && n <= 15)) && !(s->mode & 0400)) return -EACCES;
         if ((n == 16 || n == 17) && !(s->mode & 0200)) return -EACCES;
         if (n == 2) return sem_status(s, value); /* IPC_STAT ignores semnum */
         if (n == 13 || n == 17) { /* GETALL, SETALL */
@@ -237,6 +240,19 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
         if (arg >= (unsigned)s->count) return -EINVAL;
         if (n == 11) return process_local_pid(s->last_pid[arg]); /* GETPID */
         if (n == 12) return s->value[arg]; /* GETVAL */
+        if (n == 14 || n == 15) { /* GETNCNT, GETZCNT */
+            /* Count a compound operation exactly once, against the
+               first step that prevented the whole batch committing. */
+            unsigned total = 0;
+            for (unsigned i = 0; i < VFS_SLOTS; ++i) {
+                const struct sem_wait *w = &ipc->sem_waits[i];
+                if (w->id != id) continue;
+                struct sem_step first = w->steps[w->blocker];
+                if (first.index == arg && (n == 15 ? !first.delta : first.delta < 0))
+                    ++total;
+            }
+            return total;
+        }
         if (n != 16) return -EINVAL;
         if ((unsigned)value > 32767) return -ERANGE;
         s->value[arg] = (unsigned)value;
@@ -245,24 +261,33 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
         for (int i = 0; i < VFS_SLOTS; ++i) s->undo[i][arg] = 0;
         return 0;
     }
-    struct operation { unsigned short index; short delta, flags; };
-    _Static_assert(sizeof(struct operation) == 6, "Linux sembuf");
-    if (!n || n > SEM_BATCH) return -EINVAL;
-    if (!user_ok(arg, sizeof(struct operation) * n)) return -EFAULT;
+    if (retry) n = wait->count;
+    else {
+        if (!n || n > SEM_BATCH) return -EINVAL;
+        if (!user_ok(arg, sizeof(struct sem_step) * n)) return -EFAULT;
+        memcpy(wait->steps, (const void *)arg, n * sizeof(struct sem_step));
+        wait->count = n;
+        for (unsigned i = 0; i < n; ++i) {
+            struct sem_step op = wait->steps[i];
+            if (op.index >= s->count || (op.flags & ~(SEM_UNDO | IPC_NOWAIT))) return -EINVAL;
+            if (!(s->mode & (op.delta ? 0200 : 0400))) return -EACCES;
+        }
+    }
     unsigned touched = 0;
     int next[SEM_MAX], undo[SEM_MAX];
     memcpy(next, s->value, sizeof next);
     memcpy(undo, s->undo[active_slot], sizeof undo);
     /* A batch either commits in full or is retried by the scheduler. */
     for (unsigned i = 0; i < n; ++i) {
-        struct operation op;
-        memcpy(&op, (const void *)(arg + i * sizeof op), sizeof op);
+        struct sem_step op = wait->steps[i];
         int j = op.index;
-        if (j >= s->count || (op.flags & ~(SEM_UNDO | IPC_NOWAIT))) return -EINVAL;
-        if (!(s->mode & (op.delta ? 0200 : 0400))) return -EACCES;
         touched |= 1U << j;
-        if ((!op.delta && next[j]) || next[j] + op.delta < 0)
-            return op.flags & IPC_NOWAIT ? -EAGAIN : VFS_RETRY;
+        if ((!op.delta && next[j]) || next[j] + op.delta < 0) {
+            if (op.flags & IPC_NOWAIT) return -EAGAIN;
+            wait->blocker = i;
+            wait->id = id;
+            return VFS_RETRY;
+        }
         next[j] += op.delta;
         if (op.flags & SEM_UNDO) undo[j] -= op.delta;
         if (next[j] > 32767 || undo[j] < -32767 || undo[j] > 32767) return -ERANGE;

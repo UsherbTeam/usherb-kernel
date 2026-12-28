@@ -5,7 +5,9 @@
 
 #ifdef NATIVE_DESKTOP
 int process_uid(void);
+enum { PID_MAX_DEPTH = 32 };
 unsigned process_pid_serial(unsigned slot);
+unsigned process_ns_pids(unsigned slot, unsigned ids[PID_MAX_DEPTH + 1]);
 unsigned process_netns(void);
 unsigned process_net_serial_at(unsigned slot);
 const char *process_exec_path_at(unsigned slot);

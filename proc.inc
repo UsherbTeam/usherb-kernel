@@ -776,7 +776,13 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
             if ((unsigned char)comm[i] < 32 || comm[i] == 127) comm[i] = '?';
     unsigned threads = proc_threads(v.pid);
     /* Includes four decimal UIDs and GIDs of up to ten digits each. */
-    char text[256], *p = text;
+#ifdef NATIVE_DESKTOP
+    /* Two columns of tab + up to ten decimal digits per PID level. */
+    char text[256 + 24 + 2 * 11 * (PID_MAX_DEPTH + 1)];
+#else
+    char text[256];
+#endif
+    char *p = text;
     if (EQ(v.leaf, "/comm")) {
         p = proc_text(p, comm);
         *p++ = '\n';
@@ -835,6 +841,18 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         }
         p = proc_text(p, "\nThreads:\t");
         p = proc_number(p, threads);
+#ifdef NATIVE_DESKTOP
+        for (int tid = 0; tid < 2; ++tid) {
+            unsigned ids[PID_MAX_DEPTH + 1];
+            unsigned count_ids = process_ns_pids(tid ? v.slot : v.leader, ids);
+            if (!count_ids) return -ENOENT;
+            p = proc_text(p, tid ? "\nNSpid:" : "\nNStgid:");
+            for (unsigned i = 0; i < count_ids; ++i) {
+                *p++ = '\t';
+                p = proc_number(p, ids[i]);
+            }
+        }
+#endif
         *p++ = '\n';
     }
     size_t n = p - text;

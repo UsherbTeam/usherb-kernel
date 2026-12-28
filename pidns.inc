@@ -3,7 +3,7 @@
  * kernel/pid_namespace.c:zap_pid_ns_processes and pid_namespaces(7).
  * Slots and kernel IDs remain global. PID 1 is local to each namespace.
  * Every other visible task keeps its collision-free kernel number. */
-enum { CLONE_NEWPID = 0x20000000, PID_MAX_DEPTH = 32 };
+enum { CLONE_NEWPID = 0x20000000 };
 struct pid_space { unsigned parent, depth, serial; };
 /* The namespace occupies its init leader's slot. The leader outlives
  * every member, including all nested init processes and their threads.
@@ -23,6 +23,23 @@ static int pid_view(unsigned ns, unsigned slot)
     if (slot == ns) return 1;
     if (!pid_inside(pid_ns[slot], ns)) return 0;
     return tasks[slot].pid;
+}
+
+/* NSpid and NStgid in proc_pid_status(5). Our /proc view is relative
+   to the reader. Fill the fields from the innermost namespace back to
+   the reader's, never disclose a number from an invisible ancestor. */
+unsigned process_ns_pids(unsigned slot, unsigned ids[PID_MAX_DEPTH + 1])
+{
+    unsigned viewer = pid_ns[active];
+    if (slot >= task_end || tasks[slot].state == FREE || !pid_inside(pid_ns[slot], viewer))
+        return 0;
+    unsigned ns = pid_ns[slot];
+    unsigned count = 1 + pid_spaces[ns].depth - pid_spaces[viewer].depth;
+    for (unsigned i = count; i; --i) {
+        ids[i-1] = pid_view(ns, slot);
+        ns = pid_spaces[ns].parent;
+    }
+    return count;
 }
 
 unsigned process_pid_serial(unsigned slot)

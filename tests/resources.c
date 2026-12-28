@@ -24,6 +24,7 @@
     exit(1); } } while (0)
 
 #include "loopback.inc"
+#include "sem_wait.inc"
 
 static void shared(void)
 {
@@ -45,6 +46,7 @@ static void shared(void)
     struct timespec zero = {0};
     struct sembuf blocked = {0, -2, 0};
     CHECK(semtimedop(sem, &blocked, 1, &zero) == -1 && errno == EAGAIN);
+    CHECK(!semctl(sem, 0, GETNCNT) && !semctl(sem, 0, GETZCNT));
     CHECK(!semctl(sem, 0, IPC_STAT, &metadata.info) && !metadata.info.sem_otime);
     int *p = shmat(id, NULL, 0);
     CHECK(p != (void *)-1 && *p == 0);
@@ -190,6 +192,7 @@ int main(int argc, char **argv)
 {
     desktop_channels();
     shared();
+    sem_waiters();
     local_tcp();
     fork_threads();
     int pfd[2];

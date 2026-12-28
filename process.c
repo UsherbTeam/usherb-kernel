@@ -1278,6 +1278,8 @@ static long invoke(struct regs *r)
     case 23: return select_read(a, b, c, d, e, 0);
     case 24: return 0;
 #ifdef NATIVE_DESKTOP
+    case 65: /* semop waits on a set ID, never on a file descriptor. */
+        return vfs_call(65, a, b, c, 0, 0, 0);
     case 220: { /* semtimedop: the time limit is relative, even after retry */
         if (d && !current.timed) {
             word limit;
@@ -1286,7 +1288,9 @@ static long invoke(struct regs *r)
             timer(limit);
         }
         rc = vfs_call(65, a, b, c, 0, 0, 0);
-        return rc == BLOCKED && expired(&current) ? -11 : rc;
+        if (rc != BLOCKED || !expired(&current)) return rc;
+        vfs_release_send(active);
+        return -11;
     }
 #endif
 #ifdef NATIVE_DESKTOP

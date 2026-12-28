@@ -145,7 +145,9 @@ static long sem_wait32(word id, word ops, word count, word timeout, int wide)
         timer(ms);
     }
     long rc = vfs_call(65, id, ops, count, 0, 0, 0);
-    return rc == BLOCKED && expired(&current) ? -11 : rc;
+    if (rc != BLOCKED || !expired(&current)) return rc;
+    vfs_release_send(active);
+    return -11;
 }
 
 static long ipc32(word call, word id, word second, word third, word ptr, word fifth)

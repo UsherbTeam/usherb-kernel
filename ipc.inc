@@ -118,7 +118,16 @@ struct shared_file {
 #ifdef NATIVE_DESKTOP
 enum { NSETS = 64, NWATCH = VFS_FD_LIMIT };
 /* Keep the per-task SEM_UNDO arrays in the IPC reserve, outside .bss. */
-enum { SEM_SETS = 32, SEM_MAX = 8 };
+enum { SEM_SETS = 32, SEM_MAX = 8, SEM_BATCH = 32 };
+struct sem_step { unsigned short index; short delta, flags; };
+_Static_assert(sizeof(struct sem_step) == 6, "Linux sembuf");
+/* One frozen operation list per blocked thread, independent of the file
+   table or SEM_UNDO context shared with its siblings. */
+struct sem_wait {
+    int id;
+    unsigned count, blocker;
+    struct sem_step steps[SEM_BATCH];
+};
 struct sem_set {
     int id, key, uid, count, value[SEM_MAX], undo[VFS_SLOTS][SEM_MAX];
     int mode, last_pid[SEM_MAX];
@@ -148,6 +157,7 @@ struct ipc_pool {
     struct pending_send pending[VFS_SLOTS];
 #ifdef NATIVE_DESKTOP
     struct sem_set sems[SEM_SETS];
+    struct sem_wait sem_waits[VFS_SLOTS];
     unsigned char ip_scratch[65536]; /* scatter/gather, only during a VFS call */
 #endif
     struct pollset sets[NSETS];
@@ -202,7 +212,8 @@ void vfs_release_send(unsigned slot)
 {
     if (slot >= VFS_SLOTS) return;
 #ifdef NATIVE_DESKTOP
-    /* The scheduler also calls this on interrupted or abandoned opens. */
+    /* Interrupted, timed-out or abandoned VFS operations. */
+    ipc->sem_waits[slot].id = 0;
     fifo_cancel(slot);
 #endif
     struct pending_send *pending = &ipc->pending[slot];

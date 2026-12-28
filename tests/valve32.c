@@ -24,6 +24,8 @@ _Static_assert(sizeof(void *) == 4 && sizeof(struct epoll_event) == 12, "i386 AB
     fprintf(stderr, "valve32 line %d: %s (errno %d)\n", __LINE__, #x, errno); \
     exit(1); } } while (0)
 
+#include "sem_wait.inc"
+
 static void reaped(pid_t pid)
 {
     int status;
@@ -186,6 +188,8 @@ static void semaphores(void)
     int64_t delay[2] = {0, 1000000};
     CHECK(syscall(117, 4, id, 1, 0, &wait, now) == -1 && errno == EAGAIN);
     CHECK(syscall(420, id, &wait, 1, delay) == -1 && errno == EAGAIN);
+    CHECK(!syscall(394, id, 1, GETNCNT, 0));
+    CHECK(!syscall(117, 3, id, 1, GETZCNT | 0x100, &arg, 0));
     CHECK(!semctl(id, 0, IPC_RMID));
     CHECK(semctl(id, 0, GETVAL) == -1 && errno == EINVAL);
     id = syscall(393, IPC_PRIVATE, 2, 0600);
@@ -381,6 +385,7 @@ int main(void)
     large_private();
     segments();
     semaphores();
+    sem_waiters();
     events();
     fifo();
     links();
