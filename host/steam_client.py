@@ -69,6 +69,10 @@ LIBEXEC = PV + "libexec/steam-runtime-tools-0/"
 CONTAINER_ELFS = {
     LIBEXEC + "srt-client-container",
     LIBEXEC + "x86_64-linux-gnu-srt-launcher-service",
+    # bin/launcher-service.c looks up helpers/exec.c by multiarch tuple.
+    # This ELF adjusts RLIMIT_NOFILE and uses execvp; its target still
+    # requires normal guest approval. No generic helper glob or symlink.
+    LIBEXEC + "x86_64-linux-gnu-exec",
 }
 PROGRAMS.update(CONTAINER_ELFS)
 PROGRAMS.update(LIBEXEC + p for p in (

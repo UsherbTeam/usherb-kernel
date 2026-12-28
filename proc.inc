@@ -133,9 +133,22 @@ static enum userns_field proc_ns_field(const char *leaf)
     return 0;
 }
 
+static int proc_own_process(const struct proc_view *v)
+{
+    return v->pid == process_id() && v->state != 'Z';
+}
+
 static int proc_own_maps(const struct proc_view *v)
 {
-    return !v->task && v->pid == process_id() && v->state != 'Z';
+    return !v->task && proc_own_process(v);
+}
+
+/* Linux v6.12 fs/proc/base.c:proc_root_link. The current thread group
+   has the guest root and the caller's existing filesystem restrictions.
+   Never substitute another task's view, even for the same kernel UID. */
+static int proc_root_link(const struct proc_view *v)
+{
+    return EQ(v->leaf, "/root") && proc_own_process(v);
 }
 #endif
 
@@ -143,6 +156,7 @@ static int proc_kind(const char *p)
 {
 #ifdef NATIVE_DESKTOP
     if (proc_kernel_dir(p)) return DIR_NODE;
+    if (EQ(p, "/proc/mounts")) return PROC_NODE;
     if (EQ(p, "/proc/cpuinfo") || EQ(p, "/proc/meminfo") || proc_overflow_id(p))
         return PROC_NODE;
 #endif
@@ -150,6 +164,9 @@ static int proc_kind(const char *p)
     if (!proc_lookup(p, &v)) return -ENOENT;
     if (proc_is_dir(&v)) return DIR_NODE;
 #ifdef NATIVE_DESKTOP
+    if (proc_root_link(&v)) return LINK_NODE;
+    if (proc_own_process(&v) && (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")))
+        return PROC_NODE;
     if (EQ(v.leaf, "/ns/user") && v.state != 'Z') return NS_NODE;
     if (proc_ns_field(v.leaf) || (EQ(v.leaf, "/maps") && proc_own_maps(&v)))
         return PROC_NODE;
@@ -226,6 +243,7 @@ static const char *proc_self_link(const char *path, char *out)
         proc_number(end + 6, process_tid());
     } else {
 #ifdef NATIVE_DESKTOP
+        if (EQ(path, "/proc/mounts")) return "self/mounts";
         unsigned ino = proc_ns_inode(path);
         if (!ino) return NULL;
         proc_ns_name(out, ino);
@@ -278,7 +296,8 @@ static void proc_list(int tgid, void (*emit)(const char *, int))
         emit("cpuinfo", 0);
         emit("meminfo", 0);
         emit("sys", 1);
-        first += 3;
+        emit("mounts", 0);
+        first += 4;
 #endif
     }
     for (unsigned slot = 0; slot < VFS_SLOTS; ++slot) {
@@ -327,6 +346,11 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
         if (!v.task) emit("task", 1);
         emit("exe", 0); emit("comm", 0); emit("stat", 0); emit("status", 0);
 #ifdef NATIVE_DESKTOP
+        if (proc_own_process(&v)) {
+            emit("root", 0);
+            emit("mounts", 0);
+            emit("mountinfo", 0);
+        }
         if (v.state != 'Z') emit("ns", 1);
         if (proc_own_maps(&v)) emit("maps", 0);
         emit("uid_map", 0); emit("gid_map", 0); emit("setgroups", 0);
@@ -576,9 +600,40 @@ static long proc_maps(struct file *f, char *buf, size_t count)
 }
 #endif
 
+#ifdef NATIVE_DESKTOP
+/* fs/proc_namespace.c mountinfo and mounts layouts. Report only mounted
+ * filesystems in the calling task's view. Home has two fixed subtrees.
+ * Package archive entries and virtual devices are synthetic VFS nodes. */
+static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
+{
+    char text[512], *p = text;
+    if (!archive_only) p = proc_text(p, detailed ?
+        "1 0 0:1 / / rw - ext2 Usherb rw\n" : "Usherb / ext2 rw 0 0\n");
+    p = proc_text(p, detailed ?
+        "2 1 0:3 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" :
+        "proc /proc proc rw,nosuid,nodev,noexec 0 0\n");
+    if (home_path("/home")) {
+        p = proc_text(p, detailed ?
+            "3 1 0:8 /home /home rw,nosuid,nodev - usherb Home rw\n" :
+            "Home /home usherb rw,nosuid,nodev 0 0\n");
+        if (detailed) {
+            p = proc_text(p, process_private_tmp() ? "4 1 0:8 /tmp/guest" : "4 1 0:8 /tmp");
+            p = proc_text(p, " /tmp rw,nosuid,nodev - usherb Home rw\n");
+        } else p = proc_text(p, "Home /tmp usherb rw,nosuid,nodev 0 0\n");
+    }
+    size_t bytes = p - text;
+    if (f->pos >= bytes) return 0;
+    if (count > bytes - f->pos) count = bytes - f->pos;
+    memcpy(buf, text + f->pos, count);
+    f->pos += count;
+    return count;
+}
+#endif
+
 static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
 #ifdef NATIVE_DESKTOP
+    if (EQ(f->path, "/proc/mounts")) return writing ? -EROFS : proc_mounts(f, buf, count, 0);
     if (EQ(f->path, "/proc/cpuinfo")) return writing ? -EROFS : proc_cpuinfo(f, buf, count);
     if (EQ(f->path, "/proc/meminfo")) return writing ? -EROFS : proc_meminfo(f, buf, count);
     if (proc_overflow_id(f->path)) {
@@ -597,6 +652,10 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
 #ifdef NATIVE_DESKTOP
     enum userns_field field = proc_ns_field(v.leaf);
     if (field) return proc_map_io(f, v.slot, field, buf, count, writing);
+    if (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")) {
+        if (writing || !proc_own_process(&v)) return -EACCES;
+        return proc_mounts(f, buf, count, EQ(v.leaf, "/mountinfo"));
+    }
     if (EQ(v.leaf, "/maps")) {
         /* fork and SCM_RIGHTS can transfer an open description to a new PID. */
         if (writing || !proc_own_maps(&v)) return -EACCES;

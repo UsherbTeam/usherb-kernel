@@ -132,7 +132,7 @@ def exercise(vm, name, frame):
     # A reset keeps QEMU's private overlay, discards RAM and does not depend
     # on the window manager accepting a close request or a save prompt.
     vm.qmp("system_reset")
-    banner = vm.expect(timeout=85)
+    banner = vm.after_reset()
     if BANNER not in banner or "Home disk mounted" not in banner:
         raise AssertionError("Could not remount the disposable home disk")
     vm.run("ls /home/desktop")

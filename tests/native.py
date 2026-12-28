@@ -35,6 +35,10 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
     with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm, vmport=vmport,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
         import accounts
+        credentials = credentials or (accounts.password(), accounts.password())
+        # A QMP reset keeps the disposable disk overlay, including its
+        # account database. Re-authenticate with the same test-only pair.
+        vm.after_reset = lambda: accounts.start(vm, credentials, first=False, as_user=as_user)
         banner = accounts.start(vm, credentials, first=first, as_user=as_user, negative=negative)
         if "recovery console" in banner or "Package archive is invalid" in banner:
             raise AssertionError("Guest could not start runit and Bash")
@@ -474,7 +478,7 @@ def check_website(vm, log, direct):
             scheduler_snapshot(vm)
 
 
-def enter_location(vm, scheme, path, label):
+def enter_location(vm, scheme, path, label, retry=True):
     """Give PS/2 focus and the address text time to appear before sending Enter."""
     # Let the previous key-up reach the guest even if TCG is behind.
     # A missing character may otherwise launch a search instead of a URL.
@@ -505,6 +509,9 @@ def enter_location(vm, scheme, path, label):
         save_frame(vm, "native-unfocused-" + label)
         raise AssertionError("Firefox address bar did not receive focus")
     time.sleep(1)
+    if not retry:
+        key(vm, "a", "ctrl")
+        time.sleep(.5)
     type_text(vm, scheme)
     key(vm, "semicolon", "shift")
     time.sleep(.2)
@@ -521,6 +528,12 @@ def enter_location(vm, scheme, path, label):
         if ink > 160:
             break
     else:
+        save_frame(vm, "native-unpainted-" + label)
+        # A startup notification can steal focus after the chrome appears.
+        # No Enter was sent. Re-focus and select the whole address once,
+        # without navigating to a partially typed location.
+        if retry:
+            return enter_location(vm, scheme, path, label, retry=False)
         raise AssertionError("Firefox did not paint the entered location")
     time.sleep(1)
     print("Firefox location input", label, "painted text pixels", ink)

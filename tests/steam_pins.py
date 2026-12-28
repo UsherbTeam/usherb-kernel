@@ -75,12 +75,13 @@ class SteamPins(unittest.TestCase):
         self.assertEqual(self.collect([(name + "bin/srt-logger", image)]), [])
         self.assertEqual(self.collect([(target, b"#!/bin/bash\n" + bytes(64))]), [])
 
-    def test_container_service_pair(self):
+    def test_container_service_helpers(self):
         image = Path("/usr/bin/true").read_bytes()
         digest = hashlib.sha256(image).hexdigest()
         pv = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/"
         libexec = pv + "libexec/steam-runtime-tools-0/"
-        for program in ("srt-client-container", "x86_64-linux-gnu-srt-launcher-service"):
+        for program in ("srt-client-container", "x86_64-linux-gnu-srt-launcher-service",
+                        "x86_64-linux-gnu-exec"):
             name = libexec + program
             self.assertEqual(self.collect([(name, image)]), [("amd64", name, len(image), digest)])
             link = zipfile.ZipInfo(name)
@@ -93,6 +94,12 @@ class SteamPins(unittest.TestCase):
             wrong[18:20] = (3).to_bytes(2, "little")
             with self.assertRaisesRegex(ValueError, "amd64"):
                 self.collect([(name, wrong)])
+            loader = b"/lib64/ld-linux-x86-64.so.2"
+            self.assertIn(loader, image)
+            bad_loader = image.replace(loader, b"/tmp64/ld-linux-x86-64.so.2")
+            self.assertEqual(self.collect([(name, bad_loader)]), [])
+        for other in ("exec", "i386-linux-gnu-exec", "x86_64-linux-gnu-exec.extra"):
+            self.assertEqual(self.collect([(libexec + other, image)]), [])
         self.assertEqual(self.collect([(pv + "bin/steam-runtime-launcher-service", image)]), [])
 
     def test_webhelper_size(self):

@@ -244,9 +244,9 @@ jobs:
           printf '%s\n' "${tests[@]}" | xargs -P2 -n1 sh -c 'python3 tests/native.py "$0" > "build/$0.log" 2>&1' || failed=1
           for probe in "${tests[@]}"; do cat "build/$probe.log"; done
           # Lossless frames from fresh disposable profiles.
-          for app in firefox-web firefox-browse firefox-second firefox-back address-first address-second unfocused-second unfocused-first unfocused-local windows windows-failed exit-failed qt-window qt-failed firefox-before firefox-address firefox-input firefox-url; do
+          for app in firefox-web firefox-browse firefox-second firefox-back address-first address-second unfocused-second unfocused-first unfocused-local unpainted-local unpainted-first unpainted-second windows windows-failed exit-failed qt-window qt-failed firefox-before firefox-address firefox-input firefox-url; do
             frame="build/native-$app.png"
-            if [[ -s "$frame" && "$app" =~ ^(firefox-(before|address|input|browse|second|back)|address-.*|unfocused-.*)$ ]]; then
+            if [[ -s "$frame" && "$app" =~ ^(firefox-(before|address|input|browse|second|back)|address-.*|unfocused-.*|unpainted-.*)$ ]]; then
               convert "$frame" -crop 800x600+240+96 +repage "build/client-$app.png"
               frame="build/client-$app.png"
             fi

@@ -2,6 +2,7 @@
 /* Run under desktopuser on the native guest, once per ABI. */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -17,6 +18,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -93,6 +95,64 @@ static ino_t namespace_id(const char *path)
     return s.st_ino;
 }
 
+static void root_view(void)
+{
+    char path[64], buf[128];
+    struct stat root, st;
+    CHECK(!stat("/", &root) && S_ISDIR(root.st_mode));
+    CHECK(!lstat(SELF "root", &st) && S_ISLNK(st.st_mode));
+    CHECK(readlink(SELF "root", buf, sizeof buf) == 1 && buf[0] == '/');
+    CHECK(readlink("/proc/thread-self/root", buf, sizeof buf) == 1 && buf[0] == '/');
+    CHECK(open(SELF "root", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    snprintf(path, sizeof path, "/proc/%d/root/", getpid());
+    CHECK(!stat(path, &st) && st.st_dev == root.st_dev && st.st_ino == root.st_ino);
+    DIR *dir = opendir(SELF "root");
+    CHECK(dir && !fstat(dirfd(dir), &st) && S_ISDIR(st.st_mode));
+    int seen = 0;
+    for (struct dirent *entry; (entry = readdir(dir));)
+        if (!strcmp(entry->d_name, "proc")) seen = 1;
+    CHECK(seen && !closedir(dir));
+
+    int proc = file("/proc", O_PATH | O_DIRECTORY);
+    int fd = openat(proc, "self/root", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    struct statfs space;
+    CHECK(!fstatfs(fd, &space) && space.f_type == 0xef53 &&
+          space.f_bsize == 1024 && space.f_blocks == 4096 &&
+          space.f_bfree <= space.f_blocks && space.f_files == 256);
+    CHECK(!statfs(SELF "root/proc", &space) && space.f_type == 0x9fa0);
+    int info = file(SELF "mountinfo", O_RDONLY);
+    char records[512] = {0};
+    ssize_t used = 0, n;
+    while ((n = read(info, records + used, 13)) > 0) {
+        used += n;
+        CHECK(used + 13 < (ssize_t)sizeof records);
+    }
+    CHECK(n == 0 && strstr(records, " / / rw - ext2 ") &&
+          strstr(records, " - proc proc ") && strstr(records, " /home /home "));
+    close(info);
+    int list = file("/proc/mounts", O_RDONLY);
+    memset(records, 0, sizeof records);
+    CHECK(read(list, records, sizeof records - 1) > 0 && strstr(records, " / ext2 "));
+    close(list);
+    CHECK(!fstat(fd, &st) && st.st_dev == root.st_dev && st.st_ino == root.st_ino);
+    CHECK(syscall(SYS_getdents64, fd, buf, sizeof buf) == -1 && errno == EBADF);
+    CHECK(!fstatat(fd, "proc/self/root", &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode));
+    int account = openat(fd, "etc/passwd", O_RDONLY | O_CLOEXEC);
+    CHECK(account >= 0 && read(account, buf, 5) == 5 && !memcmp(buf, "root:", 5));
+    close(account);
+    CHECK(!stat(SELF "root/proc/self/root/usr/bin/userns64", &st) && S_ISREG(st.st_mode));
+    CHECK(open(SELF "root/etc/shadow", O_RDONLY) == -1);
+    CHECK(open(SELF "root/root", O_RDONLY | O_DIRECTORY) == -1);
+    CHECK(open(SELF "root/home/desktop", O_RDONLY | O_DIRECTORY) == -1);
+    CHECK(openat(fd, "../etc/shadow", O_RDONLY) == -1);
+    CHECK(openat(fd, "etc/passwd", O_WRONLY) == -1);
+    CHECK(openat(fd, "dev/tty", O_RDWR) == -1);
+    CHECK(openat(fd, "home/guest/../desktop", O_RDONLY | O_DIRECTORY) == -1);
+    close(fd);
+    close(proc);
+}
+
 static void *sibling(void *arg)
 {
     CHECK(unshare(CLONE_NEWUSER) == -1 && errno == EINVAL);
@@ -139,6 +199,8 @@ static void mapped_child(const char *path)
     ino_t ino = namespace_id(name);
     CHECK(ino != namespace_id(SELF "ns/user"));
     int ns = file(name, O_RDONLY);
+    snprintf(name, sizeof name, "/proc/%d/root", pid);
+    CHECK(open(name, O_RDONLY | O_DIRECTORY) == -1 && readlink(name, &ch, 1) == -1);
     CHECK(ioctl(ns, NS_GET_NSTYPE, 0) == CLONE_NEWUSER);
     CHECK(setns(ns, CLONE_NEWUSER) == -1);
     snprintf(name, sizeof name, "/proc/%d/uid_map", pid);
@@ -200,6 +262,13 @@ static void mapped_self(const char *path)
     CHECK(unshare(CLONE_NEWUSER) == -1 && errno == ENOSPC);
     CHECK(!setuid(0) && !setgid(0) && setuid(1000) == -1);
     identity(0, 0, 1);
+    root_view();
+#ifdef __x86_64__
+    CHECK(!syscall(USHERB_PRIVATE_TMP));
+    struct stat tmp;
+    CHECK(!stat(DESKTOP_TMP, &tmp) && !stat(SELF "root/tmp", &s));
+    CHECK(tmp.st_ino == s.st_ino && tmp.st_dev == s.st_dev);
+#endif
 
     CHECK(prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0) == 1);
     CHECK(!prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0));
@@ -241,6 +310,7 @@ int main(int argc, char **argv)
     }
     CHECK(argc == 1);
     identity(DESKTOP_UID, DESKTOP_UID, 0);
+    root_view();
     int mixed = CLONE_NEWUSER | CLONE_NEWNS;
     CHECK(unshare(mixed) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_clone, mixed | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);

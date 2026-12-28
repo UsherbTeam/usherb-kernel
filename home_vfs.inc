@@ -72,13 +72,38 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
     } else {
         TRY(user_path(CWD, source, 0, path, 0));
     }
-    if (!home_path(path)) return -EOPNOTSUPP;
-    unsigned long bytes;
-    TRY(home_stat(path, &bytes));
-    unsigned long block_size = home_block_size();
-    unsigned long avail = home_free() / block_size;
-    unsigned long result[15] = {0x55534842, block_size, 64512, avail, avail,
-                                home_capacity(), home_free_inodes(), 8, 255, block_size, 0x26};
+    unsigned long result[15] = {0};
+    if (home_path(path)) {
+        unsigned long bytes;
+        TRY(home_stat(path, &bytes));
+        unsigned long block_size = home_block_size();
+        result[0] = 0x55534842;
+        result[1] = result[9] = block_size;
+        result[2] = 64512;
+        result[3] = result[4] = home_free() / block_size;
+        result[5] = home_capacity();
+        result[6] = home_free_inodes();
+        result[7] = 8;
+        result[10] = 0x26;
+    } else {
+        /* Only report a backing filesystem for a reachable object.
+           A directory opened through /proc/self/root resolves to / here. */
+        struct linux_stat st;
+        TRY(file_info(path, &st, 0));
+        if (st.dev == 1) {
+            TRY(status(fs_space(&result[2], &result[3], &result[5], &result[6])));
+            result[0] = 0xef53; /* EXT2_SUPER_MAGIC */
+            result[1] = result[9] = 1024;
+            result[4] = result[3]; /* mkfs.sh reserves no blocks */
+            result[10] = 0x20;
+        } else if (proc_tree(path) && st.dev == 3) {
+            result[0] = 0x9fa0; /* PROC_SUPER_MAGIC */
+            result[1] = result[9] = 4096;
+            result[10] = 0x2e;
+        } else return -EOPNOTSUPP;
+        result[7] = st.dev;
+    }
+    result[8] = 255;
     if (width) {
         /* f_type, f_bsize, five counters, two-word fsid, f_namelen,
          * f_frsize, f_flags, four spare words. */

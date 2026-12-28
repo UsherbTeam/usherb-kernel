@@ -87,6 +87,19 @@ static union page super_page, group_page, block_map, inode_map;
 #define GD (group_page.group)
 
 #ifdef NATIVE_DESKTOP
+int fs_space(unsigned long *blocks, unsigned long *available, unsigned long *files,
+             unsigned long *free_files)
+{
+    if (!mounted) return OFFLINE;
+    *blocks = SB.blocks;
+    *available = SB.free_blocks;
+    *files = SB.inodes;
+    *free_files = SB.free_inodes;
+    return 0;
+}
+#endif
+
+#ifdef NATIVE_DESKTOP
 /* A negative lookup in the package index still needs to check ext2.
    Reuse hot directory and inode blocks instead of issuing PIO requests
    for every failed theme, locale or plugin probe. No deferred writes. */

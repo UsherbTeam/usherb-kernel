@@ -6,6 +6,10 @@
 
 /* Paths are absolute and normalized. Zero means success, negatives are errors. */
 int fs_mount(void);
+#ifdef NATIVE_DESKTOP
+int fs_space(unsigned long *blocks, unsigned long *available, unsigned long *files,
+             unsigned long *free_files);
+#endif
 int fs_ino(const char *path); /* positive ext2 inode number or a negative error */
 int fs_is_dir(const char *path);
 int fs_list(const char *path, void (*emit)(const char *name, int is_dir));

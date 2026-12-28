@@ -36,7 +36,8 @@ enum {
 #endif
     NFD = VFS_FD_LIMIT, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
-    NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000
+    NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000,
+    PATH_ONLY = 010000000
 };
 enum kind {
     FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, URANDOM_NODE, COMMAND, LINK_NODE, PIPE_NODE,
@@ -632,6 +633,9 @@ static const char *link_target(const char *p)
     if (proc_lookup(p, &v)) {
         if (EQ(v.leaf, "/exe")) return v.path;
         if (EQ(v.leaf, "/cwd")) return proc_cwd(&v);
+#ifdef NATIVE_DESKTOP
+        if (proc_root_link(&v)) return "/";
+#endif
     }
     struct file *f = fd_target(p);
     return f ? f->path : NULL;
@@ -712,7 +716,7 @@ static int resolve(int at, const char *p, char *out, int how)
     size_t used = strlen(out);
 #ifdef NATIVE_DESKTOP
     char scratch[PATH];
-    unsigned followed = 0;
+    unsigned followed = 0, roots = 0;
 #endif
     while (*p) {
         if (*p == '/') { ++p; continue; }
@@ -752,6 +756,23 @@ static int resolve(int at, const char *p, char *out, int how)
         }
         out[used] = 0;
 #ifdef NATIVE_DESKTOP
+        /* A proc root is a jump to the process root, including when
+           followed by more components. Resolve the remainder normally:
+           home-link confinement, private /tmp and device policy still
+           apply. Never reinterpret a user-controlled string as a mount. */
+        if (n == 4 && !memcmp(start, "root", 4)) {
+            struct proc_view v;
+            if (proc_lookup(out, &v) && proc_root_link(&v)) {
+                const char *q = p;
+                while (*q == '/') ++q;
+                if (!*q && (how & RES_ENTRY)) return *p ? -ENOTDIR : 0;
+                if (!*p && (how & RES_NOFOLLOW)) return 0;
+                if (++roots + followed > MAXSYMLINKS) return -ELOOP;
+                used = 1;
+                out[1] = 0;
+                continue;
+            }
+        }
         struct guest_link *link = guest_link_find(out);
         if (link) {
             if (!link->ino) return -EIO;
@@ -760,7 +781,7 @@ static int resolve(int at, const char *p, char *out, int how)
             while (*q == '/') ++q;
             if (!*q && (how & RES_ENTRY)) return *p ? -ENOTDIR : 0;
             if (!*p && (how & RES_NOFOLLOW)) return 0;
-            if (++followed > MAXSYMLINKS) return -ELOOP;
+            if (++followed + roots > MAXSYMLINKS) return -ELOOP;
             TRY(guest_link_expand(link, scratch, &p, out, &used));
             continue;
         }
@@ -1129,6 +1150,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
 #ifdef NATIVE_DESKTOP
+    if (f->kind == DIR_NODE && (f->flags & PATH_ONLY)) return -EBADF;
     if (f->kind == INOTIFY_NODE) {
         struct vector v = {(unsigned long)buf, count};
         return writing ? -EBADF : notify_read(f, &v, 1, count);
@@ -1660,7 +1682,7 @@ static void emit_entry(const char *name, int is_dir)
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
     if (listing.proc_dir && name[0] != '.' &&
         (fd_dir(listing.proc_dir) || EQ(name, "self") || EQ(name, "thread-self") ||
-         EQ(name, "exe") || EQ(name, "cwd") || EQ(name, "user")))
+         EQ(name, "exe") || EQ(name, "cwd") || EQ(name, "user") || EQ(name, "root")))
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
 #ifdef NATIVE_DESKTOP
@@ -1676,6 +1698,10 @@ static long entries(int fd, unsigned long buf, size_t count)
     struct file *f = get(fd);
     if (!f) return -EBADF;
     if (f->kind != DIR_NODE) return -ENOTDIR;
+#ifdef NATIVE_DESKTOP
+    /* O_PATH directories work as dirfds without granting getdents64. */
+    if (f->flags & PATH_ONLY) return -EBADF;
+#endif
     if (proc_stale(f)) return -ENOENT;
     if (!user_writable(buf, count)) return -EFAULT;
     listing.buf = (char *)buf;
