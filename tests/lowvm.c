@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -146,6 +147,68 @@ static void file_fork_mapping(void)
     puts("guest file fork, protection, replacement and release OK");
 }
 
+/* Mirrors the lower-and-read-back used at browser worker startup. */
+#define DATA_LIMIT (64UL << 20)
+static void reduced_data(const char *program)
+{
+    struct rlimit initial, now;
+    CHECK(!getrlimit(RLIMIT_DATA, &initial) && initial.rlim_cur > DATA_LIMIT);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        struct rlimit limit = {DATA_LIMIT, DATA_LIMIT}, previous;
+        CHECK(!prlimit(0, RLIMIT_DATA, &limit, &previous));
+        CHECK(previous.rlim_max == initial.rlim_max && previous.rlim_cur == initial.rlim_cur);
+        CHECK(setrlimit(RLIMIT_DATA, &initial) < 0 && errno == EPERM);
+        limit.rlim_cur++;
+        CHECK(setrlimit(RLIMIT_DATA, &limit) < 0 && errno == EINVAL);
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        size_t chunk = DATA_LIMIT * 3 / 4;
+        unsigned char *region = mmap(NULL, 8UL << 30, PROT_NONE,
+                                     flags | MAP_NORESERVE, -1, 0);
+        CHECK(region != MAP_FAILED);
+        CHECK(!mprotect(region, chunk, RW));
+        region[0] = 71;
+        CHECK(mprotect(region, 2 * chunk, RW) < 0 && errno == ENOMEM && region[0] == 71);
+        inaccessible((uintptr_t)region + chunk);
+        CHECK(mmap(region, 2 * chunk, RW, FIXED, -1, 0) == MAP_FAILED &&
+              errno == ENOMEM && region[0] == 71);
+        CHECK(mmap(NULL, chunk, RW, flags, -1, 0) == MAP_FAILED && errno == ENOMEM);
+        CHECK(!mprotect(region, chunk, PROT_NONE));
+        for (int i = 0; i < 3; ++i) {
+            unsigned char *a = mmap(NULL, chunk, RW, flags, -1, 0);
+            CHECK(a != MAP_FAILED);
+            a[0] = i;
+            CHECK(mremap(a, chunk, 2 * chunk, MREMAP_MAYMOVE) == MAP_FAILED &&
+                  errno == ENOMEM && a[0] == i);
+            CHECK(!munmap(a, chunk));
+        }
+        CHECK(!mprotect(region, chunk, RW) && region[0] == 71);
+        CHECK(!munmap(region, 8UL << 30));
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            execl(program, program, "--check-data", (char *)NULL);
+            CHECK(0);
+        }
+        wait_ok(child);
+        limit = (struct rlimit){0, DATA_LIMIT};
+        CHECK(!setrlimit(RLIMIT_DATA, &limit));
+        long brk0 = syscall(SYS_brk, 0);
+        CHECK(brk0 > 0 && syscall(SYS_brk, brk0 + PAGE) == brk0);
+        void *ro = mmap(NULL, PAGE, PROT_READ, flags, -1, 0);
+        CHECK(ro != MAP_FAILED);
+        CHECK(mprotect(ro, PAGE, RW) == -1 && errno == ENOMEM);
+        CHECK(mmap(NULL, PAGE, RW, flags, -1, 0) == MAP_FAILED && errno == ENOMEM);
+        CHECK(!munmap(ro, PAGE));
+        _exit(0);
+    }
+    wait_ok(pid);
+    CHECK(!getrlimit(RLIMIT_DATA, &now) && now.rlim_cur == initial.rlim_cur &&
+          now.rlim_max == initial.rlim_max);
+    puts("guest RLIMIT_DATA, sparse reservations, fork and exec OK");
+}
+
 /* Reserve the full x64 V8 cage plus both guards and the alignment
  * slop used by its POSIX allocator. Use an unaligned address hint so
  * both trims are observable even when the map starts out empty. */
@@ -251,7 +314,15 @@ int main(int argc, char **argv)
     inaccessible(START);
     inaccessible((1536UL << 30) - PAGE);
     if (argc == 2 && !strcmp(argv[1], "--clean")) return 0;
+    if (argc == 2 && !strcmp(argv[1], "--check-data")) {
+        struct rlimit r;
+        CHECK(!getrlimit(RLIMIT_DATA, &r) && r.rlim_cur == DATA_LIMIT && r.rlim_max == DATA_LIMIT);
+        CHECK(mmap(NULL, DATA_LIMIT + PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED &&
+              errno == ENOMEM);
+        return 0;
+    }
     CHECK(argc == 1);
+    reduced_data(argv[0]);
     resize_mapping();
     file_fork_mapping();
     wide_browser_mapping(argv[0]);

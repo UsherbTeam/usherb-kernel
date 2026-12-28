@@ -163,6 +163,15 @@ static void empty_root_test(void)
         }
         CHECK(!closedir(r));
         struct stat st;
+        int audit = openat(proc, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+        CHECK(audit >= 0 && audit != proc && fcntl(audit, F_GETFD) == FD_CLOEXEC);
+        CHECK(!close(proc));
+        proc = audit;
+        CHECK(syscall(SYS_getdents64, proc, text, sizeof text) == -1 && errno == EACCES);
+        CHECK(fchdir(proc) < 0 && openat(proc, "..", O_RDONLY | O_DIRECTORY) < 0);
+        CHECK(openat(proc, "./self/root", O_RDONLY | O_DIRECTORY) < 0);
+        CHECK(openat(proc, "self/fd/1", O_RDONLY) < 0);
+        CHECK(openat(proc, "1/status", O_RDONLY) < 0 && access("/proc", F_OK) < 0);
         CHECK(!fstatat(proc, "self/task/", &st, 0) && st.st_nlink == 3);
         int list = openat(proc, "self/fd/", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
         CHECK(list >= 0);

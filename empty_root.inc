@@ -60,7 +60,12 @@ static int empty_walk(int at, const char *path, char *out, int how)
         if (f->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(f)) return -ENOENT;
         if (EQ(f->path, "/proc")) {
-            if (EQ(path, "self/fd") || EQ(path, "self/fd/"))
+            /* Reopening "." on this retained capability creates a distinct
+               file description. It has the same two metadata-only walks.
+               entries() and fchdir() still reject the proc root itself. */
+            if (EQ(path, ".") || EQ(path, "./"))
+                strcpy(out, "/proc");
+            else if (EQ(path, "self/fd") || EQ(path, "self/fd/"))
                 strcpy(out, "/proc/self/fd");
             else if (EQ(path, "self/task") || EQ(path, "self/task/"))
                 strcpy(out, "/proc/self/task");

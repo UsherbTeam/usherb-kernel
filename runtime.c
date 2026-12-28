@@ -70,6 +70,8 @@ struct vm_state {
     word heap, fb_length, fb_prot;
 #ifdef NATIVE_DESKTOP
     word resident, tables, hint;
+    word private_data; /* writable private mmap bytes, including lazy pages */
+    int loading32;
     struct { word physical; int id; } fixed; /* one read-only memfd page */
     word heap32_start;
     int compat, direct_loader, dumpable;
@@ -96,6 +98,8 @@ struct runtime {
     struct action actions[64];
 #ifdef NATIVE_DESKTOP
     unsigned vm;
+    int data_limited;
+    word data_soft, data_hard;
     struct child_info pending;
     struct signal_queue signals;
 #else
@@ -442,6 +446,26 @@ static word native_entry(word frame, unsigned mode)
     return META(mode) | (frame ? private_entry(frame, mode, 0) : 0);
 }
 
+/* RLIMIT_DATA belongs to the thread group, its charge to the VM.
+   Follow Linux mm/mmap.c:may_expand_vm for private writable mappings.
+   Static low ABI and stack ranges are outside the dynamic data arena.
+   PROT_NONE reservations cost no data until a writable protection is
+   installed. A process above a newly lowered limit can still release
+   memory or replace an existing writable range without increasing it. */
+static int data_room(word old, word next)
+{
+    if (!current.data_limited || next <= old) return 1;
+    word start = maps.compat ? maps.heap32_start : HEAP;
+    word heap = maps.heap > start ? (maps.heap - start + PAGE - 1) & ~(word)(PAGE - 1) : 0;
+    return maps.private_data + (next - old) + heap <= current.data_soft;
+}
+
+static int heap_room(word start, word requested)
+{
+    return !current.data_limited || requested <= maps.heap ||
+           maps.private_data + (requested - start) <= current.data_soft;
+}
+
 #include "farvm.inc"
 
 static int extended32(word addr)
@@ -674,7 +698,8 @@ static void release_private(void)
         spaces[VM_SLOT].directory[i] = 0;
         give_frame(table);
     }
-    maps.tables = maps.resident = 0;
+    maps.tables = maps.resident = maps.private_data = 0;
+    maps.loading32 = 0;
     maps.hint = HIGH;
     install_low64();
     flush();
@@ -914,6 +939,7 @@ static long map_fixed_data(word length, word prot, word flags, int fd, word offs
     vfs_shm_ref(id);
     maps.fixed.id = id;
     maps.fixed.physical = physical;
+    if (MODE(*p) & WRITE) maps.private_data -= PAGE;
     *p = native_entry(physical, ALLOCATED | READ | DENY_EXEC | SHARED_RO);
     flush();
     if (old) {
@@ -1377,6 +1403,22 @@ static long placement(word hint, word count, word flags)
     return addr ? (long)addr : -ENOMEM;
 }
 
+/* Used only for MAP_FIXED replacement or i386 loader accounting. */
+static word writable_bytes(word addr, word span)
+{
+    word size = 0;
+    for (word a = addr; a < addr + span;) {
+        volatile word *p = leaf(a);
+        if (!p) {
+            a = (a & ~(BLOCK - 1)) + BLOCK;
+            continue;
+        }
+        if (MODE(*p) & WRITE) size += PAGE;
+        a += PAGE;
+    }
+    return size;
+}
+
 static word table_cost(word addr, word span)
 {
     word needed = 0;
@@ -1527,13 +1569,19 @@ static long change_pages(word addr, word length, word prot, int unmap)
         !(addr >= HIGH && addr < TOP && length <= TOP - addr)) return -ENOMEM;
     if (!length) return 0;
     word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
+    word old_data = 0, new_data = 0;
     if (!unmap) {
         for (word a = addr; a < addr + span; a += PAGE) {
             volatile word *p = leaf(a);
             if (!p || !(MODE(*p) & ALLOCATED)) return -ENOMEM;
             if ((prot & WRITE) && (MODE(*p) & SHARED_RO)) return -13;
             if ((prot & EXEC) && (MODE(*p) & DENY_EXEC)) return -13;
+            if (!maps.loading32 && native_range(a, PAGE)) {
+                if (MODE(*p) & WRITE) old_data += PAGE;
+                if (prot & WRITE) new_data += PAGE;
+            }
         }
+        if (!data_room(old_data, new_data)) return -ENOMEM;
     }
     record_peak(maps.resident);
     if (unmap && addr <= FIXED_DATA && FIXED_DATA < addr + span) unmap_fixed_data();
@@ -1542,6 +1590,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
         if (!p) continue;
         word frame = *p & PHYSICAL;
         if (unmap) {
+            if (MODE(*p) & WRITE) old_data += PAGE;
             if (frame) {
                 give_frame(frame);
                 --maps.resident;
@@ -1552,6 +1601,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
             *p = native_entry(frame, (MODE(*p) & ~7u) | prot);
         }
     }
+    maps.private_data = maps.private_data - old_data + new_data;
     if (unmap) trim_tables(addr, span);
     flush();
     return 0;
@@ -1585,10 +1635,13 @@ static long remap_private(word addr, word old, word length, word flags)
         return addr;
     }
     word begin = addr + old, extra = length - old;
+    word growth = (mode & WRITE) ? extra : 0;
+    if (!data_room(0, growth)) return -ENOMEM;
     if (native_range(addr, length) && free_run(begin, addr + length, extra)) {
         if (table_cost(begin, extra) > available) return -ENOMEM;
         install_tables(begin, extra);
         for (word a = begin; a < addr + length; a += PAGE) *leaf(a) = META(mode);
+        maps.private_data += growth;
         if (addr >= HIGH && maps.hint == begin) maps.hint = addr + length;
         flush();
         return addr;
@@ -1605,6 +1658,7 @@ static long remap_private(word addr, word old, word length, word flags)
         *source = 0;
     }
     for (word i = old; i < length; i += PAGE) *leaf(target + i) = META(mode);
+    maps.private_data += growth;
     if (target >= HIGH) maps.hint = target + length;
     trim_tables(addr, old);
     flush();
@@ -1778,6 +1832,10 @@ static long map_private(word hint, word length, word prot, word flags,
 #endif
     if (flags & MAP_FIXED) record_peak(private_pages());
 #ifdef NATIVE_DESKTOP
+    /* The compressed allocator accounts for itself in wide_change(). */
+    word old_data = !wide_address(addr) && (flags & MAP_FIXED) ? writable_bytes(addr, span) : 0;
+    word new_data = !wide_address(addr) && (prot & WRITE) ? span : 0;
+    if (!data_room(old_data, new_data)) return -ENOMEM;
     if (!(flags & MAP_ANONYMOUS) && vfs_mount_noexec(fd)) {
         if ((prot & EXEC) || !runtime_has_nx()) return -13;
         shared |= DENY_EXEC;
@@ -1785,7 +1843,11 @@ static long map_private(word hint, word length, word prot, word flags,
 #endif
     if (!(flags & MAP_ANONYMOUS)) {
 #ifdef NATIVE_DESKTOP
-        if (vfs_is_home(fd)) return map_home(addr, span, ALLOCATED | shared | prot, fd, offset, flags);
+        if (vfs_is_home(fd)) {
+            long rc = map_home(addr, span, ALLOCATED | shared | prot, fd, offset, flags);
+            if (rc >= 0) maps.private_data = maps.private_data - old_data + new_data;
+            return rc;
+        }
 #endif
         file = vfs_mapping(fd, &size);
         if (!file) return -EBADF;
@@ -1803,6 +1865,7 @@ static long map_private(word hint, word length, word prot, word flags,
         mode |= DENY_EXEC;
     }
     long mapped = native_map(addr, span, mode, file, bytes, flags);
+    if (mapped >= 0) maps.private_data = maps.private_data - old_data + new_data;
 #ifdef NATIVE_DIAGNOSTICS
     if (mapped >= 0 && maps.moz[0].file && file && !offset && vfs_is_package(fd))
         runtime_moz_image(addr, file, size);
@@ -2479,16 +2542,42 @@ long runtime_getrlimit32(word resource, word addr, int legacy)
     word ceiling = legacy ? 0x7fffffffu : 0xffffffffu;
     if (value > ceiling) value = ceiling;
     uint32_t pair[2] = {value, value};
+    if (resource == 2 && current.data_limited) {
+        pair[0] = current.data_soft > ceiling ? ceiling : current.data_soft;
+        pair[1] = current.data_hard > ceiling ? ceiling : current.data_hard;
+    }
     return put(addr, pair, sizeof pair);
 }
 #endif
 
 static long limits(int pid, word resource, word next, word old)
 {
-    if (!process_state(process_global_pid(pid))) return -ESRCH;
+    struct runtime *target = process_state(process_global_pid(pid));
+    if (!target) return -ESRCH;
     if (resource >= 16) return -EINVAL;
     word value = resource_maximum(resource);
     word pair[2] = {value, value};
+#ifdef NATIVE_DESKTOP
+    if (resource == 2) {
+        if (target->data_limited) {
+            pair[0] = target->data_soft;
+            pair[1] = target->data_hard;
+        }
+        if (next) {
+            word limit[2];
+            if (target != &current) return -EPERM;
+            if (!user_ok(next, sizeof limit)) return -EFAULT;
+            memcpy(limit, (const void *)next, sizeof limit);
+            if (limit[0] > limit[1]) return -EINVAL;
+            if (limit[1] > pair[1]) return -EPERM;
+            if (old && put(old, pair, sizeof pair)) return -EFAULT;
+            current.data_limited = 1;
+            current.data_soft = limit[0];
+            current.data_hard = limit[1];
+            return 0;
+        }
+    }
+#endif
     if (next) {
         if (!user_ok(next, sizeof pair)) return -EFAULT;
         if (memcmp((void *)next, pair, sizeof pair)) return -EPERM;
@@ -3189,6 +3278,7 @@ void runtime_init32(void)
 {
     _Static_assert(ELF32_STACK_BOTTOM == MAP_END, "i386 user stack");
     runtime_init();
+    maps.loading32 = 1;
     for (word i = 0; i < PAGES; ++i)
         ptes[i] = META(ALLOCATED | READ | WRITE);
     flush();
@@ -3208,13 +3298,17 @@ void runtime_finish32(word heap_start, int direct_loader)
     maps.compat = 1;
     maps.direct_loader = direct_loader;
     maps.heap = maps.heap32_start = heap_start;
+    maps.loading32 = 0;
+    maps.private_data = writable_bytes(ELF32_MAP_LOW, ELF32_LD_LOW - ELF32_MAP_LOW);
+    if (direct_loader)
+        maps.private_data += writable_bytes(ELF32_APP_LOW, ELF32_APP_END - ELF32_APP_LOW);
     flush();
 }
 
 static word compat_brk(word requested)
 {
     if (!maps.heap32_start || requested < maps.heap32_start ||
-        requested > ELF32_HEAP_END) return maps.heap;
+        requested > ELF32_HEAP_END || !heap_room(maps.heap32_start, requested)) return maps.heap;
     word old = (maps.heap + PAGE - 1) & ~(word)(PAGE - 1);
     word end = (requested + PAGE - 1) & ~(word)(PAGE - 1);
     /* Heap pages are disjoint from both placement ranges. Reject any
@@ -3531,6 +3625,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 12: /* brk returns the unchanged break on failure */
 #ifdef NATIVE_DESKTOP
         if (maps.compat) return compat_brk(a);
+        if (a >= HEAP && a <= MAP_START && !heap_room(HEAP, a)) return maps.heap;
 #endif
         if (a >= HEAP && a <= MAP_START) {
             if (a > maps.heap) {

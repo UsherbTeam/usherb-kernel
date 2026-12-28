@@ -5,6 +5,7 @@
  * checks process isolation. It is not a browser or login test. */
 #include <sched.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <poll.h>
 #include <linux/capability.h>
@@ -120,6 +121,10 @@ static int probe_zygote(void *arg)
     int flags = CLONE_FS | CLONE_VM | CLONE_VFORK | CLONE_SETTLS | SIGCHLD;
     sandbox_wait(clone(empty_directory, stack + sizeof stack, flags, NULL, NULL, tls, NULL));
     CHECK(access("/proc", F_OK) < 0 && access("/run/host", F_OK) < 0);
+    int audit = openat(proc, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(audit >= 0 && !close(proc) && fchdir(audit) < 0);
+    proc = audit;
+    CHECK(openat(proc, "self/root", O_RDONLY | O_DIRECTORY) < 0);
     int files = openat(proc, "self/fd/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(files >= 0 && !syscall(SYS_newfstatat, files, "1", &s, 0));
     CHECK(!S_ISDIR(s.st_mode) && !close(files));
@@ -143,6 +148,10 @@ static int probe_zygote(void *arg)
             CHECK(!syscall(SYS_clock_gettime, CLOCK_PROCESS_CPUTIME_ID, &cpu));
             CHECK(!syscall(SYS_clock_gettime, -10, &cpu)); /* PID 1, per-thread */
             CHECK(!close(pipefd[1]));
+            struct rlimit data = {8UL << 30, 8UL << 30}, actual;
+            CHECK(!syscall(SYS_prlimit64, 0, RLIMIT_DATA, &data, NULL));
+            CHECK(!syscall(SYS_prlimit64, 0, RLIMIT_DATA, NULL, &actual));
+            CHECK(actual.rlim_cur == data.rlim_cur && actual.rlim_max == data.rlim_max);
             report_pid(oracle, pipefd[0], channel);
             _exit(0);
         }

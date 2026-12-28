@@ -165,6 +165,20 @@ static long wide_change(word addr, word length, enum wide_op op, word value)
     if (!length) return op == WIDE_SET ? -EINVAL : 0;
     if (!wide_address(addr) || length > FAR_END - addr) return -ENOMEM;
     word end = addr + ((length + PAGE - 1) & ~(word)(PAGE - 1));
+    word old_data = 0, new_data = 0;
+    if (op != WIDE_DISCARD) {
+        /* Count whole compressed ranges. Even a TiB of PROT_NONE isn't
+           visited one page at a time for a permission change. */
+        for (word a = addr; a < end;) {
+            word unit;
+            word entry = *wide_find(a, &unit);
+            word next = a - a % unit + unit;
+            if (next > end) next = end;
+            if (MODE(entry) & WRITE) old_data += next - a;
+            a = next;
+        }
+        if (MODE(value) & WRITE) new_data = end - addr;
+    }
     word need = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (word a = addr; a < end;) {
@@ -176,8 +190,9 @@ static long wide_change(word addr, word length, enum wide_op op, word value)
             if (rc < 0) return rc;
             a = next;
         }
-        if (!pass && need > available) return -ENOMEM;
+        if (!pass && (need > available || !data_room(old_data, new_data))) return -ENOMEM;
     }
+    maps.private_data = maps.private_data - old_data + new_data;
     wide_install();
     flush();
     return 0;

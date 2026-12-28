@@ -360,6 +360,7 @@ def steam_issue(line):
                    "Failed to launch zygote process", "Failed to receive boot message from zygote",
                    "Received invalid process ID for zygote", "Failed to receive hello message from zygote",
                    "Zygote process exited prematurely", "Zygote could not fork",
+                   "limited_as", "Did not receive ping from zygote child",
                    "Kernel refuses to enable no-new-privs", "Kernel refuses to turn on BPF filters",
                    "Failed to initialize sandbox", "Failed to initialize Vulkan",
                    "Failed to connect to the socket", "Failed to load the native module",
