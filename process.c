@@ -1582,13 +1582,14 @@ static void launch_outcome(unsigned nr, word arg, long rc)
         "dash", "gldriverquery", "xdg-open", "steamerrorreporter64", "bootstrap_log.txt",
         "console-linux.txt", "logs", "package", "steam_client_steamrt64.installed",
         "steam_client_steamrt64.manifest", "root", "dumps", "steam_client_metrics.bin",
-        "steam.token", "steam.pid.lock", "crashhandler.so", "steamrt64", "distro-info"
+        "steam.token", "steam.pid.lock", "crashhandler.so", "steamrt64", "distro-info",
+        "SingletonLock", "SingletonCookie", "SingletonSocket", "htmlcache", "Local State"
     };
     if (!user_str(arg, 512)) return;
     const char *base = (const char *)arg;
     for (const char *q = base; *q; ++q) if (*q == '/') base = q + 1;
     unsigned op = nr == 59 ? 1 : nr == 257 || nr == 2 ? 2 : nr == 21 ? 3 :
-                  nr == 87 ? 5 : nr == 88 ? 6 : nr == 90 ? 7 : 4;
+                  nr == 87 ? 5 : nr == 88 || nr == 266 ? 6 : nr == 90 ? 7 : 4;
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
         if (strcmp(names[i], base)) continue;
         diagnostic(current.pid, 0x7f03, rc, (op << 8) | (i + 1));
@@ -1788,9 +1789,10 @@ void syscall_dispatch(struct regs *r)
         }
     }
     if ((nr == 59 || nr == 257 || nr == 2 || nr == 21 || nr == 259 || nr == 133 ||
-         nr == 87 || nr == 88 || nr == 90) &&
+         nr == 87 || nr == 88 || nr == 266 || nr == 90) &&
         rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && process_mntns())
-        launch_outcome(nr, nr == 257 || nr == 259 || nr == 88 ? r->rsi : r->rdi, rc);
+        launch_outcome(nr, nr == 266 ? r->rdx :
+                       nr == 257 || nr == 259 || nr == 88 ? r->rsi : r->rdi, rc);
     if (nr == 9 && !(r->r10 & 0x20) && process_mntns()) {
         extern unsigned vfs_diag_library(int);
         unsigned library = vfs_diag_library((int)r->r8);

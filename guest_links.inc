@@ -34,6 +34,8 @@ static const char *guest_link_root(const char *target)
     return NULL;
 }
 
+static const char *m_session_target(const char *path, const char *target);
+
 static int guest_link_create(const char *path, unsigned long src, int at_dir, const char *scope)
 {
     if (process_uid() != DESKTOP_UID || (!scope && !may_change(path))) return -EACCES;
@@ -42,13 +44,17 @@ static int guest_link_create(const char *path, unsigned long src, int at_dir, co
     if (!*target) return -ENOENT;
     int absolute = *target == '/';
     const char *root = guest_link_root(absolute ? target : path);
+    const char *session = NULL;
     if (scope) {
-        /* Only persistent links wholly contained in this bind. Absolute
-           targets must name the same visible guest path inside and outside
-           the sandbox. Never store a link to a hidden backing pathname. */
-        if (!home_extended() || !root || !beneath(path, scope) ||
-            (absolute && !beneath(target, scope))) return -EACCES;
-        root = scope;
+        /* A direct, identity-mapped profile may refer to a socket name in
+           its own session. Other links must stay inside the source bind. */
+        if (!home_extended() || !beneath(path, scope)) return -EACCES;
+        if (absolute && !beneath(target, scope)) {
+            session = m_session_target(path, target);
+            if (!session) return -EACCES;
+        }
+        if (!session && !root) return -EACCES;
+        root = session ? session : scope;
     }
     /* Package trees created with symlinkat(dirfd, leaf) may contain
      * absolute links into their future container. Store the literal
@@ -56,7 +62,7 @@ static int guest_link_create(const char *path, unsigned long src, int at_dir, co
      * continues to refuse those links, even after a rename/reboot. */
     if (!root && absolute && at_dir && home_extended() && beneath(path, DESKTOP_HOME))
         root = "/";
-    else if (!root || !desktop_tree(root)) return -EACCES;
+    else if (!root || (!session && !desktop_tree(root))) return -EACCES;
     /* Check lexical confinement now, and actual confinement after each
      * substitution during lookup. Preserve the original text for readlink.
      * A missing target is legal. No traversal of other links on creation. */

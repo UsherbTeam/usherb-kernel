@@ -454,6 +454,48 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
     return 0;
 }
 
+/* Chromium keeps its lock and cookie in the profile, but its listener
+   lives below a short, per-session directory. Persist only the guest
+   spelling, never a hidden backing path. Even a dangling socket name must
+   have a reachable parent on the exact marked session bind. A subsequent
+   lookup walks the private root afresh and cannot grant write authority. */
+static const char *m_session_target(const char *path, const char *target)
+{
+    if (!process_private_tmp() || !beneath(path, DESKTOP_HOME) || !m_home_root())
+        return NULL;
+    const char *base, *store;
+    if (beneath(target, "/tmp")) {
+        base = "/tmp";
+        store = DESKTOP_TMP;
+        if (beneath(target, DESKTOP_TMP) || beneath(target, "/tmp/.xdg-runtime") ||
+            beneath(target, "/tmp/.X11-unix")) return NULL;
+    } else if (beneath(target, DESKTOP_RUN)) {
+        base = DESKTOP_RUN;
+        store = DESKTOP_RUN_STORE;
+    } else return NULL;
+    const char *part = target + strlen(base);
+    if (!*part) return NULL;
+    while (*part) {
+        const char *start = ++part;
+        while (*part && *part != '/') ++part;
+        size_t n = part - start;
+        if (!n || (n == 1 && *start == '.') || (n == 2 && !memcmp(start, "..", 2)))
+            return NULL;
+    }
+    const struct m_entry *e = m_match(target, 0);
+    if (!e || !EQ(e->dst, base) || !EQ(e->src, store)) return NULL;
+    char saved[PATH], out[PATH];
+    struct m_entry *last = m_last;
+    strcpy(saved, m_logical);
+    unsigned direct;
+    int ok = !m_walk_view(CWD, target, out, RES_ENTRY, &direct) &&
+             direct == e->id && !m_bind_access(direct, out, 0) &&
+             beneath(out, store) && EQ(out + strlen(store), target + strlen(base));
+    strcpy(m_logical, saved);
+    m_last = last;
+    return ok ? base : NULL;
+}
+
 static int m_walk(int at, const char *arg, char *out, int how)
 {
     return m_walk_view(at, arg, out, how, NULL);
