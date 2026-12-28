@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -111,6 +112,14 @@ static void shared_writes(void)
     CHECK(reader[7] == 'V' && pread(ro, &c, 1, 7) == 1 && c == 'V');
     unsigned char *copy = mmap(NULL, 128, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0);
     CHECK(copy != MAP_FAILED && copy[7] == 'V');
+#ifdef __x86_64__
+    void *place = (void *)(2UL << 40);
+    unsigned char *high = mmap(place, 4096, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_FIXED_NOREPLACE, ro, 0);
+    CHECK(high == place && high[7] == 'V');
+    high[7] = 'T';
+    CHECK(reader[7] == 'V' && !munmap(high, 4096));
+#endif
     copy[7] = 'P';
     CHECK(reader[7] == 'V' && !munmap(copy, 128));
     CHECK(msync((void *)rw, 4096, MS_SYNC | MS_ASYNC) == -1 && errno == EINVAL);
@@ -400,6 +409,12 @@ static void private_tree(int proc, int syncfd)
     handle = open("/freeze/data", O_WRONLY);
     CHECK(handle >= 0 && !mount("none", "/freeze", NULL,
                                 MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
+    struct statfs before, ro, rw;
+    CHECK(!fstatfs(handle, &before) && (before.f_flags & MS_RDONLY));
+    CHECK(!statfs("/freeze/data", &ro) && (ro.f_flags & MS_RDONLY));
+    CHECK(!statfs("/state/data", &rw) && !(rw.f_flags & MS_RDONLY));
+    CHECK(ro.f_type == rw.f_type && before.f_type == ro.f_type &&
+          ro.f_bsize == rw.f_bsize && ro.f_blocks == rw.f_blocks);
     CHECK(fchmod(handle, 0600) == -1 && futimens(handle, NULL) == -1);
     CHECK(fallocate(handle, 0, 0, 4096) == -1);
     CHECK(write(handle, "X", 1) == -1 && ftruncate(handle, 0) == -1 && !close(handle));

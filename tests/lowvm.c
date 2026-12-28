@@ -144,6 +144,29 @@ static void wide_browser_mapping(const char *program)
     CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
     CHECK(mmap(mid + PAGE, PAGE, RW, RESERVE, -1, 0) == mid + PAGE);
     CHECK(!mid[PAGE]);
+    /* PE section overlays must be possible inside a reserved range.
+       A failed, read-only or no-exec replacement must preserve its neighbours. */
+    int image = open(program, O_RDONLY | O_CLOEXEC);
+    CHECK(image >= 0);
+    unsigned char *section = mid + PAGE;
+    int fixed = MAP_PRIVATE | MAP_FIXED;
+    CHECK(mmap(section, PAGE, RW, fixed, image, 0) == section);
+    CHECK(!memcmp(section, "\177ELF", 4) && mid[0] == 17 && mid[2 * PAGE] == 42);
+    section[0] = 45;
+    CHECK(mmap(section, PAGE, PROT_READ, fixed, -1, 0) == MAP_FAILED && section[0] == 45);
+    CHECK(mmap(section, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, image, 0) == section);
+    CHECK(!close(image) && section[0] == 127);
+    CHECK(!mprotect(section, PAGE, PROT_NONE) && !mprotect(section, PAGE, PROT_READ));
+    CHECK(mprotect(section, PAGE, RW) == -1 && errno == EACCES);
+    CHECK(madvise(section, PAGE, MADV_DONTNEED) == -1 && section[0] == 127);
+    int sealed = memfd_create("guard", 8); /* MFD_NOEXEC_SEAL */
+    CHECK(sealed >= 0 && write(sealed, "guard", 5) == 5);
+    CHECK(mmap(section, PAGE, PROT_READ, fixed, sealed, 0) == section);
+    CHECK(!close(sealed) && !memcmp(section, "guard", 5) && !section[5]);
+    CHECK(!mprotect(section, PAGE, RW));
+    CHECK(mprotect(section, PAGE, PROT_READ | PROT_EXEC) == -1 && errno == EACCES);
+    CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
+    puts("guest high file overlays and permission preservation OK");
     /* Ordinary PartitionAlloc-style aligned pool, without NORESERVE. */
     unsigned char *pool = mmap(NULL, 64 * gib - PAGE, PROT_NONE, anon, -1, 0);
     CHECK(pool != MAP_FAILED);

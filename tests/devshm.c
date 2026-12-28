@@ -12,6 +12,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../desktop.h"
@@ -175,6 +177,22 @@ int main(void)
     snprintf(nested, sizeof nested, "%s/nested", path);
     struct statfs fs;
     CHECK(!statfs("/dev/shm", &fs) && fs.f_type == TMPFS_MAGIC);
+    int mem = memfd_create("statfs", MFD_CLOEXEC);
+    int pair[2], pipefd[2], ep = epoll_create1(EPOLL_CLOEXEC);
+    struct statfs view;
+    CHECK(mem >= 0 && !fstatfs(mem, &view) && view.f_type == TMPFS_MAGIC);
+    CHECK(view.f_blocks == fs.f_blocks && view.f_bsize == fs.f_bsize);
+    CHECK(!ftruncate(mem, 3 * PAGE) && !fstatfs(mem, &view));
+    CHECK(view.f_bfree + 3 == fs.f_bfree && !close(mem));
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    CHECK(!fstatfs(pair[0], &view) && view.f_type == SOCKFS_MAGIC);
+    CHECK(!close(pair[0]) && !close(pair[1]));
+    CHECK(!pipe(pipefd) && !fstatfs(pipefd[1], &view) && view.f_type == PIPEFS_MAGIC);
+    CHECK(!close(pipefd[0]) && !close(pipefd[1]));
+    CHECK(ep >= 0 && !fstatfs(ep, &view) && view.f_type == ANON_INODE_FS_MAGIC && !close(ep));
+    CHECK(!statfs("/usr/bin/devshm", &view) && (view.f_flags & 1) &&
+          view.f_type == 0x55534850 && view.f_blocks && view.f_files && !view.f_bavail);
+    puts("guest tmpfs, socket, pipe, anon inode and package statfs OK");
     anonymous_shared();
     robust_locks();
     missing();
@@ -207,6 +225,8 @@ int main(void)
     CHECK(old[PAGE + 29] == 0xb7);
     CHECK(!shm_unlink(name));
     owned = -1;
+    CHECK(!fstatfs(fd, &view) && view.f_type == TMPFS_MAGIC &&
+          view.f_blocks == fs.f_blocks && (view.f_flags & 8));
     missing();
 
     int fresh = owned = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);

@@ -13,6 +13,7 @@
 #include <sys/syscall.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/vfs.h>
 #include <sys/un.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -71,6 +72,11 @@ static int write_test(const char *path)
 
 static void mounts(void)
 {
+    struct statfs ro, rw;
+    int tool = open("/usr/bin/dirname", O_RDONLY | O_CLOEXEC);
+    CHECK(tool >= 0 && !syscall(SYS_fstatfs, tool, &ro) && (ro.f_flags & 1));
+    CHECK(!close(tool));
+    CHECK(!syscall(SYS_statfs, "/run/user/1000", &rw) && !(rw.f_flags & 1));
     char buf[32768];
     int fd = open("/proc/self/mountinfo", O_RDONLY);
     if (fd < 0) return;

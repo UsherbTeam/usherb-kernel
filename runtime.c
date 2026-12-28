@@ -1414,6 +1414,11 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
         }
     }
     if (!count) return -EINVAL;
+    if (wide_address(addr)) {
+        err = wide_file(addr, span, mode, NULL, count * PAGE, staged);
+        if (err < 0) goto fail;
+        return err;
+    }
     install_tables(addr, span);
     for (word i = 0; i < span / PAGE; ++i) {
         volatile word *p = leaf(addr + i * PAGE);
@@ -1437,6 +1442,7 @@ fail:
 static long native_map(word addr, word span, unsigned mode, const unsigned char *file,
                        word bytes, word flags)
 {
+    if (wide_address(addr)) return wide_file(addr, span, mode, file, bytes, NULL);
     /* Validate the entire fixed overlay before discarding old mappings.
        Immutable package and memfd bytes are copied from supervisor aliases.
        Reservations beyond EOF and anonymous pages stay lazy. */
@@ -1697,7 +1703,12 @@ static long map_private(word hint, word length, word prot, word flags,
 #endif
     word pages = (length + PAGE - 1) / PAGE;
     word span = pages * PAGE;
+#ifdef NATIVE_DESKTOP
+    long result = wide_address(hint) && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))
+                    ? wide_place(hint, length, flags) : placement(hint, pages, flags);
+#else
     long result = placement(hint, pages, flags);
+#endif
     if (result < 0) return result;
 
     word addr = (word)result, bytes = 0, size = 0;

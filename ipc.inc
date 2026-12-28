@@ -1597,6 +1597,17 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         ++dest->wakes.input; /* includes a zero-length packet */
     } else {
         if (m) m->controllen = deliver ? deliver_control(s, io, flags) : 0;
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+        /* Record the length and translated sender of fixed-size startup
+           packets, never their payload or a descriptor number. */
+        if (packet && s->type == SOCK_SEQPACKET && s->passcred && m &&
+            !(flags & MSG_PEEK) && (consumed == 10 || consumed == 12) && process_mntns()) {
+            extern void process_vm_packet(unsigned, int, unsigned);
+            unsigned bad = !!(m->flags & (MSG_TRUNC | MSG_CTRUNC)) |
+                           (!!s->rights[0].count << 1) | ((!m->controllen) << 2);
+            process_vm_packet((unsigned)consumed, process_local_pid(s->rights[0].sender), bad);
+        }
+#endif
         if (!(flags & MSG_PEEK)) consume_socket(s, consumed, deliver);
         if (flags & MSG_TRUNC) return consumed;
     }

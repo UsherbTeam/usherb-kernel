@@ -64,7 +64,7 @@ static int probe_zygote(void *arg)
     unsigned long mask = 0;
     struct timespec zero = {0, 0};
     CHECK(!syscall(SYS_ppoll, &listening, 1, &zero, &mask, sizeof mask));
-    CHECK(send(channel, "B", 1, MSG_NOSIGNAL) == 1);
+    CHECK(send(channel, "ZYGOTE_BOOT", 12, MSG_NOSIGNAL) == 12);
     int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct stat s;
     CHECK(proc >= 0 && !syscall(SYS_newfstatat, proc, "self/task/", &s, 0));
@@ -93,7 +93,7 @@ static int probe_zygote(void *arg)
             _exit(0);
         }
         sandbox_wait(nested);
-        CHECK(send(channel, "H", 1, MSG_NOSIGNAL) == 1);
+        CHECK(send(channel, "ZYGOTE_OK", 10, MSG_NOSIGNAL) == 10);
         _exit(0);
     }
     sandbox_wait(worker);
@@ -111,12 +111,15 @@ static void probe_browser_sandbox(void)
     pid_t p = clone(probe_zygote, stack + sizeof stack, flags, &pair[1]);
     CHECK(p > 1 && !close(pair[1]));
     for (int i = 0; i < 2; ++i) {
-        char c;
-        struct iovec vec = {&c, 1};
+        const char *expected = i ? "ZYGOTE_OK" : "ZYGOTE_BOOT";
+        char message[32];
+        struct iovec vec = {message, sizeof message};
         union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } buf;
         struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
                            .msg_control = buf.data, .msg_controllen = sizeof buf.data};
-        CHECK(recvmsg(pair[0], &m, 0) == 1 && c == "BH"[i]);
+        CHECK(recvmsg(pair[0], &m, MSG_CMSG_CLOEXEC) == (long)strlen(expected) + 1);
+        CHECK(!memcmp(message, expected, strlen(expected) + 1));
+        CHECK(!(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
         struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
         CHECK(cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
               cm->cmsg_len == CMSG_LEN(sizeof(struct ucred)));

@@ -23,7 +23,15 @@ _Static_assert(sizeof(struct native_header) == SECTOR &&
 
 static const struct native_node *const native_nodes = (const void *)NATIVE_BASE;
 static struct native_object *native_objects;
-static unsigned native_count, native_used;
+static unsigned native_count, native_used, native_sectors;
+
+/* One read-only package view combines the validated IDE index and
+   the immutable boot module. Count backing bytes, not cache fills. */
+void pkg_native_space(unsigned long *blocks, unsigned long *files)
+{
+    *blocks = ((unsigned long)native_sectors * SECTOR + package_bytes + 4095) / 4096;
+    *files = (unsigned long)native_count + count;
+}
 #include "disk_crc.h"
 static struct disk_crc crc_table;
 
@@ -124,6 +132,7 @@ static int native_index_valid(const struct native_header *h, unsigned padded)
     native_objects = objects;
     native_count = h->nodes;
     native_used = padded;
+    native_sectors = h->sectors;
     return files;
 }
 

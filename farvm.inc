@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Large anonymous x86-64 mappings. Browser allocators reserve aligned
+/* Sparse x86-64 mappings. Browser allocators reserve aligned
  * regions much larger than physical RAM. A non-present entry, at ANY
  * level, describes a uniform range of untouched pages. A present page
  * directory only exists where we need finer permissions or real data.
@@ -113,12 +113,18 @@ static int wide_edit(word *p, word unit, word from, word to, enum wide_op op,
     if (op != WIDE_SET && !e) return -ENOMEM;
     int uniform = unit == PAGE || !(e & PHYSICAL);
     if (op == WIDE_SET && e == value) return 0;
-    if (op == WIDE_PROTECT && uniform && MODE(e) == MODE(value)) return 0;
+    if (op == WIDE_PROTECT && uniform) {
+        unsigned old = MODE(e), prot = MODE(value) & 7;
+        if (((old & SHARED_RO) && (prot & WRITE)) ||
+            ((old & DENY_EXEC) && (prot & EXEC))) return -13;
+        if ((old & 7) == prot) return 0;
+    }
+    if (op == WIDE_DISCARD && uniform && !(MODE(e) & ANONYMOUS)) return -EINVAL;
     if (op == WIDE_DISCARD && !(e & PHYSICAL)) return 0;
     if (!from && to == unit && (uniform || op == WIDE_SET)) {
         if (need) return 0;
         if (op == WIDE_PROTECT) {
-            *p = native_entry(e & PHYSICAL, MODE(value));
+            *p = native_entry(e & PHYSICAL, (MODE(e) & ~7u) | (MODE(value) & 7));
         } else {
             wide_free(e, unit);
             *p = op == WIDE_DISCARD ? META(MODE(e)) : value;
@@ -192,7 +198,7 @@ static word wide_space(word start, word end, word span)
     return 0;
 }
 
-static long wide_map(word hint, word length, word prot, word flags)
+static long wide_place(word hint, word length, word flags)
 {
     if (length > FAR_END - FAR_BASE) return -ENOMEM;
     word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
@@ -209,6 +215,54 @@ static long wide_map(word hint, word length, word prot, word flags)
         addr = wide_space(FAR_BASE, FAR_END, span);
         if (!addr) return -ENOMEM;
     }
-    long rc = wide_change(addr, span, WIDE_SET, META(FAR_MODE | prot));
+    return (long)addr;
+}
+
+static long wide_map(word hint, word length, word prot, word flags)
+{
+    long choice = wide_place(hint, length, flags);
+    if (choice < 0) return choice;
+    word addr = choice;
+    long rc = wide_change(addr, length, WIDE_SET, META(FAR_MODE | prot));
     return rc < 0 ? rc : (long)addr;
+}
+
+/* Wine first chooses a distant address, then replaces portions with
+ * PE headers and sections via fixed private file mappings. Stage mutable
+ * Home pages exactly as for the ordinary arena. Immutable package data
+ * and memfds have a stable supervisor alias throughout this syscall. */
+static long wide_file(word addr, word span, unsigned mode, const unsigned char *src,
+                      word bytes, const word *staged)
+{
+    /* Six boundary splits suffice for any contiguous WIDE_SET. Each
+       intersecting 512 GiB, 1 GiB and 2 MiB block then costs at most
+       one table. This upper bound allows an atomic replacement. */
+    word count = (bytes + PAGE - 1) / PAGE;
+    word need = 6 + (staged ? 0 : count);
+    if (bytes)
+        for (word u = FAR_UNIT; u > PAGE; u /= 512)
+            need += (addr + bytes - 1) / u - addr / u + 1;
+    if (need > available) return -ENOMEM;
+    long rc = wide_change(addr, span, WIDE_SET, META(mode));
+    if (rc < 0) return rc;
+    for (word i = 0; i < count; ++i) {
+        word unit, a = addr + i * PAGE;
+        word *p = wide_find(a, &unit);
+        while (unit > PAGE) {
+            unit /= 512;
+            p = &wide_split(p)[(a / unit) & 511];
+        }
+        word frame = staged ? staged[i] : take_frame();
+        if (!staged) {
+            word n = bytes - i * PAGE;
+            if (n > PAGE) n = PAGE;
+            copy_bytes(frame_alias(frame), (word)(src + i * PAGE), n);
+            if (n < PAGE) clear_bytes(frame_alias(frame) + n, PAGE - n);
+        }
+        *p = native_entry(frame, mode);
+    }
+    maps.resident += count;
+    wide_install();
+    flush();
+    return addr;
 }

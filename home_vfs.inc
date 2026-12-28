@@ -164,13 +164,20 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
 {
     char path[PATH];
     int removed = 0;
+    unsigned mount_flags = 0;
+    struct file *file = NULL;
     if (by_fd) {
-        struct file *file = get((int)source);
+        file = get((int)source);
         if (!file) return -EBADF;
         removed = removed_dir(file);
         strcpy(path, file->path);
+        if (file->mnt_serial && process_mntns()) {
+            const struct m_entry *e = m_from_fd(file);
+            if (e) mount_flags = e->flags;
+        }
     } else {
         TRY(user_path(CWD, source, 0, path, 0));
+        if (process_mntns() && !current.empty_root && m_last) mount_flags = m_last->flags;
     }
     unsigned long result[15] = {0};
     if (removed || home_path(path)) {
@@ -188,15 +195,36 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
     } else {
         /* Only report a backing filesystem for a reachable object.
            A directory opened through /proc/self/root resolves to / here. */
-        struct linux_stat st;
-        TRY(file_info(path, &st, 0));
+        /* An anonymous fd can be the last reference after unlink.
+           Its backing type is intrinsic and does not require /proc or
+           a path lookup in the caller's current mount namespace. */
+        struct linux_stat st = {0};
+        if (file && file->kind == SHM_NODE) st.dev = 5;
+        else if (file && (file->kind == SOCKET_NODE || file->kind == INET_NODE)) st.dev = 6;
+        else if (file && file->kind == PIPE_NODE && !fifo_meta(file->pipe)->ino) st.dev = 2;
+        else if (file && (file->kind == INOTIFY_NODE || file->kind == SIGNAL_NODE ||
+                          file->kind == EVENT_NODE || file->kind == EPOLL_NODE)) st.dev = 7;
+        else if (file && file->kind == NS_NODE) st.dev = 9;
+        else TRY(file_info(path, &st, 0));
         if (st.dev == 1) {
             TRY(status(fs_space(&result[2], &result[3], &result[5], &result[6])));
             result[0] = 0xef53; /* EXT2_SUPER_MAGIC */
             result[1] = result[9] = 1024;
             result[4] = result[3]; /* mkfs.sh reserves no blocks */
             result[10] = 0x20;
-        } else if (st.dev == 5 && (EQ(path, PSHM) || posix_key(path))) {
+        } else if (st.dev == 4) {
+            result[0] = 0x55534850; /* Usherb package volume */
+            result[1] = result[9] = 4096;
+            pkg_native_space(&result[2], &result[5]);
+            result[10] = 0x27; /* RDONLY | NOSUID | NODEV | VALID */
+        } else if (st.dev == 2 || st.dev == 6 || st.dev == 7 || st.dev == 9) {
+            /* Linux include/uapi/linux/magic.h. These anonymous
+               filesystems don't expose a storage allocation quota. */
+            result[0] = st.dev == 2 ? 0x50495045 : st.dev == 6 ? 0x534f434b :
+                        st.dev == 7 ? 0x09041934 : 0x6e736673;
+            result[1] = result[9] = 4096;
+            result[10] = 0x2e;
+        } else if (st.dev == 5) {
             result[0] = 0x01021994; /* TMPFS_MAGIC */
             result[1] = result[9] = SHM_PAGE;
             result[2] = result[3] = SHM_PAGES;
@@ -208,7 +236,8 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
                 --result[6];
             }
             result[4] = result[3];
-            result[10] = 0x2e;
+            result[10] = 0x26;
+            if (EQ(path, PSHM) || posix_key(path) || memfd_noexec(file)) result[10] |= 8;
         } else if (st.dev == 10 && m_ram(path)) {
             result[0] = 0x01021994;
             result[1] = result[9] = 4096;
@@ -228,6 +257,9 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
         } else return -EOPNOTSUPP;
         result[7] = st.dev;
     }
+    /* Bind flags belong to the view, not the underlying inode. A
+       restrict-only remount is immediately visible to an existing fd. */
+    result[10] |= mount_flags & (M_RO | M_NOSUID | M_NODEV | M_NOEXEC);
     result[8] = 255;
     if (width) {
         /* f_type, f_bsize, five counters, two-word fsid, f_namelen,

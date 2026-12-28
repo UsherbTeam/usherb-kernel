@@ -1597,6 +1597,11 @@ static void launch_outcome(unsigned nr, word arg, long rc)
     if (nr == 59) diagnostic(current.pid, 0x7f03, rc, op << 8);
 }
 
+void process_vm_packet(unsigned length, int sender, unsigned bad)
+{
+    diagnostic(current.pid, length == 12 ? 0x7f0c : 0x7f0d, -(long)bad, sender);
+}
+
 void process_vm_trap(unsigned vector, unsigned error, unsigned address_class, unsigned library)
 {
     diagnostic(current.pid, 0x7f04, -(long)(vector + 1),
@@ -1611,9 +1616,11 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f0b;
-    static unsigned controls, libraries, sockets, sandbox, waits, reserves;
-    if (nr == 0x7f0a) {
+    int extra = nr >= 0x7c01 && nr <= 0x7f0d;
+    static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
+    if (nr == 0x7f0c || nr == 0x7f0d) {
+        if (packets++ >= 128) return;
+    } else if (nr == 0x7f0a) {
         if (waits++ >= 128) return;
     } else if (nr == 0x7f0b) {
         if (reserves++ >= 128) return;
