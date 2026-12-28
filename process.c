@@ -1606,7 +1606,8 @@ static void launch_outcome(unsigned nr, word arg, long rc)
 
 void process_vm_packet(unsigned length, int sender, unsigned bad)
 {
-    diagnostic(current.pid, length == 12 ? 0x7f0c : 0x7f0d, -(long)bad, sender);
+    diagnostic(current.pid, length == 12 ? 0x7f0c : length == 11 ? 0x7f10 : 0x7f0d,
+               -(long)bad, sender);
 }
 
 void process_vm_shared(unsigned child, unsigned units)
@@ -1668,14 +1669,14 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f0f;
+    int extra = nr >= 0x7c01 && nr <= 0x7f10;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent;
     if (nr == 0x7f0f) {
         if (recent++ >= 512) return;
     } else if (nr == 0x7f0e) {
         if (shares++ >= 512) return;
-    } else if (nr == 0x7f0c || nr == 0x7f0d) {
+    } else if (nr == 0x7f0c || nr == 0x7f0d || nr == 0x7f10) {
         if (packets++ >= 128) return;
     } else if (nr == 0x7f0a) {
         if (waits++ >= 128) return;

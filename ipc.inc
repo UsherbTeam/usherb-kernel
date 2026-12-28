@@ -1612,7 +1612,7 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
         /* Record the length and translated sender of fixed-size startup
            packets, never their payload or a descriptor number. */
         if (packet && s->type == SOCK_SEQPACKET && s->passcred && m &&
-            !(flags & MSG_PEEK) && (consumed == 10 || consumed == 12) && process_mntns()) {
+            !(flags & MSG_PEEK) && consumed >= 10 && consumed <= 12 && process_mntns()) {
             extern void process_vm_packet(unsigned, int, unsigned);
             unsigned bad = !!(m->flags & (MSG_TRUNC | MSG_CTRUNC)) |
                            (!!s->rights[0].count << 1) | ((!m->controllen) << 2);

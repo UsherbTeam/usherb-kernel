@@ -4,6 +4,7 @@
  * Covers credentials.cc, namespace_sandbox.cc and proc_util.cc. This
  * checks process isolation. It is not a browser or login test. */
 #include <sched.h>
+#include <signal.h>
 #include <time.h>
 #include <poll.h>
 #include <linux/capability.h>
@@ -57,6 +58,48 @@ static int probe_user(void *unused)
     return 0;
 }
 
+static pid_t received_pid(int fd, const char *expected)
+{
+    char message[32];
+    struct iovec vec = {message, sizeof message};
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } buf;
+    struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
+                       .msg_control = buf.data, .msg_controllen = sizeof buf.data};
+    CHECK(recvmsg(fd, &m, MSG_CMSG_CLOEXEC) == (long)strlen(expected) + 1);
+    CHECK(!memcmp(message, expected, strlen(expected) + 1));
+    CHECK(!(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+    CHECK(cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
+          cm->cmsg_len == CMSG_LEN(sizeof(struct ucred)));
+    struct ucred u;
+    memcpy(&u, CMSG_DATA(cm), sizeof u);
+    CHECK(u.uid == 1000 && u.gid == 1000 && u.pid > 1);
+    return u.pid;
+}
+
+/* Model the browser's real PID rendezvous. A packet socket created in
+   the outer namespace is transferred to the zygote by SCM_RIGHTS. Its
+   newly cloned child identifies itself through SCM_CREDENTIALS. No
+   process has to trust a PID written by the child in its payload. */
+static void report_pid(int socket_fd, int response, int control)
+{
+    CHECK(getpid() == 1 && syscall(SYS_gettid) == 1);
+    const int terms[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGABRT, SIGPIPE, SIGUSR1, SIGUSR2};
+    for (unsigned i = 0; i < sizeof terms / sizeof *terms; ++i) {
+        struct sigaction action;
+        CHECK(!sigaction(terms[i], NULL, &action));
+    }
+    const char ping[] = "CHILD_PING";
+    struct iovec vec = {(void *)ping, sizeof ping};
+    struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1};
+    CHECK(sendmsg(socket_fd, &m, MSG_NOSIGNAL) == sizeof ping);
+    pid_t outer;
+    CHECK(read(response, &outer, sizeof outer) == sizeof outer && outer > 1);
+    CHECK(!close(response) && !close(socket_fd));
+    CHECK(!kill(1, 0) && kill(outer, 0) < 0 && errno == ESRCH);
+    browser_worker(control);
+}
+
 static int probe_zygote(void *arg)
 {
     int channel = *(int *)arg;
@@ -87,6 +130,9 @@ static int probe_zygote(void *arg)
     CHECK(worker >= 0);
     if (!worker) {
         CHECK(getppid() == 1 && getpid() > 1 && access("/proc", F_OK) < 0);
+        CHECK(send(channel, "ZYGOTE_OK", 10, MSG_NOSIGNAL) == 10);
+        int oracle = receive_right(channel), pipefd[2];
+        CHECK(!pipe2(pipefd, O_CLOEXEC));
         pid_t nested = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
         CHECK(nested >= 0);
         if (!nested) {
@@ -96,12 +142,17 @@ static int probe_zygote(void *arg)
             CHECK(!syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &cpu));
             CHECK(!syscall(SYS_clock_gettime, CLOCK_PROCESS_CPUTIME_ID, &cpu));
             CHECK(!syscall(SYS_clock_gettime, -10, &cpu)); /* PID 1, per-thread */
+            CHECK(!close(pipefd[1]));
+            report_pid(oracle, pipefd[0], channel);
             _exit(0);
         }
-        sandbox_wait(nested);
-        CHECK(send(channel, "ZYGOTE_OK", 10, MSG_NOSIGNAL) == 10);
+        CHECK(!close(pipefd[0]) && !close(oracle));
+        pid_t outer;
+        CHECK(recv(channel, &outer, sizeof outer, 0) == sizeof outer && outer > 1);
+        CHECK(write(pipefd[1], &outer, sizeof outer) == sizeof outer);
+        CHECK(!close(pipefd[1]));
         caps(0);
-        browser_worker(channel);
+        sandbox_wait(nested);
         _exit(0);
     }
     sandbox_wait(worker);
@@ -118,27 +169,23 @@ static void probe_browser_sandbox(void)
     int flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD;
     pid_t p = clone(probe_zygote, stack + sizeof stack, flags, &pair[1]);
     CHECK(p > 1 && !close(pair[1]));
-    for (int i = 0; i < 2; ++i) {
-        const char *expected = i ? "ZYGOTE_OK" : "ZYGOTE_BOOT";
-        char message[32];
-        struct iovec vec = {message, sizeof message};
-        union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } buf;
-        struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
-                           .msg_control = buf.data, .msg_controllen = sizeof buf.data};
-        CHECK(recvmsg(pair[0], &m, MSG_CMSG_CLOEXEC) == (long)strlen(expected) + 1);
-        CHECK(!memcmp(message, expected, strlen(expected) + 1));
-        CHECK(!(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
-        struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
-        CHECK(cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
-              cm->cmsg_len == CMSG_LEN(sizeof(struct ucred)));
-        struct ucred u;
-        memcpy(&u, CMSG_DATA(cm), sizeof u);
-        CHECK(u.uid == 1000 && u.gid == 1000 && u.pid > 1);
-        CHECK(i ? u.pid != p : u.pid == p);
-    }
+    CHECK(received_pid(pair[0], "ZYGOTE_BOOT") == p);
+    pid_t worker = received_pid(pair[0], "ZYGOTE_OK");
+    CHECK(worker != p);
+    int oracle[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, oracle));
+    CHECK(!setsockopt(oracle[0], SOL_SOCKET, SO_PASSCRED, &yes, sizeof yes));
+    send_right(pair[0], oracle[1]);
+    pid_t nested = received_pid(oracle[0], "CHILD_PING");
+    CHECK(nested != worker && nested != p && !kill(nested, 0));
+    CHECK(!close(oracle[0]));
+    CHECK(send(pair[0], &nested, sizeof nested, MSG_NOSIGNAL) == sizeof nested);
     browser_ipc(pair[0]);
     sandbox_wait(p);
     CHECK(!close(pair[0]) && !access("/proc", F_OK));
+    CHECK(kill(nested, 0) < 0 && errno == ESRCH);
+    static const char ping[] = "SteamRT nested PID rendezvous and child IPC OK\n";
+    CHECK(write(1, ping, sizeof ping - 1) > 0);
     static const char ok[] = "SteamRT user, PID, network, filesystem and credentials OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }

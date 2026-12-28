@@ -663,8 +663,11 @@ int main(int argc, char **argv)
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
 #ifdef USHERB_SRT_AUDIT
-    test_requested = window && !steam && !strcmp(argv[2], "xclock") &&
-                     getenv("USHERB_X11_INPUT_TEST") != NULL;
+    /* Keep only the test mode across clearenv(). The display server
+       child must never consult the discarded launcher environment. */
+    const char *test_option = getenv("USHERB_X11_INPUT_TEST");
+    test_requested = window && !steam && !strcmp(argv[2], "xclock") && test_option;
+    int wire_test = test_requested && !strcmp(test_option, "wire");
     int probe_client = argc == 2 && !strcmp(argv[1], "--steamrt-client");
     int probe = probe_client || (argc == 2 && !strcmp(argv[1], "--steamrt-probe"));
     if (probe) {
@@ -720,8 +723,7 @@ int main(int argc, char **argv)
            keyboard are ready. Unlike -nolock this also works as uid 1000. */
         const char *shm_option = "+extension";
 #ifdef USHERB_SRT_AUDIT
-        if (test_requested && !strcmp(getenv("USHERB_X11_INPUT_TEST"), "wire"))
-            shm_option = "-extension";
+        if (wire_test) shm_option = "-extension";
 #endif
         execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", shm_option, "MIT-SHM",

@@ -253,8 +253,8 @@ def runtime_abi(events):
             events[i+1][3] if i+1 < len(events) and events[i+1][:2] == (p, 0x7f09) else 0)
            for i, (p, nr, rc, opt) in enumerate(events) if nr == 0x7f08][-36:])
     print("SteamRT seqpacket (receiver, bytes, sender, truncated/rights/missing bits)",
-          [(p, 12 if nr == 0x7f0c else 10, opt, -rc)
-           for p, nr, rc, opt in events if nr in (0x7f0c, 0x7f0d)][:24])
+          [(p, 12 if nr == 0x7f0c else 11 if nr == 0x7f10 else 10, opt, -rc)
+           for p, nr, rc, opt in events if nr in (0x7f0c, 0x7f0d, 0x7f10)][:24])
     print("SteamRT inherited file pages (child, KiB retained without copy)",
           [(p, opt * 64) for p, nr, _, opt in events if nr == 0x7f0e and opt >= 16][-32:])
     print("SteamRT masked ppoll (pid, errno, blocked)",
