@@ -98,7 +98,9 @@ struct endpoint {
     struct rights rights[MAX_BATCH];
     struct channel rx;
 };
-struct binding { char path[UNIX_PATH]; unsigned char abstract_len; int uid; struct endpoint *owner; };
+/* A short guest address can have a longer backing pathname (e.g. a
+   private /tmp). Never truncate it or expose that path via getsockname. */
+struct binding { char path[PATH]; unsigned char abstract_len; int uid; struct endpoint *owner; };
 /* open counts distinct open descriptions. dup, SCM_RIGHTS and fork
    retain the description via file.refs. Mappings pin the object separately. */
 struct shared_file {
@@ -267,7 +269,7 @@ static unsigned long shm_address(unsigned id)
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
 {
     struct file *f = get(fd);
-    if (!f || f->kind != SHM_NODE || (f->flags & 3) == 1) return -1;
+    if (!f || f->kind != SHM_NODE || (f->flags & PATH_ONLY) || (f->flags & 3) == 1) return -1;
     if (physical) *physical = shm_address(f->shm);
     if (length) *length = ipc->shared[f->shm].length;
     return f->shm;
@@ -507,6 +509,23 @@ static int shm_resize(struct file *f, size_t length)
 }
 
 #ifdef NATIVE_DESKTOP
+/* The caller pins the object immediately with vfs_shm_ref. Until then
+ * this is a borrowed slot, like the Home loader's temporary snapshot.
+ * There is no descriptor, name or scheduling point before the pin. */
+int vfs_shm_anonymous(unsigned long length, unsigned long *physical)
+{
+    for (unsigned id = 0; id < SHM_COUNT; ++id) {
+        struct shared_file *m = &ipc->shared[id];
+        if (m->maps || m->open) continue;
+        *m = (struct shared_file){0};
+        struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
+        TRY(shm_resize(&temp, length));
+        *physical = shm_address(id);
+        return (int)id;
+    }
+    return -ENOSPC;
+}
+
 #include "sha256.h"
 _Static_assert(HOME_SNAPSHOT_MAX <= SHM_BYTES, "Home executable snapshot fits the IPC pool");
 /* The UID 1000 session can execute only a release-pinned ELF binary from
@@ -824,7 +843,8 @@ static int unix_validate_addr(const struct sockaddr_un *sunaddr, unsigned addr_l
     return 0;
 }
 
-static int socket_path(unsigned long addr, unsigned len, struct unix_key *key)
+static int socket_path(unsigned long addr, unsigned len, struct unix_key *key,
+                       char backing[PATH], int binding)
 {
     struct sockaddr_un un = {0};
     if (len > sizeof un || len <= sizeof un.sun_family) return -EINVAL;
@@ -832,6 +852,7 @@ static int socket_path(unsigned long addr, unsigned len, struct unix_key *key)
     memcpy(&un, (const void *)addr, len);
     TRY(unix_validate_addr(&un, len));
     if (!un.sun_path[0]) {
+        backing[0] = 0;
         key->len = len - sizeof un.sun_family;
         memcpy(key->path, un.sun_path, key->len);
         return 0;
@@ -840,18 +861,15 @@ static int socket_path(unsigned long addr, unsigned len, struct unix_key *key)
     size_t n = 0;
     while (n < sizeof un.sun_path && un.sun_path[n]) ++n;
     if (n == sizeof un.sun_path) return -ENAMETOOLONG;
-    char path[PATH];
-    TRY(resolve_socket(un.sun_path, path));
-    n = strlen(path) + 1;
-    if (n > UNIX_PATH) return -ENAMETOOLONG;
-    key->len = n;
-    memcpy(key->path, path, n);
+    TRY(resolve_socket(un.sun_path, backing, binding));
+    key->len = n + 1;
+    memcpy(key->path, un.sun_path, n + 1);
     return 0;
 }
 
-static struct binding *socket_binding(const struct unix_key *key)
+static struct binding *socket_binding(const struct unix_key *key, const char *backing)
 {
-    if (*key->path) return bound_name(key->path);
+    if (*key->path) return bound_name(backing);
     for (unsigned i = 0; i < NSOCK; ++i) {
         struct binding *b = &ipc->bindings[i];
         if (b->abstract_len == key->len && b->uid == process_uid() &&
@@ -864,22 +882,24 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
 {
     if (s->state != FRESH || s->name.len) return -EINVAL;
     struct unix_key key = {0};
-    TRY(socket_path(addr, len, &key));
-    const char *path = key.path;
+    char path[PATH];
+    TRY(socket_path(addr, len, &key, path, 1));
     if (*path) {
-        if (!may_change(path)) return -EACCES;
         if (special(path) || EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
             return -EACCES;
         size_t size;
         int kind = inspect(path, &size);
         if (kind >= 0) return -EADDRINUSE;
         if (kind != -ENOENT) return kind;
-    } else if (socket_binding(&key)) return -EADDRINUSE;
+    } else if (socket_binding(&key, path)) return -EADDRINUSE;
     for (unsigned i = 0; i < NSOCK; ++i) {
         struct binding *b = &ipc->bindings[i];
         if (b->path[0] || b->abstract_len) continue;
-        memcpy(b->path, path, key.len);
-        if (!*path) b->abstract_len = key.len;
+        if (*path) strcpy(b->path, path);
+        else {
+            memcpy(b->path, key.path, key.len);
+            b->abstract_len = key.len;
+        }
         s->name = key;
         b->owner = s;
         b->uid = process_uid();
@@ -905,8 +925,9 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     struct endpoint *s = f->socket;
     if (s->state != FRESH) return -EISCONN;
     struct unix_key key = {0};
-    TRY(socket_path(addr, len, &key));
-    struct binding *b = socket_binding(&key);
+    char backing[PATH];
+    TRY(socket_path(addr, len, &key, backing, 0));
+    struct binding *b = socket_binding(&key, backing);
     if (!b) return *key.path ? -ENOENT : -ECONNREFUSED;
     /* Sharing an AF_UNIX connection also permits SCM_RIGHTS. */
     if (b->uid != process_uid()) return -EACCES;

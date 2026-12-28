@@ -1189,9 +1189,22 @@ static long invoke(struct regs *r)
         /* glibc fork uses clone with SIGCHLD. Both independent flags
          * refer to child_tid (r10), in the child's private address space. */
         const word set = 0x01000000, clear = 0x00200000;
+#ifdef NATIVE_DESKTOP
+        const word parent_set = 0x00100000;
+        if ((a & ~(set | clear | parent_set)) != 17) return -22;
+        if ((a & parent_set) && !user_writable(c, sizeof(int))) return -14;
+#else
         if ((a & ~(set | clear)) != 17 || b) return -22;
+#endif
         if ((a & (set | clear)) && !user_writable(d, sizeof(int))) return -14;
-        return fork_child(r, (a & set) ? d : 0, (a & clear) ? d : 0, 0, 0);
+        long child = fork_child(r, (a & set) ? d : 0, (a & clear) ? d : 0, 0, b);
+#ifdef NATIVE_DESKTOP
+        if (child > 0 && (a & parent_set)) {
+            int pid = child;
+            memcpy((void *)c, &pid, sizeof pid);
+        }
+#endif
+        return child;
     }
     case 57: case 58: return fork_child(r, 0, 0, nr == 58, 0);
 #ifdef NATIVE_DESKTOP
@@ -1385,11 +1398,13 @@ void task_tick(struct regs *r)
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
-    static unsigned calls, launches, setup_errors, stages, exits, private_errors;
+    static unsigned calls, launches, setup_errors, stages, exits, private_errors, details;
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int event = nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7ff5;
+    int extra = nr >= 0x7c01 && nr <= 0x7f04;
+    if (extra && details++ >= 1536) return;
+    int event = nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7ff5 || extra;
     if (calls < 300000) ++calls;
     else {
         /* Large downloads can fill the trace before the updater execs
@@ -1486,8 +1501,29 @@ void syscall_dispatch(struct regs *r)
     /* Fixed numeric errno/syscall pairs only, even after the large
        updater download has exhausted the general trace budget. */
     if (rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && rc != -25 &&
-        (rc != -2 || nr == 59 || nr == 322) && process_mntns())
+        (rc != -2 || nr == 59 || nr == 322 || nr == 42) &&
+        !(rc == -22 && (nr == 89 || nr == 267)) && process_mntns()) {
         diagnostic(current.pid, 0x7ff5, rc, nr);
+        /* Only ABI flags, object type and presence of a child stack.
+           No raw pointers, fds, host names or command lines. */
+        if (nr == 9 || nr == 56 || nr == 285) {
+            unsigned kind = nr == 9 ? 1 : nr == 56 ? 2 : 3;
+            unsigned flags = nr == 9 ? r->r10 : nr == 56 ? r->rdi : r->rsi;
+            unsigned option = nr == 56 && r->rsi != 0;
+            if (nr != 56 && !(nr == 9 && (flags & 0x20))) {
+                int fd = nr == 9 ? r->r8 : r->rdi;
+                unsigned type = vfs_is_package(fd) ? 1 : vfs_is_home(fd) ? 2 :
+                                vfs_is_tmpfs(fd) ? 3 : vfs_shm_get(fd, NULL, NULL) >= 0 ? 4 : 0;
+                option = type << 8;
+            }
+            if (nr == 9) option |= r->rdx & 7;
+            diagnostic(current.pid, 0x7c00 + kind, rc, flags & 0xffff);
+            diagnostic(current.pid, 0x7d00 + kind, rc, flags >> 16);
+            diagnostic(current.pid, 0x7e00 + kind, rc, option);
+        }
+    }
+    if (nr == 234 && !rc && r->rdx < 65 && process_mntns())
+        diagnostic(current.pid, 0x7f02, 0, r->rdx);
 #endif
     if (nr == 9 && rc == -12)
         diagnostic(current.pid, 0x7ff9, rc, (r->rsi + (1UL << 20) - 1) >> 20);
@@ -1534,6 +1570,9 @@ void process_fault(unsigned vector)
     case 17: signal = 7; break;
     default: return;
     }
+#ifdef NATIVE_DIAGNOSTICS
+    diagnostic(current.pid, 0x7f01, -((long)signal), vector);
+#endif
     console_write("\nUser program stopped: ");
     console_write(executable);
     console_write("\n");

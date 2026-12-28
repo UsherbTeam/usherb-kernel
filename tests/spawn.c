@@ -147,6 +147,23 @@ static void *exercise(void *arg)
     return NULL;
 }
 
+static int isolated(void *arg)
+{
+    return *(int *)arg == getpid() ? 37 : 38;
+}
+
+static void test_separate_stack(void)
+{
+    static unsigned char stack[65536] __attribute__((aligned(16)));
+    int parent = -1, child = -1, status;
+    int flags = SIGCHLD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+    int pid = clone(isolated, stack + sizeof stack, flags, &child, &parent, NULL, &child);
+    CHECK(pid > 0 && parent == pid && child == -1);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 37);
+    CHECK(syscall(SYS_clone, SIGCHLD, 1UL, 0, 0, 0) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_clone, SIGCHLD | CLONE_PARENT_SETTID, 0, 1UL, 0, 0) == -1 && errno == EFAULT);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "child")) return exec_child(argv[2]);
@@ -158,6 +175,7 @@ int main(int argc, char **argv)
     sigaddset(&mask, SIGCHLD);
     CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
     CHECK(syscall(SYS_clone, FLAGS, 1UL, 0, 0, 0) == -1 && errno == EFAULT);
+    test_separate_stack();
     test_hold(0);
     test_hold(1);
     pthread_t thread;

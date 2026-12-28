@@ -174,7 +174,7 @@ static unsigned m_home_root(void)
  * fallback to another bind, or namespace-local capability grants access.
  * Home cannot expose an alias set read-only per name, so multi-link files
  * remain immutable here, even when a link was added after open. */
-static int m_home_change(unsigned id, const char *path, int directory_handle)
+static int m_bind_access(unsigned id, const char *path, int directory_handle)
 {
     if (!process_mntns()) return may_change(path) ? 0 : -EACCES;
     if (!id || process_uid() != DESKTOP_UID) return -EACCES;
@@ -187,6 +187,13 @@ static int m_home_change(unsigned id, const char *path, int directory_handle)
     char visible[PATH];
     if (m_replace(visible, path, e->src, e->dst) || m_match(visible, 0) != e)
         return -EACCES;
+    return 0;
+}
+
+static int m_home_change(unsigned id, const char *path, int directory_handle)
+{
+    TRY(m_bind_access(id, path, directory_handle));
+    if (!process_mntns()) return 0;
     if (bound_name(path) || fifo_find(path) || guest_link_find(path)) return -EACCES;
     int ino = home_ino(path);
     if (ino < 0 && ino != -ENOENT) return ino;

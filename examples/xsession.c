@@ -206,11 +206,22 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
             if (!XGetWindowAttributes(d, w, &a) || a.map_state != IsViewable ||
                 a.class != InputOutput || a.width < 450 || a.height < 270) continue;
             if (!login_title(d, w, title) && !login_title(d, w, XA_WM_NAME)) continue;
-            /* Reject empty surfaces and the 400x129 bootstrap updater. */
+            /* Reject covered windows. XQueryTree lists bottom to top. */
+            unsigned j;
+            for (j = i + 1; j < count; ++j) {
+                XWindowAttributes b;
+                if (!XGetWindowAttributes(d, children[j], &b)) break;
+                if (b.map_state == IsViewable && b.class == InputOutput &&
+                    b.x < a.x + a.width && b.y < a.y + a.height &&
+                    a.x < b.x + b.width && a.y < b.y + b.height) break;
+            }
+            if (j != count) continue;
+            /* Reject the updater. Only sample the form on the left,
+               never the QR code on the right. */
             unsigned light = 0, dark = 0, blue = 0;
             int x0 = a.x < 0 ? 0 : a.x, y0 = a.y < 0 ? 0 : a.y;
             for (int y = y0; y < DESKTOP_H && y < a.y + a.height; y += 2)
-                for (int x = x0; x < DESKTOP_W && x < a.x + a.width; x += 2) {
+                for (int x = x0; x < DESKTOP_W && x < a.x + a.width / 2; x += 2) {
                     unsigned rgb = surface->pixels[y * DESKTOP_W + x];
                     unsigned red = rgb >> 16 & 255, green = rgb >> 8 & 255, b = rgb & 255;
                     light += red > 180 && green > 180 && b > 180;
@@ -352,6 +363,9 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         int status;
         pid_t rc = waitpid(pid, &status, WNOHANG);
         if (rc == pid) {
+#ifdef NATIVE_DIAGNOSTICS
+            if (steam) fprintf(stderr, "X11 launcher wait status %d\n", status);
+#endif
             stop_group(pid);
             return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         }
@@ -391,6 +405,7 @@ static int runtime_window(void)
     if (!pid) {
         const char *root = DESKTOP_HOME "/.local/share/Steam";
         if (chdir(root) || setenv("TMPDIR", "/tmp", 1) ||
+            setenv("XDG_RUNTIME_DIR", "/tmp", 1) ||
             setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
             setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
             setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);

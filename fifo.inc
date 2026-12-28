@@ -21,10 +21,12 @@ static int fifo_below(const char *dir)
     return 0;
 }
 
+/* The mknodat caller checks the exact RW bind before passing the
+ * resolved pathname. Re-resolving a backing path here loses that view. */
 static int fifo_create(const char *p, unsigned mode)
 {
     if ((mode & 0170000u) != 0010000u) return -EOPNOTSUPP;
-    if (process_uid() != DESKTOP_UID || !may_change(p)) return -EACCES;
+    if (process_uid() != DESKTOP_UID) return -EACCES;
     size_t unused;
     int type = inspect(p, &unused);
     if (type != -ENOENT) return type < 0 ? type : -EEXIST;

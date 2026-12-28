@@ -36,8 +36,19 @@ valve_fetch() {
         valve_git -C "$project" config remote.origin.promisor true
         valve_git -C "$project" config remote.origin.partialclonefilter blob:none
     fi
-    valve_git -C "$project" fetch -q --depth=1 "${partial[@]}" \
-        --no-tags --no-recurse-submodules origin "$oid"
+    # A stalled runner connection can consume the whole build timeout.
+    # Retry only the transport, always fetching exactly the same commit.
+    local attempt
+    for attempt in 1 2 3; do
+        if valve_git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 \
+            -C "$project" fetch -q --depth=1 "${partial[@]}" \
+            --no-tags --no-recurse-submodules origin "$oid"; then
+            break
+        fi
+        if (( attempt == 3 )); then return 1; fi
+        printf 'Retrying pinned %s fetch after attempt %d\n' "$project" "$attempt" >&2
+        sleep "$((attempt * 2))"
+    done
     test "$(valve_git -C "$project" rev-parse 'FETCH_HEAD^{commit}')" = "$oid"
 }
 valve_fetch Proton "$proton"

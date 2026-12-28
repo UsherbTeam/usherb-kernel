@@ -97,11 +97,17 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
 {
     char old[PATH], dest[PATH];
     if (nr == 316 && (e & ~1UL)) return -EOPNOTSUPP;
-    TRY(user_path(nr == 82 ? CWD : (int)a, nr == 82 ? a : b, 0, old, RES_ENTRY));
+    unsigned src_id, dst_id;
+    TRY(user_path_view(nr == 82 ? CWD : (int)a, nr == 82 ? a : b, 0, old, RES_ENTRY, &src_id));
     const struct m_entry *from = m_ram(old) ? m_last : NULL;
-    TRY(user_path(nr == 82 ? CWD : (int)c, nr == 82 ? b : d, 0, dest, RES_ENTRY));
+    TRY(user_path_view(nr == 82 ? CWD : (int)c, nr == 82 ? b : d, 0, dest, RES_ENTRY, &dst_id));
     if (from || m_ram(dest)) return m_rename(old, from, dest, nr == 316 && e);
-    if (!may_change(old) || !may_change(dest)) return -EACCES;
+    /* Both operands must independently authorize a mutation of this
+       exact user bind. No crossing a mount boundary, even between
+       aliases of the same backing directory. */
+    TRY(m_home_change(src_id, old, 0));
+    TRY(m_home_change(dst_id, dest, 0));
+    if (src_id != dst_id) return -18;
     /* Open files follow a rename. Keep their ownership domain stable. */
     if (m_busy(old) || fifo_below(old) || fifo_below(dest) ||
         guest_link_below(old) || guest_link_below(dest)) return -EBUSY;
@@ -110,6 +116,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     size_t length;
     int type = home_stat(old, &length);
     if (type < 0) return type;
+    if (process_mntns() && type != FILE_NODE) return -EOPNOTSUPP;
     if (nr == 316 && e && home_stat(dest, &length) >= 0) return -EEXIST;
     if (EQ(old, dest) || home_ino(old) == home_ino(dest)) return 0;
     /* home_rename also rejects moving linked subtrees across ownership domains. */

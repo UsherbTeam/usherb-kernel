@@ -78,6 +78,33 @@ static void child(int inherited, unsigned char *old, const struct stat *expected
     _exit(0);
 }
 
+static void anonymous_shared(void)
+{
+    int flags = MAP_SHARED | MAP_ANONYMOUS;
+    unsigned char *p = mmap(NULL, BYTES - 1, PROT_READ | PROT_WRITE,
+                            flags | MAP_NORESERVE, -1, 0);
+    CHECK(p != MAP_FAILED && !p[12] && !p[PAGE + 1]);
+    p[12] = 37;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(p[12] == 37);
+        p[PAGE + 1] = 91;
+        CHECK(!munmap(p, BYTES));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(p[PAGE + 1] == 91);
+    NOEXEC(mprotect(p, BYTES, PROT_READ | PROT_EXEC) < 0);
+    CHECK(mmap(p, BYTES, PROT_READ, flags | MAP_FIXED, -1, 0) == MAP_FAILED);
+    CHECK(p[12] == 37 && !munmap(p, BYTES));
+    p = mmap(NULL, BYTES, PROT_READ, flags | MAP_POPULATE, -1, 0);
+    CHECK(p != MAP_FAILED && !p[12] && !p[PAGE + 1]);
+    CHECK(!munmap(p, BYTES));
+    puts("guest anonymous shared fork OK");
+}
+
 int main(void)
 {
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID);
@@ -87,6 +114,7 @@ int main(void)
     snprintf(nested, sizeof nested, "%s/nested", path);
     struct statfs fs;
     CHECK(!statfs("/dev/shm", &fs) && fs.f_type == TMPFS_MAGIC);
+    anonymous_shared();
     missing();
     int fd = owned = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0);

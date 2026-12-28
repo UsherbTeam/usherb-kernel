@@ -121,7 +121,9 @@ static void tmp_cache(void)
     int fd = open(next, O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(fd >= 0);
     CHECK(lseek(fd, 32768, SEEK_SET) == 32768 && write(fd, "end", 3) == 3);
-    CHECK(!ftruncate(fd, 32769) && !ftruncate(fd, 32771));
+    CHECK(!ftruncate(fd, 32769) && !fallocate(fd, 0, 32769, 2));
+    CHECK(!fallocate(fd, 0, 0, 16));
+    CHECK(fallocate(fd, 0, 0, 0) == -1 && errno == EINVAL);
     char value[3];
     CHECK(pread(fd, value, 3, 32768) == 3 && !memcmp(value, "e\0\0", 3));
     CHECK(!symlink("private", path));
@@ -293,7 +295,20 @@ static void private_tree(int proc, int syncfd)
     CHECK(!mkdir("/state/sub", 0700));
     write_all("/state/sub/new", "ok", O_CREAT | O_EXCL);
     starts_with("/state/sub/new", "ok");
+    CHECK(rename("/state/sub/new", "/freeze/data") == -1);
+    CHECK(rename("/state/sub/new", "/state/alias") == -1);
+    CHECK(rename("/state/alias", "/state/sub/new") == -1);
+    starts_with("/state/sub/new", "ok");
+    struct sockaddr_un u = {.sun_family = AF_UNIX, .sun_path = "/freeze/socket"};
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(sock >= 0 && bind(sock, (struct sockaddr *)&u, sizeof u) < 0 && !close(sock));
     CHECK(!unlink("/state/sub/new"));
+    CHECK(mkfifo("/freeze/test-pipe", 0600) == -1);
+    CHECK(!mkfifo("/state/test-pipe", 0600));
+    CHECK(!access("/state/test-pipe", W_OK));
+    CHECK(open("/freeze/test-pipe", O_WRONLY | O_NONBLOCK) == -1);
+    CHECK(unlink("/freeze/test-pipe") == -1);
+    CHECK(!unlink("/state/test-pipe"));
     /* Home keeps the cwd busy even when it is reached by a bind alias.
        Closing the last fd must not drop a separate cwd reference. */
     int sub = dir("/state/sub");
@@ -337,6 +352,7 @@ static void socket_client(void)
     int path = open(INSIDE, O_PATH | O_RDWR | O_TRUNC);
     int flag = 1;
     CHECK(path >= 0 && fcntl(path, F_GETFL) == O_PATH);
+    CHECK(fchmod(path, 0600) == -1 && errno == EBADF);
     CHECK(ioctl(path, FIONBIO, &flag) < 0 && errno == EBADF);
     CHECK(!close(path));
     CHECK(stat(NEIGHBOUR, &st) < 0 && errno == ENOENT);
@@ -400,6 +416,27 @@ static void bind_socket(char *helper)
     CHECK(!unlink(ORIGINAL) && !unlink(NEIGHBOUR));
     CHECK(!rename(ENDPOINT "-other", ENDPOINT) && !rmdir(ENDPOINT));
     puts("guest private X11 socket bind OK");
+}
+
+/* A short visible address can be backed by a longer /tmp/guest name.
+   The socket ABI must never expose (or truncate to) its backing path. */
+static void private_socket(void)
+{
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/tmp/"}, out;
+    memset(a.sun_path + 5, 'x', sizeof a.sun_path - 6);
+    socklen_t len = sizeof out;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0 && !bind(fd, (struct sockaddr *)&a, sizeof a));
+    CHECK(!getsockname(fd, (struct sockaddr *)&out, &len) && len == sizeof a);
+    CHECK(!strcmp(out.sun_path, a.sun_path) && !listen(fd, 1));
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(client >= 0 && !connect(client, (struct sockaddr *)&a, sizeof a));
+    CHECK(write(client, "S", 1) == 1);
+    int peer = accept(fd, NULL, NULL);
+    char c;
+    CHECK(peer >= 0 && read(peer, &c, 1) == 1 && c == 'S');
+    CHECK(!unlink(a.sun_path));
+    CHECK(!close(peer) && !close(client) && !close(fd));
 }
 
 /* Run the real Steam Runtime helper after the same per-process /tmp
@@ -519,7 +556,20 @@ int main(int argc, char **argv)
         CHECK(!stat(argv[2], &st) && S_ISREG(st.st_mode));
         write_all("/tmp/after-pivot", "ok", O_CREAT | O_EXCL);
         starts_with("/tmp/after-pivot", "ok");
-        CHECK(!unlink("/tmp/after-pivot"));
+        CHECK(!renameat2(AT_FDCWD, "/tmp/after-pivot", AT_FDCWD, "/tmp/after-rename",
+                         RENAME_NOREPLACE));
+        starts_with("/tmp/after-rename", "ok");
+        CHECK(!unlink("/tmp/after-rename"));
+        private_socket();
+        const char *path = "/tmp/test-pipe";
+        CHECK(!mkfifo(path, 0600) && !lstat(path, &st) && S_ISFIFO(st.st_mode));
+        CHECK(open(path, O_NONBLOCK | O_WRONLY) == -1 && errno == ENXIO);
+        int reader = open(path, O_NONBLOCK | O_RDONLY);
+        int writer = open(path, O_NONBLOCK | O_WRONLY);
+        CHECK(reader >= 0 && writer >= 0 && !unlink(path));
+        char c;
+        CHECK(write(writer, "Y", 1) == 1 && read(reader, &c, 1) == 1 && c == 'Y');
+        CHECK(!close(reader) && !close(writer));
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--socket-client")) {

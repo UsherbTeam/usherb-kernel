@@ -25,7 +25,7 @@ extern long task_futex_wake(word key, unsigned mask, unsigned limit);
 
 enum {
     EPERM = 1, ESRCH = 3, EIO = 5, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
-    EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSYS = 38, EOVERFLOW = 75,
+    EFAULT = 14, EEXIST = 17, EINVAL = 22, ENOSPC = 28, ENOSYS = 38, EOVERFLOW = 75,
     PAGE = 4096, LAST = 196 << 20,
 #ifdef NATIVE_DESKTOP
     FIRST = 2 << 20, HEAP = 96 << 20, MAP_START = 128 << 20, MAP_END = 180 << 20,
@@ -1001,18 +1001,33 @@ static word shm_slot(word addr)
 static long map_shared(word length, word prot, word flags, int fd, word offset)
 {
     word physical, bytes;
-    int id = vfs_shm_get(fd, &physical, &bytes);
-    if (id < 0) return map_fb(length, prot, flags, fd, offset);
-    if (flags != 1 || !length || offset % PAGE || length > WINDOW ||
-        offset > bytes || length > bytes - offset) return -EINVAL;
+    int id, anonymous = 0;
+#ifdef NATIVE_DESKTOP
+    if (flags & MAP_ANONYMOUS) {
+        if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != (MAP_SHARED | MAP_ANONYMOUS)
+            || !length || offset) return -EINVAL;
+        if (length > WINDOW) return -ENOMEM;
+        if (prot & ~(word)(READ | WRITE)) return -13;
+        bytes = (length + PAGE - 1) & ~(word)(PAGE - 1);
+        id = vfs_shm_anonymous(bytes, &physical);
+        if (id < 0) return id == -ENOSPC ? -ENOMEM : id;
+        anonymous = 1;
+    } else
+#endif
+    {
+        id = vfs_shm_get(fd, &physical, &bytes);
+        if (id < 0) return map_fb(length, prot, flags, fd, offset);
+        if (flags != MAP_SHARED || !length || offset % PAGE || length > WINDOW ||
+            offset > bytes || length > bytes - offset) return -EINVAL;
+    }
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
     /* Preserve the original fd's access limit across close, reuse and fork.
        A writable descriptor for the same object cannot grant this map access. */
-    int readonly = vfs_shm_readonly(fd);
+    int readonly = !anonymous && vfs_shm_readonly(fd);
     if ((prot & WRITE) && readonly) return -13; /* EACCES */
     /* Snapshot the write ceiling when the mapping is created. A later
        F_SEAL_FUTURE_WRITE must not revoke pre-existing writable aliases. */
-    if (!vfs_shm_new_writer(id)) {
+    if (!anonymous && !vfs_shm_new_writer(id)) {
         if (prot & WRITE) return -EPERM;
         readonly = 1;
     }
@@ -3029,6 +3044,8 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
     case 9:
 #ifdef NATIVE_DESKTOP
         if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
+        if ((d & (MAP_SHARED | MAP_ANONYMOUS)) == (MAP_SHARED | MAP_ANONYMOUS))
+            return map_shared(b, c, d, (int)e, f);
         if (a == FIXED_DATA && (d & MAP_FIXED) && (d & MAP_SHARED))
             return map_fixed_data(b, c, d, (int)e, f);
 #endif

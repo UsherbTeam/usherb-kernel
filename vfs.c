@@ -306,7 +306,7 @@ static int may_change(const char *p)
 static int may_change(const char *p) { (void)p; return 1; }
 #endif
 
-static int resolve_socket(const char *arg, char *out);
+static int resolve_socket(const char *arg, char *out, int binding);
 #include "ipc.inc"
 #ifdef NATIVE_DESKTOP
 #include "signalfd.inc"
@@ -1146,13 +1146,18 @@ static int socket_path_allowed(const char *p)
 
 /* A pathname socket needs search permission through the same tree as
    openat, but connecting is not program execution (including on noexec). */
-static int resolve_socket(const char *arg, char *out)
+static int resolve_socket(const char *arg, char *out, int binding)
 {
-    TRY(resolve(CWD, arg, out, 0));
 #ifdef NATIVE_DESKTOP
-    if (m_ram(out)) return -EACCES;
+    if (process_mntns()) {
+        unsigned direct;
+        TRY(m_walk_view(CWD, arg, out, binding ? RES_ENTRY : 0, &direct));
+        if (m_ram(out)) return -EACCES;
+        return binding ? m_bind_access(direct, out, 0) : 0;
+    }
 #endif
-    return 0;
+    TRY(resolve(CWD, arg, out, binding ? RES_ENTRY : 0));
+    return binding && !may_change(out) ? -EACCES : 0;
 }
 
 int vfs_resolve(const char *arg, char *out)
@@ -1250,7 +1255,10 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
             !EQ(p, "/etc/passwd") && !EQ(p, "/etc/group") && !EQ(p, "/etc/hosts") &&
             !EQ(p, "/etc/machine-id") && !EQ(p, "/etc/resolv.conf")) return -EACCES;
         if (process_mntns() && home_path(p) && (flags & (3 | TRUNC | CREATE)) &&
-            type >= 0 && type != FILE_NODE && type != DIR_NODE) return -EACCES;
+            type >= 0 && type != FILE_NODE && type != DIR_NODE) {
+            if (type != PIPE_NODE || !fifo_find(p)) return -EACCES;
+            TRY(m_bind_access(direct, p, 0));
+        }
         if ((type == -ENOENT && (flags & CREATE)) ||
             (type == FILE_NODE && (flags & (3 | TRUNC)))) {
             if (process_mntns() && (flags & PATH_ONLY)) return -EACCES;
@@ -2457,7 +2465,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     }
     case 133: case 259: { /* mknod / mknodat: desktop FIFO only */
         char path[PATH];
-        TRY(user_path(nr == 133 ? CWD : fd, nr == 133 ? a : b, 0, path, RES_ENTRY));
+        unsigned direct;
+        TRY(user_path_view(nr == 133 ? CWD : fd, nr == 133 ? a : b, 0, path, RES_ENTRY, &direct));
+        TRY(m_bind_access(direct, path, 0));
         TRY(fifo_create(path, nr == 133 ? b : c));
         notify_created(path, 0);
         return 0;
@@ -2465,7 +2475,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 90: case 91: case 268: case 452: { /* chmod family */
         char path[PATH];
         if (nr == 91) {
-            if (!file) return -EBADF;
+            if (!file || (file->flags & PATH_ONLY)) return -EBADF;
             if (file->kind == PIPE_NODE && fifo_meta(file->pipe)->ino) {
                 fifo_meta(file->pipe)->mode = b & 0777;
                 return 0;
@@ -2475,7 +2485,6 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                 struct m_entry *e = m_from_fd(file);
                 if (!n || !e) return -ENOENT;
                 if (e->flags & M_RO) return -EROFS;
-                if (file->flags & PATH_ONLY) return -EBADF;
                 n->mode = b & 01777;
                 return 0;
             }
@@ -2548,8 +2557,28 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             return m_remove(path, nr == 84 || (nr == 263 && c));
         }
+        struct channel *q = fifo_find(path);
+        if (q) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+            TRY(m_bind_access(direct, path, 0));
+            fifo_meta(q)->path[0] = 0;
+            fifo_idle(q);
+            notify_event(path, IN_DELETE, 0, 0);
+            return 0;
+        }
         if (process_mntns()) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            struct binding *socket = bound_name(path);
+            if (socket) {
+                if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+                TRY(m_bind_access(direct, path, 0));
+                if (socket->uid != process_uid()) return -EACCES;
+                if (home_busy(path, NULL)) return -EBUSY;
+                memset(socket, 0, sizeof *socket);
+                notify_event(path, IN_DELETE, 0, 0);
+                return 0;
+            }
             TRY(m_home_change(direct, path, 0));
             return home_remove(path, nr == 84 || (nr == 263 && c));
         }
@@ -2560,15 +2589,6 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
             if (link == &disk_link) return home_remove(path, 0);
             memset(link, 0, sizeof *link);
-            notify_event(path, IN_DELETE, 0, 0);
-            return 0;
-        }
-        struct channel *q = fifo_find(path);
-        if (q) {
-            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
-            if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
-            fifo_meta(q)->path[0] = 0;
-            fifo_idle(q);
             notify_event(path, IN_DELETE, 0, 0);
             return 0;
         }
@@ -2612,6 +2632,17 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 157: return proc_prctl(a, b); /* per-thread name */
     case 285: /* fallocate */
 #ifdef NATIVE_DESKTOP
+        if (vfs_is_tmpfs(fd)) {
+            if ((file->flags & PATH_ONLY) || !(file->flags & 3)) return -EBADF;
+            if (b) return -EOPNOTSUPP;
+            if ((long)c < 0 || (long)d <= 0) return -EINVAL;
+            struct m_entry *entry = m_from_fd(file);
+            if (!entry || (entry->flags & M_RO)) return -EROFS;
+            struct m_node *n = m_find(file->path);
+            if (!n) return -ENOENT;
+            /* Both operands fit in a positive signed long. Never shrink. */
+            return c + d > n->size ? m_resize(n, c + d) : 0;
+        }
         if (file && file->kind == FILE_NODE && home_path(file->path))
             return file_allocate(file, b, c, d);
 #endif
@@ -2719,9 +2750,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (kind == SOCKET_NODE && (b & 2) && !(b & ~6UL))
             return socket_path_allowed(p) ? 0 : -EACCES;
         if ((b & 2) && sysfs_tree(p)) return -EROFS;
-        if ((b & 2) && process_mntns() && home_path(p))
-            TRY(m_home_change(direct, p, kind == DIR_NODE));
         struct channel *fifo = fifo_find(p);
+        if ((b & 2) && process_mntns() && home_path(p)) {
+            if (fifo) TRY(m_bind_access(direct, p, 0));
+            else TRY(m_home_change(direct, p, kind == DIR_NODE));
+        }
         if (fifo && b && (process_uid() != DESKTOP_UID ||
                           (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;
         if (process_uid() && !process_console_user() &&

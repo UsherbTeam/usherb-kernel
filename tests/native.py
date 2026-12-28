@@ -245,11 +245,40 @@ def steam_start_count(data):
     return len(re.findall(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)", data))
 
 
+def runtime_abi(events):
+    """Only numeric kernel ABI fields. Do not print paths, pointers or argv."""
+    from collections import Counter
+    details = Counter()
+    for i, (pid, event, rc, low) in enumerate(events):
+        if not (0x7c01 <= event <= 0x7c03) or i + 2 >= len(events):
+            continue
+        mid, end = events[i+1:i+3]
+        if mid[:3] != (pid, event + 256, rc) or end[:3] != (pid, event + 512, rc):
+            continue
+        nr = (9, 56, 285)[event - 0x7c01]
+        details[pid, nr, -rc, hex(low | mid[3] << 16), end[3]] += 1
+    print("SteamRT ABI flags (pid, syscall, errno, flags, detail)", list(details.items())[-40:])
+    print("SteamRT traps and tgkill (pid, event, signal, vector)", [
+        (p, nr - 0x7f00, -rc or opt, opt if rc else 0)
+        for p, nr, rc, opt in events if nr in (0x7f01, 0x7f02)][-32:])
+
+
 def steam_issue(line):
     """Emit bounded diagnostics from the empty account test only.
     Reject arbitrary URLs, command lines and possible credential material."""
     import re
     line = re.sub(r"^\[[0-9+:\- ]+\]\s*", "", line)
+    for phrase in ("Steam is already running", "command line was forwarded",
+                   "No more messages are expected", "CProcessEnvironmentManager is ready",
+                   "re-launching steam in SteamRT runtime", "ReexecToLauncher",
+                   "Failed to load steamui.so", "Fatal Assertion Failed", "assertion failed",
+                   "X Error of failed request", "undefined symbol", "cannot open shared object file",
+                   "error while loading shared libraries", "child terminated by signal",
+                   "Failed to load module", "Failed to connect to the bus"):
+        if phrase in line:
+            return phrase
+    if re.fullmatch(r"X11 launcher wait status [0-9]+", line):
+        return line
     if re.search(r"(?i)token|cookie|login|password|credential|sessionid|authorization|://|[?=&]|[A-Za-z0-9_-]{40}", line):
         return None
     if not re.match(r"^(?:bwrap:|pv-adverb\[|pressure-vessel-|srt-|steamwebhelper\[|ReexecSteamLinux:|"
@@ -289,6 +318,8 @@ def steam_disk_logs(disk):
 def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
+    import re
+    form = rb"(?:^|\n)X11 Steam sign-in title and painted window [0-9]+x[0-9]+\r?\n"
     if download or reuse:
         # Both boots need a live X server and the same desktop environment.
         # No account data or simulated keyboard input inside the client.
@@ -310,7 +341,7 @@ def observe_steam(vm, download=False, reuse=False):
             monitor.sample(log)
         if (download or reuse) and b"X11 mapped window" in log:
             captured = True
-        if b"X11 Steam sign-in title and painted window " in log:
+        if re.search(form, log):
             break
         if not select.select([vm.process.stdout], [], [], .25)[0]:
             continue
@@ -411,14 +442,19 @@ def observe_steam(vm, download=False, reuse=False):
     events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
     stages = [(p, kind) for p, nr, status, kind in events if nr == 0x7ff7]
     print("Steam exec classes (pid, class)", stages[-48:])
-    print("Steam process exits (pid, wait status)", [(p, opt) for p, nr, _, opt in events
-          if nr == 0x7ff6 and opt][-48:])
+    statuses = {p: opt for p, nr, _, opt in events if nr == 0x7ff6}
+    print("Steam process exits (pid, wait status)", [(p, opt) for p, opt in statuses.items()
+          if opt or any(pid == p for pid, _ in stages)][-48:])
+    runtime_abi(events)
+    for pid in [p for p, k in stages if k in (1, 5)][-3:]:
+        print("Valve command failures", pid,
+              [(opt, rc) for p, nr, rc, opt in events if nr == 0x7ff5 and p == pid][-28:])
     print("Steam private runtime failures (pid, syscall, errno)", Counter(
           (p, opt, -rc) for p, nr, rc, opt in events if nr == 0x7ff5).most_common(48))
     print("Runtime setup failures", [(p, nr, status, opt) for p, nr, status, opt in events
           if nr in (157, 317, 272, 308, 155, 165, 442, 166) and -4096 < status < 0][-24:])
-    signin = (any(kind == 5 for _, kind in stages) and
-              b"X11 Steam sign-in title and painted window " in log)
+    ordered = iter(kind for pid, kind in stages if kind != 5 or pid not in statuses)
+    signin = all(k in ordered for k in (10, 4, 2, 3, 1, 5)) and bool(re.search(form, log))
     print("Steam webhelper executed and painted sign-in window observed:", signin)
     if download and not signin:
         print("::warning::Steam sign-in window not confirmed by the live guest.")
@@ -1137,7 +1173,7 @@ if __name__ == "__main__":
                     raise AssertionError("X11 server cleanup failed")
         elif sys.argv[1:] == ["steam-runtime"]:
             import steam_runtime
-            steam_runtime.test(session)
+            steam_runtime.test(session, runtime_abi)
         elif sys.argv[1:] == ["steam-start"]:
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"

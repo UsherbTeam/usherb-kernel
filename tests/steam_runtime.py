@@ -74,7 +74,7 @@ def populate(package, stream):
     print("SteamRT pinned fixture", len(entries), "files/links,", size, "bytes", flush=True)
 
 
-def test(session):
+def test(session, runtime_abi):
     disk = Path.cwd() / "data.raw"
     home_disk.write_image(disk)
     helper = ROOT / "build/steam-home"
@@ -101,6 +101,7 @@ def test(session):
             trace = Path("trace.bin").read_bytes()
             events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
             stages = [(p, k) for p, nr, _, k in events if nr == 0x7ff7]
+            runtime_abi(events)
             print("SteamRT helpers", stages)
             print("SteamRT process statuses", [(p, k) for p, nr, _, k in events
                                                if nr == 0x7ff6 and k][-32:])
