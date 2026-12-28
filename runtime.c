@@ -58,6 +58,13 @@ enum {
     MAP_FIXED_NOREPLACE = 0x100000
 };
 
+/* Backing storage is page-granular even when fstat reports a partial
+ * last page. Permit a view to end on that page, never the next object. */
+static word shm_span(word bytes)
+{
+    return (bytes + PAGE - 1) & ~(word)(PAGE - 1);
+}
+
 #define FS_BASE 0xc0000100u
 #define GS_BASE 0xc0000101u
 #define CANT_MASK ((1UL << (9 - 1)) | (1UL << (19 - 1))) /* KILL, STOP */
@@ -1129,8 +1136,8 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
         for (unsigned i = 0; i < SHM_SLOTS; ++i) {
             const struct mapping *m = &spaces[vm].memory.shared[i];
             if (!m->length || m->id != id) continue;
-            if (m->physical < from || m->length > bytes ||
-                m->physical - from > bytes - m->length) return -EIO;
+            if (m->physical < from || m->length > shm_span(bytes) ||
+                m->physical - from > shm_span(bytes) - m->length) return -EIO;
             ++found;
         }
     }
@@ -1220,8 +1227,9 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     {
         id = vfs_shm_get(fd, &physical, &bytes);
         if (id < 0) return map_fb(length, prot, flags, fd, offset);
-        if (flags != MAP_SHARED || !length || offset % PAGE || length > MAX_SHARED ||
-            offset > bytes || length > bytes - offset) return -EINVAL;
+        if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != MAP_SHARED ||
+            !length || offset % PAGE || length > MAX_SHARED ||
+            offset >= bytes || length > shm_span(bytes) - offset) return -EINVAL;
     }
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
     /* Preserve the original fd's access limit across close, reuse and fork.
@@ -1276,8 +1284,7 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
 
 static int full_shm_length(const struct mapping *m, word length)
 {
-    return m->length && (length == m->length ||
-           length == ((m->length + PAGE - 1) & ~(word)(PAGE - 1)));
+    return length && length <= MAX_SHARED && shm_span(m->length) == shm_span(length);
 }
 
 /* An object may grow through a separate descriptor. When extending
@@ -1345,7 +1352,8 @@ static const struct mapping *shared_range(word addr, word size)
     if (i >= SHM_SLOTS) return NULL;
     const struct mapping *m = &maps.shared[i];
     word off = addr - shm_user_base(i);
-    return off < m->length && size <= m->length - off ? m : NULL;
+    word span = shm_span(m->length);
+    return off < span && size <= span - off ? m : NULL;
 }
 
 static int user_access(word addr, word size, unsigned mask)

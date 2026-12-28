@@ -48,10 +48,12 @@ jobs:
           path: build/graphics/
           if-no-files-found: error
           retention-days: 14
+      - name: Check isolated package download retries
+        run: bash tests/apt_retry.sh
       - name: Install build and emulation tools
         run: |
           sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+          bash host/ci_apt_install.sh --index
           bash host/ci_apt_install.sh build-essential pkg-config qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev breeze-icon-theme librsvg2-bin imagemagick libwayland-dev libwayland-bin wayland-protocols xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd pacman-package-manager
           # Some preinstalled C++ runtime versions outlive their source indexes.
           # Refresh the Qt runtime packages from the same Ubuntu indexes used below.

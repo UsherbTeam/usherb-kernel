@@ -327,7 +327,7 @@ static word *wide_leaf(word addr)
    on all aliases. Screen devices and writable Home have distinct APIs. */
 static long wide_shared(word addr, word length, word prot, word flags, int fd, word offset)
 {
-    if (!length || offset % PAGE || addr % PAGE || length > WINDOW ||
+    if (!length || offset % PAGE || addr % PAGE || length > MAX_SHARED ||
         (flags & ~(word)(MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_NORESERVE | MAP_POPULATE))
         != MAP_SHARED) return -EINVAL;
     if (!nx || (prot & ~(word)(READ | WRITE))) return -13;
@@ -336,7 +336,7 @@ static long wide_shared(word addr, word length, word prot, word flags, int fd, w
     word physical, size;
     int id = vfs_shm_get(fd, &physical, &size);
     if (id < 0) return -EBADF;
-    if (size > WINDOW || offset > size || length > size - offset ||
+    if (size > MAX_SHARED || offset >= size || length > shm_span(size) - offset ||
         physical % PAGE || physical < SHM_BASE || physical > SHM_END - size)
         return -EINVAL;
     unsigned mode = ALLOCATED | DENY_EXEC;

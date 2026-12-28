@@ -211,6 +211,21 @@ static void reduced_data(const char *program)
 
 static void shared_overlay(unsigned char *base)
 {
+    /* A large IPC object may have an incomplete final physical page.
+     * Its zero-filled tail is accessible, but the next page is not. */
+    const size_t last_page = 25U << 20;
+    int channel = memfd_create("channel", MFD_CLOEXEC);
+    CHECK(channel >= 0 && !ftruncate(channel, last_page + 16));
+    CHECK(mmap(base, PAGE, RW, SHARED, channel, last_page) == base);
+    CHECK(!base[100]);
+    base[15] = 57;
+    base[100] = 68;
+    CHECK(mmap(base, PAGE + 1, RW, SHARED, channel, last_page) == MAP_FAILED);
+    CHECK(base[15] == 57 && base[100] == 68);
+    CHECK(!ftruncate(channel, last_page + PAGE));
+    CHECK(base[15] == 57 && !base[100]);
+    CHECK(mmap(base, PAGE, RW, FIXED, -1, 0) == base);
+    CHECK(!close(channel));
     const size_t size = 4 * PAGE;
     int fd = memfd_create("overlay", MFD_ALLOW_SEALING | MFD_CLOEXEC);
     CHECK(fd >= 0 && !ftruncate(fd, size));

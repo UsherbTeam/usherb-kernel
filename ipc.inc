@@ -318,9 +318,10 @@ int vfs_shm_range(int id, unsigned long physical, unsigned long length)
 {
     if ((unsigned)id >= SHM_COUNT) return 0;
     const struct shared_file *m = &ipc->shared[id];
-    if (!m->maps || !length || length > m->length) return 0;
+    unsigned long span = (m->length + SHM_PAGE - 1) & ~(unsigned long)(SHM_PAGE - 1);
+    if (!m->maps || !length || length > span) return 0;
     unsigned long base = shm_address(id);
-    return physical >= base && physical - base <= m->length - length;
+    return physical >= base && physical - base <= span - length;
 }
 
 #ifdef NATIVE_DESKTOP

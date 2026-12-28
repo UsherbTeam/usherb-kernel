@@ -369,7 +369,7 @@ static long invoke32(struct regs *r)
             if (nr == 55 && b >= 12) return -22;
             return file_result32((int)a, vfs_compat_lock((int)a, b, c));
         }
-        if (b > 4 && b != 1030 && b != 1033 && b != 1034) return -38;
+        if (b > 4 && b != 1030 && b != 1032 && b != 1033 && b != 1034) return -38;
         return vfs_call(72, a, b, c, 0, 0, 0);
     case 63: return vfs_call(33, a, b, 0, 0, 0, 0);
     case 83: return vfs_call(88, a, b, 0, 0, 0, 0);

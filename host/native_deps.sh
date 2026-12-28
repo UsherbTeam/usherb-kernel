@@ -22,18 +22,7 @@ esac
 # A mirror can rotate Packages between the signed Release and index requests.
 # APT's per-file retries don't cover that case. Fetch a complete new set of
 # signed indexes and require success before installing anything.
-apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25)
-for delay in 0 15 45 90; do
-  if (( delay )); then
-    echo "Retrying signed distribution metadata in $delay seconds" >&2
-    sleep "$delay"
-  fi
-  if sudo timeout --kill-after=15s 120s apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update -qq; then
-    break
-  elif (( delay == 90 )); then
-    exit 1
-  fi
-done
+bash host/ci_apt_install.sh --index
 apt-cache policy firefox
 bash host/ci_apt_install.sh build-essential gcc-multilib locales ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
   libutempter0 libkf5pty-dev libkf5coreaddons-dev qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols \

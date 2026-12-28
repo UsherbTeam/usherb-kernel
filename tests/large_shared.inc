@@ -27,7 +27,16 @@ static void large_shared(void)
     CHECK(!msync(p + half, bytes - half, MS_SYNC));
     unsigned *alias = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, half);
     CHECK(alias != MAP_FAILED && !*alias);
+    unsigned char *tail = mmap(0, 4096, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, fd, bytes - 16);
+    CHECK(tail != MAP_FAILED && tail[15] == 31 && !tail[16]);
+    CHECK(mmap(0, 4097, PROT_READ, MAP_SHARED, fd, bytes - 16) == MAP_FAILED);
+    CHECK(mmap(0, 4096, PROT_READ, MAP_SHARED, fd, bytes - 16 + 4096) == MAP_FAILED);
+    tail[40] = 90;
+    char extra;
+    CHECK(pread(fd, &extra, 1, bytes + 24) == 0);
     CHECK(!ftruncate(fd, 32U << 20));
+    CHECK(!tail[40] && tail[15] == 31 && !munmap(tail, 16));
     CHECK(ftruncate(fd, (32U << 20) + 1) == -1 && errno == EFBIG);
     CHECK(!close(fd) && !close(neighbor));
     CHECK(munmap(p + half, bytes - half) == -1 && errno == EINVAL);
