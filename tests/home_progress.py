@@ -37,10 +37,45 @@ def _selector(stream):
 class HomeProgress:
     """Sample committed transactions, including when the client is silent."""
 
-    def __init__(self, path):
+    def __init__(self, path, vm=None):
         self.path = Path(path)
+        self.vm = vm
+        self.device = None
+        self.last_io = None
         self.start = self.next = time.monotonic()
         self.previous = None
+
+    def measure(self, phase):
+        """QEMU counters for this one drive. Never log QMP paths or guest data."""
+        if self.vm is None:
+            return
+        if self.device is None:
+            for info in self.vm.qmp("query-block"):
+                filename = info.get("inserted", {}).get("file")
+                if filename and Path(filename).resolve() == self.path.resolve():
+                    self.device = info.get("device")
+                    break
+            if not self.device:
+                print("Home disk counters unavailable")
+                self.vm = None
+                return
+        keys = ("wr_bytes", "rd_bytes", "wr_operations", "flush_operations",
+                "wr_total_time_ns", "rd_total_time_ns", "flush_total_time_ns",
+                "failed_wr_operations", "failed_flush_operations")
+        for entry in self.vm.qmp("query-blockstats"):
+            if entry.get("device") != self.device:
+                continue
+            stats = entry["stats"]
+            current = tuple(stats.get(k, 0) for k in keys)
+            if self.last_io is not None:
+                w, r, count, flush, wt, rt, ft, ew, ef = (
+                    a-b for a, b in zip(current, self.last_io))
+                print(f"Home I/O phase={phase} write_KiB={w//1024} read_KiB={r//1024} "
+                      f"writes={count} flushes={flush} write_ms={wt//1000000} "
+                      f"read_ms={rt//1000000} flush_ms={ft//1000000} "
+                      f"write_errors={ew} flush_errors={ef}", flush=True)
+            self.last_io = current
+            return
 
     def sample(self, output=b""):
         now = time.monotonic()
@@ -59,6 +94,7 @@ class HomeProgress:
         for label in (b"Downloading update", b"Extracting", b"Installing update", b"Update complete"):
             if label in output:
                 phase = label.decode("ascii")
+        self.measure(phase)
         change = "-" if self.previous is None else str(generation - self.previous)
         self.previous = generation
         print(f"Home progress {now - self.start:.0f}s phase={phase!r} "

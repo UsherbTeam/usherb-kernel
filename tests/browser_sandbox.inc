@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <poll.h>
 #include <linux/capability.h>
+#include "browser_ipc.inc"
 
 static void id_line(const char *path, const char *line)
 {
@@ -94,6 +95,8 @@ static int probe_zygote(void *arg)
         }
         sandbox_wait(nested);
         CHECK(send(channel, "ZYGOTE_OK", 10, MSG_NOSIGNAL) == 10);
+        caps(0);
+        browser_worker(channel);
         _exit(0);
     }
     sandbox_wait(worker);
@@ -128,6 +131,7 @@ static void probe_browser_sandbox(void)
         CHECK(u.uid == 1000 && u.gid == 1000 && u.pid > 1);
         CHECK(i ? u.pid != p : u.pid == p);
     }
+    browser_ipc(pair[0]);
     sandbox_wait(p);
     CHECK(!close(pair[0]) && !access("/proc", F_OK));
     static const char ok[] = "SteamRT user, PID, network, filesystem and credentials OK\n";

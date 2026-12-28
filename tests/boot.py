@@ -24,6 +24,22 @@ class Console:
         self.monitor = monitor
         self.resets = 0
 
+    def greet(self):
+        # A boot-time asynchronous device/reset event can win the race
+        # with the monitor greeting on busy hosts. Accept events only,
+        # never consume an unexpected command response as a greeting.
+        for _ in range(32):
+            reply = json.loads(self.monitor.readline())
+            if isinstance(reply, dict):
+                if isinstance(reply.get("QMP"), dict):
+                    return
+                if isinstance(reply.get("event"), str):
+                    if reply["event"] == "RESET":
+                        self.resets += 1
+                    continue
+            raise RuntimeError("Unexpected response before QEMU monitor greeting")
+        raise RuntimeError("No QEMU monitor greeting after 32 events")
+
     def qmp(self, command, **arguments):
         msg = {"execute": command, "arguments": arguments}
         self.monitor.write(json.dumps(msg).encode() + b"\n")
@@ -283,9 +299,8 @@ def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", netwo
                             raise
                         time.sleep(0.05)
                 with sock.makefile("rwb", buffering=0) as monitor:
-                    if "QMP" not in json.loads(monitor.readline()):
-                        raise RuntimeError("Missing QEMU monitor greeting")
                     console = Console(vm, monitor)
+                    console.greet()
                     console.qmp("qmp_capabilities")
                     yield console
                     console.qmp("quit")
@@ -297,11 +312,26 @@ def boot(disk, package_disk=None, video="std", *, iso=ISO, memory="2048M", netwo
             Path("monitor.sock").unlink(missing_ok=True)
 
 
+def check_greeting():
+    from io import BytesIO
+    boot_events = b'{"event":"RESET"}\n{"event":"RESUME"}\n'
+    vm = Console(None, BytesIO(boot_events + b'{"QMP":{"capabilities":[]}}\n'))
+    vm.greet()
+    assert vm.resets == 1
+    for invalid in (b'{"return":{}}\n', b'{"QMP":false}\n', boot_events * 16):
+        try:
+            Console(None, BytesIO(invalid)).greet()
+        except RuntimeError:
+            continue
+        raise AssertionError("Invalid QMP greeting accepted")
+
+
 def check_disk():
     subprocess.run(["e2fsck", "-fn", "test.img"], check=True)
 
 
 def test():
+    check_greeting()
     subprocess.run(["sh", str(ROOT / "mkfs.sh"), "test.img"], check=True)
     with boot("test.img") as vm:
         banner = vm.expect()

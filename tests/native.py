@@ -332,6 +332,9 @@ def steam_issue(line):
                    "Startup - Steam Client launched with", "Unable to read and verify install manifest",
                    "Steam Client launched with:", "Failed to write", "Failed to create symlinks",
                    "Failed to create socket directory", "Failed to bind()", "Failed to create a thread",
+                   "listen failed", "Creating shared memory in", "Unable to access(W_OK|X_OK)",
+                   "Writable and read-only inodes don't match", "X connection error received",
+                   "Failed to create shared memory", "Failed to create a ProcessSingleton",
                    "SingletonCookie", "SingletonSocket", "SingletonLock",
                    "Steam logging initialized", "XOpenIM() failed", "XRRGetOutputInfo Workaround",
                    "XRRGetCrtcInfo Workaround", "Running query: 1 - GpuTopology",
@@ -351,8 +354,7 @@ def steam_issue(line):
                    "Zygote process exited prematurely", "Zygote could not fork",
                    "Kernel refuses to enable no-new-privs", "Kernel refuses to turn on BPF filters",
                    "Failed to initialize sandbox", "Failed to initialize Vulkan",
-                   "Failed to connect to the socket", "Failed to create shared memory",
-                   "Failed to create a ProcessSingleton", "Failed to load the native module",
+                   "Failed to connect to the socket", "Failed to load the native module",
                    "Failed to create a socket", "Failed to create pipe", "Failed to initialize GTK",
                    "Failed to create",
                    "InitializeSandbox() called with multiple threads", "Out of memory",
@@ -428,7 +430,10 @@ def steam_disk_logs(disk):
                        "network_service_instance_impl", "browser_main_runner_impl", "cef_main_runner",
                        "zygote_communication_linux", "zygote_communication_linux_internal", "unix_domain_socket",
                        "proc_util", "sandbox", "page_allocator", "partition_address_space",
-                       "platform-posix", "sandbox_seccomp_bpf_linux", "init_process_reaper")
+                       "platform-posix", "sandbox_seccomp_bpf_linux", "init_process_reaper",
+                       "platform_shared_memory_mapper_posix", "message_pump_epoll", "socket_utils_posix",
+                       "channel_posix", "channel_linux", "node_link_memory", "x11_shm_image_pool",
+                       "x11_connection", "render_process_host_impl", "zygote_main", "child_thread_impl")
             site = re.compile(r"(?:FATAL|ERROR):[^\r\n\]]{0,180}?\b(" + "|".join(origins)
                               + r")\.cc(?:\(|:)([0-9]{1,6})")
             sites = sorted(set(site.findall(out)))
@@ -473,7 +478,7 @@ def observe_steam(vm, download=False, reuse=False):
     deadline = time.monotonic() + (300 if download else (160 if reuse else 45))
     watching = False
     client_started = False
-    monitor = HomeProgress(Path("data.raw")) if download else None
+    monitor = HomeProgress(Path("data.raw"), vm) if download else None
     while time.monotonic() < deadline:
         if monitor is not None:
             monitor.sample(log)
@@ -507,6 +512,7 @@ def observe_steam(vm, download=False, reuse=False):
             break
     if download:
         import re
+        monitor.measure("finish")
         progress = re.findall(rb"Downloading update \(([0-9,]+) of ([0-9,]+) KB\)", log)
         if progress:
             print("Steam update progress in KiB", *[n.decode() for n in progress[-1]])
