@@ -62,15 +62,22 @@ PROGRAMS = {
 }
 RUNTIME = "steamrt64/pv-runtime/steam-runtime-steamrt/"
 PV = RUNTIME + "pressure-vessel/"
-# bin/srt-logger is a 43-byte relative link in both pinned releases.
-# Pin only the known ELF member, never follow a path supplied by a ZIP.
-PROGRAMS.update(PV + "libexec/steam-runtime-tools-0/" + p for p in (
+LIBEXEC = PV + "libexec/steam-runtime-tools-0/"
+# Valve steam-runtime-tools bin/client-container.c starts the multiarch
+# launcher service before entering the container. bin/steam-runtime-launcher-service
+# and bin/srt-logger are relative symlinks. Pin the known ELF targets directly.
+CONTAINER_ELFS = {
+    LIBEXEC + "srt-client-container",
+    LIBEXEC + "x86_64-linux-gnu-srt-launcher-service",
+}
+PROGRAMS.update(CONTAINER_ELFS)
+PROGRAMS.update(LIBEXEC + p for p in (
     "srt-logger", "pv-adverb", "srt-bwrap",
 ))
 PROGRAMS.update(PV + "bin/" + p for p in (
     "pressure-vessel-wrap", "pv-verify",
     "steam-runtime-check-requirements", "steam-runtime-supervisor",
-    "steam-runtime-launch-client", "steam-runtime-launcher-service",
+    "steam-runtime-launch-client",
 ))
 SCRIPTS = {
     RUNTIME + "_v2-entry-point", RUNTIME + "run", PV + "bin/pressure-vessel-unruntime",
@@ -103,6 +110,7 @@ ABI = {
     (2, 62): ("amd64", "/lib64/ld-linux-x86-64.so.2"),
 }
 SHARE = "/usr/share/usherb/"
+MAX_APPROVED = 48  # Per ABI, including local fixtures. Matches packages.c.
 
 
 def acquire(path, name, size, sha2):
@@ -145,6 +153,12 @@ def inspect(work, name, data):
         return
     if data[:4] != b"\x7fELF" or data[5:7] != b"\x01\x01":
         raise ValueError(f"Expected a little-endian ELF program: {name}")
+    if name in CONTAINER_ELFS:
+        # ELF64, EM_X86_64, ET_EXEC or ET_DYN. Require the exact Linux
+        # program interpreter below, as for every other pinned executable.
+        if (len(data) < 64 or data[4] != 2 or int.from_bytes(data[18:20], "little") != 62
+                or int.from_bytes(data[16:18], "little") not in (2, 3)):
+            raise ValueError(f"Expected an amd64 container executable: {name}")
     arch, loader = ABI[data[4], int.from_bytes(data[18:20], "little")]
     obj = work / "inspect.elf"
     obj.write_bytes(data)
@@ -156,7 +170,8 @@ def inspect(work, name, data):
         return
     digest = hashlib.sha256(data).hexdigest()
     print("Steam update ELF", arch, name, len(data), digest)
-    if name.endswith(("/steam", "/steamwebhelper", "/srt-logger", "/pressure-vessel-wrap", "/srt-bwrap")):
+    if name in CONTAINER_ELFS or name.endswith((
+            "/steam", "/steamwebhelper", "/srt-logger", "/pressure-vessel-wrap", "/srt-bwrap")):
         for line in info.splitlines():
             if line.strip().startswith(("LOAD ", "Type:", "Entry point")) or "NEEDED" in line:
                 print(line.strip())
@@ -242,7 +257,7 @@ def add_client(volume):
         original = volume.files.get(key, b"")
         digests = {bytes.fromhex(row[3]) for row in records if row[0] == arch}
         hashes = original + b"".join(sorted(digests))
-        if len(hashes) > 32 * 32 or len(hashes) % 32:
+        if len(hashes) > MAX_APPROVED * 32 or len(hashes) % 32:
             raise ValueError(f"Invalid {arch} allowlist length")
         if hashes:
             volume.files[key] = hashes

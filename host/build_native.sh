@@ -14,6 +14,8 @@ python3 host/steam_audit.py --manifest build/steam.manifest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
+gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/capabilities.c -o build/caps64
+gcc -O2 -Wall -Wextra -m32 -fPIE -pie tests/capabilities.c -o build/caps32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/epollet.c -o build/epollet
 gcc -O2 -Wall -Wextra -m32 -fPIE -pie tests/epollet.c -o build/epollet32
 ./build/epollet

@@ -1,0 +1,98 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Adapted from Linux v6.8 kernel/capability.c (cap_validate_magic,
+ * capget, capset) and the layouts in include/uapi/linux/capability.h.
+ * Copyright (C) 1997 Andrew Main <zefram@fysh.org>
+ * Integrated by Andrew G. Morgan, cleanup by Robert M. Love.
+ *
+ * The desktop session permanently drops all privileges. There are no
+ * grantable capabilities, executable file capabilities or setuid transitions.
+ * The privileged system session does not implement Linux capability sets.
+ * It must never be told that it has successfully dropped its privileges. */
+struct cap_header { uint32_t version; int32_t pid; };
+struct cap_data { uint32_t effective, permitted, inheritable; };
+_Static_assert(sizeof(struct cap_header) == 8 && sizeof(struct cap_data) == 12,
+               "capability ABI common to i386 and x86-64");
+
+static long cap_sets(int set, word addr, word data)
+{
+    struct cap_header header;
+    if (!user_ok(addr, 4)) return -14;
+    memcpy(&header.version, (const void *)addr, 4);
+    unsigned count;
+    switch (header.version) {
+    case 0x19980330: count = 1; break;
+    case 0x20071026:
+    case 0x20080522: count = 2; break;
+    default:
+        if (!user_writable(addr, 4)) return -14;
+        header.version = 0x20080522;
+        memcpy((void *)addr, &header.version, 4);
+        return !set && !data ? 0 : -22;
+    }
+    if (!set && !data) return 0;
+    if (!user_ok(addr, sizeof header)) return -14;
+    memcpy(&header, (const void *)addr, sizeof header);
+    unsigned bytes = count * sizeof(struct cap_data);
+    if (set) {
+        if (header.pid && header.pid != process_tid()) return -1;
+        if (!user_ok(data, bytes)) return -14;
+        if (process_uid() != DESKTOP_UID) return -1;
+        struct cap_data sets[2] = {0};
+        memcpy(sets, (const void *)data, bytes);
+        for (unsigned i = 0; i < count; ++i)
+            if (sets[i].effective || sets[i].permitted || sets[i].inheritable) return -1;
+        return 0;
+    }
+    if (header.pid < 0) return -22;
+    unsigned slot = active;
+    if (header.pid) {
+        slot = 0;
+        while (slot < task_end && (tasks[slot].state == FREE || tasks[slot].pid != header.pid))
+            ++slot;
+        if (slot == task_end) return -3;
+    }
+    if (process_uid_at(slot) != DESKTOP_UID) return -1;
+    if (!user_writable(data, bytes)) return -14;
+    memset((void *)data, 0, bytes);
+    return 0;
+}
+
+/* PR_CAPBSET_READ and PR_CAPBSET_DROP for the irrevocably empty
+ * bounding set. Dropping requires CAP_SETPCAP even if already empty. */
+static long cap_bound(unsigned operation, word bit)
+{
+    if (process_uid() != DESKTOP_UID || operation == 24) return -1;
+    return bit <= 40 ? 0 : -22; /* CAP_LAST_CAP in Linux v6.8 */
+}
+
+static long desktop_prctl(unsigned op, word b, word c, word d, word e)
+{
+    if (op == 23 || op == 24) return cap_bound(op, b);
+    if (process_uid() != DESKTOP_UID)
+        return vfs_call(157, op, b, c, d, e, 0);
+    switch (op) {
+    case 1: /* PR_SET_PDEATHSIG */
+        if (b > 64) return -22;
+        if (b != 0 && b != 9 && b != 15) return -38;
+        if (active != current.leader) return -38;
+        protection[active].signal = b;
+        return 0;
+    case 2: { /* PR_GET_PDEATHSIG */
+        if (!user_writable(b, sizeof(int))) return -14;
+        int signal = protection[active].signal;
+        memcpy((void *)b, &signal, sizeof signal);
+        return 0;
+    }
+    /* A desktop task has no path to elevated credentials on exec.
+     * Track the monotonic request per thread and inherit it at clone. */
+    case 38: /* PR_SET_NO_NEW_PRIVS */
+        if (b != 1 || c || d || e) return -22;
+        protection[active].no_new_privs = 1;
+        return 0;
+    case 39: /* PR_GET_NO_NEW_PRIVS */
+        if (b || c || d || e) return -22;
+        return protection[active].no_new_privs;
+    default:
+        return vfs_call(157, op, b, c, d, e, 0);
+    }
+}

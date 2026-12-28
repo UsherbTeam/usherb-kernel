@@ -337,7 +337,7 @@ int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32])
         "/usr/share/usherb/approved-i386" : "/usr/share/usherb/approved-amd64");
     unsigned long bytes;
     const unsigned char *p = n ? native_load(n, &bytes) : NULL;
-    if (!p || !bytes || bytes > 32*32 || bytes % 32) return 0;
+    if (!p || !bytes || bytes > 48*32 || bytes % 32) return 0;
     for (unsigned i = 0; i < bytes; i += 32)
         if (!memcmp(p + i, digest, 32)) return 1;
     return 0;

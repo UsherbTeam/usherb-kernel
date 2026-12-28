@@ -75,6 +75,26 @@ class SteamPins(unittest.TestCase):
         self.assertEqual(self.collect([(name + "bin/srt-logger", image)]), [])
         self.assertEqual(self.collect([(target, b"#!/bin/bash\n" + bytes(64))]), [])
 
+    def test_container_service_pair(self):
+        image = Path("/usr/bin/true").read_bytes()
+        digest = hashlib.sha256(image).hexdigest()
+        pv = "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/"
+        libexec = pv + "libexec/steam-runtime-tools-0/"
+        for program in ("srt-client-container", "x86_64-linux-gnu-srt-launcher-service"):
+            name = libexec + program
+            self.assertEqual(self.collect([(name, image)]), [("amd64", name, len(image), digest)])
+            link = zipfile.ZipInfo(name)
+            link.external_attr = 0o120777 << 16
+            self.assertEqual(self.collect([(link, image)]), [])
+            self.assertEqual(self.collect([(name, b"#!/bin/bash\n" + bytes(64))]), [])
+            self.assertEqual(self.collect([(pv + "bin/" + program, image)]), [])
+            self.assertEqual(self.collect([(libexec + "other/" + program, image)]), [])
+            wrong = bytearray(image)
+            wrong[18:20] = (3).to_bytes(2, "little")
+            with self.assertRaisesRegex(ValueError, "amd64"):
+                self.collect([(name, wrong)])
+        self.assertEqual(self.collect([(pv + "bin/steam-runtime-launcher-service", image)]), [])
+
     def test_webhelper_size(self):
         image = Path("/usr/bin/true").read_bytes().ljust(24 << 20, b"\0")
         name = "steamrt64/steamwebhelper"
@@ -105,6 +125,30 @@ class SteamPins(unittest.TestCase):
         for bad in (b"#!/bin/unknown\n", data + b"\0", data + b"echo $BASH_SOURCE\n",
                     data + b"#" * 65536):
             self.assertEqual(self.collect([(name, bad)]), [])
+
+    @patch("builtins.print")
+    def test_approval_capacity(self, _log):
+        for abi in ("amd64", "i386", "shell"):
+            key = client.SHARE + "approved-" + abi
+
+            def volume():
+                # add_client installs its own test script digest.
+                files = {"/usr/bin/steam-probe": b"launcher"}
+                if abi != "shell":
+                    files[key] = b"a" * 64
+                return SimpleNamespace(files=files)
+
+            count = 48 - (1 if abi == "shell" else 2)
+            records = [(abi, f"fixture-{i}", 64, hashlib.sha256(bytes([i])).hexdigest())
+                       for i in range(count)]
+            records.append(records[0])  # One digest shared by two releases.
+            with patch.object(client, "collect", return_value=records):
+                exact = volume()
+                client.add_client(exact)
+                self.assertEqual(len(exact.files[key]), 48 * 32)
+                records.append((abi, "overflow", 64, "ff" * 32))
+                with self.assertRaisesRegex(ValueError, "allowlist length"):
+                    client.add_client(volume())
 
     def test_volume_contains_only_metadata(self):
         original = b"a" * 64

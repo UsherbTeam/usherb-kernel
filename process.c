@@ -77,6 +77,9 @@ static unsigned task_end = 1;
 /* Only leaders own credentials. Keep the assembly-visible task stride fixed.
  * A slot retains the ID through waitid and is overwritten on every reuse. */
 static unsigned char desktop_user[SLOTS];
+/* Kept outside the assembly-visible task records. The creating thread,
+ * not necessarily its leader, owns PR_SET_PDEATHSIG notification. */
+static struct { int creator; unsigned char signal, no_new_privs; } protection[SLOTS];
 int process_uid_at(unsigned slot)
 {
     return desktop_user[tasks[slot].leader] ? DESKTOP_UID : 0;
@@ -120,6 +123,7 @@ static long enter_desktop(int surface, int input)
     if (rc < 0) return rc;
     runtime_unmap_shared();
     desktop_user[active] = 1;
+    protection[active].signal = 0;
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
     return 0;
 }
@@ -205,6 +209,9 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
 #ifdef NATIVE_DESKTOP
     compat[slot] = compat[active];
     desktop_user[slot] = desktop_user[current.leader];
+    protection[slot].creator = slot == leader ? current.pid : protection[current.leader].creator;
+    protection[slot].signal = 0;
+    protection[slot].no_new_privs = protection[active].no_new_privs;
 #endif
     save_fx(t);
     return t;
@@ -308,6 +315,19 @@ static struct child_info child_info(unsigned slot, int status)
     return info;
 }
 
+static long send_signal(int target, unsigned sig);
+
+static void parent_exiting(unsigned group, int tid)
+{
+    for (unsigned i = 1; i < task_end; ++i) {
+        if (!group_live(i) || tasks[i].parent != group || !protection[i].creator ||
+            (tid && protection[i].creator != tid)) continue;
+        protection[i].creator = 0;
+        unsigned sig = protection[i].signal;
+        if (sig) send_signal(tasks[i].pid, sig);
+    }
+}
+
 static void notify_parent(const struct task *t)
 {
     struct child_info info = child_info((unsigned)(t - tasks), t->status);
@@ -320,6 +340,9 @@ static void notify_parent(const struct task *t)
 static void finish(int status)
 {
     unsigned leader = current.leader;
+#ifdef NATIVE_DESKTOP
+    if (leader) parent_exiting(leader, 0);
+#endif
     /* A group exit also cancels syscalls blocked in sibling threads. */
     for (unsigned i = 0; i < SLOTS; ++i)
         if (tasks[i].state != FREE && tasks[i].leader == leader) vfs_release_send(i);
@@ -361,6 +384,9 @@ static void exit_thread(int status)
         finish(owner.state == LEADER_EXITED ? owner.status : status);
         return;
     }
+#ifdef NATIVE_DESKTOP
+    parent_exiting(current.leader, current.pid);
+#endif
     vfs_release_send(active);
     runtime_thread_exit();
     if (active == current.leader) {
@@ -902,6 +928,7 @@ static long thread_signal(int pid, int tid, unsigned sig)
 }
 
 #ifdef NATIVE_DESKTOP
+#include "capability.inc"
 #include "i386.inc"
 #endif
 
@@ -916,6 +943,9 @@ static long invoke(struct regs *r)
     long rc;
     switch (nr) {
 #ifdef NATIVE_DESKTOP
+    case 125: case 126: return cap_sets(nr == 126, a, b);
+    case 157:
+        return desktop_prctl(a, b, c, d, e);
     case USHERB_PRIVATE_TMP:
         if (process_uid() != DESKTOP_UID) return -1;
         if (has_siblings()) return -16;

@@ -158,6 +158,8 @@ def multilib():
         vm.run("desktopuser --lib32 /usr/bin/inet32 --offline", "inet32 offline OK", timeout=60)
         vm.run("epollet", "epollet64 OK", timeout=60)
         vm.run("desktopuser --lib32 /usr/bin/epollet32", "epollet32 OK", timeout=60)
+        vm.run("desktopuser /usr/bin/caps64", "guest capabilities 64 OK", timeout=60)
+        vm.run("desktopuser --lib32 /usr/bin/caps32", "guest capabilities 32 OK", timeout=60)
         vm.run("sockopts", "sockopts OK", timeout=45)
         vm.run("desktopuser --lib32 /usr/bin/sockopts32", "sockopts OK", timeout=45)
         vm.run("desktopuser /usr/bin/guest_scripttest", "guest script exec OK", timeout=60)
@@ -201,9 +203,11 @@ def steam_disk_logs(disk):
                     ("steam client launched with:", "reexecsteamlinux", "command not found",
                      "pressure-vessel", "bwrap:", "error while loading", "failed to exec",
                      "fatal:", "permission denied", "not permitted", "cannot open",
-                     "failed to create", "unshare", "sandbox", "not supported"))]
+                     "failed to create", "unshare", "sandbox", "not supported",
+                     "srt-", "launcher-service", "dbus", "d-bus", "steamwebhelper",
+                     "not implemented", "no such file", "cannot", "exit status"))]
             print("Steam log", name, "amd64 launches", records[name])
-            for line in hits[-14:]:
+            for line in hits[-24:]:
                 print("Steam runtime", line)
     return records
 
@@ -272,6 +276,12 @@ def observe_steam(vm, download=False, reuse=False):
         print("Steam updater reported completion:", b"Update complete" in log)
         print("Steam desktop wait status:", re.findall(rb"native exit /usr/bin/steam status=([0-9]+)", log))
         print("Steam X11 surface captured:", captured)
+        if not captured:
+            raise AssertionError("No Steam updater window with nonuniform pixels")
+        for code in re.findall(rb"native exit /usr/bin/steam status=([0-9]+)", log):
+            if int(code):
+                print("::warning::Steam exited with wait status", int(code),
+                      "after updater launch. No login or gameplay verified.")
         print("Steam update restart requested:", b"Steam requested restart (42)" in log)
         print("Steam updated ELF selected:", b"Starting Valve client on Usherb" in log)
         print("Observer ended at timeout:", time.monotonic() >= deadline)

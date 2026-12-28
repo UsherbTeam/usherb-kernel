@@ -23,6 +23,12 @@ def launch(vm, version, backend):
         if not any(row.strip().startswith(lib + " => /lib/x86_64-linux-gnu/") for row in out.splitlines()):
             raise AssertionError("Unresolved distribution dependency " + lib)
 
+    if backend == "sdl":
+        for soname in ("libSDL3.so.0", "libSDL3_ttf.so.0"):
+            if not any("Steam audit dlopen OK " in row and row.endswith("/" + soname)
+                       for row in out.splitlines()):
+                raise AssertionError("Could not load the supplied " + soname)
+
     # New process and a clean environment. A loader listing alone cannot
     # satisfy the Steam-owned startup marker below.
     vm.process.stdin.write(b"xsession --steam; echo steam64-rc=$?\n")
@@ -61,9 +67,26 @@ def launch(vm, version, backend):
             raise AssertionError("Fault or failed Steam process")
         if b"BFileExists( m_FontFile" in log or b"ILocalize::AddFile() failed" in log:
             raise AssertionError("Steam updater could not load its UI resources")
+        # Supplying SDL does not force Valve to use it. The bridge
+        # can still select Xlib. Without a NIC the newer SDL updater
+        # can receive a final shutdown before its first display request.
+        # Verify that exact offline exchange, and check visible pixels
+        # independently in the online F3 test.
+        selection = re.search(rb"Using update UI: (sdl|xwin)\b", log)
+        if not selection:
+            raise AssertionError("No updater display backend")
+        chosen = selection.group(1).decode()
+        if chosen != backend and not (version == "1792618285" and backend == "sdl" and chosen == "xwin"):
+            raise AssertionError("Unexpected updater display backend " + chosen)
+        if b"Create window" not in log:
+            if chosen != "sdl" or not all(item in log for item in (
+                    b"Steam needs to be online to update", b"ProcessNextMessage: socket disconnected",
+                    b"No more messages are expected - exiting", b"steam64-rc=254")):
+                raise AssertionError("Missing window and no orderly offline SDL shutdown")
+            print("SDL shut down offline before painting. No SDL frame verified here.")
+        print("Supplied", backend, "selected", chosen, "window request", b"Create window" in log)
         for marker in (b"X11 server and pixel readback OK",
-                       b"-child-update-ui-socket", b"Using update UI: " + backend.encode(),
-                       b"Create window",
+                       b"-child-update-ui-socket",
                        b"Steam updated client reused from Home, SHA256 OK",
                        b"Starting Valve client on Usherb (steamrt64/steam, DISPLAY=:0)"):
             if marker not in log:

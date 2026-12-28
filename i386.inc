@@ -240,7 +240,9 @@ static long invoke32(struct regs *r)
     case 323: return vfs_call(284, a, 0, 0, 0, 0, 0);
     case 328: return vfs_call(290, a, b, 0, 0, 0, 0);
     case 329: return vfs_call(291, a, 0, 0, 0, 0, 0);
-    case 172: return vfs_call(157, a, b, c, d, e, 0); /* prctl */
+    case 184: case 185: return cap_sets(nr == 185, a, b);
+    case 172: /* prctl */
+        return desktop_prctl(a, b, c, d, e);
     case 174: return runtime_sigaction32(a, b, c, d);
     /* Both ABIs use eight kernel signal-mask bytes, little endian. */
     case 175: return runtime_call(14, a, b, c, d, 0, 0); /* rt_sigprocmask */
