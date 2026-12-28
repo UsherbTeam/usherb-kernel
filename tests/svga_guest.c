@@ -115,12 +115,39 @@ static int isolated(void)
         quad[5].v++;
         CHECK(ERROR(ioctl(fd, USHERB_FB_3D_TEX, &tex), EINVAL));
         quad[5].v--;
-        CHECK(!ioctl(fd, USHERB_FB_3D_TEX, &tex) && tex.view.frame.fence);
+        CHECK(!ioctl(fd, USHERB_FB_3D_TEX, &tex) && tex.view.frame.fence &&
+              tex.view.frame.fence != sized.frame.fence);
         for (unsigned i = 0; i < 4; ++i) {
             unsigned x = 48 + 128 * (i & 1), y = 72 + 128 * (i >> 1);
             CHECK(pixels[y * 256 + x] == (0xff000000u | colors[i]));
         }
         dprintf(1, "svga-guest textured quadrant readback OK fence=%u\n", tex.view.frame.fence);
+
+        /* Same projected quad. Double w at the right edge, keeping all
+           four clip coordinates proportional. At horizontal fraction t,
+           perspective-correct u = t / (2 - t), so the texture midpoint
+           moves from column 128 to about 171. At x=144 an affine sampler
+           would choose the wrong half. Red tint independently checks MUL. */
+        uint32_t previous = tex.view.frame.fence;
+        for (unsigned i = 0; i < sizeof quad / sizeof quad[0]; ++i) {
+            struct fb3d_clip_vertex *v = &quad[i].clip;
+            v->rgb = 0xff0000;
+            if (v->x > 0) {
+                v->x *= 2;
+                v->y *= 2;
+                v->z *= 2;
+                v->w *= 2;
+            }
+        }
+        tex.view.frame.fence = 0;
+        CHECK(!ioctl(fd, USHERB_FB_3D_TEX, &tex) && tex.view.frame.fence &&
+              tex.view.frame.fence != previous);
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned x = 144 + 64 * (i & 1), y = 32 + 192 * (i >> 1);
+            CHECK(pixels[y * 256 + x] == (0xff000000u | (colors[i] & 0xff0000u)));
+        }
+        dprintf(1, "svga-guest perspective and tint readback OK fence=%u\n",
+                tex.view.frame.fence);
     } else {
         dprintf(1, "svga-guest texture unsupported, device test skipped\n");
     }

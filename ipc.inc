@@ -520,10 +520,12 @@ int vfs_installed32(const char *path)
     return id > 0 && !home_is_link(id) && (home_mode(id) & 06100u) == 0100u;
 }
 
-int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes)
+static int home_image(const char *path, const unsigned char **image, unsigned long *bytes,
+                      unsigned interpreter_class)
 {
     if (!vfs_installed32(path) || home_stat(path, bytes)) return -EACCES;
-    if (!*bytes || *bytes > HOME_SNAPSHOT_MAX) return -ENOEXEC;
+    if (!*bytes || *bytes > HOME_SNAPSHOT_MAX ||
+        (interpreter_class && *bytes > (2UL << 20))) return -ENOEXEC;
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->open || m->maps) continue;
@@ -545,7 +547,10 @@ int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long 
         else if (*bytes >= 2 && *bytes <= 65536 && copy[0] == '#' && copy[1] == '!')
             kind = 0;
         else return -EACCES;
-        if (!pkg_approved_elf(kind, hash.bytes)) return -EACCES;
+        if (interpreter_class) {
+            if (kind != interpreter_class || !pkg_approved_interpreter(kind, hash.bytes))
+                return -EACCES;
+        } else if (!pkg_approved_elf(kind, hash.bytes)) return -EACCES;
         /* No descriptor exposes this slot. Caller immediately pins it
            before the first operation that can allocate another object. */
         m->seals = 15;
@@ -553,6 +558,11 @@ int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long 
         return id;
     }
     return -ENOSPC;
+}
+
+int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes)
+{
+    return home_image(path, image, bytes, 0);
 }
 #endif
 

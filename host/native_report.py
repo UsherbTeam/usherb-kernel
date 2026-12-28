@@ -39,6 +39,8 @@ def report():
               + ("PASS" if (BUILD / "valve-game-ok").is_file() else "UNCONFIRMED"),
               "Proton 11 launcher and lock (no game)   "
               + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),
+              "Bwrap private PT_INTERP and tamper test "
+              + ("PASS" if (BUILD / "private-interp-ok").is_file() else "UNCONFIRMED"),
               "Home hard links across two guest boots  "
               + ("PASS" if (BUILD / "hardlinks-ok").is_file() else "UNCONFIRMED"),
               "Private tmpfs, remount and pivot_root   "

@@ -144,6 +144,10 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
                 if (m_current()->nodes[i].name[0]) --result[3];
             result[4] = result[6] = result[3];
             result[10] = 0x2e;
+        } else if (st.dev == SYSFS_DEV && sysfs_tree(path)) {
+            result[0] = 0x62656572; /* SYSFS_MAGIC, Linux include/uapi/linux/magic.h */
+            result[1] = result[9] = 4096;
+            result[10] = 0x2f; /* read-only, nosuid, nodev, noexec, valid */
         } else if (proc_tree(path) && st.dev == 3) {
             result[0] = 0x9fa0; /* PROC_SUPER_MAGIC */
             result[1] = result[9] = 4096;

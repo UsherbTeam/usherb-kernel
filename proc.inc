@@ -625,6 +625,9 @@ static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
         "2 1 0:3 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" :
         "proc /proc proc rw,nosuid,nodev,noexec 0 0\n");
     p = proc_text(p, detailed ?
+        "6 1 0:11 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n" :
+        "sysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\n");
+    p = proc_text(p, detailed ?
         "5 1 0:5 / /dev/shm rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n" :
         "tmpfs /dev/shm tmpfs rw,nosuid,nodev,noexec 0 0\n");
     if (home_path("/home")) {

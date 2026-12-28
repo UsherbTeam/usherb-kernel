@@ -42,7 +42,10 @@ enum {
 enum kind {
     FILE_NODE, DIR_NODE, TTY_NODE, NULL_NODE, URANDOM_NODE, COMMAND, LINK_NODE, PIPE_NODE,
     PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE, INET_NODE,
-    RENDER_NODE, SIGNAL_NODE, NS_NODE, INOTIFY_NODE
+    RENDER_NODE, SIGNAL_NODE, NS_NODE, INOTIFY_NODE,
+#ifdef NATIVE_DESKTOP
+    SYSFS_NODE,
+#endif
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
        RDHUP = 0x2000 };
@@ -177,6 +180,78 @@ static int beneath(const char *p, const char *prefix)
     return !strncmp(p, prefix, n) && (!p[n] || p[n] == '/');
 }
 
+/* Linux v6.12 drivers/base/cpu.c, cpu_attrs and show_cpus_attr (GPL-2.0).
+ * A cpulist names logical CPUs known to this kernel. Usherb starts only
+ * CPU 0 and has no AP startup or hotplug, matching sched_getaffinity,
+ * getcpu and /proc/cpuinfo. CPUID topology is not the online CPU set.
+ * Only resolved backing names reach this table, never mount aliases. */
+enum { SYSFS_DEV = 11 };
+static const char cpu_list[] = "0\n";
+static const struct sysfs_entry {
+    const char *path, *value;
+} sysfs_entries[] = {
+    { "/sys", NULL },
+    { "/sys/devices", NULL },
+    { "/sys/devices/system", NULL },
+    { "/sys/devices/system/cpu", NULL },
+    { "/sys/devices/system/cpu/online", cpu_list },
+    { "/sys/devices/system/cpu/possible", cpu_list },
+    { "/sys/devices/system/cpu/present", cpu_list }
+};
+
+static int sysfs_tree(const char *p) { return beneath(p, "/sys"); }
+
+static const struct sysfs_entry *sysfs_find(const char *p)
+{
+    for (unsigned i = 0; i < COUNT(sysfs_entries); ++i)
+        if (EQ(p, sysfs_entries[i].path)) return &sysfs_entries[i];
+    return NULL;
+}
+
+static int sysfs_kind(const char *p)
+{
+    const struct sysfs_entry *entry = sysfs_find(p);
+    return !entry ? -ENOENT : entry->value ? SYSFS_NODE : DIR_NODE;
+}
+
+static long sysfs_read(struct file *f, char *buf, size_t count)
+{
+    if (f->flags & PATH_ONLY) return -EBADF;
+    const struct sysfs_entry *entry = sysfs_find(f->path);
+    if (!entry || !entry->value) return -ENOENT;
+    size_t bytes = strlen(entry->value);
+    if (!count || f->pos >= bytes) return 0;
+    if (count > bytes - f->pos) count = bytes - f->pos;
+    memcpy(buf, entry->value + f->pos, count);
+    f->pos += count;
+    return count;
+}
+
+static const char *sysfs_child(const char *p, const struct sysfs_entry *entry)
+{
+    size_t n = strlen(p);
+    if (strncmp(entry->path, p, n) || entry->path[n] != '/') return NULL;
+    const char *name = entry->path + n + 1;
+    return strchr(name, '/') ? NULL : name;
+}
+
+/* As in home_list(), enumeration and its callback are synchronous. */
+static unsigned sysfs_listing;
+static int sysfs_list(const char *p, void (*emit)(const char *, int))
+{
+    int kind = sysfs_kind(p);
+    if (kind != DIR_NODE) return kind < 0 ? kind : -ENOTDIR;
+    for (unsigned i = 1; i < COUNT(sysfs_entries); ++i) {
+        const struct sysfs_entry *e = &sysfs_entries[i];
+        const char *name = sysfs_child(p, e);
+        if (!name) continue;
+        sysfs_listing = i + 1;
+        emit(name, !e->value);
+    }
+    sysfs_listing = 0;
+    return 0;
+}
+
 /* Ownership is fixed by the mount layout. Never grant writes on the ext2
  * fallback disk, even if a matching directory happens to exist there. */
 static int desktop_tree(const char *p)
@@ -198,6 +273,7 @@ static int desktop_visible(const char *p)
 static int may_change(const char *p)
 {
     if (process_mntns()) return 0; /* private writes use m_create/m_io */
+    if (sysfs_tree(p)) return 0;
     if (!process_uid()) return 1;
     return home_path(p) && desktop_tree(p) && !EQ(p, DESKTOP_HOME) && !EQ(p, DESKTOP_TMP);
 }
@@ -655,6 +731,7 @@ static const char *link_target(const char *p)
 static int base_dir(const char *p)
 {
 #ifdef NATIVE_DESKTOP
+    if (sysfs_tree(p)) return sysfs_kind(p) == DIR_NODE;
     if (EQ(p, PTS_DIR) || EQ(p, "/dev/shm")) return 1;
 #endif
     return proc_dir(p) || fd_dir(p) || EQ(p, INPUT_DIR) || EQ(p, "/dev") || EQ(p, "/proc") ||
@@ -664,6 +741,9 @@ static int base_dir(const char *p)
 
 static int special(const char *p)
 {
+#ifdef NATIVE_DESKTOP
+    if (sysfs_tree(p)) return 1;
+#endif
     return EQ(p, "/dev") || !strncmp(p, "/dev/", 5) || proc_tree(p);
 }
 
@@ -692,6 +772,10 @@ static int is_directory(const char *p)
     if (*p != '/' || bound_name(p)) return -ENOTDIR;
 #ifdef NATIVE_DESKTOP
     if (!desktop_visible(p)) return -EACCES;
+    if (sysfs_tree(p)) {
+        int kind = sysfs_kind(p);
+        return kind < 0 ? kind : kind == DIR_NODE ? 0 : -ENOTDIR;
+    }
     if (!strncmp(p, "/dev/shm/", 9)) {
         size_t bytes;
         int kind = inspect(p, &bytes);
@@ -835,6 +919,11 @@ static int user_path(int at, unsigned long addr, int flags, char *path, int how)
     if (flags & 0x100) how |= RES_NOFOLLOW; /* AT_SYMLINK_NOFOLLOW */
     if (*p) return resolve(at, p, path, how);
     if (!(flags & EMPTY_PATH)) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+    /* Private cwd stores a logical name. Resolve it through the mount tree
+       even for AT_EMPTY_PATH so that a RAM /sys cannot reveal the real one. */
+    if (at == CWD && process_mntns()) return m_walk(CWD, ".", path, how);
+#endif
     if (at != CWD && !get(at)) return -EBADF;
     if (at == CWD ? current.cwd_tag != proc_tag(current.cwd) : proc_stale(get(at)))
         return -ENOENT;
@@ -868,6 +957,11 @@ static int inspect(const char *path, size_t *size)
     *size = 0;
 #ifdef NATIVE_DESKTOP
     if (m_ram(path)) return m_inspect(path, size);
+    if (sysfs_tree(path)) {
+        int kind = sysfs_kind(path);
+        if (kind == SYSFS_NODE) *size = 4096; /* sysfs text attribute page */
+        return kind;
+    }
     if (posix_child(path)) {
         int id = posix_lookup(path);
         if (id < 0) return id;
@@ -947,6 +1041,28 @@ int vfs_resolve(const char *arg, char *out)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+/* Set *slot to a private runtime linker snapshot, or -1 for
+ * the ordinary unchanged package path. Errors never fall back to a
+ * different filesystem. A loader pin cannot authorize direct execve. */
+int vfs_interp_snapshot(const char *requested, unsigned elf_class, int *slot,
+                        const unsigned char **image, unsigned long *bytes)
+{
+    char path[PATH];
+    if (vfs_resolve(requested, path)) return -ENOENT;
+    *slot = -1;
+    if (EQ(path, requested)) return 0;
+    if (!process_mntns() || !(m_last->flags & M_RO) ||
+        (elf_class != 1 && elf_class != 2) ||
+        !EQ(requested, elf_class == 1 ? "/lib/ld-linux.so.2" : "/lib64/ld-linux-x86-64.so.2"))
+        return -EACCES;
+    int id = home_image(path, image, bytes, elf_class);
+    if (id < 0) return id;
+    *slot = id;
+    return 0;
+}
+#endif
+
 static int open_file(const char *p, unsigned flags, unsigned mode)
 {
 #ifndef NATIVE_DESKTOP
@@ -980,6 +1096,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     size_t size;
     int type = inspect(p, &size);
 #ifdef NATIVE_DESKTOP
+    if (sysfs_tree(p) && (flags & (3 | TRUNC | CREATE))) return -EROFS;
     if (type == LINK_NODE) return (flags & CREATE) && (flags & EXCL) ? -EEXIST : -ELOOP;
     if (process_uid()) {
         if (!process_console_user() && (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE))
@@ -1210,6 +1327,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
 #ifdef NATIVE_DESKTOP
     if (m_ram(f->path)) return m_io(f, buf, count, writing);
+    if (f->kind == SYSFS_NODE) return writing ? -EROFS : sysfs_read(f, buf, count);
     if (f->kind == DIR_NODE && (f->flags & PATH_ONLY)) return -EBADF;
     if (f->kind == INOTIFY_NODE) {
         struct vector v = {(unsigned long)buf, count};
@@ -1434,6 +1552,23 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     if (target && !nofollow) p = target;
     struct linux_stat s = { .dev = 1, .ino = file_id(p), .links = 1, .blksize = 1024 };
 #ifdef NATIVE_DESKTOP
+    if (sysfs_tree(p) && !(target && nofollow)) {
+        const struct sysfs_entry *entry = sysfs_find(p);
+        if (!entry) return -ENOENT;
+        s.dev = SYSFS_DEV;
+        s.ino = (entry - sysfs_entries) + 1;
+        s.mode = entry->value ? 0100444 : 0040555;
+        s.links = entry->value ? 1 : 2;
+        if (!entry->value)
+            for (unsigned i = 1; i < COUNT(sysfs_entries); ++i)
+                if (!sysfs_entries[i].value && sysfs_child(p, &sysfs_entries[i])) ++s.links;
+        s.size = entry->value ? 4096 : 0;
+        s.blksize = 4096;
+        s.uid = process_map_id(0, 0);
+        s.gid = process_map_id(0, 1);
+        *out = s;
+        return 0;
+    }
     if (m_ram(p) && !(target && nofollow)) {
         struct m_node *n = m_find(p);
         if (!n) return -ENOENT;
@@ -1633,6 +1768,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 {
 #ifdef NATIVE_DESKTOP
     if (m_ram(p)) return m_list(p, emit);
+    if (sysfs_tree(p)) return sysfs_list(p, emit);
     if (EQ(p, PSHM)) {
         for (unsigned i = 0; i < SHM_COUNT; ++i)
             if (table->names[i].name[0] && table->names[i].uid == process_uid())
@@ -1693,6 +1829,13 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
             if (archive_only) { emit("run", 1); emit("tmp", 1); }
         } else if (EQ(p, "/usr")) emit("bin", 1);
     }
+#ifdef NATIVE_DESKTOP
+    if (EQ(p, "/") && fs_ino("/sys") <= 0 && !pkg_is_dir("/sys")) {
+        sysfs_listing = 1;
+        emit("sys", 1);
+        sysfs_listing = 0;
+    }
+#endif
     if (!special(p)) {
         pkg_list(p, emit);
         list_sockets(p, emit);
@@ -1765,6 +1908,7 @@ static void emit_entry(const char *name, int is_dir)
     if (listing_fifo) ino = listing_fifo->ino;
     if (listing_link) ino = listing_link->ino;
     if (home_listing_id()) ino = home_listing_id();
+    if (sysfs_listing) ino = sysfs_listing;
 #endif
     if (listing.proc_dir && name[0] != '.') {
         char full[64]; /* proc task entries and short /proc/self/fd or /dev/fd links */
@@ -2338,6 +2482,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         int kind = inspect(p, &size);
         if (kind < 0) return kind;
 #ifdef NATIVE_DESKTOP
+        if ((b & 2) && sysfs_tree(p)) return -EROFS;
         struct channel *fifo = fifo_find(p);
         if (fifo && b && (process_uid() != DESKTOP_UID ||
                           (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;

@@ -323,6 +323,7 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
                 return -EOPNOTSUPP; /* no flattening nested mount protections */
         }
         mode |= m_last->flags;
+        if (sysfs_tree(source)) mode |= M_RO | M_NOSUID | M_NODEV | M_NOEXEC;
     } else {
         if (type != DIR_NODE) return -ENOTDIR;
         if (!fs || !user_str(fs, 32)) return -EFAULT;
@@ -446,15 +447,17 @@ static long m_report(struct file *f, char *buf, size_t count, int detailed)
         struct m_entry *e = &t->mounts[i];
         if (!e->id) continue;
         char line[8 * PATH + 256], *p = line;
-        const char *fs = m_ram(e->src) ? "tmpfs" :
+        int sys = sysfs_tree(e->src);
+        const char *fs = m_ram(e->src) ? "tmpfs" : sys ? "sysfs" :
             beneath(e->src, "/proc") ? "proc" : "usherb";
         if (detailed) {
             struct m_entry *parent = m_match(e->dst, 1);
             p = proc_number(p, e->id);
             *p++ = ' ';
             p = proc_number(p, parent ? parent->id : 0);
-            p = proc_text(p, m_ram(e->src) ? " 0:10 " : " 0:1 ");
-            p = m_escape(p, m_ram(e->src) ? "/" : e->src);
+            p = proc_text(p, m_ram(e->src) ? " 0:10 " : sys ? " 0:11 " : " 0:1 ");
+            const char *root = sys ? e->src + sizeof("/sys") - 1 : e->src;
+            p = m_escape(p, m_ram(e->src) || !*root ? "/" : root);
         } else p = proc_text(p, fs);
         *p++ = ' ';
         p = m_escape(p, e->dst);
@@ -467,7 +470,7 @@ static long m_report(struct file *f, char *buf, size_t count, int detailed)
         if (detailed) {
             p = proc_text(p, " - ");
             p = proc_text(p, fs);
-            p = proc_text(p, " none rw\n");
+            p = proc_text(p, sys ? " sysfs ro\n" : " none rw\n");
         } else p = proc_text(p, " 0 0\n");
         size_t bytes = p - line;
         if (f->pos < off + bytes) {

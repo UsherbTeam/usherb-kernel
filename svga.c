@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "svga.h"
 #include "display.h"
+#include "kernel.h"
 
 enum {
     PCI_ADDRESS = 0xcf8, PCI_DATA = 0xcfc,
@@ -57,12 +58,16 @@ static uint32_t pci_read(unsigned address, unsigned offset) {
     return in32(PCI_DATA);
 }
 
+#ifdef USHERB_SVGA_TEST
+static void pci_command(unsigned address, uint16_t command);
+#else
 static void pci_command(unsigned address, uint16_t command) {
     out32(PCI_ADDRESS, address | 4);
     /* Only the command halfword. PCI status bits are write-one-to-clear. */
     __asm__ volatile ("outw %0,%1" :: "a"(command), "Nd"((uint16_t)PCI_DATA)
                       : "memory");
 }
+#endif
 
 static int discover(unsigned address) {
     uint32_t io = pci_read(address, 0x10);
@@ -113,14 +118,27 @@ int svga_probe(struct svga_info *out) {
     if (!out) return -1;
     if (!port) {
         uint32_t saved = in32(PCI_ADDRESS);
-        /* Both QEMU PC and Workstation place the primary VGA on bus zero. */
+        int saw_svga2 = 0, saw_svga3 = 0;
+        /* Both QEMU PC and Workstation place the primary VGA on bus zero.
+           Linux v6.8 vmwgfx_drv.h and vmwgfx_drv.c use separate PCI layouts.
+           SVGA 3 uses MMIO in BAR0 and VRAM in BAR2. Only read its PCI ID. */
         for (unsigned fn = 0; fn < 32 * 8; ++fn) {
             unsigned address = 0x80000000u | (fn << 8);
-            if (pci_read(address, 0) != 0x040515adu ||
-                (pci_read(address, 8) >> 16) != 0x0300) continue;
+            uint32_t id = pci_read(address, 0);
+            if (id == 0x040615adu) {
+                saw_svga3 = 1;
+                continue;
+            }
+            if (id != 0x040515adu) continue;
+            saw_svga2 = 1;
+            if ((pci_read(address, 8) >> 16) != 0x0300) continue;
             if (discover(address) == 0) break;
         }
         out32(PCI_ADDRESS, saved);
+        if (saw_svga3)
+            console_write("PCI 15ad:0406 VMware SVGA 3 detected. This adapter is unsupported.\n");
+        if (saw_svga2)
+            console_write("PCI 15ad:0405 VMware SVGA II detected. 3D has not been tested.\n");
     }
     if (!port) return -1;
     *out = device;

@@ -2,6 +2,7 @@
 """Test Steam update policy offline with an Ubuntu executable and a local ZIP."""
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -34,14 +35,14 @@ class SteamPins(unittest.TestCase):
             curl.return_value.returncode = 22
             self.assertFalse(client.acquire(path, "test.zip", len(data), digest))
 
-    def collect(self, entries):
+    def collect(self, entries, pin=None):
         def generate(path, *_):
             with zipfile.ZipFile(path, "w") as archive:
                 for name, data in entries:
                     archive.writestr(name, data)
             return True
 
-        with patch.object(client, "ARCHIVES", [("test.zip", 0, "")]), \
+        with patch.object(client, "ARCHIVES", [pin or ("test.zip", 0, "")]), \
              patch.object(client, "acquire", generate), patch("builtins.print"):
             return client.collect()
 
@@ -101,6 +102,131 @@ class SteamPins(unittest.TestCase):
         for other in ("exec", "i386-linux-gnu-exec", "x86_64-linux-gnu-exec.extra"):
             self.assertEqual(self.collect([(libexec + other, image)]), [])
         self.assertEqual(self.collect([(pv + "bin/steam-runtime-launcher-service", image)]), [])
+
+    def test_capture_helpers(self):
+        # Use real, local ELF headers and PT_INTERP, without requiring
+        # multilib libc, any Steam files, network access or guest execution.
+        prefix = ("steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/"
+                  "libexec/steam-runtime-tools-0/")
+        helpers = (
+            ("x86_64-linux-gnu", "amd64", "--64", "elf_x86_64", "/lib64/ld-linux-x86-64.so.2"),
+            ("i386-linux-gnu", "i386", "--32", "elf_i386", "/lib/ld-linux.so.2"),
+        )
+        entries = []
+        expected = []
+        with tempfile.TemporaryDirectory() as work:
+            for triplet, arch, bits, emulation, loader in helpers:
+                name = prefix + triplet + "-capsule-capture-libs"
+                obj = Path(work) / "fixture.o"
+                exe = Path(work) / "fixture"
+                subprocess.run(["as", bits, "-o", obj, "-"], check=True,
+                               input=b".text\n.globl _start\n_start: ud2\n")
+                subprocess.run(["ld", "-m", emulation, "-pie", "--dynamic-linker", loader,
+                                "-o", exe, obj], check=True)
+                image = exe.read_bytes()
+                entries.append((name, image))
+                expected.append((arch, name, len(image), hashlib.sha256(image).hexdigest()))
+                self.assertIn(loader.encode(), image)
+                bad_loader = image.replace(loader.encode(), ("/bad" + loader[4:]).encode())
+                self.assertEqual(self.collect([(name, bad_loader)]), [])
+                self.assertEqual(self.collect([(name, bytes(80))]), [])
+                relocatable = image[:16] + b"\x01\x00" + image[18:]
+                self.assertEqual(self.collect([(name, relocatable)]), [])
+                self.assertEqual(self.collect([(name + ".bak", image)]), [])
+                self.assertEqual(self.collect([(prefix + "other/" + name.rsplit("/", 1)[1], image)]), [])
+                link = zipfile.ZipInfo(name)
+                link.external_attr = 0o120777 << 16
+                self.assertEqual(self.collect([(link, image)]), [])
+        self.assertEqual(self.collect(entries), sorted(expected))
+        self.assertEqual(self.collect([(entries[0][0], entries[1][1]),
+                                       (entries[1][0], entries[0][1])]), [])
+        self.assertEqual(self.collect([(prefix + "capsule-capture-libs", entries[0][1])]), [])
+
+    @patch("builtins.print")
+    def test_missing_capture_pins(self, _log):
+        # Neither an absent ZIP member nor a failed archive transfer may
+        # add a fallback approval for either ABI.
+        self.assertEqual(self.collect([]), [])
+        existing = {client.SHARE + "approved-" + arch: b"a" * 32 for arch in ("amd64", "i386")}
+        volume = SimpleNamespace(files={**existing, "/usr/bin/steam-probe": b"launcher"})
+        with patch.dict(client.os.environ, {"USHERB_SRT_AUDIT": "0"}), \
+             patch.object(client, "acquire", return_value=False):
+            client.add_client(volume)
+        for key, original in existing.items():
+            self.assertEqual(volume.files[key], original)
+        self.assertEqual(volume.files[client.SHARE + "steam.clients"], b"")
+
+    def test_interpreter_digests(self):
+        # Build two non-runnable test DSOs with entry points and SONAMEs.
+        # Neither the host nor the guest invokes them.
+        root = ("steamrt64/pv-runtime/steam-runtime-steamrt/"
+                "steamrt3c_platform_3c.0.20261110.268876/files/lib/")
+        targets = (
+            ("x86_64-linux-gnu", "amd64", "--64", "elf_x86_64", "/lib64/ld-linux-x86-64.so.2"),
+            ("i386-linux-gnu", "i386", "--32", "elf_i386", "/lib/ld-linux.so.2"),
+        )
+        self.assertEqual(len(client.LD_ARCHIVES), 2)
+        pin = sorted(client.LD_ARCHIVES)[0]
+        members = []
+        expected = []
+        packaged = {}
+        with tempfile.TemporaryDirectory() as work:
+            for triplet, arch, bits, emulation, ld in targets:
+                soname = Path(ld).name
+                name = root + triplet + "/" + soname
+                obj = Path(work) / "ld.o"
+                exe = Path(work) / "ld.so"
+                subprocess.run(["as", bits, "-o", obj, "-"], check=True,
+                               input=b".text\n.globl _start\n_start: ud2\n")
+                build = ["ld", "-m", emulation, "-e", "_start", "-soname", soname,
+                         "-o", exe, obj]
+                subprocess.run(build + ["-shared"], check=True)
+                image = exe.read_bytes()
+                members.append((name, image))
+                expected.append(("ld-" + arch, name, len(image), hashlib.sha256(image).hexdigest()))
+                packaged[ld] = image + b"\x00"
+                # A PIE with the correct SONAME and an interpreter is
+                # still a program. No loader approval can result.
+                subprocess.run(build + ["-pie", "--dynamic-linker", ld], check=True)
+                wrong = image.replace(soname.encode(), b"x" * len(soname))
+                for bad in (exe.read_bytes(), wrong, image[:64], image[:16] + b"\x02\x00" + image[18:],
+                            image.ljust((2 << 20) + 1, b"\x00")):
+                    self.assertEqual(self.collect([(name, bad)], pin), [])
+                link = zipfile.ZipInfo(name)
+                link.external_attr = 0o120777 << 16
+                self.assertEqual(self.collect([(link, image)], pin), [])
+                self.assertEqual(self.collect([(name.replace("/lib/", "/other/"), image)], pin), [])
+        self.assertEqual(self.collect(members), [])
+        self.assertEqual(self.collect(members, (pin[0], pin[1], "0" * 64)), [])
+        self.assertEqual(self.collect([(members[0][0], members[1][1]),
+                                       (members[1][0], members[0][1])], pin), [])
+        for trusted in client.LD_ARCHIVES:
+            self.assertEqual(self.collect(members, trusted), sorted(expected))
+
+        def add(extra, records):
+            volume = SimpleNamespace(files={**extra, "/usr/bin/steam-probe": b"launcher"})
+            with patch.object(client, "collect", return_value=records):
+                client.add_client(volume)
+            return volume.files
+
+        missing = add({}, [])
+        ubuntu = add(packaged, [])
+        combined = add(packaged, expected * 2)
+        for (_, arch, _, _, ld), (_, image) in zip(targets, members):
+            key = client.SHARE + "approved-ld-" + arch
+            self.assertNotIn(key, missing)
+            local_hash = hashlib.sha256(packaged[ld]).digest()
+            valve_hash = hashlib.sha256(image).digest()
+            self.assertEqual(ubuntu[key], local_hash)
+            self.assertEqual(combined[key], b"".join(sorted([local_hash, valve_hash])))
+            self.assertNotIn(client.SHARE + "approved-" + arch, combined)
+            self.assertEqual(combined[client.SHARE + "steam.clients"], b"")
+            with self.assertRaisesRegex(ValueError, "Invalid packaged"):
+                add({ld: b"bad"}, [])
+            full = [("ld-" + arch, "fixture", 64, f"{i:064x}") for i in range(48)]
+            self.assertEqual(len(add({}, full)[key]), 48 * 32)
+            with self.assertRaisesRegex(ValueError, "allowlist length"):
+                add(packaged, full)
 
     def test_webhelper_size(self):
         image = Path("/usr/bin/true").read_bytes().ljust(24 << 20, b"\0")

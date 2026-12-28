@@ -389,6 +389,7 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
     (void)shm_id;
 #else
     struct program_header converted[128], ld32[128];
+    int interp_id = -1;
     bool direct_loader = false;
     compat = size >= 5 && !memcmp(image, "\177ELF\001", 5);
 #ifdef NATIVE_DIAGNOSTICS
@@ -439,13 +440,15 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
                 env = adjusted;
             }
         }
+        const uint8_t *ld = NULL;
 #ifdef NATIVE_DESKTOP
         if (process_mntns()) {
-            char mapped[512];
-            if (vfs_resolve(interpreter, mapped) || strcmp(mapped, interpreter)) return -ENOENT;
+            int error = vfs_interp_snapshot(interpreter, compat ? 1 : 2, &interp_id, &ld, &bytes);
+            if (error) return error;
         }
+        if (interp_id < 0)
 #endif
-        const uint8_t *ld = pkg_lookup(interpreter, &bytes);
+            ld = pkg_lookup(interpreter, &bytes);
         if (!ld) return -ENOENT;
 #ifdef NATIVE_DESKTOP
         if (compat && !inspect32(&linker, ld, bytes, ld32, true)) return -ENOEXEC;
@@ -477,7 +480,10 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
         }
     }
     if (!runtime_exec_room(need)) return -12;
-    /* A snapshot is pinned by launch_snapshot until copy_segments. */
+    /* Argument, header and room checks above never allocate SHM. Pin
+       this second slot before resetting any mappings in the old VM.
+       launch_snapshot already holds the program's own independent slot. */
+    if (interp_id >= 0) vfs_shm_ref(interp_id);
     if (compat) runtime_init32();
     else
 #endif
@@ -502,6 +508,9 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
     if (shm_id >= 0) vfs_shm_put(shm_id);
 #endif
     if (program.interp) copy_segments(&linker, modes);
+#ifdef NATIVE_DESKTOP
+    if (interp_id >= 0) vfs_shm_put(interp_id);
+#endif
     protect_segments(modes, pages, compat);
     uintptr_t sp = initial_stack(path, &program, linker.bias, argc, argv, envc, env, compat);
 #ifdef NATIVE_DESKTOP

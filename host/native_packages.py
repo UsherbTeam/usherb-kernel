@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("usherb-login", "desktopbus", "mountns", "guest_hardlinks", "lowvm", "traps", "devshm", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "svga-game", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+    for binary in ("usherb-login", "desktopbus", "mountns", "guest_hardlinks", "guest_interp", "lowvm", "traps", "devshm", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "svga-game", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32", "inotifytest", "inotify32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
@@ -159,7 +159,14 @@ def collect():
     volume.files["/usr/share/usherb/approved-amd64"] += hashlib.sha256(
         volume.files["/usr/bin/installed64"].ljust(24 << 20, b"\0")).digest()
     from steam_client import add_client
+    # The amd64 linker is already part of the boot archive. Include
+    # its immutable bytes only while generating the PT_INTERP policy.
+    loader = "/lib64/ld-linux-x86-64.so.2"
+    already_present = loader in volume.files
+    volume.add(loader)
     add_client(volume)
+    if not already_present:
+        del volume.files[loader]
     # SteamRT scripts require GNU realpath --no-symlinks and util-linux
     # getopt with long options. Keep the general-purpose tools available
     # to other desktop applications without overriding shell commands.

@@ -887,8 +887,15 @@ if __name__ == "__main__":
             (MACHINE.parent / "hardlinks-ok").touch()
         elif sys.argv[1:] == ["mountns"]:
             with session() as vm:
+                vm.run("desktopuser /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0")
+                vm.run("if (echo 1 > /sys/devices/system/cpu/online) 2>/dev/null; then echo rw; "
+                       "else echo readonly; fi", "readonly")
                 vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
                 (MACHINE.parent / "mountns-ok").touch()
+        elif sys.argv[1:] == ["interp"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/guest_interp", "guest private PT_INTERP OK", timeout=140)
+                (MACHINE.parent / "private-interp-ok").touch()
         elif sys.argv[1:] == ["bwrap"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib "
@@ -900,7 +907,7 @@ if __name__ == "__main__":
                        "&& echo BWRAP-HIDDEN-PASSED", "BWRAP-HIDDEN-PASSED", timeout=70)
                 vm.run("desktopuser /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib "
                        "--ro-bind /lib64 /lib64 --proc /proc --dev-bind /dev /dev "
-                       "--tmpfs /tmp --dir /run/pressure-vessel --symlink usr/bin /bin "
+                       "--ro-bind /sys /sys --tmpfs /tmp --dir /run/pressure-vessel --symlink usr/bin /bin "
                        "-- /bin/test -d /run/pressure-vessel && echo BWRAP-BIND-PASSED",
                        "BWRAP-BIND-PASSED", timeout=70)
                 (MACHINE.parent / "bwrap-ok").touch()
@@ -915,6 +922,9 @@ if __name__ == "__main__":
                        " --ro-bind-try /nix/store /nix/store --bind /proc /proc"
                        " --dev-bind /dev /dev true && echo VALVE-BWRAP-PASSED",
                        "VALVE-BWRAP-PASSED", timeout=80)
+                vm.run("desktopuser /opt/audit/" + sys.argv[1] + " " + args +
+                       " --ro-bind /usr /usr --proc /proc --dev-bind /dev /dev --ro-bind /sys /sys"
+                       " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)

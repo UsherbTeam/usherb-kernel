@@ -184,6 +184,7 @@ static void private_tree(int proc, int syncfd)
     starts_with("/runtime/link", "runtime");
     starts_with("/runtime/elf", "\177ELF");
     CHECK(open("/runtime/hidden", O_RDONLY) == -1);
+    CHECK(open("/sys/devices/system/cpu/online", O_RDONLY) == -1);
     CHECK(open("/runtime/outside", O_RDONLY) == -1);
     CHECK(open("/runtime/link", O_WRONLY | O_TRUNC) == -1 && errno == EROFS);
     CHECK(open(DESKTOP_HOME, O_DIRECTORY | O_RDONLY) == -1);

@@ -327,20 +327,31 @@ static const unsigned char *archive_data(const char *path, unsigned long *size)
 }
 
 #ifdef NATIVE_DESKTOP
-int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32])
+static int approved_hash(const char *policy, const unsigned char digest[32])
 {
     /* Never take policy from an imported package or a writable volume. */
-    /* 0 is reserved for verified, immutable shell snapshots. */
-    if (elf_class > 2) return 0;
-    const struct native_node *n = native_find(!elf_class ?
-        "/usr/share/usherb/approved-shell" : elf_class == 1 ?
-        "/usr/share/usherb/approved-i386" : "/usr/share/usherb/approved-amd64");
+    const struct native_node *n = native_find(policy);
     unsigned long bytes;
     const unsigned char *p = n ? native_load(n, &bytes) : NULL;
     if (!p || !bytes || bytes > 48*32 || bytes % 32) return 0;
     for (unsigned i = 0; i < bytes; i += 32)
         if (!memcmp(p + i, digest, 32)) return 1;
     return 0;
+}
+
+int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32])
+{
+    /* 0 is reserved for verified, immutable shell snapshots. */
+    if (elf_class > 2) return 0;
+    return approved_hash(!elf_class ? "/usr/share/usherb/approved-shell" : elf_class == 1 ?
+        "/usr/share/usherb/approved-i386" : "/usr/share/usherb/approved-amd64", digest);
+}
+
+int pkg_approved_interpreter(unsigned elf_class, const unsigned char digest[32])
+{
+    if (elf_class != 1 && elf_class != 2) return 0;
+    return approved_hash(elf_class == 1 ? "/usr/share/usherb/approved-ld-i386" :
+        "/usr/share/usherb/approved-ld-amd64", digest);
 }
 #endif
 

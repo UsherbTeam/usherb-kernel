@@ -209,8 +209,44 @@ static void consume(void)
     }
 }
 
+/* Synthetic PCI config space. This host test cannot issue real I/O. */
+static int probing;
+static uint32_t pci_selector, pci_id;
+static unsigned pci_messages, class_reads;
+#define SAVED_SELECTOR 0x80007824u
+#define DISPLAY_SLOT 0x80000800u
+
+static void pci_command(unsigned address, uint16_t command)
+{
+    (void)address;
+    (void)command;
+    assert(!"PCI command write during identification");
+}
+
+void console_write(const char *s)
+{
+    assert(probing && pci_selector == SAVED_SELECTOR && !pci_messages);
+    if (!strcmp(s, "PCI 15ad:0405 VMware SVGA II detected. 3D has not been tested.\n"))
+        pci_messages = 2;
+    else if (!strcmp(s, "PCI 15ad:0406 VMware SVGA 3 detected. This adapter is unsupported.\n"))
+        pci_messages = 3;
+    else assert(!"unexpected PCI diagnostic");
+}
+
 static uint32_t in32(uint16_t p)
 {
+    if (probing) {
+        if (p == PCI_ADDRESS) return pci_selector;
+        assert(p == PCI_DATA);
+        if (pci_selector == DISPLAY_SLOT) return pci_id;
+        if (pci_selector & 255) {
+            /* Only an SVGA II function is eligible for a VGA class check. */
+            assert(pci_id == 0x040515adu && pci_selector == DISPLAY_SLOT + 8);
+            ++class_reads;
+            return 0x03800000u; /* non-VGA, no BAR reads permitted */
+        }
+        return UINT32_MAX;
+    }
     assert(p == port + 1);
     if (selected == 52) {
         assert(registers[52] < 82);
@@ -221,10 +257,28 @@ static uint32_t in32(uint16_t p)
 
 static void out32(uint16_t p, uint32_t value)
 {
+    if (probing) {
+        assert(p == PCI_ADDRESS);
+        pci_selector = value;
+        return;
+    }
     if (p == port) { assert(value < 64); selected = value; return; }
     assert(p == port + 1);
     registers[selected] = value;
     if (selected == 21 && value) { ++kicks; consume(); }
+}
+
+static void check_pci(uint32_t id, unsigned expected)
+{
+    struct svga_info info = {0};
+    probing = 1;
+    pci_selector = SAVED_SELECTOR;
+    pci_id = id;
+    pci_messages = class_reads = 0;
+    assert(svga_probe(&info) == -1 && !port && !queue);
+    assert(pci_selector == SAVED_SELECTOR && pci_messages == expected);
+    assert(class_reads == (expected == 2 ? 1u : 0u));
+    probing = 0;
 }
 
 static int sized_request(void)
@@ -241,6 +295,9 @@ static int request(void) { return svga_render_ioctl((uintptr_t)&frame); }
 
 int main(void)
 {
+    check_pci(0x04061234u, 0); /* another vendor */
+    check_pci(0x040615adu, 3); /* unsupported MMIO adapter */
+    check_pci(0x040515adu, 2); /* SVGA II, deliberately wrong PCI class */
     assert(normalized(-1024) == 0xbf800000 && normalized(0) == 0);
     assert(normalized(1024) == 0x3f800000 && normalized(1) == 0x3a800000);
     assert(svga_render_ioctl(0) == -14);

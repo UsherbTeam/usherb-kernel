@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 from pathlib import Path
 import subprocess as sp
 import tempfile
@@ -74,6 +75,14 @@ CONTAINER_ELFS = {
     # requires normal guest approval. No generic helper glob or symlink.
     LIBEXEC + "x86_64-linux-gnu-exec",
 }
+# pressure-vessel/runtime.c tests each architecture's graphics
+# provider with this helper's --print-ld-so. Never approve a tuple by
+# wildcard, or an unsupported, cross-labelled or missing optional helper.
+CAPTURE_ELFS = {
+    LIBEXEC + "x86_64-linux-gnu-capsule-capture-libs": (2, 62),
+    LIBEXEC + "i386-linux-gnu-capsule-capture-libs": (1, 3),
+}
+PROGRAMS.update(CAPTURE_ELFS)
 PROGRAMS.update(CONTAINER_ELFS)
 PROGRAMS.update(LIBEXEC + p for p in (
     "srt-logger", "pv-adverb", "srt-bwrap",
@@ -113,6 +122,21 @@ ABI = {
     (1, 3): ("i386", "/lib/ld-linux.so.2"),
     (2, 62): ("amd64", "/lib64/ld-linux-x86-64.so.2"),
 }
+# Interpreter-only approvals. These whole (name, length, SHA-256) records
+# must match the pinned runtime archives; a similarly named ZIP is not a
+# substitute. The deployed root is from the steamrt3c stable release.
+LD_ARCHIVES = frozenset(pin for pin in ARCHIVES if pin[0] in {
+    "runtime_steamrt_ubuntu12.zip.e9edd7325258d74533681f158780da72e5c1c333",
+    "runtime_steamrt_steamrt64.zip.6d3a9d5ab19741123efdda62ca54c9e2d75eacab",
+})
+LD_ROOT = RUNTIME + "steamrt3c_platform_3c.0.20261110.268876/files/"
+LD_MEMBERS = {
+    LD_ROOT + "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": (2, 62),
+    LD_ROOT + "lib/x86_64-linux-gnu/ld-2.31.so": (2, 62),
+    LD_ROOT + "lib/i386-linux-gnu/ld-linux.so.2": (1, 3),
+    LD_ROOT + "lib/i386-linux-gnu/ld-2.31.so": (1, 3),
+}
+LD_LIMIT = 2 << 20
 SHARE = "/usr/share/usherb/"
 MAX_APPROVED = 48  # Per ABI, including local fixtures. Matches packages.c.
 
@@ -135,6 +159,48 @@ def acquire(path, name, size, sha2):
     return False
 
 
+def valid_linker(work, abi, data):
+    """ELF interpreter check for the separate, non-execve digest lists."""
+    cls, machine = abi
+    header = struct.Struct("<16sHHIQQQIHHHHHH" if cls == 2 else "<16sHHIIIIIHHHHHH")
+    phdr = struct.Struct("<IIQQQQQQ" if cls == 2 else "<IIIIIIII")
+    if not header.size <= len(data) <= LD_LIMIT:
+        return False
+    ident, kind, cpu, version, entry, off, _, _, size, stride, count, *_ = header.unpack_from(data)
+    if (ident[:7] != b"\x7fELF" + bytes((cls, 1, 1)) or ident[7] not in (0, 3)
+            or (kind, cpu, version) != (3, machine, 1) or not entry
+            or size != header.size or stride != phdr.size or not 1 <= count <= 128
+            or off < size or off + count * stride > len(data)):
+        return False
+    dynamic = 0
+    executable = False
+    for i in range(count):
+        fields = phdr.unpack_from(data, off + i * stride)
+        if cls == 2:
+            tag, flags, start, addr, _, filesz, memsz, _ = fields
+        else:
+            tag, start, addr, _, filesz, memsz, flags, _ = fields
+        if tag == 3 or start + filesz > len(data):  # PT_INTERP: never chain
+            return False
+        if tag == 2:  # PT_DYNAMIC
+            dynamic += 1
+        if tag == 1:  # PT_LOAD
+            if filesz > memsz or (flags & 3) == 3:
+                return False
+            if flags & 1 and addr <= entry < addr + filesz:
+                executable = True
+    if dynamic != 1 or not executable:
+        return False
+    # Inspect as data. The build host never loads an interpreter from a ZIP.
+    obj = work / "inspect-ld.elf"
+    obj.write_bytes(data)
+    info = sp.run(["readelf", "-Wd", obj], capture_output=True,
+                  env=dict(os.environ, LC_ALL="C"))
+    soname = ABI[abi][1].rsplit("/", 1)[1].encode("ascii")
+    names = re.findall(rb"\(SONAME\)\s+Library soname: \[([^\]\n]+)\]", info.stdout)
+    return not info.returncode and not info.stderr and names == [soname]
+
+
 def inspect(work, name, data):
     if name in SCRIPTS:
         # A detached snapshot has $0 and positional arguments, but bash
@@ -150,6 +216,14 @@ def inspect(work, name, data):
         tokens = re.findall(r"[a-zA-Z0-9_.-]+", data.decode("utf-8", "replace"))
         print("Steam script tool references", name, *sorted(TOOL_NAMES.intersection(tokens)))
         return "shell", name, len(data), digest
+    if name in CAPTURE_ELFS:
+        cls, machine = CAPTURE_ELFS[name]
+        if (len(data) < (64 if cls == 2 else 52) or data[:4] != b"\x7fELF"
+                or data[4:7] != bytes((cls, 1, 1))
+                or int.from_bytes(data[16:18], "little") not in (2, 3)
+                or int.from_bytes(data[18:20], "little") != machine):
+            print("Skipping unsupported graphics helper", name, len(data))
+            return
     if name.startswith(PV) and data[:4] != b"\x7fELF":
         # Some pressure-vessel entries are scripts or link placeholders,
         # not ELF executables. They are never approved under an ELF name.
@@ -167,14 +241,20 @@ def inspect(work, name, data):
     obj = work / "inspect.elf"
     obj.write_bytes(data)
     # readelf only, never ldd or the guest dynamic loader on the builder.
-    info = sp.check_output(["readelf", "-Whld", obj], text=True,
-                           env=dict(os.environ, LC_ALL="C"))
+    try:
+        info = sp.check_output(["readelf", "-Whld", obj], text=True,
+                               env=dict(os.environ, LC_ALL="C"))
+    except sp.CalledProcessError:
+        if name not in CAPTURE_ELFS:
+            raise
+        print("Skipping unreadable graphics helper", name)
+        return
     if f"Requesting program interpreter: {loader}]" not in info:
         print("Skipping unsupported program interpreter", name)
         return
     digest = hashlib.sha256(data).hexdigest()
     print("Steam update ELF", arch, name, len(data), digest)
-    if name in CONTAINER_ELFS or name.endswith((
+    if name in CONTAINER_ELFS or name in CAPTURE_ELFS or name.endswith((
             "/steam", "/steamwebhelper", "/srt-logger", "/pressure-vessel-wrap", "/srt-bwrap")):
         for line in info.splitlines():
             if line.strip().startswith(("LOAD ", "Type:", "Entry point")) or "NEEDED" in line:
@@ -222,7 +302,12 @@ def collect(audit=None):
                 seen = set()
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
-                    if name not in PROGRAMS and name not in SCRIPTS:
+                    linker = pin in LD_ARCHIVES and name in LD_MEMBERS
+                    if not linker and name not in PROGRAMS and name not in SCRIPTS:
+                        if (pin in LD_ARCHIVES and name.startswith(RUNTIME)
+                                and re.fullmatch(r"ld-(?:linux[^/]*|[0-9.]+)\.so(?:\.[0-9]+)?",
+                                                 name.rsplit("/", 1)[-1])):
+                            print("Unapproved runtime linker candidate", repr(name[:512]), member.file_size)
                         inspect_dependencies(work, archive, member, name, needed)
                         continue
                     if name in seen:
@@ -232,6 +317,17 @@ def collect(audit=None):
                     # supply script text or redirect the pinning decision.
                     if ((member.external_attr >> 16) & 0o170000) not in (0, 0o100000):
                         print("Skipping non-regular Steam member", name)
+                        continue
+                    if linker:
+                        abi = LD_MEMBERS[name]
+                        data = archive.read(member) if 52 <= member.file_size <= LD_LIMIT else b""
+                        if not valid_linker(work, abi, data):
+                            print("Skipping unsupported runtime linker", name, member.file_size)
+                            continue
+                        kind = "ld-" + ABI[abi][0]
+                        digest = hashlib.sha256(data).hexdigest()
+                        print("Steam interpreter only", kind, name, len(data), digest)
+                        records.add((kind, name, len(data), digest))
                         continue
                     low, high = (8, 65536) if name in SCRIPTS else (52, 16 << 20)
                     # A pinned amd64 steamwebhelper can exceed a 16 MiB
@@ -251,6 +347,11 @@ def collect(audit=None):
                         if member.file_size > 16 << 20 and record[0] != "amd64":
                             raise ValueError(f"Oversized non-amd64 helper: {name}")
                         records.add(record)
+    for name in sorted(CAPTURE_ELFS.keys() - {row[1] for row in records}):
+        print("No approved graphics helper in verified Steam archives", name)
+    for arch, _ in ABI.values():
+        if not any(row[0] == "ld-" + arch for row in records):
+            print("No approved Steam Runtime interpreter", arch)
     for arch, libs in needed.items():
         if libs:
             print("Steam library DT_NEEDED", arch, *sorted(libs))
@@ -264,6 +365,21 @@ def add_client(volume):
         records = collect(volume.files)
     else:
         records = collect()
+    # The kernel checks these only for the matching ABI's PT_INTERP.
+    # An interpreter digest must never grant a standalone executable pin.
+    with tempfile.TemporaryDirectory() as temp:
+        for abi, (arch, path) in ABI.items():
+            kind = "ld-" + arch
+            digests = {bytes.fromhex(row[3]) for row in records if row[0] == kind}
+            if path in volume.files:
+                data = volume.files[path]
+                if not valid_linker(Path(temp), abi, data):
+                    raise ValueError(f"Invalid packaged {arch} interpreter: {path}")
+                digests.add(hashlib.sha256(data).digest())
+            if len(digests) > MAX_APPROVED or any(len(d) != 32 for d in digests):
+                raise ValueError(f"Invalid {kind} allowlist length")
+            if digests:
+                volume.files[SHARE + "approved-" + kind] = b"".join(sorted(digests))
     volume.files[SHARE + "test-script"] = TEST_SCRIPT
     volume.files[SHARE + "approved-shell"] = hashlib.sha256(TEST_SCRIPT).digest()
     for arch in ("i386", "amd64", "shell"):
