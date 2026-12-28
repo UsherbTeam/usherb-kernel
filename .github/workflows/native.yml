@@ -267,7 +267,7 @@ jobs:
     # Let the updater run independently. Its clean VM never gets the audit
     # executables, so both OTA runs must use the guest's own installation.
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 60
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -285,4 +285,6 @@ jobs:
       # The sign-in window can contain a live QR code. Classify it inside
       # the disposable guest. No Steam screenshots, profiles or disks leave it.
       - name: Follow the Steam window and restart on a persistent test disk
-        run: python3 -u tests/native.py steam-start
+        run: |
+          python3 tests/steam_verdict.py
+          python3 -u tests/native.py steam-start

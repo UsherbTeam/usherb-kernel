@@ -306,6 +306,21 @@ def runtime_abi(events):
          scopes[opt & 31] if opt & 31 else "-", -rc)
         for _, nr, rc, opt in events if nr == 0x7f15 and opt >> 10 < 6
         and ((opt >> 5) & 31) < len(scopes) and (opt & 31) < len(scopes)).most_common(36))
+    stopping = {}
+    recent = {}
+    for tid, event, rc, opt in events:
+        if event == 0x7f19:
+            stopping[tid] = (opt, -rc // 16, -rc % 16)
+            recent[tid] = []
+        elif event == 0x7f1a and tid in recent:
+            recent[tid].append((opt & 1023, opt >> 10, -rc))
+    if stopping:
+        print("SteamRT shutdown task summary (tgid, class, state, last syscall)", Counter(
+            (*info, recent[tid][-1][0] if recent[tid] else None)
+            for tid, info in stopping.items()).most_common(36))
+        for tid, (tgid, cls, state) in list(stopping.items()):
+            if tid == tgid:
+                print("SteamRT live leader at shutdown", tgid, cls, state, recent[tid])
     reused = Counter()
     for pid, event, _, units in events:
         if event == 0x7f18:
@@ -463,7 +478,11 @@ def steam_disk_logs(disk):
         paths = ("package/steam_client_steamrt64.installed", "package/steam_client_steamrt64.manifest",
                  "steamrt64/steam", "steamrt64/steamsysinfo", "steamrt64/steamwebhelper.sh",
                  "steamrt64/steamwebhelper", "steamrt64/steamui.so", "steamrt64/steamclient.so",
-                 "steamrt64/libcef.so", "steamrt64/libtier0_s.so", "clientui/steamui.html")
+                 "steamrt64/libcef.so", "steamrt64/libtier0_s.so", "clientui/steamui.html",
+                 "steamui/index.html", "steamui/ui.js", "steamui/css/ui.css",
+                 "steamrt64/icudtl.dat", "steamrt64/resources.pak", "steamrt64/v8_context_snapshot.bin",
+                 "steamrt64/locales/en-US.pak", "steamrt64/chrome_100_percent.pak",
+                 "steamrt64/chrome_200_percent.pak", "steamrt64/libEGL.so", "steamrt64/libGLESv2.so")
         sizes = {}
         for start in range(0, len(paths), 3):
             batch = paths[start:start + 3]
@@ -542,7 +561,33 @@ def presented_steam_form(log):
     return len({seq for seq in frames if seq > 0 and not seq % 2}) >= 2
 
 
-def observe_steam(vm, download=False, reuse=False):
+def steam_outcome(stages, statuses, log):
+    """Report each stage separately. No inferred success from a green job."""
+    order = iter(kind for pid, kind in stages)
+    container = all(k in order for k in (10, 4, 2, 3, 1))
+    helper = container and 5 in order
+    live = iter(kind for pid, kind in stages if kind not in (1, 5) or pid not in statuses)
+    form = all(k in live for k in (10, 4, 2, 3, 1, 5)) and presented_steam_form(log)
+    return container, helper, form
+
+
+def steam_table(phase, result):
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as output:
+        if phase == "install":
+            print("### Steam on Usherb\n", file=output)
+            print("The job checks installation and reuse. A successful job alone"
+                  " does not establish a working sign-in screen or gameplay.\n", file=output)
+            print("| Guest boot | Client under Bubblewrap | Webhelper executed |"
+                  " Stable sign-in form displayed |", file=output)
+            print("|---|---|---|---|", file=output)
+        cells = ["Confirmed" if passed else "Unconfirmed" for passed in result]
+        print("|", phase, "|", " | ".join(cells), "|", file=output)
+
+
+def observe_steam(vm, download=False, reuse=False, reconnect=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
     import re
@@ -558,7 +603,7 @@ def observe_steam(vm, download=False, reuse=False):
         log = bytearray()
     offset = 0
     captured = False
-    deadline = time.monotonic() + (300 if download else (160 if reuse else 45))
+    deadline = time.monotonic() + (300 if download or reconnect else (160 if reuse else 45))
     watching = False
     client_started = False
     monitor = HomeProgress(Path("data.raw"), vm) if download else None
@@ -642,7 +687,9 @@ def observe_steam(vm, download=False, reuse=False):
         updated = (b"Steam updated client reused from Home, SHA256 OK" in log and
                    b"Starting Valve client on Usherb" in log)
         if b"Valve package SHA256 OK" in log or not (old or updated):
-            raise AssertionError("Offline restart did not reuse the verified Steam executable")
+            raise AssertionError("Restart did not reuse the verified Steam executable")
+        if reconnect and not updated:
+            raise AssertionError("Network restart did not select the installed x86-64 client")
     if download and b"Downloaded new manifest:" not in log:
         raise AssertionError("Valve's updater did not receive its release manifest")
     if download and b"Steam sealed i386 ELF SHA256 OK" not in log:
@@ -688,11 +735,11 @@ def observe_steam(vm, download=False, reuse=False):
           (p, opt, -rc) for p, nr, rc, opt in events if nr == 0x7ff5).most_common(48))
     print("Runtime setup failures", [(p, nr, status, opt) for p, nr, status, opt in events
           if nr in (157, 317, 272, 308, 155, 165, 442, 166) and -4096 < status < 0][-24:])
-    ordered = iter(kind for pid, kind in stages if kind not in (1, 5) or pid not in statuses)
-    signin = all(k in ordered for k in (10, 4, 2, 3, 1, 5)) and presented_steam_form(log)
+    result = steam_outcome(stages, statuses, log)
+    signin = result[2]
     print("Steam sign-in frame presented by desktop:", presented_steam_form(log))
     print("Steam webhelper executed and painted sign-in window observed:", signin)
-    if download and not signin:
+    if (download or reconnect) and not signin:
         print("::warning::Steam sign-in window not confirmed by the live guest.")
     print("Steam account login and library games: UNTESTED")
     if download or reuse:
@@ -705,7 +752,7 @@ def observe_steam(vm, download=False, reuse=False):
             raise AssertionError("Steam bootstrap did not reach its startup message")
         if b"The futex facility returned an unexpected error code" in log:
             raise AssertionError("i386 glibc aborted a futex wait")
-        return launches
+        return launches, result
 
 
 def check_valve_libraries():
@@ -1428,15 +1475,26 @@ if __name__ == "__main__":
             print("Steam test accelerator policy:", os.getenv("USHERB_TEST_ACCEL", "auto"))
             failures = []
             baseline = {}
-            for online in (True, False):
-                phase = "online" if online else "restart"
+            retry = False
+            for phase in ("install", "offline restart", "online restart"):
+                reconnect = phase == "online restart"
+                if reconnect and (failures or not retry):
+                    break
+                print("Steam guest phase", phase, flush=True)
                 started = 0
+                result = (False, False, False)
                 try:
-                    with session(disk, nat=online, prefer_kvm=True) as vm:
-                        started = observe_steam(vm, download=online, reuse=not online)
+                    with session(disk, nat=phase != "offline restart", prefer_kvm=True) as vm:
+                        started, result = observe_steam(vm, download=phase == "install",
+                                                        reuse=phase != "install", reconnect=reconnect)
+                    # Compare direct launch from the updated volume to
+                    # the original updater-to-client handoff, at most once.
+                    if phase == "install":
+                        retry = result[1] and not result[2]
                 except AssertionError as error:
                     print("Steam", phase, "assertion", error)
                     failures.append(error)
+                steam_table(phase, result)
                 home_summary(disk)
                 current = steam_disk_logs(disk)
                 if not started and not any(count > baseline.get(name, 0)

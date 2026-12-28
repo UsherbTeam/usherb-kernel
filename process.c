@@ -398,6 +398,7 @@ static struct child_info child_info(unsigned slot, int status)
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option);
 #ifdef NATIVE_DESKTOP
 static void send_recent_calls(unsigned event);
+static void record_shutdown(void);
 #endif
 #endif
 static long send_signal(int target, unsigned sig);
@@ -513,6 +514,7 @@ static void finish_group(int status, int drained)
 #ifdef NATIVE_DESKTOP
 #ifdef NATIVE_DIAGNOSTICS
     if (leader && !drained && status && process_mntns()) {
+        if (status == (1 << 8)) record_shutdown();
         diagnostic(current.pid, 0x7f11, -(long)((status >> 8) & 255), owner.pid);
         send_recent_calls(0x7f12);
     }
@@ -1752,6 +1754,35 @@ static void remember_call(long nr, long rc, const struct regs *r)
     h->ring[h->count++ % RECENT_CALLS] = sample;
 }
 
+/* A short thread history is useful even if the CEF child is still
+   alive when the client reports an initialization error. Read only
+   numeric scheduler state and the existing syscall classes here. */
+static void record_shutdown(void)
+{
+    static int recorded;
+    if (recorded) return;
+    const char *name = executable;
+    for (const char *q = name; *q; ++q) if (*q == '/') name = q + 1;
+    if (strcmp(name, "steam")) return;
+    recorded = 1;
+    for (unsigned i = 1; i < task_end; ++i) {
+        const struct task *t = &tasks[i];
+        const struct call_tail *h = &call_tails[i];
+        if (!live(i) || h->pid != t->pid || !h->count || !t->leader) continue;
+        const struct task *group = &tasks[t->leader];
+        const char *base = group->path;
+        for (const char *q = base; *q; ++q) if (*q == '/') base = q + 1;
+        if (strcmp(base, "steamwebhelper") && strcmp(base, "steam")) continue;
+        unsigned cls = !strcmp(base, "steam") ? 1 : 5;
+        diagnostic(t->pid, 0x7f19, -(long)(cls * 16 + t->state), group->pid);
+        unsigned begin = h->count > 8 ? h->count - 8 : 0;
+        for (unsigned j = begin; j < h->count; ++j) {
+            struct call_sample s = h->ring[j % RECENT_CALLS];
+            diagnostic(t->pid, 0x7f1a, -(long)s.error, s.nr);
+        }
+    }
+}
+
 static void send_recent_calls(unsigned event)
 {
     const struct call_tail *h = &call_tails[active];
@@ -1786,12 +1817,14 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f18;
+    int extra = nr >= 0x7c01 && nr <= 0x7f1a;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
     static unsigned reuse;
-    if (nr == 0x7f18) {
+    if (nr == 0x7f19 || nr == 0x7f1a) {
+        /* record_shutdown runs once and emits at most 9 * SLOTS. */
+    } else if (nr == 0x7f18) {
         if (reuse++ >= 2048) return;
     } else if (nr == 0x7f17) {
         if (options++ >= 384) return;
