@@ -7,6 +7,9 @@ from native_packages import BUILD, PROGRAMS
 
 
 def report():
+    accel = os.getenv("USHERB_TEST_ACCEL", "local configuration")
+    if accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        accel = "KVM probe passed, TCG fallback enabled"
     lines = ["Usherb Native " + Path("VERSION").read_text().strip(),
              "Revision " + os.getenv("GITHUB_SHA", "local"),
              "QEMU with VMware SVGA at up to 1080p and standard VGA at 1440p",
@@ -97,7 +100,7 @@ def report():
               "Input tests use the guest keyboard and mouse. Kate saves a file, Dolphin creates a directory,",
               "Konsole runs a Bash command and Firefox loads a local two-colour HTML document."]
     lines += ["", "Elapsed seconds to first frame in separate cold QEMU runs.",
-              f"Shared CI runner using QEMU ({os.getenv('USHERB_TEST_ACCEL', 'local configuration')}). VMware performance may differ."]
+              f"Shared CI runner using QEMU ({accel}). VMware performance may differ."]
     for name in PROGRAMS:
         log = BUILD / (name + ".log")
         prefix = name + " cold launch to first frame, seconds "

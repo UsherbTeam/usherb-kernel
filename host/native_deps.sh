@@ -30,7 +30,7 @@ for delay in 0 15 45 90; do
   fi
 done
 apt-cache policy firefox
-sudo apt-get "${apt_options[@]}" install -y --no-install-recommends acl build-essential gcc-multilib locales ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
+sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential gcc-multilib locales ca-certificates libssl-dev libarchive-dev imagemagick libc6-i386 libc6-dev-i386 pkg-config qtbase5-private-dev qt5-qmake \
   libutempter0 libkf5pty-dev libkf5coreaddons-dev qtbase5-dev qt6-base-dev qt6-qpa-plugins zlib1g-dev libpng-dev libwayland-dev libwayland-bin wayland-protocols \
   xorriso e2fsprogs qemu-system-x86 qemu-utils seabios grub-pc-bin grub-common mtools bash-static curl zstd \
   libfreetype-dev fonts-dejavu-core xkb-data libxkbcommon0 adwaita-icon-theme breeze-icon-theme librsvg2-bin dolphin kate konsole firefox libgtk-3-0t64 libasound2t64 libdbus-glib-1-2
@@ -61,19 +61,9 @@ sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
 test -x /usr/lib/firefox/firefox
 dpkg-query -W firefox kate dolphin konsole
 
-# Probe the actual QEMU accelerator on ephemeral Actions machines. Only
-# grant the current runner access, never change self-hosted device ACLs.
-if [[ ${GITHUB_ACTIONS:-} == true && -n ${GITHUB_ENV:-} ]]; then
-  accel=tcg
-  if [[ -c /dev/kvm ]]; then
-    if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
-      sudo setfacl -m "u:$(id -u):rw" /dev/kvm || echo "KVM access unavailable"
-    fi
-    if timeout 10s qemu-system-x86_64 -machine pc,vmport=off -accel kvm \
-        -cpu host,+rdrand,enforce -m 128M -nodefaults -display none -S -monitor stdio <<<quit; then
-      accel=kvm
-    fi
-  fi
-  echo "Native test accelerator: $accel"
-  echo "USHERB_TEST_ACCEL=$accel" >> "$GITHUB_ENV"
+# Give only the current job access, only on disposable hosted machines.
+# Creation of a real guest is checked later, immediately before the tests.
+if [[ ${GITHUB_ACTIONS:-} == true && ${USHERB_RUNNER:-} == github-hosted && -c /dev/kvm ]]; then
+  # Limit access to this runner without relying on a session-scoped ACL.
+  sudo chown "$(id -u)" /dev/kvm || echo "KVM access unavailable"
 fi
