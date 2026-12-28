@@ -79,7 +79,8 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     TRY(home_rename(old, dest));
     notify_moved(old, dest, type);
     for (unsigned i = 0; i < NOPEN; ++i)
-        if (files[i].refs && (files[i].kind == FILE_NODE || files[i].kind == DIR_NODE))
+        if (files[i].refs && (files[i].kind == FILE_NODE || files[i].kind == DIR_NODE ||
+                              files[i].kind == LINK_NODE))
             home_update_name(files[i].path, old, dest);
     for (unsigned i = 0; i < VFS_SLOTS; ++i)
         home_update_name(contexts[i].cwd, old, dest);

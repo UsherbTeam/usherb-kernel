@@ -1180,7 +1180,17 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
     int type = inspect(p, &size);
 #ifdef NATIVE_DESKTOP
     if (sysfs_tree(p) && (flags & (3 | TRUNC | CREATE))) return -EROFS;
-    if (type == LINK_NODE) return (flags & CREATE) && (flags & EXCL) ? -EEXIST : -ELOOP;
+    if (type == LINK_NODE) {
+        /* Linux open(2): O_PATH|O_NOFOLLOW obtains a handle to the
+           symlink, without looking up or opening its target. Restrict
+           this to persistent Home links whose names are pinned while
+           the file description is live. */
+        if ((flags & (PATH_ONLY | NOFOLLOW)) != (PATH_ONLY | NOFOLLOW) ||
+            guest_link_find(p) != &disk_link)
+            return (flags & CREATE) && (flags & EXCL) ? -EEXIST : -ELOOP;
+        if (flags & DIRECTORY) return -ENOTDIR;
+        flags &= PATH_ONLY | NOFOLLOW | CLOEXEC;
+    }
     if (process_uid() || process_mntns()) {
         if (!process_console_user() && (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE))
             return -EACCES;
@@ -1420,7 +1430,8 @@ static long transfer(int fd, char *buf, size_t count, int writing)
 #ifdef NATIVE_DESKTOP
     if (m_ram(f->path)) return m_io(f, buf, count, writing);
     if (f->kind == SYSFS_NODE) return writing ? -EROFS : sysfs_read(f, buf, count);
-    if (f->kind == DIR_NODE && (f->flags & PATH_ONLY)) return -EBADF;
+    if ((f->kind == DIR_NODE || f->kind == LINK_NODE) && (f->flags & PATH_ONLY))
+        return -EBADF;
     if (f->kind == INOTIFY_NODE) {
         struct vector v = {(unsigned long)buf, count};
         return writing ? -EBADF : notify_read(f, &v, 1, count);
@@ -1596,6 +1607,7 @@ static long seek(int fd, long offset, int whence)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
+    if (f->kind == LINK_NODE && (f->flags & PATH_ONLY)) return -EBADF;
     if (f->kind == NULL_NODE || f->kind == URANDOM_NODE) return 0;
     if (unseekable(f)) return -ESPIPE;
     if (proc_stale(f)) return -ENOENT;
@@ -2562,7 +2574,16 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         at = fd;
         a = b; b = c; c = d;
     }
+    if ((nr == 89 || nr == 267) && (int)c <= 0) return -EINVAL;
     unsigned flags = nr == 332 ? b : (nr == 262 || nr == 439 ? c : 0);
+#ifdef NATIVE_DESKTOP
+    /* readlinkat(fd, "", ...) addresses an O_PATH symlink itself.
+       Leave other descriptors on the normal empty-name ENOENT path. */
+    if (nr == 267 && a && file && file->kind == LINK_NODE && (file->flags & PATH_ONLY)) {
+        if (file->mnt_serial != process_mnt_serial() && m_ram(file->path)) return -ENOENT;
+        flags = EMPTY_PATH;
+    }
+#endif
     int how = 0;
     if (nr == 83 || nr == 258) how = RES_MKDIR | RES_ENTRY;
     if (nr == 6 || nr == 89 || nr == 267) how = RES_NOFOLLOW;

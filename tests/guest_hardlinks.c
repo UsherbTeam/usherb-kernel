@@ -220,6 +220,46 @@ static void capture(const char *comparison, int expect_link)
     printf("guest Valve comparison %s OK\n", comparison);
 }
 
+/* steam-runtime-tools/resolve-in-sysroot.c inspects one component
+   at a time. In the runtime root lib64 is a link to usr/lib64. */
+static void sysroot_links(int root)
+{
+    const int flags = O_CLOEXEC | O_NOFOLLOW | O_PATH;
+    CHECK(!mkdirat(root, "usr", 0700));
+    CHECK(!mkdirat(root, "usr/lib64", 0700));
+    CHECK(!symlinkat("usr/lib64", root, "lib64"));
+    int fd = openat(root, "lib64", flags);
+    CHECK(fd >= 0);
+    struct stat st;
+    CHECK(!fstatat(fd, "", &st, AT_EMPTY_PATH) && S_ISLNK(st.st_mode));
+    CHECK(!fstat(fd, &st) && S_ISLNK(st.st_mode));
+    char buf[64];
+    CHECK(readlinkat(fd, "", buf, sizeof buf) == 9 && !memcmp(buf, "usr/lib64", 9));
+    CHECK(read(fd, buf, 1) == -1 && errno == EBADF);
+    CHECK(lseek(fd, 0, SEEK_CUR) == -1 && errno == EBADF);
+    CHECK(readlinkat(fd, "", buf, 3) == 3 && !memcmp(buf, "usr", 3));
+    CHECK(openat(root, "lib64", O_NOFOLLOW | O_RDONLY) == -1 && errno == ELOOP);
+    CHECK(openat(root, "lib64", flags | O_DIRECTORY) == -1 && errno == ENOTDIR);
+    CHECK(!renameat(root, "lib64", root, "alias64"));
+    CHECK(readlinkat(fd, "", buf, sizeof buf) == 9 && !memcmp(buf, "usr/lib64", 9));
+    CHECK(!close(fd));
+    fd = openat(root, "usr", flags);
+    CHECK(fd >= 0 && !fstatat(fd, "", &st, AT_EMPTY_PATH) && S_ISDIR(st.st_mode));
+    CHECK(readlinkat(fd, "", buf, sizeof buf) == -1 && errno == ENOENT);
+    int sub = openat(fd, "lib64", flags);
+    CHECK(sub >= 0 && !fstat(sub, &st) && S_ISDIR(st.st_mode));
+    CHECK(!close(sub) && !close(fd));
+    /* Reading a literal path gives no permission to follow it. */
+    fd = openat(root, "rgb.txt", flags);
+    CHECK(fd >= 0 && readlinkat(fd, "", buf, sizeof buf) == (ssize_t)strlen(RGB));
+    CHECK(!memcmp(buf, RGB, strlen(RGB)) && !close(fd));
+    CHECK(openat(root, "rgb.txt", O_RDONLY) == -1 && denied());
+    CHECK(!unlinkat(root, "alias64", 0));
+    CHECK(!unlinkat(root, "usr/lib64", AT_REMOVEDIR));
+    CHECK(!unlinkat(root, "usr", AT_REMOVEDIR));
+    puts("guest pressure-vessel sysroot links OK");
+}
+
 static void stage(void)
 {
     missing(SCRATCH);
@@ -262,6 +302,7 @@ static void stage(void)
     CHECK(!symlinkat("second", dir, "relative"));
     CHECK(!symlinkat(RGB, dir, "rgb.txt"));
     check_links(dir, &want);
+    sysroot_links(dir);
     provider(dir);
     boundaries(dir);
     check_file(FIRST, &want, 2);
