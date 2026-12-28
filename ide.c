@@ -230,8 +230,13 @@ static void pci_address(uint32_t value)
     __asm__ volatile ("outl %0,%1" :: "a"(value), "d"((uint16_t)0xcf8));
 }
 
-static int piix_secondary(void)
+#ifdef NATIVE_DIAGNOSTICS
+#include "piix_dma.inc"
+#endif
+
+static int piix_secondary(const uint16_t *model)
 {
+    (void)model;
     uint32_t saved = pci_in(0xcf8);
     int found = 0;
     for (unsigned slot = 0; slot < 32; ++slot) {
@@ -244,6 +249,9 @@ static int piix_secondary(void)
         pci_address(device | 8);
         if ((pci_in(0xcfc) & 0xffff0400u) != 0x01010000u) continue;
         found = 1;
+#ifdef NATIVE_DIAGNOSTICS
+        dma_port = qemu_bmide(device, model);
+#endif
         break;
     }
     pci_address(saved);
@@ -276,6 +284,15 @@ int ide_home_transfer(unsigned lba, unsigned count, void *data, int write)
         out8(SECONDARY + 3, lba);
         out8(SECONDARY + 4, lba >> 8);
         out8(SECONDARY + 5, lba >> 16);
+#ifdef NATIVE_DIAGNOSTICS
+        if (dma_port && batch >= 8) {
+            if (home_dma(p, batch, write)) return -1;
+            p += batch * SECTOR;
+            count -= batch;
+            lba += batch;
+            continue;
+        }
+#endif
         /* Small metadata writes (including each one-sector selector) keep
            their ordinary commands. Group complete data DRQs when enabled. */
         unsigned group = batch >= home_block && !(batch % home_block) ? home_block : 1;
@@ -310,6 +327,9 @@ int ide_home_probe(void)
     uint16_t id[256];
     uint8_t tag[SECTOR];
     home_writable = home_pio32 = 0;
+#ifdef NATIVE_DIAGNOSTICS
+    dma_port = 0;
+#endif
     home_block = 1;
     home_limit = identify(SECONDARY, 0, id);
     if (home_limit != HOME_V1_SECTORS && home_limit != HOME_V2_SECTORS) {
@@ -321,7 +341,12 @@ int ide_home_probe(void)
         home_limit = 0;
         return -1;
     }
-    if (piix_secondary()) {
+#ifdef NATIVE_DIAGNOSTICS
+    /* Compare a complete read against PIO before enabling any writes. */
+    uint8_t reference[4096], sample[4096];
+    if (ide_home_transfer(0, 8, reference, 0)) { home_limit = 0; return -1; }
+#endif
+    if (piix_secondary(id)) {
         home_pio32 = 1;
         home_block = multiple_count(id);
         /* Require the wide data port to reproduce the complete marker
@@ -332,6 +357,15 @@ int ide_home_probe(void)
             return -1;
         }
     }
+#ifdef NATIVE_DIAGNOSTICS
+    if (dma_port) {
+        if (ide_home_transfer(0, 8, sample, 0) || memcmp(sample, reference, sizeof reference)) {
+            home_limit = 0;
+            return -1;
+        }
+        console_write("Home PIIX3 DMA read verified.\n");
+    }
+#endif
     home_writable = 1;
     return home_limit;
 }

@@ -146,7 +146,7 @@ jobs:
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       - name: Check first boot, session bus and namespace isolation
-        run: python3 tests/native_batch.py install accounts wine-game hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
+        run: python3 tests/native_batch.py install accounts home-integrity wine-game hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
 
   valve-wine:
     runs-on: ubuntu-24.04

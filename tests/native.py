@@ -62,6 +62,8 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
         if "Native desktop disk mounted." not in banner:
             raise AssertionError("Native application volume unavailable")
         mounted = "Home disk mounted" in banner
+        if mounted and "Home PIIX3 DMA read verified." in banner:
+            print("QEMU Home read path verified against PIO", flush=True)
         if mounted != expect_home:
             raise AssertionError(f"Unexpected Home disk mount status {mounted}")
         try:
@@ -125,7 +127,7 @@ def prepare_seed():
     print("Enrolled test disk ready for independent read-only snapshots")
 
 
-def resources():
+def home_integrity():
     disk = Path.cwd() / "data.raw"
     subprocess.run(["cp", "--sparse=always", MACHINE / "Home-flat.vmdk", disk], check=True)
     legacy = Path.cwd() / "legacy.raw"
@@ -152,6 +154,10 @@ def resources():
     with legacy.open("rb") as image:
         if image.read(len(before)) != before:
             raise AssertionError("Mismatched volume was modified")
+
+
+def resources():
+    home_integrity()
     with session() as vm:
         fb = vm.run("fbtest 3d; echo fb-rc=$?", "fb-rc=1", timeout=35)
         if not any(line.startswith("SVGA3D unavailable caps=") for line in fb.splitlines()):
@@ -1269,6 +1275,8 @@ if __name__ == "__main__":
                 vm.run("desktopuser /usr/bin/inotifytest", "inotify OK", timeout=60)
                 vm.run("desktopuser --lib32 /usr/bin/inotify32", "inotify OK", timeout=60)
                 (MACHINE.parent / "inotify-ok").touch()
+        elif sys.argv[1:] == ["home-integrity"]:
+            home_integrity()
         elif sys.argv[1:] == ["resources"]:
             resources()
             (MACHINE.parent / "native-ram-ok").touch()
