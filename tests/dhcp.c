@@ -18,7 +18,7 @@ static unsigned long ms = 100;
 static unsigned pending, unicast_count, broadcast_count;
 static byte frame[ETH + IP + 8 + 300];
 static enum { ACCEPT, STALE, REJECT, DROP, SILENT, OLD_ACK } response;
-static int cable = 1;
+static int cable = 1, fail_tx, fail_rx;
 static unsigned init_count, discovers;
 static uint32_t client_ip = CLIENT, dns_ip = ROUTER;
 
@@ -29,6 +29,7 @@ int nic_is_e1000(void) { return 1; }
 
 int nic_recv(void *buf, unsigned capacity)
 {
+    if (fail_rx) { fail_rx = 0; return -1; }
     if (!pending) { ++ms; return 0; }
     CHECK(capacity >= sizeof frame);
     memcpy(buf, frame, sizeof frame);
@@ -46,6 +47,7 @@ static byte *option(byte *q, unsigned code, uint32_t value)
 
 int nic_send(const void *buf, unsigned bytes)
 {
+    if (fail_tx) { fail_tx = 0; return -1; }
     CHECK(cable && !pending && bytes == sizeof frame);
     const byte *eth = buf, *src = eth + ETH, *req = src + IP + 8;
     CHECK(read16(eth + 12) == 0x0800 && !checksum(src, IP, 0));
@@ -135,6 +137,35 @@ int main(void)
     CHECK(!inet_dns_server(ip) && read32(ip) == ROUTER);
     int id = inet_open(DGRAM);
     CHECK(id >= 0 && !inet_connect(id, ip, 53));
+    /* Simulate a lost transmit completion, an RX error and a failed
+       reply to an incoming ARP request during an unrelated DNS session. */
+    unsigned requests = discovers;
+    unsigned long original = expires;
+    fail_tx = 1;
+    CHECK(arp(router, NULL) < 0 && !fail_tx && online);
+    fail_rx = 1;
+    inet_pump();
+    CHECK(!fail_rx && online && !inet_error(id));
+    memset(frame, 0, sizeof frame);
+    memcpy(frame, broadcast, 6);
+    memcpy(frame + 6, server_hw, 6);
+    put16(frame + 12, 0x0806);
+    byte *a = frame + ETH;
+    put16(a, 1); put16(a + 2, 0x0800);
+    a[4] = 6; a[5] = 4;
+    put16(a + 6, 1);
+    memcpy(a + 8, server_hw, 6);
+    put32(a + 14, ROUTER);
+    put32(a + 24, CLIENT);
+    pending = fail_tx = 1;
+    inet_pump();
+    CHECK(!pending && !fail_tx && online && tx_errors == 2 && rx_errors == 1);
+    CHECK(!inet_error(id) && !inet_dns_server(ip) && read32(ip) == ROUTER);
+    CHECK(expires == original && discovers == requests);
+    char status[128];
+    CHECK(!net_status(status));
+    char *stats = strchr(status, '\n');
+    CHECK(stats && !strcmp(stats + 1, "Frame errors TX 2 RX 1\n"));
     response = STALE;
     ms += 9000;
     inet_pump();

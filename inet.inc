@@ -723,8 +723,9 @@ void inet_pump(void)
     if (due) renew_lease(now);
     for (unsigned i = 0; i < 48 && online; ++i) {
         int n = receive();
-        if (n < 0) { inet_invalidate(); return; }
-        if (!n) break;
+        /* A receive error or failed ARP response can be local to one
+           frame. Only the offline path below owns global teardown. */
+        if (n <= 0) break;
     }
     if (!online) { inet_invalidate(); return; }
     if (!clients) return;

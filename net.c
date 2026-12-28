@@ -66,14 +66,24 @@ static int lease_expired(void)
     return expires && net_millis() >= expires;
 }
 
+/* A dropped frame says nothing about the lifetime of a DHCP lease.
+   Report the I/O error to this caller, and retain unrelated connections
+   while the controller still reports carrier and the lease is valid. */
+static unsigned tx_errors, rx_errors;
+
+static int frame_error(const char *message, unsigned *errors)
+{
+    ++*errors;
+    if (dynamic && (lease_expired() || !nic_connected())) online = 0;
+    return fail(message);
+}
+
 static int transmit(unsigned n)
 {
     if (online && lease_expired()) return fail("DHCP lease expired. Retry the request");
     if (n < 60) { memset(tx + n, 0, 60 - n); n = 60; }
-    if (nic_send(tx, n) < 0) {
-        if (dynamic) online = 0;
-        return fail("Ethernet transmit failed");
-    }
+    if (nic_send(tx, n) < 0)
+        return frame_error("Ethernet transmit failed", &tx_errors);
     return 0;
 }
 
@@ -103,10 +113,7 @@ static int arp(const byte *ip, const byte *dest)
 static int receive_frame(void)
 {
     int n = nic_recv(rx, sizeof rx);
-    if (n < 0) {
-        if (dynamic) online = 0;
-        return fail("Ethernet receive failed");
-    }
+    if (n < 0) return frame_error("Ethernet receive failed", &rx_errors);
     if (n < ETH) return 0;
     if (read16(rx + 12) != 0x0806) return n;
     const byte *a = rx + ETH;
@@ -955,6 +962,20 @@ static char *address(char *p, const byte ip[4])
     return p;
 }
 
+static void frame_stats(char *out)
+{
+#ifdef NATIVE_DESKTOP
+    /* Base status < 80 bytes. Two decimal uint32s add at most 43. */
+    if (tx_errors || rx_errors) {
+        char *p = number(append(out + strlen(out), "Frame errors TX "), tx_errors);
+        p = number(append(p, " RX "), rx_errors);
+        strcpy(p, "\n");
+    }
+#else
+    (void)out;
+#endif
+}
+
 int net_status(char out[128])
 {
     if (!online || lease_expired()) {
@@ -966,6 +987,7 @@ int net_status(char out[128])
         else if (acquire.phase == REQUEST) strcpy(p, "e1000: waiting for DHCP ACK.\n");
         else strcpy(p, "e1000: waiting for DHCP. Check VMnet8 DHCP and NAT.\n");
 #endif
+        frame_stats(out);
         return -1;
     }
     unsigned prefix = 0;
@@ -977,6 +999,7 @@ int net_status(char out[128])
     p = address(append(p, " gateway "), router);
     p = address(append(p, " dns "), resolver);
     strcpy(p, dynamic ? " DHCP\n" : "\n");
+    frame_stats(out);
     return 0;
 }
 

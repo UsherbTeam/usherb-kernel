@@ -41,6 +41,8 @@ static uintptr_t mapped;
 static uint16_t port;
 static unsigned rx_next, tx_next, fcs;
 static int running, fragmented;
+/* Nonzero only after a synchronous TX timed out. */
+static unsigned long restart_at;
 static uint8_t address[6];
 
 static inline uint32_t in32(uint16_t p) {
@@ -256,6 +258,46 @@ static int configure(void) {
            get(RDLEN) == sizeof mem->rx && get(TDLEN) == sizeof mem->tx;
 }
 
+static int enable_rings(void) {
+    put(TCTL, ENABLE | PAD | (16 << 4) | (64 << 12));
+    put(RCTL, ENABLE | BROADCAST | STRIP_CRC);
+    uint32_t rx = get(RCTL), tx = get(TCTL);
+    if (rx == ~0u || tx == ~0u || !(rx & ENABLE) || !(tx & ENABLE)) {
+        stop();
+        return 0;
+    }
+    fcs = rx & STRIP_CRC ? 0 : 4;
+    return 1;
+}
+
+/* The previous descriptor may still be owned by the NIC. Allow a late
+   write-back. For a sustained stall, quiesce both engines and wait for
+   controller reset before touching either DMA ring. Never replay a
+   timed-out packet: it may already have reached the wire. */
+static void check_stall(void) {
+    unsigned previous = (tx_next + TX_COUNT - 1) % TX_COUNT;
+    if (running && (__atomic_load_n(&mem->tx[previous].upper, __ATOMIC_ACQUIRE) & DONE)) {
+        restart_at = 0;
+        return;
+    }
+    unsigned long now = net_millis();
+    if (now < restart_at || (running && !link_up())) return;
+
+    uint8_t expected[6];
+    memcpy(expected, address, sizeof expected);
+    running = 0;
+    if (reset() && !memcmp(address, expected, sizeof expected) &&
+        !(get(TCTL) & ENABLE) && !(get(RCTL) & ENABLE) &&
+        configure() && enable_rings()) {
+        running = 1;
+        restart_at = 0;
+    } else {
+        stop();
+        memcpy(address, expected, sizeof expected);
+        restart_at = net_millis() + 5000;
+    }
+}
+
 static int start_card(void) {
     uint32_t dev = find_card();
     if (!dev) return 0;
@@ -277,15 +319,8 @@ static int start_card(void) {
     }
 
     /* Enable bus mastering only after ownership of both rings is clear. */
-    if (!command(dev, flags | MASTER)) goto fail;
-    put(TCTL, ENABLE | PAD | (16 << 4) | (64 << 12));
-    put(RCTL, ENABLE | BROADCAST | STRIP_CRC);
-    uint32_t rx = get(RCTL), tx = get(TCTL);
-    if (rx == ~0u || tx == ~0u || !(rx & ENABLE) || !(tx & ENABLE)) {
-        stop();
-        goto fail;
-    }
-    fcs = rx & STRIP_CRC ? 0 : 4;
+    if (!command(dev, flags | MASTER) || !enable_rings()) goto fail;
+    restart_at = 0;
     return 1;
 fail:
     command(dev, old & ~MASTER);
@@ -293,6 +328,7 @@ fail:
 }
 
 int e1000_connected(void) {
+    if (restart_at) check_stall();
     return running && link_up();
 }
 
@@ -320,7 +356,7 @@ int e1000_init(unsigned char mac[6]) {
 }
 
 int e1000_send(const void *frame, unsigned length) {
-    if (!running || !frame || length < 14 || length > MAX_FRAME || !link_up())
+    if (!frame || length < 14 || length > MAX_FRAME || !e1000_connected())
         return -1;
     unsigned index = tx_next;
     struct descriptor *desc = &mem->tx[index];
@@ -346,6 +382,8 @@ int e1000_send(const void *frame, unsigned length) {
         if (net_millis() - start >= 250) break;
         __asm__ volatile ("pause");
     }
+    /* Keep DMA ownership with the device for a further 750 ms. */
+    restart_at = net_millis() + 750;
     return -1;
 }
 
