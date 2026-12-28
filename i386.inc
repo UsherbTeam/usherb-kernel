@@ -154,12 +154,28 @@ static long ipc32(word call, word id, word second, word third, word ptr, word fi
     case 1: return sem_wait32(id, ptr, second, 0, 0); /* SEMOP */
     case 2: return vfs_call(64, id, second, third, 0, 0, 0); /* SEMGET */
     case 3: { /* SEMCTL */
+        /* Do not write a modern semid64_ds over the smaller legacy ABI. */
+        if (third == 2) return -22;
         uint32_t arg;
         if (!user_ok(ptr, sizeof arg)) return -14;
         memcpy(&arg, (const void *)ptr, sizeof arg);
         return vfs_call(66, id, second, third, arg, 0, 0);
     }
     case 4: return sem_wait32(id, ptr, second, fifth, 0);
+    case 21: { /* IPC SHMAT returns the address via the third argument */
+        if ((call >> 16) != 0) return -22;
+        if (!user_writable(third, sizeof(uint32_t))) return -14;
+        long address = vfs_call(30, id, ptr, second, 0, 0, 0);
+        if (address < 0) return address;
+        uint32_t result = address;
+        memcpy((void *)third, &result, sizeof result);
+        return 0;
+    }
+    case 22: return runtime_call(67, ptr, 0, 0, 0, 0, 0);
+    case 23: return vfs_call(29, id, second, third, 0, 0, 0);
+    case 24:
+        if (second == 2) return -22; /* old shmid_ds */
+        return vfs_call(31, id, second, ptr, 0, 0, 0);
     default: return -38;
     }
 }
@@ -232,6 +248,10 @@ static long invoke32(struct regs *r)
     case 117: return ipc32(a, b, c, d, e, f);
     case 393: return vfs_call(64, a, b, c, 0, 0, 0);
     case 394: return vfs_call(66, a, b, c, d, 0, 0);
+    case 395: return vfs_call(29, a, b, c, 0, 0, 0);
+    case 396: return vfs_call(31, a, b, c, 0, 0, 0);
+    case 397: return vfs_call(30, a, b, c, 0, 0, 0);
+    case 398: return runtime_call(67, a, 0, 0, 0, 0, 0);
     case 420: return sem_wait32(a, b, c, d, 1);
     case 254: return vfs_call(213, a, 0, 0, 0, 0, 0);
     case 255: return vfs_call(233, a, b, c, d, 0, 0);

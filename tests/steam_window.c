@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <gnu/libc-version.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <stdlib.h>
@@ -109,11 +110,19 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(!access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK));
     mounts();
     const char *run = getenv("XDG_RUNTIME_DIR");
+    const char *kind = !run ? "unset" : !strcmp(run, "/tmp") ? "tmp" :
+                       !strcmp(run, "/run/user/1000") ? "uid-1000" :
+                       !strcmp(run, "/run/user/0") ? "uid-0" : "other";
     const char *result = !run ? "SteamRT runtime directory unset\n" :
                          *run != '/' ? "SteamRT runtime directory is relative\n" :
                          access(run, W_OK) ? "SteamRT runtime directory not writable\n" :
                          "SteamRT runtime directory writable\n";
+    unsigned code = run && *run == '/' && access(run, W_OK) ? errno : 0;
+    char digits[] = { '0' + code / 100 % 10, '0' + code / 10 % 10, '0' + code % 10, '\n' };
     CHECK(write(1, result, strlen(result)) > 0);
+    CHECK(write(1, "SteamRT runtime type ", 21) > 0 &&
+          write(1, kind, strlen(kind)) > 0 && write(1, " errno ", 7) > 0 &&
+          write(1, digits, sizeof digits) == (long)sizeof digits);
     CHECK(write_test("/tmp/steam-window-write"));
     Display *d = XOpenDisplay(NULL);
     CHECK(d);
@@ -140,5 +149,9 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(write(1, home, strlen(home)) > 0);
     helpers();
     CHECK(created);
+    CHECK(!access("/home/guest/.steam/root/logs", R_OK));
+    CHECK(!access("/home/guest/.steam/steam/logs", R_OK));
+    static const char link[] = "SteamRT aliases readable\n";
+    CHECK(write(1, link, sizeof link - 1) > 0);
     _exit(0);
 }

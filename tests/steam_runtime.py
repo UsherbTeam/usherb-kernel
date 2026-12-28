@@ -146,7 +146,7 @@ def test(session, runtime_abi):
                             "; echo SRT-STATUS=$?", "SRT-STATUS=0", timeout=250)
             if not all(s in result.splitlines() for s in (
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
-                    "SteamRT sh, bash and dirname OK")):
+                    "SteamRT sh, bash and dirname OK", "SteamRT aliases readable")):
                 raise AssertionError("Container display or pixel check missing")
         finally:
             trace = Path("trace.bin").read_bytes()

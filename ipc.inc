@@ -118,6 +118,8 @@ enum { NSETS = 64, NWATCH = VFS_FD_LIMIT };
 enum { SEM_SETS = 32, SEM_MAX = 8 };
 struct sem_set {
     int id, key, uid, count, value[SEM_MAX], undo[VFS_SLOTS][SEM_MAX];
+    int mode, last_pid[SEM_MAX];
+    unsigned long changed, operated;
 };
 #else
 enum { NSETS = 8, NWATCH = 64 };
@@ -305,6 +307,7 @@ int vfs_shm_range(int id, unsigned long physical, unsigned long length)
 
 #ifdef NATIVE_DESKTOP
 static unsigned home_mapped;
+static void segment_detach(unsigned slot);
 #endif
 void vfs_shm_ref(int id)
 {
@@ -323,6 +326,7 @@ void vfs_shm_put(int id)
     --m->maps;
 #ifdef NATIVE_DESKTOP
     if (m->home_node && !m->maps) --home_mapped;
+    segment_detach(id);
 #endif
 }
 

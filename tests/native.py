@@ -273,6 +273,9 @@ def runtime_abi(events):
         nr = (9, 56, 285)[event - 0x7c01]
         details[pid, nr, -rc, hex(low | mid[3] << 16), end[3]] += 1
     print("SteamRT ABI flags (pid, syscall, errno, flags, detail)", list(details.items())[-40:])
+    print("SteamRT SysV controls (pid, nr, cmd, errno)", list(Counter(
+        (p, 66 if opt & 512 else 31, opt & 511, -rc)
+        for p, nr, rc, opt in events if nr == 0x7f05).items())[-36:])
     print("SteamRT component checks (pid, op, class, errno)", list(Counter(
         (p, opt >> 8, opt & 255, -rc) for p, nr, rc, opt in events if nr == 0x7f03
     ).items())[-36:])

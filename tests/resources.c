@@ -30,7 +30,20 @@ static void shared(void)
     CHECK(id >= 0);
     CHECK(shmget(key, 0, 0) == id);
     int sem = semget(key, 1, IPC_CREAT | IPC_EXCL | 0600);
-    CHECK(sem >= 0 && semctl(sem, 0, SETVAL, 1) == 0);
+    struct { struct semid_ds info; unsigned long check; } metadata = {.check = 42};
+    CHECK(sem >= 0 && semctl(sem, 0, GETPID) == 0);
+    CHECK(semget(key, 1, IPC_CREAT | IPC_EXCL | 0600) == -1 && errno == EEXIST);
+    CHECK(semget(key, 0, 0) == sem);
+    CHECK(semctl(sem, 99, IPC_STAT, &metadata.info) == 0 && metadata.check == 42);
+    CHECK(metadata.info.sem_perm.__key == key && metadata.info.sem_nsems == 1 &&
+          !metadata.info.sem_otime && metadata.info.sem_perm.uid == getuid() &&
+          (metadata.info.sem_perm.mode & 0777) == 0600);
+    CHECK(semctl(sem, 0, IPC_STAT, (void *)1) == -1 && errno == EFAULT);
+    CHECK(semctl(sem, 0, SETVAL, 1) == 0 && semctl(sem, 0, GETPID) == getpid());
+    struct timespec zero = {0};
+    struct sembuf blocked = {0, -2, 0};
+    CHECK(semtimedop(sem, &blocked, 1, &zero) == -1 && errno == EAGAIN);
+    CHECK(!semctl(sem, 0, IPC_STAT, &metadata.info) && !metadata.info.sem_otime);
     int *p = shmat(id, NULL, 0);
     CHECK(p != (void *)-1 && *p == 0);
     *p = 13;
@@ -51,7 +64,25 @@ static void shared(void)
     struct shmid_ds st;
     CHECK(shmctl(id, IPC_STAT, &st) == 0 && st.shm_segsz == 1024 && st.shm_nattch == 1);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0 && *p == 42);
-    CHECK(shmdt(p) == 0 && semctl(sem, 0, IPC_RMID) == 0);
+    CHECK(semctl(sem, 0, GETPID) == pid);
+    CHECK(!semctl(sem, 0, IPC_STAT, &metadata.info) && metadata.info.sem_otime && metadata.check == 42);
+    CHECK(shmget(key, 0, 0) == -1 && errno == ENOENT);
+    int replacement = shmget(key, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    CHECK(replacement >= 0 && replacement != id);
+    CHECK(!shmctl(id, IPC_STAT, &st) && (st.shm_perm.mode & SHM_DEST) &&
+          st.shm_perm.__key == IPC_PRIVATE && st.shm_nattch == 1);
+    const int *late = shmat(id, NULL, SHM_RDONLY);
+    CHECK(late != (void *)-1 && *late == 42);
+    CHECK(!shmctl(id, IPC_STAT, &st) && st.shm_nattch == 2);
+    CHECK(!shmdt(p) && *late == 42 && !shmdt(late));
+    CHECK(!shmctl(replacement, IPC_RMID, NULL));
+    int mem = memfd_create("independent-ipc", MFD_CLOEXEC);
+    CHECK(mem >= 0 && !ftruncate(mem, 4096));
+    void *view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, mem, 0);
+    CHECK(view != MAP_FAILED && shmdt(view) == -1 && errno == EINVAL);
+    CHECK(shmctl(id, IPC_STAT, &st) == -1 && errno == EINVAL);
+    CHECK(!munmap(view, 4096) && !close(mem));
+    CHECK(semctl(sem, 0, IPC_RMID) == 0);
     puts("SysV segment, semaphore and exit undo passed.");
 }
 

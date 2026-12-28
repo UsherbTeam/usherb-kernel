@@ -3245,7 +3245,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         word i = shm_slot(a);
         if (i >= SHM_SLOTS || a % WINDOW) return -EINVAL;
         const struct mapping *m = &maps.shared[i];
-        if (!m->length) return -EINVAL;
+        if (!m->length || !vfs_is_segment(m->id)) return -EINVAL;
         return change_shm(a, m->length, 0, 1);
     }
 #endif

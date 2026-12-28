@@ -72,6 +72,7 @@ int vfs_framebuffer(int fd);
  * (including inherited mappings) until munmap, exec or exit. */
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
 #ifdef NATIVE_DESKTOP
+int vfs_is_segment(unsigned slot);
 int vfs_shm_anonymous(unsigned long length, unsigned long *physical);
 int vfs_shm_home(int fd, unsigned long needed, unsigned long *physical, unsigned long *bytes);
 #endif

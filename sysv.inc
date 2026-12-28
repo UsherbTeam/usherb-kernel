@@ -4,8 +4,63 @@
    A deleted ID cannot refer to a newly created segment in the same slot. */
 enum { IPC_NEW = 01000, IPC_ONLY = 02000, IPC_NOWAIT = 04000, SEM_UNDO = 010000,
        SEM_BATCH = 32 };
-struct segment { int id, key, pid, mode, uid; };
+enum { SHM_DESTROY = 01000 };
+struct segment {
+    int id, key, pid, mode, uid, last;
+    unsigned long attached, detached, changed;
+};
 static struct segment segments[SHM_COUNT];
+/* Linux v6.12 ipc/shm.c. The key disappears on IPC_RMID. The object
+   survives, including ID-based attachment, until its last mapping goes. */
+int vfs_is_segment(unsigned slot)
+{
+    return slot < SHM_COUNT && segments[slot].id != 0;
+}
+
+static void segment_detach(unsigned slot)
+{
+    if (!vfs_is_segment(slot)) return;
+    struct segment *s = &segments[slot];
+    s->last = process_id();
+    s->detached = runtime_realtime_ms() / 1000;
+    if ((s->mode & SHM_DESTROY) && !ipc->shared[slot].maps) {
+        s->id = 0;
+        ipc->shared[slot].open = 0;
+    }
+}
+
+/* Layouts from Linux v6.12 x86 asm/{shmbuf,sembuf}.h and
+   asm-generic/ipcbuf.h. Marshal into zeroed structures of the caller's
+   ABI, including reserved words and the split 64-bit time fields. */
+struct ipc_perm64 {
+    int key;
+    uint32_t uid, gid, cuid, cgid, mode;
+    uint16_t sequence, pad;
+    uint32_t reserved[5];
+};
+struct ipc_perm32 {
+    int key;
+    uint32_t uid, gid, cuid, cgid, mode;
+    uint16_t sequence, pad;
+    uint32_t reserved[2];
+};
+_Static_assert(sizeof(struct ipc_perm64) == 48 && sizeof(struct ipc_perm32) == 36,
+               "IPC_64 permission metadata");
+
+static struct ipc_perm64 ipc_metadata(int id, int key, int uid, int mode)
+{
+    unsigned owner = process_map_id(uid, 0), group = process_map_id(uid, 1);
+    return (struct ipc_perm64){ .key = key, .uid = owner, .gid = group,
+        .cuid = owner, .cgid = group, .mode = mode, .sequence = (unsigned)id >> 10 };
+}
+
+static long ipc_copy(unsigned long target, const void *data, size_t size)
+{
+    if (!user_writable(target, size)) return -EFAULT;
+    memcpy((void *)target, data, size);
+    return 0;
+}
+
 static unsigned ipc_sequence;
 static int ipc_id(unsigned index)
 {
@@ -33,7 +88,8 @@ static long segment_get(int key, unsigned long bytes, unsigned flags)
     struct file f = {.kind = SHM_NODE, .shm = slot, .flags = 2};
     int rc = shm_resize(&f, bytes);
     if (rc) { m->open = 0; return rc; }
-    segments[slot] = (struct segment){ipc_id(slot), key, process_id(), flags & 0777, process_uid()};
+    segments[slot] = (struct segment){ .id = ipc_id(slot), .key = key, .pid = process_id(),
+        .mode = flags & 0777, .uid = process_uid(), .changed = runtime_realtime_ms() / 1000 };
     return segments[slot].id;
 }
 
@@ -46,33 +102,56 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
     struct shared_file *m = &ipc->shared[slot];
     if (nr == 30) { /* shmat. Use a private transient descriptor for map_shared. */
         if (a || (b & ~010000UL)) return -EINVAL;
+        if (!(s->mode & 0400) || (!(b & 010000) && !(s->mode & 0200))) return -EACCES;
         int fd = free_fd(0);
         if (fd < 0) return fd;
         struct file f = {.kind = SHM_NODE, .shm = slot, .flags = (b & 010000) ? 0u : 2u};
         current.fd[fd].file = &f;
         long rc = runtime_call(9, 0, m->length, (b & 010000) ? 1 : 3, 1, fd, 0);
         current.fd[fd].file = NULL;
+        if (rc >= 0) {
+            s->last = process_id();
+            s->attached = runtime_realtime_ms() / 1000;
+        }
         return rc;
     }
-    if (a == 0) { /* IPC_RMID. Existing mappings remain pinned until detach. */
-        s->id = 0;
-        m->open = 0;
+    a &= ~0x100UL;
+    if (a == 0) {
+        if (m->maps) {
+            s->key = 0;
+            s->mode |= SHM_DESTROY;
+        } else {
+            s->id = 0;
+            m->open = 0;
+        }
         return 0;
     }
     if (a != 2) return -EINVAL;
-    struct stat_buf {
-        int key, uid, gid, cuid, cgid, mode;
-        unsigned long seq, pad[2], size, times[3];
+    if (!(s->mode & 0400)) return -EACCES;
+    struct ipc_perm64 perm = ipc_metadata(s->id, s->key, s->uid, s->mode);
+    if (runtime_is_compat()) {
+        struct shm32 {
+            struct ipc_perm32 perm;
+            uint32_t size, times[6];
+            int creator, last;
+            uint32_t attachments, reserved[2];
+        } info = { .size = m->length, .creator = s->pid, .last = s->last, .attachments = m->maps };
+        _Static_assert(sizeof(info) == 84 && offsetof(struct shm32, creator) == 64, "i386 shmid64_ds");
+        memcpy(&info.perm, &perm, sizeof info.perm);
+        unsigned long times[] = {s->attached, s->detached, s->changed};
+        memcpy(info.times, times, sizeof times);
+        return ipc_copy(b, &info, sizeof info);
+    }
+    struct shm64 {
+        struct ipc_perm64 perm;
+        unsigned long size, times[3];
         int creator, last;
         unsigned long attachments, reserved[2];
-    } info = {.key = s->key, .mode = s->mode, .size = m->length,
-              .uid = process_map_id(s->uid, 0), .gid = process_map_id(s->uid, 1),
-              .cuid = process_map_id(s->uid, 0), .cgid = process_map_id(s->uid, 1),
-              .creator = s->pid, .attachments = m->maps};
-    _Static_assert(sizeof(info) == 112, "x86-64 shmid_ds");
-    if (!user_writable(b, sizeof info)) return -EFAULT;
-    memcpy((void *)b, &info, sizeof info);
-    return 0;
+    } info = { .perm = perm, .size = m->length,
+        .times = {s->attached, s->detached, s->changed},
+        .creator = s->pid, .last = s->last, .attachments = m->maps };
+    _Static_assert(sizeof(info) == 112 && offsetof(struct shm64, creator) == 80, "x86-64 shmid_ds");
+    return ipc_copy(b, &info, sizeof info);
 }
 
 static long sem_get(int key, int n, int flags)
@@ -94,7 +173,32 @@ static long sem_get(int key, int n, int flags)
     s->key = key;
     s->uid = process_uid();
     s->count = n;
+    s->mode = flags & 0777;
+    s->changed = runtime_realtime_ms() / 1000;
     return s->id;
+}
+
+static long sem_status(const struct sem_set *s, unsigned long target)
+{
+    struct ipc_perm64 perm = ipc_metadata(s->id, s->key, s->uid, s->mode);
+    if (runtime_is_compat()) {
+        struct sem32 {
+            struct ipc_perm32 perm;
+            uint32_t times[4], count, reserved[2];
+        } info = { .count = s->count };
+        _Static_assert(sizeof(info) == 64 && offsetof(struct sem32, count) == 52,
+                       "i386 semid64_ds");
+        memcpy(&info.perm, &perm, sizeof info.perm);
+        unsigned long times[] = { s->operated, s->changed };
+        memcpy(info.times, times, sizeof times);
+        return ipc_copy(target, &info, sizeof info);
+    }
+    struct sem64 {
+        struct ipc_perm64 perm;
+        unsigned long operated, pad1, changed, pad2, count, reserved[2];
+    } info = { .perm = perm, .operated = s->operated, .changed = s->changed, .count = s->count };
+    _Static_assert(sizeof(info) == 104 && offsetof(struct sem64, count) == 80, "x86-64 semid64_ds");
+    return ipc_copy(target, &info, sizeof info);
 }
 
 static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned long value)
@@ -106,6 +210,9 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
     if (nr == 66) { /* semctl */
         n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }
+        if ((n == 2 || n == 11 || n == 12 || n == 13) && !(s->mode & 0400)) return -EACCES;
+        if ((n == 16 || n == 17) && !(s->mode & 0200)) return -EACCES;
+        if (n == 2) return sem_status(s, value); /* IPC_STAT ignores semnum */
         if (n == 13 || n == 17) { /* GETALL, SETALL */
             uint16_t values[SEM_MAX] = {0};
             size_t bytes = (unsigned)s->count * sizeof values[0];
@@ -118,16 +225,23 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
                 memcpy(values, (const void *)value, bytes);
                 for (int j = 0; j < s->count; ++j)
                     if (values[j] > 32767) return -ERANGE;
-                for (int j = 0; j < s->count; ++j) s->value[j] = values[j];
+                for (int j = 0; j < s->count; ++j) {
+                    s->value[j] = values[j];
+                    s->last_pid[j] = process_id();
+                }
+                s->changed = runtime_realtime_ms() / 1000;
                 memset(s->undo, 0, sizeof s->undo);
             }
             return 0;
         }
         if (arg >= (unsigned)s->count) return -EINVAL;
+        if (n == 11) return s->last_pid[arg]; /* GETPID */
         if (n == 12) return s->value[arg]; /* GETVAL */
         if (n != 16) return -EINVAL;
         if ((unsigned)value > 32767) return -ERANGE;
         s->value[arg] = (unsigned)value;
+        s->last_pid[arg] = process_id();
+        s->changed = runtime_realtime_ms() / 1000;
         for (int i = 0; i < VFS_SLOTS; ++i) s->undo[i][arg] = 0;
         return 0;
     }
@@ -135,6 +249,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
     _Static_assert(sizeof(struct operation) == 6, "Linux sembuf");
     if (!n || n > SEM_BATCH) return -EINVAL;
     if (!user_ok(arg, sizeof(struct operation) * n)) return -EFAULT;
+    unsigned touched = 0;
     int next[SEM_MAX], undo[SEM_MAX];
     memcpy(next, s->value, sizeof next);
     memcpy(undo, s->undo[active_slot], sizeof undo);
@@ -144,12 +259,17 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
         memcpy(&op, (const void *)(arg + i * sizeof op), sizeof op);
         int j = op.index;
         if (j >= s->count || (op.flags & ~(SEM_UNDO | IPC_NOWAIT))) return -EINVAL;
+        if (!(s->mode & (op.delta ? 0200 : 0400))) return -EACCES;
+        touched |= 1U << j;
         if ((!op.delta && next[j]) || next[j] + op.delta < 0)
             return op.flags & IPC_NOWAIT ? -EAGAIN : VFS_RETRY;
         next[j] += op.delta;
         if (op.flags & SEM_UNDO) undo[j] -= op.delta;
         if (next[j] > 32767 || undo[j] < -32767 || undo[j] > 32767) return -ERANGE;
     }
+    for (int j = 0; j < s->count; ++j)
+        if (touched & (1U << j)) s->last_pid[j] = process_id();
+    s->operated = runtime_realtime_ms() / 1000;
     memcpy(s->value, next, sizeof next);
     memcpy(s->undo[active_slot], undo, sizeof undo);
     return 0;
@@ -161,7 +281,10 @@ static void sem_exit(void)
         struct sem_set *s = &ipc->sems[i];
         if (!s->id) continue;
         for (int j = 0; j < s->count; ++j) {
+            if (!s->undo[active_slot][j]) continue;
             int v = s->value[j] + s->undo[active_slot][j];
+            s->last_pid[j] = process_id();
+            s->operated = runtime_realtime_ms() / 1000;
             s->value[j] = v < 0 ? 0 : v > 32767 ? 32767 : v;
             s->undo[active_slot][j] = 0;
         }

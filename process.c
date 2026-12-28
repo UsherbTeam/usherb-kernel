@@ -1165,6 +1165,18 @@ static long invoke(struct regs *r)
     case 7: return poll_read(a, b, (int)c < 0 ? FOREVER : (unsigned)c);
     case 23: return select_read(a, b, c, d, e, 0);
     case 24: return 0;
+#ifdef NATIVE_DESKTOP
+    case 220: { /* semtimedop: the time limit is relative, even after retry */
+        if (d && !current.timed) {
+            word limit;
+            rc = read_timeout(d, 1000000000, &limit);
+            if (rc) return rc;
+            timer(limit);
+        }
+        rc = vfs_call(65, a, b, c, 0, 0, 0);
+        return rc == BLOCKED && expired(&current) ? -11 : rc;
+    }
+#endif
     case 270: /* pselect6 */
         if (f && !user_ok(f, 16)) return -14;
         if (f && *(word *)f) return -38;
@@ -1450,8 +1462,11 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f04;
-    if (nr == 0x7f03) {
+    int extra = nr >= 0x7c01 && nr <= 0x7f05;
+    static unsigned controls;
+    if (nr == 0x7f05) {
+        if (controls++ >= 256) return;
+    } else if (nr == 0x7f03) {
         if (components++ >= 1024) return;
     } else if (nr >= 0x7f01 && nr <= 0x7f04) {
         if (exceptions++ >= 512) return;
@@ -1590,6 +1605,10 @@ void syscall_dispatch(struct regs *r)
          nr == 87 || nr == 88 || nr == 90) &&
         rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && process_mntns())
         launch_outcome(nr, nr == 257 || nr == 259 || nr == 88 ? r->rsi : r->rdi, rc);
+    if ((nr == 66 || nr == 31) && process_mntns()) {
+        unsigned cmd = (nr == 66 ? r->rdx : r->rsi) & 0x1ff;
+        diagnostic(current.pid, 0x7f05, rc, cmd | (nr == 66 ? 0x200 : 0));
+    }
     if (nr == 234 && !rc && r->rdx < 65 && process_mntns())
         diagnostic(current.pid, 0x7f02, 0, r->rdx);
 #endif

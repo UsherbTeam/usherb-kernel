@@ -12,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -128,6 +129,28 @@ static void large_private(void)
     puts("i386 private 128 MiB mapping and fork, 768 MiB reservation OK");
 }
 
+static void segments(void)
+{
+    int id = syscall(395, IPC_PRIVATE, 4096, 0600);
+    CHECK(id >= 0);
+    volatile unsigned *data = (void *)syscall(397, id, 0, 0);
+    CHECK(data != MAP_FAILED);
+    *data = 0x314159;
+    const unsigned *other = NULL;
+    CHECK(!syscall(117, 21, id, SHM_RDONLY, &other, 0, 0));
+    CHECK(other && other != data && *other == *data);
+    struct shmid_ds info = {0};
+    CHECK(!syscall(396, id, IPC_STAT, &info));
+    CHECK(info.shm_segsz == 4096 && info.shm_nattch == 2 && info.shm_cpid == getpid());
+    CHECK(info.shm_perm.uid == getuid() && (info.shm_perm.mode & 0777) == 0600);
+    CHECK(!syscall(117, 24, id, IPC_RMID, 0, 0, 0));
+    CHECK(!syscall(398, data));
+    CHECK(!syscall(117, 24, id, IPC_STAT | 0x100, 0, &info, 0));
+    CHECK((info.shm_perm.mode & SHM_DEST) && info.shm_nattch == 1 && *other == 0x314159);
+    CHECK(!syscall(117, 22, 0, 0, 0, other, 0));
+    CHECK(syscall(396, id, IPC_STAT, &info) == -1 && errno == EINVAL);
+}
+
 static void semaphores(void)
 {
     /* Use both the legacy i386 ipc multiplexer and direct Linux syscalls. */
@@ -136,6 +159,15 @@ static void semaphores(void)
     unsigned arg = 2;
     CHECK(!syscall(117, 3, id, 0, SETVAL | 0x100, &arg, 0));
     CHECK(syscall(394, id, 0, GETVAL, 0) == 2);
+    struct semid_ds state = {0};
+    CHECK(!syscall(394, id, 99, IPC_STAT, &state));
+    CHECK(state.sem_nsems == 2 && state.sem_perm.uid == getuid() &&
+          (state.sem_perm.mode & 0777) == 0600);
+    CHECK(syscall(394, id, 0, GETPID, 0) == getpid());
+    state.sem_nsems = 0;
+    arg = (uintptr_t)&state;
+    CHECK(!syscall(117, 3, id, 99, IPC_STAT | 0x100, &arg, 0));
+    CHECK(state.sem_nsems == 2);
     struct sembuf ops[] = {{0, -1, 0}, {1, -1, IPC_NOWAIT}};
     CHECK(syscall(117, 1, id, 2, 0, ops, 0) == -1 && errno == EAGAIN);
     CHECK(semctl(id, 0, GETVAL) == 2); /* failed batch rolled back */
@@ -148,6 +180,7 @@ static void semaphores(void)
     }
     reaped(pid);
     CHECK(semctl(id, 0, GETVAL) == 1);
+    CHECK(semctl(id, 0, GETPID) == pid);
     struct sembuf wait = {1, -1, 0};
     int32_t now[2] = {0, 0};
     int64_t delay[2] = {0, 1000000};
@@ -346,6 +379,7 @@ int main(void)
     CHECK(getuid() == 1000);
     cpuinfo();
     large_private();
+    segments();
     semaphores();
     events();
     fifo();

@@ -266,6 +266,9 @@ static void private_tree(int proc, int syncfd)
     CHECK(!mount(source, "/newroot/runtime", NULL, BIND_FLAGS, NULL));
     CHECK(!mount("none", "/newroot/runtime", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
     snprintf(source, sizeof source, "/oldroot%s", scratch);
+    char nested[256];
+    snprintf(nested, sizeof nested, "/newroot/homes%s", scratch + 5);
+    CHECK(!mount(source, nested, NULL, BIND_FLAGS, NULL));
     CHECK(!mkdir("/newroot/state", 0700));
     int pinned = dir(source);
     snprintf(fdpath, sizeof fdpath, "/oldroot/proc/self/fd/%d", pinned);
@@ -348,6 +351,15 @@ static void private_tree(int proc, int syncfd)
     CHECK(chmod("/shared/guest", 0777) == -1);
     write_all(identity, "visible", O_CREAT | O_EXCL);
     starts_with(shared, "visible");
+    char view[256], through[256];
+    snprintf(view, sizeof view, "/homes%s-view", scratch + 5);
+    snprintf(through, sizeof through, "/homes%s-view/proof", scratch + 5);
+    CHECK(!symlink(strrchr(scratch, '/') + 1, view));
+    starts_with(through, "visible");
+    CHECK(open(through, O_WRONLY | O_TRUNC) == -1);
+    CHECK(unlink(through) == -1);
+    CHECK(!unlink(view));
+    starts_with(identity, "visible");
     CHECK(!unlink(shared));
     write_all("/state/sub/../parent", "local", O_CREAT | O_EXCL);
     CHECK(!symlink("../parent", "/state/sub/relative"));

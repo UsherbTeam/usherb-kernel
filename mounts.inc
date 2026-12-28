@@ -340,7 +340,15 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
             (how == M_BIND_SOURCE || !m_identity_child(entered, m_last, logical))) unsafe = 1;
         if (m_last->home_dir) entered = m_last->id;
         TRY(m_replace(out, logical, m_last->dst, m_last->src));
-        if (home_bind && (home_bind != m_last->id || !desktop_tree(out))) return -EACCES;
+        if (home_bind && !desktop_tree(out)) return -EACCES;
+        if (home_bind && home_bind != m_last->id) {
+            /* ~/.steam/root can descend into an identical re-bind of
+               ~/.local/share/Steam. links stays nonzero: traversing this
+               alias never supplies a writable handle or a bind source. */
+            if (how == M_BIND_SOURCE || (m_last->flags & M_RO) ||
+                !m_identity_child(home_bind, m_last, logical)) return -EACCES;
+            home_bind = m_last->id;
+        }
         if (m_ram(out)) {
             struct m_node *node = m_find(out);
             if (node && node->symlink && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
