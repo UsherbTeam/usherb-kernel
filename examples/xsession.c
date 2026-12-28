@@ -4,6 +4,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/Xproto.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
 #include <time.h>
@@ -168,19 +169,26 @@ static int input(Display *d, int fd)
     return 0;
 }
 
-/* Some X11 clients create and destroy popups between XQueryTree and
-   XGetWindowAttributes. Ignore only BadWindow during enumeration. */
+/* XGetWindowAttributes pipelines GetWindowAttributes with GetGeometry.
+   A window can disappear between those two requests. In that case the
+   first succeeds but the second reports BadDrawable, not BadWindow. */
 static int (*old_x_error)(Display *, XErrorEvent *);
 static int stale_window(Display *d, XErrorEvent *e)
 {
-    return e->error_code == BadWindow ? 0 : old_x_error(d, e);
+    if (e->error_code == BadWindow ||
+        (e->error_code == BadDrawable && e->request_code == X_GetGeometry)) return 0;
+#ifdef NATIVE_DIAGNOSTICS
+    fprintf(stderr, "X11 enumeration error %u request %u\n",
+            (unsigned)e->error_code, (unsigned)e->request_code);
+#endif
+    return old_x_error(d, e);
 }
 
 /* A client can unmap a pop-up between the pointer query and the
    focus request. Only an unviewable focus target can cause this BadMatch. */
 static int focus_error(Display *d, XErrorEvent *e)
 {
-    if (e->error_code == BadMatch && e->request_code == 42) return 0; /* SetInputFocus */
+    if (e->error_code == BadMatch && e->request_code == X_SetInputFocus) return 0; /* SetInputFocus */
     return stale_window(d, e);
 }
 
@@ -490,6 +498,7 @@ static void close_windows(Display *d)
     Window root, parent, *children = NULL;
     unsigned n = 0;
     if (!XQueryTree(d, DefaultRootWindow(d), &root, &parent, &children, &n)) return;
+    old_x_error = XSetErrorHandler(stale_window);
     for (unsigned i = 0; i < n; ++i) {
         XEvent e = {0};
         e.xclient.type = ClientMessage;
@@ -501,7 +510,8 @@ static void close_windows(Display *d)
         XSendEvent(d, children[i], False, NoEventMask, &e);
     }
     if (children) XFree(children);
-    XFlush(d);
+    XSync(d, False);
+    XSetErrorHandler(old_x_error);
 }
 
 static void stop_group(pid_t leader)

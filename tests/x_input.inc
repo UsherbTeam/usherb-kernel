@@ -95,6 +95,25 @@ static int activate_test(Display *d, Window target, Window other)
     return wait_property(d, root, active, XA_WINDOW, other);
 }
 
+/* Reproduce the second request of XGetWindowAttributes after a
+   successful lookup of a top-level that the client just destroyed. */
+static int stale_geometry(Display *d)
+{
+    Window root = DefaultRootWindow(d), r;
+    int x, y;
+    unsigned width, height, border, depth;
+    XWindowAttributes attr;
+    Window w = XCreateSimpleWindow(d, root, 0, 0, 20, 20, 0, 0, 0);
+    if (!XGetWindowAttributes(d, w, &attr)) return 0;
+    XDestroyWindow(d, w);
+    XSync(d, False);
+    old_x_error = XSetErrorHandler(stale_window);
+    int ok = !XGetGeometry(d, w, &r, &x, &y, &width, &height, &border, &depth);
+    XSync(d, False);
+    XSetErrorHandler(old_x_error);
+    return ok && XGetWindowAttributes(d, root, &attr);
+}
+
 static int input_client(void)
 {
 #ifdef NATIVE_DIAGNOSTICS
@@ -102,6 +121,8 @@ static int input_client(void)
 #endif
     Display *peer = XOpenDisplay(NULL);
     if (!peer || getuid() != DESKTOP_UID) return 101;
+    if (!stale_geometry(peer)) return 117;
+    puts("X11 stale geometry recovery OK");
     Window root = DefaultRootWindow(peer);
     Window target = XCreateSimpleWindow(peer, root, 260, 175, 380, 315, 0, 0, 0x22688f);
     Window other = XCreateSimpleWindow(peer, root, 0, 0, 32, 32, 0, 0, 0x221133);

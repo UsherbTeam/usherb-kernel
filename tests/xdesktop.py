@@ -57,6 +57,9 @@ def run_input(vm, width, height):
     x, y = left + 440 * cw // 800, top + 320 * ch // 600
     wait("input target", lambda f: b"X11 input target ready" in data and
          pixel(f, x - 10, y, width) == 0x22688f, 90)
+    if b"X11 stale geometry recovery OK" not in data:
+        raise AssertionError("Desktop did not recover from a vanished X11 window")
+    print(f"X11 {width}x{height} stale geometry recovery OK", flush=True)
     if b"X11 WM_STATE, activation request and focus tracking OK" not in data:
         raise AssertionError("X11 activation was not acknowledged")
     print(f"X11 {width}x{height} root-directed activation and focus OK", flush=True)

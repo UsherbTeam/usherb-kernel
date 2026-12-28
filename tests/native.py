@@ -329,6 +329,14 @@ def runtime_abi(events):
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
           [(p, opt, -rc & 31, int(bool(-rc & 32))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])
+    allocations = ("?", "shmget", "shmat", "semget", "truncate", "allocate",
+                   "memfd", "remap", "shared")
+    requests = [(p, allocations[opt >> 12], -rc, (opt >> 6) & 63, (opt & 63)*4)
+                for p, nr, rc, opt in events if nr == 0x7f1c]
+    print("SteamRT IPC allocation errors (pid, operation, errno, MiB, pool MiB)",
+          Counter(item for item in requests if item[2]).most_common(24))
+    print("SteamRT IPC pool peak MiB rounded", max((e[-1] for e in requests), default=0),
+          "large operations", [item for item in requests if item[3] >= 16][-16:])
     kinds = ("?", "wide", "shared", "partial", "range", "absent", "anon", "file",
              "home-rw", "home-ro", "sysv", "shm-open", "shm-pinned")
     print("SteamRT remap failures (backing, same/shrink/grow, flags, errno)", Counter(
@@ -592,7 +600,7 @@ def steam_table(phase, result):
         print("|", phase, "|", " | ".join(cells), "|", file=output)
 
 
-def observe_steam(vm, download=False, reuse=False, reconnect=False):
+def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=None):
     """No personal profile, account or stored client files in this VM."""
     import struct
     import re
@@ -674,11 +682,15 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False):
             if re.fullmatch(rb"(?:X11 Steam candidate [0-9]+x[0-9]+ title [01] geometry [01]|"
                             rb"X11 Steam metadata [0-9]+x[0-9]+ type [0-6] flags [0-9]{1,3} owner [0-9]{1,5}|"
                             rb"X11 mapped window [0-9]+x[0-9]+|"
+                            rb"X11 launcher wait status [0-9]{1,5}|"
+                            rb"X11 enumeration error [0-9]{1,3} request [0-9]{1,3}|"
                             rb"X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
                 print("Steam stage", line.decode())
             elif line.startswith((b"User fault vector", b"X11 local peer verified",
                                   b"X11 pathname peer verified", b"X11 server and pixel readback OK")):
                 print("Steam stage", line[:120].decode("ascii", "replace"))
+            elif m := re.match(rb"^ +Major opcode of failed request: +([0-9]{1,3})\b", line):
+                print("Steam stage X11 failed request opcode", int(m[1]))
             elif msg := steam_issue(line.decode("ascii", "replace")):
                 print("Steam stage", msg)
         if (b"X11 local peer verified" not in log or b"X11 pathname peer verified" not in log or
@@ -741,6 +753,10 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False):
     print("Runtime setup failures", [(p, nr, status, opt) for p, nr, status, opt in events
           if nr in (157, 317, 272, 308, 155, 165, 442, 166) and -4096 < status < 0][-24:])
     result = steam_outcome(stages, statuses, log)
+    if observed is not None:
+        # Keep the stage evidence even if the process is found to have
+        # faulted below. A fault always fails the job and invalidates login.
+        observed[:] = (result[0], result[1], False)
     signin = result[2]
     print("Steam sign-in frame presented by desktop:", presented_steam_form(log))
     print("Steam webhelper executed and painted sign-in window observed:", signin)
@@ -1487,22 +1503,23 @@ if __name__ == "__main__":
             retry = False
             for phase in ("install", "offline restart", "online restart"):
                 reconnect = phase == "online restart"
-                if reconnect and (failures or not retry):
+                if reconnect and not retry:
                     break
                 print("Steam guest phase", phase, flush=True)
                 started = 0
-                result = (False, False, False)
+                result = [False, False, False]
                 try:
                     with session(disk, nat=phase != "offline restart", prefer_kvm=True) as vm:
                         started, result = observe_steam(vm, download=phase == "install",
-                                                        reuse=phase != "install", reconnect=reconnect)
-                    # Compare direct launch from the updated volume to
-                    # the original updater-to-client handoff, at most once.
-                    if phase == "install":
-                        retry = result[1] and not result[2]
+                                                        reuse=phase != "install", reconnect=reconnect, observed=result)
                 except AssertionError as error:
                     print("Steam", phase, "assertion", error)
                     failures.append(error)
+                # Compare fresh handoff with one clean online restart even
+                # if X11 failed before the helper opened its first window.
+                # Any failures remain in the final exception group.
+                if phase == "install":
+                    retry = result[0] and not result[2]
                 steam_table(phase, result)
                 home_summary(disk)
                 current = steam_disk_logs(disk)

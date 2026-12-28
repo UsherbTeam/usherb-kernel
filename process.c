@@ -1822,12 +1822,14 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f1b;
+    int extra = nr >= 0x7c01 && nr <= 0x7f1c;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
-    static unsigned reuse, large_views;
-    if (nr == 0x7f1b) {
+    static unsigned reuse, large_views, allocations;
+    if (nr == 0x7f1c) {
+        if (allocations++ >= 512) return;
+    } else if (nr == 0x7f1b) {
         if (large_views++ >= 256) return;
     } else if (nr == 0x7f19 || nr == 0x7f1a) {
         /* record_shutdown runs once and emits at most 9 * SLOTS. */
@@ -2087,6 +2089,23 @@ void syscall_dispatch(struct regs *r)
                 }
             }
             diagnostic(current.pid, 0x7f07, rc, nr | (type << 10) | (target << 12));
+        }
+    }
+    if (process_mntns() && rc != VFS_RETRY &&
+        (nr == 29 || nr == 30 || nr == 64 || nr == 77 || nr == 285 ||
+         nr == 319 || nr == 25 || (nr == 9 && (r->r10 & 1)))) {
+        /* Batch sizes rather than offsets, identifiers, keys or contents.
+           Capture failed small allocations as well as successful large ones. */
+        unsigned kind = nr == 29 ? 1 : nr == 30 ? 2 : nr == 64 ? 3 :
+                        nr == 77 ? 4 : nr == 285 ? 5 : nr == 319 ? 6 :
+                        nr == 25 ? 7 : 8;
+        unsigned long bytes = nr == 285 ? r->r10 : nr == 25 ? r->rdx :
+                              nr == 77 || nr == 9 || nr == 29 ? r->rsi : 0;
+        if (rc < 0 || bytes >= (1UL << 20) || nr == 29 || nr == 30 || nr == 64) {
+            unsigned mb = bytes > (62UL << 20) ? 63 :
+                          (unsigned)((bytes + (1UL << 20) - 1) >> 20);
+            unsigned used = (vfs_shm_used_bytes() + (4u << 20) - 1) >> 22;
+            diagnostic(current.pid, 0x7f1c, rc, (kind << 12) | (mb << 6) | (used > 63 ? 63 : used));
         }
     }
     if ((nr == 66 || nr == 31) && process_mntns()) {
