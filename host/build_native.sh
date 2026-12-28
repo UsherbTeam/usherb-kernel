@@ -25,7 +25,7 @@ if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then
   gcc -O2 -Wall -Wextra -Werror -shared -fPIC -nostdlib -Wl,-z,relro,-z,now tests/steam_dso.c -o build/steam-test.so
   gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -nostartfiles tests/steam_window.c -o build/steam-window -lX11 -Wl,--no-as-needed -l:libdl.so.2
 fi
-gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
+gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage -lXext
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/guest_interp.c -o build/guest_interp
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -pthread tests/guest_hardlinks.c -o build/guest_hardlinks
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/mountns.c -o build/mountns

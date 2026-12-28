@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -49,6 +50,9 @@ static void shared_library(void)
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && !status);
+    char child[64];
+    int n = snprintf(child, sizeof child, "SteamRT DSO child %d\n", pid);
+    CHECK(n > 0 && n < (int)sizeof child && write(1, child, n) == n);
     CHECK(!close_lib(lib));
     CHECK(test(25U << 20, (2U << 20) - 1) == 0 && test(25U << 20, 1) == 42);
     CHECK(!close_lib(alias));

@@ -9,6 +9,7 @@ client entry point and verifies a fresh startup. Neither test logs in.
 import hashlib
 import os
 from pathlib import Path
+import re
 import select
 import time
 import stat
@@ -166,8 +167,11 @@ def test(session, runtime_abi):
                                                if nr == 0x7ff6 and k][-32:])
             print("SteamRT private syscall errors", [(p, k, rc) for p, nr, rc, k in events
                                                      if nr == 0x7ff5][-36:])
-        shared_kib = max((units * 64 for p, event, _, units in events if event == 0x7f0e),
-                         default=0)
+        # A concurrent Xvfb or Mesa fork can retain much more. Count
+        # only the child that actually ran the large DSO's code.
+        pid, = map(int, re.findall(r"^SteamRT DSO child (\d+)\r?$", result, re.M))
+        shared_kib, = (units * 64 for p, event, _, units in events
+                       if p == pid and event == 0x7f0e)
         if shared_kib < 24 * 1024:
             raise AssertionError("Large read-only file was copied eagerly on fork")
         print("SteamRT large DSO fork retained KiB", shared_kib)

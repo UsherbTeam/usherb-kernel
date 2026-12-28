@@ -12,7 +12,8 @@ from yde import READY, key
 def launch(vm, slot, width=1280, height=720, input_test=False):
     if input_test and slot != 5:
         raise ValueError("The X11 input test may only run on the isolated X test target")
-    options = "USHERB_X11_INPUT_TEST=1 " if input_test else ""
+    transport = "wire" if width == 800 else "shared"
+    options = f"USHERB_X11_INPUT_TEST={transport} " if input_test else ""
     vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
@@ -56,6 +57,11 @@ def run_input(vm, width, height):
     x, y = left + 440 * cw // 800, top + 320 * ch // 600
     wait("input target", lambda f: b"X11 input target ready" in data and
          pixel(f, x - 10, y, width) == 0x22688f, 90)
+    shared = b"X11 shared frame ready" in data
+    wire = b"X11 wire frame ready" in data
+    if (shared, wire) != (width != 800, width == 800):
+        raise AssertionError(f"Unexpected X11 transport flags {shared}/{wire}")
+    print("X11 framebuffer transfer", "MIT-SHM" if shared else "GetImage", flush=True)
     mx, my = width - 80, height - 60
     while (mx, my) != (x, y):
         dx = max(-94, min(94, x - mx))
@@ -92,6 +98,8 @@ def run_input(vm, width, height):
     key(vm, "f4", "alt")
     wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data and
          pixel(f, x - 10, y, width) != 0x269151, 40)
+    if shared and b"X11 wire frame ready" in data:
+        raise AssertionError("MIT-SHM stopped working during the redraw")
     print(f"X11 {width}x{height} PS/2 input, focus, recovery and desktop redraw OK", flush=True)
 
 

@@ -439,23 +439,17 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
 }
 #endif
 
-static int mirror(Display *d, struct desktop_surface *s)
+#include "x_capture.h"
+
+static void mirror(Display *d, struct desktop_surface *s, XImage *img)
 {
     Window root = DefaultRootWindow(d);
-    XImage *img = XGetImage(d, root, 0, 0, DESKTOP_W, DESKTOP_H, AllPlanes, ZPixmap);
-    if (!img) return -1;
-    if (img->bits_per_pixel != 32 || img->bytes_per_line != DESKTOP_W * 4 ||
-        img->byte_order != LSBFirst || img->red_mask != 0xff0000 ||
-        img->green_mask != 0xff00 || img->blue_mask != 0xff) {
-        XDestroyImage(img);
-        return -1;
-    }
     if (!s->sequence) {
         /* Do not report the X server's empty background as an app frame. */
         const unsigned *pixels = (const unsigned *)img->data;
         unsigned index = 1;
         while (index < DESKTOP_W*DESKTOP_H && pixels[index] == pixels[0]) ++index;
-        if (index == DESKTOP_W*DESKTOP_H) { XDestroyImage(img); return 0; }
+        if (index == DESKTOP_W*DESKTOP_H) return;
         Window p, r, *children = NULL;
         unsigned n = 0;
         int viewable = 0;
@@ -475,15 +469,13 @@ static int mirror(Display *d, struct desktop_surface *s)
         if (children) XFree(children);
         XSync(d, False);
         XSetErrorHandler(old_x_error);
-        if (!viewable) { XDestroyImage(img); return 0; }
+        if (!viewable) return;
     }
     if (!s->sequence || memcmp(s->pixels, img->data, sizeof s->pixels)) {
         desktop_begin(s);
         memcpy(s->pixels, img->data, sizeof s->pixels);
         desktop_end(s);
     }
-    XDestroyImage(img);
-    return 0;
 }
 
 static void close_windows(Display *d)
@@ -570,6 +562,8 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         XFlush(d);
     }
     int result = 0;
+    struct x_capture capture = {.info.shmid = -1};
+    if (s) capture_open(d, &capture);
     unsigned idle = 18;
     for (;;) {
         int status;
@@ -579,9 +573,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
             if (steam) fprintf(stderr, "X11 launcher wait status %d\n", status);
 #endif
             stop_group(pid);
-            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            result = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            goto finished;
         }
-        if (rc < 0 && errno != EINTR) return 1;
+        if (rc < 0 && errno != EINTR) { result = 1; goto finished; }
         if (s) {
             int dirty = !damage || idle++ >= 18;
             while (XPending(d)) {
@@ -596,7 +591,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
             if (dirty) {
                 idle = 0;
                 if (damage) XDamageSubtract(d, damage, None, None);
-                if (mirror(d, s)) { result = 1; break; }
+                XImage *image = capture_frame(d, &capture);
+                if (!image) { result = 1; break; }
+                mirror(d, s, image);
+                if (image != capture.image) XDestroyImage(image);
 #ifdef NATIVE_DIAGNOSTICS
                 if (steam && s->sequence) observe_steam_windows(d, s);
 #endif
@@ -607,6 +605,9 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
     }
     close_windows(d);
     stop_group(pid);
+finished:
+    capture_close(d, &capture);
+    if (damage) XDamageDestroy(d, damage);
     return result;
 }
 
@@ -717,8 +718,14 @@ int main(int argc, char **argv)
         if (fcntl(ready[1], F_SETFD, 0)) _exit(126);
         /* X.Org -displayfd notifies us once the local sockets and
            keyboard are ready. Unlike -nolock this also works as uid 1000. */
+        const char *shm_option = "+extension";
+#ifdef USHERB_SRT_AUDIT
+        if (test_requested && !strcmp(getenv("USHERB_X11_INPUT_TEST"), "wire"))
+            shm_option = "-extension";
+#endif
         execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
-              "-noreset", "-screen", "0", "800x600x24", (steam || glinfo) ? "+extension" : "-extension", "GLX", NULL);
+              "-noreset", "-screen", "0", "800x600x24", shm_option, "MIT-SHM",
+              (steam || glinfo) ? "+extension" : "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
