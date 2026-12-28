@@ -598,11 +598,27 @@ def enter_location(vm, scheme, path, label, retry=True):
     time.sleep(.15)
 
 
+def archive_links(frame):
+    """The release table contains multiple rows of blue links, unlike
+    Example Domain. Ignore the chrome, spinner and bottom status line."""
+    rows = 0
+    for y in range(150, 550, 20):
+        band = frame[y*800*3:(y+20)*800*3]
+        if sum(b > 170 and b-r > 70 and b-g > 45
+               for r, g, b in zip(band[::3], band[1::3], band[2::3])) >= 60:
+            rows += 1
+            if rows >= 3:
+                return True
+    return False
+
+
 def check_navigation(vm):
     """Reuse the same tab for a second, independent HTTPS origin and Back."""
     def transition(marker, name, reference, timeout):
         start = time.monotonic()
         tail = bytearray()
+        titled = False
+        painted = False
         try:
             while time.monotonic() - start < timeout:
                 if select.select([vm.process.stdout], [], [], .4)[0]:
@@ -613,20 +629,25 @@ def check_navigation(vm):
                     del tail[:-96000]
                 if any(m in tail for m in (b"native exit", b"User fault", b"Halted.")):
                     break
-                if marker not in tail:
+                titled |= marker in tail
+                if not titled:
                     continue
-                # A changed title alone could be a pending navigation. Require
-                # the body of the new page to differ substantially as well.
+                # Firefox can keep painting the previous document under the
+                # new title. Even a late font/layout change in the old page
+                # can exceed the pixel delta. Check two consecutive paints
+                # and return the actual validated sample as the reference.
                 frame = client_pixels(*vm.screenshot())
                 pixels = frame[800*150*3:800*500*3:15]
-                if ((name != "firefox-back" or example_body(frame)) and
-                        sum(x < 100 for x in pixels) > 120 and
-                        sum(abs(x-y) > 30 for x, y in zip(pixels, reference)) > 2500):
-                    time.sleep(4)
+                links = archive_links(frame)
+                body = links if name == "firefox-second" else not links and example_body(frame)
+                ready = (body and sum(x < 100 for x in pixels) > 120 and
+                         sum(abs(x-y) > 30 for x, y in zip(pixels, reference)) > 2500)
+                if ready and painted:
                     print(name, "page transition after", round(time.monotonic()-start, 1), "seconds")
-                    return client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
+                    return pixels
+                painted = ready
                 time.sleep(.5)
-            print("Cross-site change, expected title observed:", marker in tail)
+            print("Cross-site change, expected title observed:", titled)
             errors = [line[:220] for line in tail.splitlines() if
                       any(t in line.lower() for t in (b"abort", b"fault", b"crash",
                           b"exhaust", b"fatal", b"assert", b"allocation failed",
