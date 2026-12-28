@@ -102,16 +102,39 @@ static void stop(pid_t pid)
 
 /* Only events routed by the desktop to this one surface reach XTEST.
  * The server has no physical input device or framebuffer descriptor. */
+/* This private X server has no window manager. Give a normal top-level
+   the click, preserving focus inside its existing child widgets. */
+static void focus_pointer_window(Display *d);
+
 static int input(Display *d, int fd)
 {
     struct input_event ev[64];
     ssize_t n = read(fd, ev, sizeof ev);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     if (n <= 0 || n % sizeof ev[0]) return 1;
-    static int x, y;
+    static int x, y, dropped;
+    static unsigned char down[256], pressed[4];
     for (int i = 0; i < n / (ssize_t)sizeof ev[0]; ++i) {
         struct input_event e = ev[i];
         if (e.type == EV_SYN && e.code == SYN_CONFIG) return 1;
+        if (e.type == EV_SYN && e.code == SYN_DROPPED) {
+            /* The writer inserts SYN_REPORT before the next intact packet.
+               Drop uncertain transitions, including a lost key-up. */
+            for (unsigned j = 1; j < 4; ++j) if (pressed[j]) {
+                XTestFakeButtonEvent(d, j, False, CurrentTime);
+                pressed[j] = 0;
+            }
+            for (unsigned j = 8; j < 256; ++j) if (down[j]) {
+                XTestFakeKeyEvent(d, j, False, CurrentTime);
+                down[j] = 0;
+            }
+            dropped = 1;
+            continue;
+        }
+        if (dropped) {
+            if (e.type == EV_SYN && e.code == SYN_REPORT) dropped = 0;
+            continue;
+        }
         if (e.type == EV_ABS && e.code == ABS_X) x = e.value;
         if (e.type == EV_ABS && e.code == ABS_Y) y = e.value;
         if (e.type == EV_SYN && e.code == SYN_REPORT)
@@ -119,9 +142,14 @@ static int input(Display *d, int fd)
         if (e.type == EV_KEY) {
             unsigned button = e.code == BTN_LEFT ? 1 : e.code == BTN_MIDDLE ? 2 :
                               e.code == BTN_RIGHT ? 3 : 0;
-            if (button) XTestFakeButtonEvent(d, button, !!e.value, CurrentTime);
-            else if (e.code && e.code <= 247)
-                XTestFakeKeyEvent(d, e.code + 8, !!e.value, CurrentTime);
+            if (button) {
+                if (button == 1 && e.value == 1) focus_pointer_window(d);
+                if (XTestFakeButtonEvent(d, button, !!e.value, CurrentTime))
+                    pressed[button] = !!e.value;
+            } else if (e.code && e.code <= 247) {
+                if (XTestFakeKeyEvent(d, e.code + 8, !!e.value, CurrentTime))
+                    down[e.code + 8] = !!e.value;
+            }
         }
         if (e.type == EV_REL && e.code == REL_WHEEL) {
             unsigned button = e.value > 0 ? 4 : 5;
@@ -139,6 +167,46 @@ static int (*old_x_error)(Display *, XErrorEvent *);
 static int stale_window(Display *d, XErrorEvent *e)
 {
     return e->error_code == BadWindow ? 0 : old_x_error(d, e);
+}
+
+/* A client can unmap a pop-up between the pointer query and the
+   focus request. Only an unviewable focus target can cause this BadMatch. */
+static int focus_error(Display *d, XErrorEvent *e)
+{
+    if (e->error_code == BadMatch && e->request_code == 42) return 0; /* SetInputFocus */
+    return stale_window(d, e);
+}
+
+static void focus_pointer_window(Display *d)
+{
+    Window root = DefaultRootWindow(d), r, child;
+    int x, y, wx, wy;
+    unsigned mask;
+    if (!XQueryPointer(d, root, &r, &child, &x, &y, &wx, &wy, &mask) || !child) return;
+    old_x_error = XSetErrorHandler(focus_error);
+    XWindowAttributes attr;
+    if (XGetWindowAttributes(d, child, &attr) && attr.class == InputOutput &&
+        attr.map_state == IsViewable && !attr.override_redirect) {
+        XWMHints *hints = XGetWMHints(d, child);
+        int accept = !hints || !(hints->flags & InputHint) || hints->input;
+        if (hints) XFree(hints);
+        Window focus;
+        int revert;
+        XGetInputFocus(d, &focus, &revert);
+        for (int n = 0; n < 64 && focus != None && focus != PointerRoot &&
+             focus != root && focus != child; ++n) {
+            Window parent, *children = NULL;
+            unsigned count;
+            if (!XQueryTree(d, focus, &r, &parent, &children, &count)) break;
+            if (children) XFree(children);
+            focus = parent;
+        }
+        XRaiseWindow(d, child);
+        if (accept && focus != child)
+            XSetInputFocus(d, child, RevertToPointerRoot, CurrentTime);
+    }
+    XSync(d, False);
+    XSetErrorHandler(old_x_error);
 }
 
 #ifdef NATIVE_DIAGNOSTICS
@@ -204,7 +272,9 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
             Window w = children[i];
             XWindowAttributes a;
             if (!XGetWindowAttributes(d, w, &a) || a.map_state != IsViewable ||
-                a.class != InputOutput || a.width < 450 || a.height < 270) continue;
+                a.class != InputOutput || a.width < 450 || a.height < 270 ||
+                a.x < 0 || a.y < 0 || a.x + a.width + 2 * a.border_width > DESKTOP_W ||
+                a.y + a.height + 2 * a.border_width > DESKTOP_H) continue;
             if (!login_title(d, w, title) && !login_title(d, w, XA_WM_NAME)) continue;
             /* Reject covered windows. XQueryTree lists bottom to top. */
             unsigned j;
@@ -231,12 +301,14 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
             if (light >= 80 && dark >= 6000 && blue >= 400) {
                 found = w;
                 if (previous != w) seen = 0;
-                if (++seen == 3)
-                    fprintf(stderr, "X11 Steam sign-in title and painted window %dx%d\n", a.width, a.height);
+                if (++seen >= 3)
+                    fprintf(stderr, "X11 Steam sign-in title and painted window %dx%d frame %u\n",
+                            a.width, a.height, surface->sequence);
                 break;
             }
         }
     }
+    if (!found) seen = 0;
     previous = found;
     if (children) XFree(children);
     XSync(d, False);
@@ -325,6 +397,10 @@ static void stop_group(pid_t leader)
     while (waitpid(leader, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+#ifdef USHERB_SRT_AUDIT
+#include "../tests/x_input.inc"
+#endif
+
 static int application(Display *d, struct desktop_surface *s, int fd, int steam)
 {
     int event, error, maj, min;
@@ -332,10 +408,19 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         fputs("XTEST extension unavailable\n", stderr);
         return 1;
     }
+#ifdef USHERB_SRT_AUDIT
+    if (test_requested && !dropped_events(d)) return 1;
+#endif
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
         if (setpgid(0, 0)) { perror("X client process group"); _exit(126); }
+#ifdef USHERB_SRT_AUDIT
+        if (test_requested) {
+            close(ConnectionNumber(d));
+            _exit(input_client());
+        }
+#endif
         if (steam)
             execl("/usr/bin/steam-probe", "steam-probe", "--run", NULL);
         else
@@ -445,6 +530,8 @@ int main(int argc, char **argv)
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
 #ifdef USHERB_SRT_AUDIT
+    test_requested = window && !steam && !strcmp(argv[2], "xclock") &&
+                     getenv("USHERB_X11_INPUT_TEST") != NULL;
     int probe_client = argc == 2 && !strcmp(argv[1], "--steamrt-client");
     int probe = probe_client || (argc == 2 && !strcmp(argv[1], "--steamrt-probe"));
     if (probe) {

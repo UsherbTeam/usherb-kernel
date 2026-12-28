@@ -75,8 +75,7 @@ struct vm_state {
     int compat, direct_loader, dumpable;
 #ifdef NATIVE_DIAGNOSTICS
     struct moz_image moz[3];
-    unsigned shared_full, recent_text;
-    struct code_interval { uint32_t first, pages, library; } text[160];
+    unsigned shared_full;
 #endif
 #endif
 };
@@ -1527,13 +1526,21 @@ static long placement(word hint, word count, word flags)
    then overlays its PT_LOAD segments and anonymous BSS with MAP_FIXED.
    No file storage or supervisor mapping is ever exposed directly to ring 3. */
 #if defined(NATIVE_DIAGNOSTICS) && defined(NATIVE_DESKTOP)
+/* This is a bounded diagnostic history, never part of a page-table
+   allocation. Do not inflate the fixed per-process directory slab. */
+enum { DIAGNOSTIC_TEXT = 1024 };
+static struct code_interval {
+    uint32_t owner, first, pages, library;
+} code_history[DIAGNOSTIC_TEXT];
+static unsigned recent_text, text_generation[RUNTIME_SLOTS], next_generation_id;
+
 static void diagnostic_text(word addr, word bytes, int fd)
 {
     if (!bytes || !process_mntns()) return;
     extern unsigned vfs_diag_library(int);
-    unsigned index = maps.recent_text++ % 160;
-    maps.text[index] = (struct code_interval){
-        addr / PAGE, (bytes + PAGE - 1) / PAGE, vfs_diag_library(fd)
+    unsigned index = recent_text++ % DIAGNOSTIC_TEXT;
+    code_history[index] = (struct code_interval){
+        text_generation[VM_SLOT], addr / PAGE, (bytes + PAGE - 1) / PAGE, vfs_diag_library(fd)
     };
 }
 
@@ -1541,9 +1548,9 @@ static void diagnostic_trap(word pc, unsigned vector, unsigned error, word addre
 {
     extern void process_vm_trap(unsigned, unsigned, unsigned, unsigned);
     unsigned library = 0;
-    for (unsigned i = 0; i < 160 && i < maps.recent_text; ++i) {
-        const struct code_interval *r = &maps.text[(maps.recent_text - 1 - i) % 160];
-        if (pc / PAGE - r->first < r->pages) {
+    for (unsigned i = 0; i < DIAGNOSTIC_TEXT && i < recent_text; ++i) {
+        const struct code_interval *r = &code_history[(recent_text - 1 - i) % DIAGNOSTIC_TEXT];
+        if (r->owner == text_generation[VM_SLOT] && pc / PAGE - r->first < r->pages) {
             library = r->library ? r->library : 254;
             break;
         }
@@ -2838,6 +2845,7 @@ void runtime_init(void)
 #ifdef NATIVE_DIAGNOSTICS
     memset(maps.moz, 0, sizeof maps.moz);
     maps.shared_full = 0;
+    text_generation[VM_SLOT] = ++next_generation_id;
 #endif
 #else
     runtime_unmap_shared();
@@ -3011,6 +3019,7 @@ int runtime_fork(unsigned slot, int child_pid, word clear_tid, int share_vm)
     child->memory = maps;
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
     child->memory.shared_full = 0;
+    text_generation[target] = ++next_generation_id;
 #endif
     if (maps.fb_length) memcpy(child->pixels, parent->pixels, sizeof child->pixels);
     for (unsigned i = 0; i < SHM_SLOTS; ++i) {

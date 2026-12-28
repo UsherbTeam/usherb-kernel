@@ -1768,6 +1768,26 @@ static void present_cursor(int scene_changed)
     cursor_patch(mx, my, 1);
 }
 
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+/* A successful XGetImage is not proof of desktop visibility. Associate
+   the stable, fully presented top surface with the X11 observer without
+   copying any login pixels into the test log. */
+static void show_steam_frame(void)
+{
+    static uint32_t previous_sequence;
+    int id = LOCAL_APPS + NATIVE_STEAM;
+    struct native_window *w = &native[NATIVE_STEAM];
+    if (menu || top_win() != id || (u2 && u2_action() >= 0) ||
+        guest[NATIVE_STEAM].state != YDE_CONNECTED || linux_status(NATIVE_STEAM) ||
+        !w->surface || w->withdrawn || !w->sequence || (w->sequence & 1) ||
+        w->sequence == previous_sequence || win[id].x < 0 || win[id].y < 0 ||
+        win[id].x + win[id].w > W || win[id].y + win[id].h > H) return;
+    if (__atomic_load_n(&w->surface->sequence, __ATOMIC_ACQUIRE) != w->sequence) return;
+    previous_sequence = w->sequence;
+    fprintf(stderr, "YDE Steam frame %u\n", w->sequence);
+}
+#endif
+
 static void show(void)
 {
     ui_draw();
@@ -1776,6 +1796,9 @@ static void show(void)
     previous = pix;
     pix = tmp;
     presented = 1;
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+    show_steam_frame();
+#endif
 }
 
 #ifdef NATIVE_DESKTOP
@@ -1795,6 +1818,9 @@ static void show_client(int id)
         return; /* next completed frame will cause another update */
     for (int row = 0; row < APP_HEIGHT; ++row)
         present_row(w->x + 1, w->y + TITLE + 1 + row, APP_WIDTH, 1);
+#ifdef NATIVE_DIAGNOSTICS
+    if (i == NATIVE_STEAM) show_steam_frame();
+#endif
 }
 #endif
 

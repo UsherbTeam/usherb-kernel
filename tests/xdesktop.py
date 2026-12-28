@@ -5,12 +5,15 @@ import select
 import time
 from qt import save_frame
 from u2launcher import launcher_active, selected
-from windows import controls, crop
+from windows import controls, crop, pixel
 from yde import READY, key
 
 
-def launch(vm, slot):
-    vm.process.stdin.write(b"ushell2 1280x720\n")
+def launch(vm, slot, width=1280, height=720, input_test=False):
+    if input_test and slot != 5:
+        raise ValueError("The X11 input test may only run on the isolated X test target")
+    options = "USHERB_X11_INPUT_TEST=1 " if input_test else ""
+    vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
     data = bytearray()
@@ -29,20 +32,54 @@ def launch(vm, slot):
                     b"native exit /usr/bin/xclock" in data and label != "normal close"):
                 break
             w, h, frame = vm.screenshot()
-            if (w, h) == (1280, 720) and condition(frame):
+            if (w, h) == (width, height) and condition(frame):
                 return frame
             time.sleep(.25)
         save_frame(vm, "native-xclock-failed")
         raise AssertionError(f"X11 {label}: {data[-2000:]!r}")
 
-    base = wait("desktop", launcher_active)
+    base = wait("desktop", lambda frame: launcher_active(frame, width, height))
     key(vm, "f3")
     for row in range(slot + 1):
         if row:
             key(vm, "down")
-        wait("F3 selection", lambda f: selected(f, row))
+        wait("F3 selection", lambda f: selected(f, row, width, height))
     key(vm, "ret")
     return data, base, wait
+
+
+def run_input(vm, width, height):
+    """Drive the PS/2 devices. No keystrokes go to Steam or its sign-in UI."""
+    data, _, wait = launch(vm, 5, width, height, input_test=True)
+    cw, ch = (640, 480) if width == 800 else (800, 600)
+    left, top = (width - cw) // 2, (height - ch) // 2 + 36
+    x, y = left + 440 * cw // 800, top + 320 * ch // 600
+    wait("input target", lambda f: b"X11 input target ready" in data and
+         pixel(f, x - 10, y, width) == 0x22688f, 90)
+    mx, my = width - 80, height - 60
+    while (mx, my) != (x, y):
+        dx = max(-94, min(94, x - mx))
+        dy = max(-94, min(94, y - my))
+        vm.qmp("input-send-event", events=[
+            {"type": "rel", "data": {"axis": "x", "value": dx}},
+            {"type": "rel", "data": {"axis": "y", "value": dy}}])
+        mx += dx
+        my += dy
+        time.sleep(.14)
+    wait("cursor", lambda f: pixel(f, x, y, width) == 0x0b0c12 and
+         pixel(f, x + 1, y + 2, width) == 0xffffff)
+    for down in (True, False):
+        vm.qmp("input-send-event", events=[
+            {"type": "btn", "data": {"button": "left", "down": down}}])
+        time.sleep(.15)
+    wait("focus at 440,320", lambda f: b"X11 click and focus OK" in data)
+    key(vm, "q")
+    wait("key release and repaint", lambda f: b"X11 key press and release OK" in data and
+         pixel(f, x - 10, y, width) == 0x269151)
+    key(vm, "f4", "alt")
+    wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data and
+         pixel(f, x - 10, y, width) != 0x269151, 40)
+    print(f"X11 {width}x{height} PS/2 input, focus, recovery and desktop redraw OK", flush=True)
 
 
 def run_xclock(vm):

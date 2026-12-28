@@ -337,11 +337,21 @@ def steam_disk_logs(disk):
     return records
 
 
+def presented_steam_form(log):
+    """Match the same completed frame in the X11 server and the desktop."""
+    import re
+    if (b"X11 Steam sign-in title" not in log or b"X11 launcher wait status" in log or
+            b"native exit /usr/bin/steam " in log):
+        return False
+    shown = set(re.findall(rb"^YDE Steam frame ([0-9]+)\r?$", log, re.M))
+    form = rb"^X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame ([0-9]+)\r?$"
+    return any(s in shown and int(s) > 0 and not int(s) % 2 for s in re.findall(form, log, re.M))
+
+
 def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
     import re
-    form = rb"(?:^|\n)X11 Steam sign-in title and painted window [0-9]+x[0-9]+\r?\n"
     if download or reuse:
         # Both boots need a live X server and the same desktop environment.
         # No account data or simulated keyboard input inside the client.
@@ -363,7 +373,7 @@ def observe_steam(vm, download=False, reuse=False):
             monitor.sample(log)
         if (download or reuse) and b"X11 mapped window" in log:
             captured = True
-        if re.search(form, log):
+        if presented_steam_form(log):
             break
         if not select.select([vm.process.stdout], [], [], .25)[0]:
             continue
@@ -411,7 +421,7 @@ def observe_steam(vm, download=False, reuse=False):
         launches = steam_start_count(log)
         print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
-            if re.fullmatch(rb"(?:X11 mapped window|X11 Steam sign-in title and painted window) [0-9]+x[0-9]+", line):
+            if re.fullmatch(rb"(?:X11 mapped window [0-9]+x[0-9]+|X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
                 print("Steam stage", line.decode())
             elif line.startswith((b"User fault vector", b"X11 local peer verified",
                                   b"X11 pathname peer verified", b"X11 server and pixel readback OK")):
@@ -475,8 +485,9 @@ def observe_steam(vm, download=False, reuse=False):
           (p, opt, -rc) for p, nr, rc, opt in events if nr == 0x7ff5).most_common(48))
     print("Runtime setup failures", [(p, nr, status, opt) for p, nr, status, opt in events
           if nr in (157, 317, 272, 308, 155, 165, 442, 166) and -4096 < status < 0][-24:])
-    ordered = iter(kind for pid, kind in stages if kind != 5 or pid not in statuses)
-    signin = all(k in ordered for k in (10, 4, 2, 3, 1, 5)) and bool(re.search(form, log))
+    ordered = iter(kind for pid, kind in stages if kind not in (1, 5) or pid not in statuses)
+    signin = all(k in ordered for k in (10, 4, 2, 3, 1, 5)) and presented_steam_form(log)
+    print("Steam sign-in frame presented by desktop:", presented_steam_form(log))
     print("Steam webhelper executed and painted sign-in window observed:", signin)
     if download and not signin:
         print("::warning::Steam sign-in window not confirmed by the live guest.")
@@ -1173,6 +1184,11 @@ if __name__ == "__main__":
             application("firefox", online=True)
         elif sys.argv[1:] == ["firefox-url"]:
             application("firefox", direct=True)
+        elif sys.argv[1:] in (["xinput"], ["xinput-small"]):
+            from xdesktop import run_input
+            size = (800, 600) if sys.argv[1] == "xinput-small" else (1280, 720)
+            with session() as vm:
+                run_input(vm, *size)
         elif sys.argv[1:] == ["xwindow"]:
             from xdesktop import run_xclock
             with session() as vm:
