@@ -329,9 +329,10 @@ def runtime_abi(events):
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
           [(p, opt, -rc & 31, int(bool(-rc & 32))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])
-    kinds = ("?", "wide", "shared", "partial", "range", "absent", "anon", "file")
+    kinds = ("?", "wide", "shared", "partial", "range", "absent", "anon", "file",
+             "home-rw", "home-ro", "sysv", "shm-open", "shm-pinned")
     print("SteamRT remap failures (backing, same/shrink/grow, flags, errno)", Counter(
-        (kinds[opt & 7], (opt >> 8) & 3, (opt >> 10) & 7, -rc)
+        (kinds[opt & 15], (opt >> 8) & 3, (opt >> 10) & 7, -rc)
         for _, nr, rc, opt in events if nr == 0x7f16).most_common(24))
     print("SteamRT socket options (set, level, option, errno)", Counter(
         (opt >> 15, opt >> 8 & 127, opt & 255, -rc)
@@ -1306,6 +1307,10 @@ if __name__ == "__main__":
             (MACHINE.parent / "hardlinks-ok").touch()
         elif sys.argv[1:] == ["mountns"]:
             with session() as vm:
+                inventory = vm.run("desktopuser /usr/bin/lspci -Dn; echo pci-rc=$?", "pci-rc=0")
+                if not any("0300: 15ad:0405" in line for line in inventory.splitlines()):
+                    raise AssertionError("lspci did not identify the VMware SVGA II adapter")
+                print("Guest lspci identified VMware SVGA II from sysfs")
                 vm.run("desktopuser /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0")
                 vm.run("if (echo 1 > /sys/devices/system/cpu/online) 2>/dev/null; then echo rw; "
                        "else echo readonly; fi", "readonly")

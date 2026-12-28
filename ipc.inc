@@ -325,6 +325,16 @@ int vfs_shm_range(int id, unsigned long physical, unsigned long length)
 }
 
 #ifdef NATIVE_DESKTOP
+#ifdef NATIVE_DIAGNOSTICS
+unsigned vfs_shm_category(int id)
+{
+    if ((unsigned)id >= SHM_COUNT) return 2;
+    const struct shared_file *m = &ipc->shared[id];
+    if (m->home_node) return m->writer ? 8 : 9;
+    if (vfs_is_segment(id)) return 10;
+    return m->open ? 11 : 12;
+}
+#endif
 static unsigned home_mapped;
 static void segment_detach(unsigned slot);
 #endif

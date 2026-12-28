@@ -26,6 +26,9 @@ int vfs_is_home(int fd);
 int vfs_is_tmpfs(int fd);
 int vfs_mount_noexec(int fd);
 unsigned long vfs_shm_key(int id, unsigned long physical);
+#if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
+unsigned vfs_shm_category(int id);
+#endif
 int vfs_shm_page_owner(unsigned long frame);
 /* A private copy must retain this restriction independently of its fd. */
 int vfs_memfd_noexec(int fd);

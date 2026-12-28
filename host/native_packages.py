@@ -218,7 +218,7 @@ def collect():
                  "install", "find", "xargs", "flock", "sort", "tr", "uniq", "wc",
                  "cp", "ln", "mv", "chmod", "sha256sum", "cmp", "tar", "xz",
                  "gzip", "bzip2", "zstd", "timeout", "date", "diff", "rmdir", "file",
-                 "mkfifo", "du", "getconf", "locale", "localedef", "nproc", "sleep", "true", "false", "test", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
+                 "mkfifo", "du", "getconf", "locale", "localedef", "lspci", "nproc", "sleep", "true", "false", "test", "unshare", "bwrap", "dbus-daemon", "dbus-send"):
         path = Path("/usr/bin") / name
         blob = volume.add(path)
         if not blob.startswith(b"\x7fELF\x02\x01"):
@@ -237,6 +237,12 @@ def collect():
     if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b"\x3e\0":
         raise ValueError("Expected the amd64 ldconfig from libc-bin")
     volume.add(ldconfig, "/sbin/ldconfig")
+    # Use the distribution's PCI names with the read-only sysfs inventory.
+    # No raw PCI configuration access or setpci in the guest.
+    for location in ("/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids"):
+        if Path(location).is_file():
+            volume.add(location, "/usr/share/misc/pci.ids")
+            break
     volume.add("/usr/share/misc/magic.mgc")
     volume.add("/usr/share/misc/magic.mgc", "/usr/lib/file/magic.mgc")
     # Steam's PATH is private. Leave the kernel's small built-ins intact

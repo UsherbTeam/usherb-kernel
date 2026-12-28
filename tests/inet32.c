@@ -96,6 +96,7 @@ int main(int argc, char **argv)
     CHECK(getuid() == 1000 && geteuid() == 1000);
     int local = argc == 2 && !strcmp(argv[1], "--offline");
     CHECK(local || argc == 1);
+    local_udp();
     local_tcp();
     batch(local);
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM,

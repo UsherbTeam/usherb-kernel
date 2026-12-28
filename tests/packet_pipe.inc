@@ -23,6 +23,17 @@ static void packet_pipe(void)
 
     int slots = fcntl(p[1], F_GETPIPE_SZ) / 4096;
     CHECK(slots >= 2 && slots <= 1024);
+    CHECK(fcntl(p[1], F_SETPIPE_SZ, 4097) == 8192);
+    CHECK(fcntl(p[0], F_GETPIPE_SZ) == 8192);
+    CHECK(write(p[1], "I", 1) == 1 && write(p[1], "J", 1) == 1);
+    CHECK(fcntl(p[0], F_SETPIPE_SZ, 1) == -1 && errno == EBUSY);
+    CHECK(read(p[0], b, 2) == 1 && *b == 'I');
+    CHECK(fcntl(p[0], F_SETPIPE_SZ, 0) == 4096);
+    CHECK(write(p[1], "K", 1) == -1 && errno == EAGAIN);
+    CHECK(fcntl(p[1], F_SETPIPE_SZ, slots * 4096) == slots * 4096);
+    CHECK(write(p[1], "K", 1) == 1);
+    CHECK(read(p[0], b, 2) == 1 && *b == 'J');
+    CHECK(read(p[0], b, 2) == 1 && *b == 'K');
     for (int i = 0; i < slots; ++i) CHECK(write(p[1], "x", 1) == 1);
     struct pollfd out = {p[1], POLLOUT, 0};
     CHECK(poll(&out, 1, 0) == 0 && write(p[1], "z", 1) == -1 && errno == EAGAIN);

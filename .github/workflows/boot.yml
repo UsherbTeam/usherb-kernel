@@ -25,6 +25,8 @@ jobs:
           "$RUNNER_TEMP/stall"
           gcc -std=c11 -DNATIVE_DESKTOP -Os -Wall -Wextra -Werror tests/tcptimers.c -o "$RUNNER_TEMP/tcptimers"
           "$RUNNER_TEMP/tcptimers"
+          gcc -std=c11 -O2 -Wall -Wextra -Werror tests/pci_inventory.c -o "$RUNNER_TEMP/pci-test"
+          "$RUNNER_TEMP/pci-test"
       - name: Read kernel release
         id: release
         run: |

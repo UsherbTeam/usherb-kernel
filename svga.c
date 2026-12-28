@@ -58,6 +58,10 @@ static uint32_t pci_read(unsigned address, unsigned offset) {
     return in32(PCI_DATA);
 }
 
+#ifdef NATIVE_DESKTOP
+#include "pci_enum.inc"
+#endif
+
 #ifdef USHERB_SVGA_TEST
 static void pci_command(unsigned address, uint16_t command);
 #else

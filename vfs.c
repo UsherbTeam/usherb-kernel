@@ -61,7 +61,7 @@ enum { NPIPE = 16, PIPE_SIZE = 65536 };
 enum { PIPE_CHUNK = 4096, PIPE_SLOTS = PIPE_SIZE / PIPE_CHUNK, PACKET_END = 0x8000 };
 struct pipe_chunks {
     uint16_t size[PIPE_SLOTS], offset;
-    unsigned char head, used;
+    unsigned char head, used, limit;
 };
 struct channel {
     unsigned readers, writers;
@@ -213,21 +213,26 @@ enum { SYSFS_DEV = 11 };
 static const char cpu_list[] = "0\n";
 static const struct sysfs_entry {
     const char *path, *value;
-} sysfs_entries[] = {
+} sysfs_base[] = {
     { "/sys", NULL },
     { "/sys/devices", NULL },
     { "/sys/devices/system", NULL },
     { "/sys/devices/system/cpu", NULL },
     { "/sys/devices/system/cpu/online", cpu_list },
     { "/sys/devices/system/cpu/possible", cpu_list },
-    { "/sys/devices/system/cpu/present", cpu_list }
+    { "/sys/devices/system/cpu/present", cpu_list },
+    { "/sys/bus", NULL },
+    { "/sys/bus/pci", NULL },
+    { "/sys/bus/pci/devices", NULL }
 };
+#include "pci_sysfs.inc"
 
 static int sysfs_tree(const char *p) { return beneath(p, "/sys"); }
 
 static const struct sysfs_entry *sysfs_find(const char *p)
 {
-    for (unsigned i = 0; i < COUNT(sysfs_entries); ++i)
+    if (!sysfs_count) sysfs_initialize();
+    for (unsigned i = 0; i < sysfs_count; ++i)
         if (EQ(p, sysfs_entries[i].path)) return &sysfs_entries[i];
     return NULL;
 }
@@ -265,7 +270,7 @@ static int sysfs_list(const char *p, void (*emit)(const char *, int))
 {
     int kind = sysfs_kind(p);
     if (kind != DIR_NODE) return kind < 0 ? kind : -ENOTDIR;
-    for (unsigned i = 1; i < COUNT(sysfs_entries); ++i) {
+    for (unsigned i = 1; i < sysfs_count; ++i) {
         const struct sysfs_entry *e = &sysfs_entries[i];
         const char *name = sysfs_child(p, e);
         if (!name) continue;
@@ -379,7 +384,8 @@ static short file_poll(struct file *f, short events)
             if (hung) ready |= HUP;
         }
         if (f->flags & 3) {
-            if (ipc->chunks[q - ipc->pipes].used < PIPE_SLOTS)
+            const struct pipe_chunks *chunks = &ipc->chunks[q - ipc->pipes];
+            if (chunks->used < chunks->limit)
                 ready |= events & (OUT | WRNORM);
             if (!q->readers) ready |= ERR;
         }
@@ -623,7 +629,7 @@ static int make_pipe(unsigned long addr, unsigned flags)
 #endif
         if (q->readers || q->writers) continue;
         q->head = q->length = 0;
-        ipc->chunks[i] = (struct pipe_chunks){0};
+        ipc->chunks[i] = (struct pipe_chunks){ .limit = PIPE_SLOTS };
         pair[0] = pipe_end(q, flags & ~PACKET_PIPE);
         if (pair[0] < 0) return pair[0];
         pair[1] = pipe_end(q, flags | 1);
@@ -657,7 +663,7 @@ static long pipe_io(struct file *f, const struct vector *iov, size_t iovlen,
                 done = part;
             }
         }
-        while (done < count && c->used < PIPE_SLOTS) {
+        while (done < count && c->used < c->limit) {
             size_t n = count - done;
             if (n > PIPE_CHUNK) n = PIPE_CHUNK;
             c->size[(c->head + c->used) % PIPE_SLOTS] =
@@ -675,7 +681,7 @@ static long pipe_io(struct file *f, const struct vector *iov, size_t iovlen,
     } else {
         if (!q->length) return q->writers ? would_block(f, 0) : 0;
         struct pipe_chunks *c = &ipc->chunks[q - ipc->pipes];
-        int full = c->used == PIPE_SLOTS;
+        int full = c->used == c->limit;
         size_t copied = 0, discarded = 0;
         while (copied < count && c->used) {
             unsigned n = c->size[c->head];
@@ -701,7 +707,7 @@ static long pipe_io(struct file *f, const struct vector *iov, size_t iovlen,
         }
         count = copied;
         queue_vectors(q, iov, iovlen, count, 0);
-        if (full && c->used < PIPE_SLOTS) ++ipc->pipe_wakes[q - ipc->pipes].output;
+        if (full && c->used < c->limit) ++ipc->pipe_wakes[q - ipc->pipes].output;
         queue_consume(q, count + discarded);
     }
     return count;
@@ -730,7 +736,23 @@ static int control(int fd, int cmd, int arg)
     case 1: return current.fd[fd].cloexec;
     case 2: current.fd[fd].cloexec = arg & 1; return 0;
     case 1033: case 1034: return shm_control(f, cmd, arg);
-    case 1032: return f->kind == PIPE_NODE ? PIPE_SIZE : -EINVAL; /* F_GETPIPE_SZ */
+    case 1031: case 1032: { /* Linux fs/pipe.c: F_SETPIPE_SZ, F_GETPIPE_SZ */
+        if (f->kind != PIPE_NODE || (f->flags & PATH_ONLY)) return -EBADF;
+        unsigned index = f->pipe - ipc->pipes;
+        struct pipe_chunks *c = &ipc->chunks[index];
+        if (cmd == 1032) return c->limit * PIPE_CHUNK;
+        unsigned bytes = (unsigned)arg;
+        if (bytes > (1U << 31)) return -EINVAL;
+        if (bytes > PIPE_SIZE) return -EPERM;
+        unsigned slots = 1;
+        while (slots * PIPE_CHUNK < bytes) slots *= 2;
+        if (slots < c->used) return -EBUSY;
+        /* The physical rings stay fixed. Only the admission limit
+         * changes, so queued packets survive a wrap or resize intact. */
+        if (c->used == c->limit && slots > c->limit) ++ipc->pipe_wakes[index].output;
+        c->limit = slots;
+        return slots * PIPE_CHUNK;
+    }
     case 3: return f->flags;
     case 4:
         if (f->flags & PATH_ONLY) return -EBADF;
@@ -1916,7 +1938,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         s.mode = entry->value ? 0100444 : 0040555;
         s.links = entry->value ? 1 : 2;
         if (!entry->value)
-            for (unsigned i = 1; i < COUNT(sysfs_entries); ++i)
+            for (unsigned i = 1; i < sysfs_count; ++i)
                 if (!sysfs_entries[i].value && sysfs_child(p, &sysfs_entries[i])) ++s.links;
         s.size = entry->value ? 4096 : 0;
         s.blksize = 4096;

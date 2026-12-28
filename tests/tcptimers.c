@@ -116,6 +116,51 @@ static void namespace_transport(void)
     puts("per-namespace TCP, UDP and NIC isolation OK");
 }
 
+static void datagram_transport(void)
+{
+    reset();
+    const byte one[] = {127,0,0,1}, two[] = {127,0,0,2}, any[] = {0,0,0,0};
+    const byte remote[] = {192,0,2,9};
+    int a = inet_open(DGRAM), b = inet_open_namespace(DGRAM, 321);
+    int c = inet_open_namespace(DGRAM, 321), d = inet_open_namespace(DGRAM, 321);
+    CHECK(a >= 0 && b >= 0 && c >= 0 && d >= 0);
+    CHECK(!inet_bind(a, one, 31204) && !inet_bind(b, any, 31204));
+    CHECK(!inet_bind(c, two, 31205));
+    CHECK(!find_client(DGRAM, 31204, remote, 53));
+    CHECK(inet_send(c, "x", 1, remote, 53) == -101);
+    CHECK(!inet_connect(c, one, 31204));
+    CHECK(!inet_connect(b, two, 31205));
+    CHECK(inet_send(d, "wrong", 5, one, 31204) == 5);
+    CHECK(!(inet_events(b) & IN));
+    CHECK(inet_send(c, "ping", 4, NULL, 0) == 4);
+    CHECK(!(inet_events(a) & IN) && (inet_events(b) & IN));
+    inet_invalidate();
+    unsigned port;
+    byte addr[4];
+    char data[8];
+    CHECK(inet_recv(b, data, 2, addr, &port, 2 | 32) == 4 && !memcmp(data, "pi", 2));
+    CHECK(!memcmp(addr, two, 4) && port == 31205);
+    CHECK(inet_recv(b, data, 8, NULL, NULL, 0) == 4 && !memcmp(data, "ping", 4));
+    for (unsigned i = 0; i < QUEUE + 1; ++i)
+        CHECK(inet_send(b, NULL, 0, NULL, 0) == 0);
+    CHECK(inet_generation(c, 0) == QUEUE);
+    for (unsigned i = 0; i < QUEUE; ++i)
+        CHECK(inet_recv(c, data, 8, NULL, NULL, 0) == 0);
+    CHECK(inet_recv(c, data, 8, NULL, NULL, 0) == -11);
+    inet_close(b);
+    CHECK(inet_recverr(c, 1) == 1);
+    CHECK(inet_send(c, "late", 4, NULL, 0) == 4 && (inet_events(c) & ERR));
+    struct inet_report r;
+    CHECK(!inet_report(c, &r) && r.error == 111 && r.code == 3 && r.port == 31204);
+    CHECK(!memcmp(r.destination, one, 4) && inet_error(c) == 0);
+    CHECK(!(inet_events(a) & IN));
+    inet_close(c);
+    inet_close(d);
+    inet_close(a);
+    CHECK(!clients && !sends);
+    puts("guest-only UDP, namespaces, peer filter, error queue and DHCP isolation OK");
+}
+
 static void local_transport(void)
 {
     reset();
@@ -185,6 +230,7 @@ int main(void)
 {
     tcp_stats();
     namespace_transport();
+    datagram_transport();
     local_transport();
     reset();
     flow.tcp.keepalive = 1;

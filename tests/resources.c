@@ -299,6 +299,7 @@ int main(int argc, char **argv)
     desktop_channels();
     shared();
     sem_waiters();
+    local_udp();
     local_tcp();
     fork_threads();
     int pfd[2];

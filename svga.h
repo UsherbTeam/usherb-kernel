@@ -4,6 +4,16 @@
 
 #include <stdint.h>
 
+#ifdef NATIVE_DESKTOP
+/* Read-only PCI identity snapshot for the guest's sysfs view. */
+struct pci_identity {
+    unsigned short bdf;
+    unsigned short subsystem_valid;
+    uint32_t id, class_revision, subsystem;
+};
+unsigned pci_inventory(struct pci_identity *list, unsigned capacity);
+#endif
+
 struct svga_info {
     uintptr_t vram, fifo;
     unsigned fifo_bytes, vram_bytes;

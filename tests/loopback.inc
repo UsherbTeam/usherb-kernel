@@ -6,6 +6,42 @@
 #include <sys/epoll.h>
 #include <sys/wait.h>
 
+static void local_udp(void)
+{
+    struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct sockaddr_in peer, name;
+    int a = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int b = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    CHECK(a >= 0 && b >= 0 && !bind(a, (struct sockaddr *)&local, sizeof local));
+    socklen_t len = sizeof local;
+    CHECK(!getsockname(a, (struct sockaddr *)&local, &len) && local.sin_port);
+    CHECK(!connect(b, (struct sockaddr *)&local, sizeof local));
+    len = sizeof name;
+    CHECK(!getsockname(b, (struct sockaddr *)&name, &len));
+    CHECK(name.sin_port && name.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.fd = a};
+    CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, a, &event));
+    CHECK(send(b, "packet", 6, 0) == 6);
+    CHECK(epoll_wait(ep, &event, 1, 0) == 1 && event.data.fd == a);
+    CHECK(!epoll_wait(ep, &event, 1, 0));
+    CHECK(send(b, "", 0, 0) == 0 && epoll_wait(ep, &event, 1, 0) == 1);
+    char data[8];
+    len = sizeof peer;
+    CHECK(recvfrom(a, data, 2, MSG_PEEK | MSG_TRUNC, (struct sockaddr *)&peer, &len) == 6);
+    CHECK(!memcmp(data, "pa", 2) && peer.sin_port == name.sin_port &&
+          peer.sin_addr.s_addr == name.sin_addr.s_addr && len == sizeof peer);
+    CHECK(recv(a, data, 3, 0) == 3 && !memcmp(data, "pac", 3));
+    CHECK(!recv(a, data, sizeof data, 0) && recv(a, data, sizeof data, 0) == -1 && errno == EAGAIN);
+    CHECK(sendto(a, "reply", 5, 0, (struct sockaddr *)&peer, len) == 5);
+    CHECK(recv(b, data, sizeof data, 0) == 5 && !memcmp(data, "reply", 5));
+    CHECK(!close(ep) && !close(a));
+    CHECK(send(b, "!", 1, 0) == 1);
+    CHECK(recv(b, data, sizeof data, 0) == -1 && errno == ECONNREFUSED);
+    CHECK(!close(b));
+    puts("UDP loopback, peer address, edge-triggered packets and truncation OK");
+}
+
 static void local_tcp(void)
 {
     struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };

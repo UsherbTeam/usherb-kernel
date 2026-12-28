@@ -180,7 +180,10 @@ static int exec_child(int signal_fd)
     CHECK(identity());
     CHECK(probe_exec(-1, "", AT_EMPTY_PATH) == -1 && errno == EBADF);
     int fd = memfd_create("normal-limit", MFD_CLOEXEC);
-    CHECK(fd >= 0 && ftruncate(fd, (16 << 20) + 1) == -1 && errno == EFBIG);
+    /* The shared IPC ceiling is independent of the approved executable
+     * snapshot sizes and SHA-256 checks below. */
+    CHECK(fd >= 0 && !ftruncate(fd, 32 << 20));
+    CHECK(ftruncate(fd, (32 << 20) + 1) == -1 && errno == EFBIG);
     CHECK(!close(fd));
     fd = open(PROBE, O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0 && probe_exec(fd, "", AT_EMPTY_PATH) == -1 && errno == EACCES);

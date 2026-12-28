@@ -1766,7 +1766,8 @@ unsigned runtime_remap_kind(word addr, word bytes)
 {
     if (wide_address(addr)) return 1;
     word i = shm_slot(addr);
-    if (i < SHM_SLOTS) return full_shm_length(&maps.shared[i], bytes) ? 2 : 3;
+    if (i < SHM_SLOTS) return full_shm_length(&maps.shared[i], bytes) ?
+            vfs_shm_category(maps.shared[i].id) : 3;
     if (!native_range(addr, bytes)) return 4;
     volatile word *p = leaf(addr);
     if (!p || !(MODE(*p) & ALLOCATED)) return 5;

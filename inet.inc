@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by net.c. One CPU, no blocking on the wire and no user pointers
    retained across calls. Client unicast over the NIC (MTU 1500) and
-   guest-local TCP listeners. No incoming network servers or fragments. */
+   guest-local TCP/UDP. No incoming TCP network servers or fragments. */
 #include "arch.h"
 
 enum {
@@ -39,6 +39,8 @@ struct client {
             struct packets in, out;
             struct inet_report errors[QUEUE];
             unsigned recverr, first_error, nerrors;
+            byte loop_ip[4]; /* only an explicit 127/8 source bind */
+            unsigned long readable;
         } udp;
         struct {
             /* output contains the unacknowledged prefix and then unsent
@@ -120,6 +122,14 @@ static void broken(struct client *s, int error)
     else s->udp.out.size = 0;
 }
 
+static const byte loop_source[4] = {127,0,0,1};
+
+static int udp_local(const struct client *s)
+{
+    return s->type == DGRAM && (s->udp.loop_ip[0] ||
+           (s->remote && s->peer.ip[0] == 127));
+}
+
 static void inet_invalidate(void)
 {
     inet_was_online = 0;
@@ -130,7 +140,7 @@ static void inet_invalidate(void)
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *s = &pool->slots[i];
         if (s->type && s->phase != FAILED && s->phase != LISTEN_LOCAL &&
-            s->phase != CONNECTED_LOCAL &&
+            s->phase != CONNECTED_LOCAL && !udp_local(s) &&
             (s->phase != IDLE || (s->type == DGRAM && s->udp.out.size)))
             broken(s, 101); /* ENETUNREACH */
     }
@@ -670,7 +680,8 @@ static struct client *find_client(unsigned type, unsigned port,
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *s = &pool->slots[i];
         if (s->netns || s->type != type || s->port != port || s->phase == LISTEN_LOCAL ||
-            s->phase == CONNECTED_LOCAL || (type == STREAM && s->tcp.loop_ip[0])) continue;
+            s->phase == CONNECTED_LOCAL || udp_local(s) ||
+            (type == STREAM && s->tcp.loop_ip[0])) continue;
         if (s->remote && (s->remote != remote || memcmp(ip, s->peer.ip, 4))) return NULL;
         return s;
     }
@@ -744,6 +755,7 @@ static void inet_input(unsigned n)
         d->port = read16(p);
         d->length = length - 8;
         memcpy(d->data, p + 8, d->length);
+        ++s->udp.readable;
     }
 }
 
@@ -976,11 +988,11 @@ int inet_bind(int id, const byte ip[4], unsigned port)
     if (!s) return -9;
     if (s->port || port > 65535) return -22;
     int specific = ip && read32(ip);
-    int loop = specific && s->type == STREAM && ip[0] == 127;
+    int loop = specific && ip[0] == 127;
     if (specific && !loop && (s->netns || !online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
     if (!port) port = ephemeral(s->type, s->netns);
     if (!port || port_busy(s->type, port, s->type == STREAM && s->tcp.reuse, s->netns)) return -98;
-    if (loop) memcpy(s->tcp.loop_ip, ip, 4);
+    if (loop) memcpy(s->type == STREAM ? s->tcp.loop_ip : s->udp.loop_ip, ip, 4);
     s->port = port;
     s->bound_ip = specific;
     return 0;
@@ -1034,7 +1046,12 @@ int inet_connect(int id, const byte ip[4], unsigned port)
         if (ip[0] == 127) return connect_local(s, ip, port);
         if (s->tcp.loop_ip[0]) return -101;
     }
-    if (s->netns || !reachable(ip)) return -101;
+    if (s->type == DGRAM && ip[0] == 127) {
+        if (s->bound_ip && !s->udp.loop_ip[0]) return -101;
+        /* Finish queued wire sends before changing the socket's route. */
+        if (s->udp.out.size) return -11;
+    } else if (s->netns || (s->type == DGRAM && s->udp.loop_ip[0]) || !reachable(ip))
+        return -101;
     if (!s->port) s->port = ephemeral(s->type, s->netns);
     if (!s->port) return -99;
     if (s->type == DGRAM && (s->remote != port || memcmp(ip, s->peer.ip, 4)))
@@ -1064,6 +1081,7 @@ int inet_name(int id, int peer, byte ip[4], unsigned *port)
     *port = peer ? s->remote : s->port;
     if (peer) memcpy(ip, s->peer.ip, 4);
     else if (s->type == STREAM && s->tcp.loop_ip[0]) memcpy(ip, s->tcp.loop_ip, 4);
+    else if (udp_local(s)) memcpy(ip, s->udp.loop_ip[0] ? s->udp.loop_ip : loop_source, 4);
     else if (s->bound_ip || s->remote) memcpy(ip, local, 4);
     else memset(ip, 0, 4);
     return 0;
@@ -1084,7 +1102,8 @@ int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned p
         }
         if (!port || port > 65535) return -22;
         if (len > DATAGRAM) return -90;
-        if (s->netns || !reachable(ip)) return -101;
+        if (ip[0] == 127) return send_udp_local(s, data, len, ip, port);
+        if (s->netns || udp_local(s) || !reachable(ip)) return -101;
         if (!s->port) s->port = ephemeral(DGRAM, s->netns);
         if (!s->port) return -11;
         struct datagram *d = enqueue(&s->udp.out);
