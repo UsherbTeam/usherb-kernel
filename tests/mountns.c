@@ -263,14 +263,14 @@ int main(void)
     char escape[256], alias[256];
     snprintf(alias, sizeof alias, "%s/alias", scratch);
     snprintf(escape, sizeof escape, "%s/escape", scratch);
-    char payload[256], link[256], outside[256], moved[256];
+    char payload[256], linkpath[256], outside[256], moved[256];
     snprintf(payload, sizeof payload, "%s/data", sample);
-    snprintf(link, sizeof link, "%s/link", sample);
+    snprintf(linkpath, sizeof linkpath, "%s/link", sample);
     snprintf(outside, sizeof outside, "%s/outside", sample);
     snprintf(moved, sizeof moved, "%s-moved", sample);
     write_all(payload, "runtime", O_CREAT | O_EXCL);
     CHECK(!symlink(payload, escape) && !link(payload, alias));
-    CHECK(!symlink("data", link));
+    CHECK(!symlink("data", linkpath));
     CHECK(!symlink("..", outside));
     int base = dir(sample);
     CHECK(!symlinkat("/usr" ELF_FILE, base, "elf"));
@@ -299,7 +299,7 @@ int main(void)
     CHECK(!unlink(alias) && !unlink(escape) && !unlink(state) && !rmdir(scratch));
     base = dir(sample);
     CHECK(!unlinkat(base, "elf", 0) && !unlinkat(base, "hidden", 0) && !close(base));
-    CHECK(!unlink(outside) && !unlink(link) && !unlink(payload));
+    CHECK(!unlink(outside) && !unlink(linkpath) && !unlink(payload));
     CHECK(!rename(sample, moved) && !rmdir(moved));
     close(pair[0]);
     close(proc);
