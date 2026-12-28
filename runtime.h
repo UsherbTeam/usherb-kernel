@@ -73,6 +73,7 @@ int runtime_queue_cancel(unsigned slot);
 int runtime_queue_async(unsigned group, unsigned thread, unsigned sig);
 int runtime_signalfd(unsigned long mask, struct child_info *out);
 int runtime_signal_ready(unsigned slot);
+int runtime_wait_mask(unsigned long set, unsigned long bytes, int packed);
 int runtime_deliver_signal(struct regs *frame);
 int runtime_sigreturn(struct regs *frame);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */

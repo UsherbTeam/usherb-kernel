@@ -26,8 +26,36 @@ static int dropped_events(Display *d)
            !(mask & (Button2Mask | ShiftMask | ControlMask));
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+/* Test row classification and rejection of ordinary single-button
+ * dialogs independently of the Steam launch. No X window or image. */
+static int layout_tests(void)
+{
+    uint32_t row[180];
+    unsigned char runs[360] = {0};
+    for (int i = 0; i < 180; ++i) row[i] = 0x0e141b;
+    if (login_strip(row, 180) != ROW_FIELD) return 0;
+    for (int i = 0; i < 180; ++i) row[i] = 0x212328;
+    if (login_strip(row, 180) != ROW_OTHER) return 0;
+    for (int i = 0; i < 180; ++i)
+        row[i] = 0x140094 + ((113 - i / 5) << 8);
+    if (login_strip(row, 180) != ROW_BUTTON) return 0;
+    memset(runs + 230, ROW_BUTTON, 45);
+    if (login_geometry(runs, 360, 630)) return 0;
+    memset(runs + 80, ROW_FIELD, 40);
+    if (login_geometry(runs, 360, 630)) return 0;
+    memset(runs + 147, ROW_FIELD, 40);
+    if (!login_geometry(runs, 360, 630)) return 0;
+    memset(runs + 230, ROW_OTHER, 45);
+    return !login_geometry(runs, 360, 630);
+}
+#endif
+
 static int input_client(void)
 {
+#ifdef NATIVE_DIAGNOSTICS
+    if (!layout_tests()) return 115;
+#endif
     Display *peer = XOpenDisplay(NULL);
     if (!peer || getuid() != DESKTOP_UID) return 101;
     Window root = DefaultRootWindow(peer);

@@ -375,6 +375,8 @@ static int login_title(Display *d, Window w, Atom atom)
     return matched;
 }
 
+#include "../tests/steam_layout.inc"
+
 static void observe_steam_windows(Display *d, const struct desktop_surface *surface)
 {
     static Window previous;
@@ -395,7 +397,7 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
                 a.class != InputOutput || a.width < 450 || a.height < 270 ||
                 a.x < 0 || a.y < 0 || a.x + a.width + 2 * a.border_width > DESKTOP_W ||
                 a.y + a.height + 2 * a.border_width > DESKTOP_H) continue;
-            if (!login_title(d, w, title) && !login_title(d, w, XA_WM_NAME)) continue;
+            int named = login_title(d, w, title) || login_title(d, w, XA_WM_NAME);
             /* Reject covered windows. XQueryTree lists bottom to top. */
             unsigned j;
             for (j = i + 1; j < count; ++j) {
@@ -408,19 +410,18 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
                     a.y < b.y + b.height + 2 * b.border_width) break;
             }
             if (j != count) continue;
-            /* Reject the updater. Only sample the form on the left,
-               never the QR code on the right. */
-            unsigned light = 0, dark = 0, blue = 0;
-            int x0 = a.x + a.border_width, y0 = a.y + a.border_width;
-            for (int y = y0; y < DESKTOP_H && y < y0 + a.height; y += 2)
-                for (int x = x0; x < DESKTOP_W && x < x0 + a.width / 2; x += 2) {
-                    unsigned rgb = surface->pixels[y * DESKTOP_W + x];
-                    unsigned red = rgb >> 16 & 255, green = rgb >> 8 & 255, b = rgb & 255;
-                    light += red > 180 && green > 180 && b > 180;
-                    dark += red < 80 && green < 90 && b < 110;
-                    blue += b > 155 && b > red + 70;
-                }
-            if (light >= 80 && dark >= 6000 && blue >= 400) {
+            int layout = login_layout(surface, a.x + a.border_width, a.y + a.border_width,
+                                      a.width, a.height);
+            /* A title alone may be an error dialog. An unidentified
+               form is diagnostic evidence only. Neither counts as login. */
+            static unsigned outcomes;
+            unsigned key = (named ? 2 : 0) | (layout ? 1 : 0);
+            if (!(outcomes & (1u << key))) {
+                outcomes |= 1u << key;
+                fprintf(stderr, "X11 Steam candidate %dx%d title %d geometry %d\n",
+                        a.width, a.height, named, layout);
+            }
+            if (named && layout) {
                 found = w;
                 if (previous != w) seen = 0;
                 if (++seen >= 3)

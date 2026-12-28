@@ -10,6 +10,9 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,6 +25,54 @@ _Static_assert(sizeof(struct signalfd_siginfo) == 128, "Linux wire size");
 #ifdef __x86_64__
 static volatile sig_atomic_t caught;
 static void handle(int sig) { caught = sig; }
+
+/* Linux ppoll/pselect and the Chromium zygote's blocked SIGCHLD. */
+static int masked_waits(void)
+{
+    sigset_t saved, block, pass, actual;
+    struct sigaction action = {.sa_handler = handle, .sa_flags = SA_RESTART}, old;
+    CHECK(!sigemptyset(&action.sa_mask));
+    CHECK(!sigaction(SIGCHLD, &action, &old));
+    CHECK(!sigemptyset(&block) && !sigaddset(&block, SIGCHLD));
+    CHECK(!sigprocmask(SIG_BLOCK, &block, &saved));
+    CHECK(!sigprocmask(SIG_SETMASK, NULL, &pass) && !sigdelset(&pass, SIGCHLD));
+    int pair[2], status;
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    struct pollfd p = {.fd = pair[0], .events = POLLIN};
+    struct timespec zero = {0}, limit = {2,0};
+    CHECK(syscall(SYS_ppoll, &p, 1, &zero, &pass, 4) < 0 && errno == EINVAL);
+    CHECK(syscall(SYS_ppoll, &p, 1, &zero, (void *)1, 8) < 0 && errno == EFAULT);
+    CHECK(!ppoll(&p, 1, &zero, &pass));
+    CHECK(!sigprocmask(SIG_SETMASK, NULL, &actual) && sigismember(&actual, SIGCHLD));
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = {.events = EPOLLIN};
+    CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, pair[0], &ev));
+    for (int i = 0; i < 4; ++i) {
+        caught = 0;
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            usleep(30000);
+            _exit(42);
+        }
+        int rc;
+        if (!i) rc = ppoll(&p, 1, &limit, &pass);
+        else if (i == 1) rc = pselect(0, NULL, NULL, NULL, &limit, &pass);
+        else if (i == 2) rc = epoll_pwait(ep, &ev, 1, 2000, &pass);
+        else rc = sigsuspend(&pass);
+        CHECK(rc == -1 && errno == EINTR && caught == SIGCHLD);
+        CHECK(!sigprocmask(SIG_SETMASK, NULL, &actual) && sigismember(&actual, SIGCHLD));
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    }
+    CHECK(write(pair[1], "B", 1) == 1);
+    CHECK(ppoll(&p, 1, NULL, &pass) == 1 && (p.revents & POLLIN));
+    CHECK(!sigprocmask(SIG_SETMASK, NULL, &actual) && sigismember(&actual, SIGCHLD));
+    CHECK(!close(ep) && !close(pair[0]) && !close(pair[1]));
+    CHECK(!sigaction(SIGCHLD, &old, NULL) && !sigprocmask(SIG_SETMASK, &saved, NULL));
+    caught = 0;
+    puts("guest masked ppoll, pselect, epoll_pwait and sigsuspend OK");
+    return 0;
+}
 #endif
 
 int main(void)
@@ -122,6 +173,7 @@ int main(void)
     CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
 
 #ifdef __x86_64__
+    CHECK(!masked_waits());
     /* Closing a descriptor must not swallow a blocked signal. */
     action.sa_handler = handle;
     CHECK(!sigaction(SIGUSR1, &action, NULL));

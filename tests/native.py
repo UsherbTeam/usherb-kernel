@@ -252,6 +252,10 @@ def runtime_abi(events):
           [(p, opt & 1023, opt >> 10, -rc,
             events[i+1][3] if i+1 < len(events) and events[i+1][:2] == (p, 0x7f09) else 0)
            for i, (p, nr, rc, opt) in enumerate(events) if nr == 0x7f08][-36:])
+    print("SteamRT masked ppoll (pid, errno, blocked)",
+          [(p, -rc, opt) for p, nr, rc, opt in events if nr == 0x7f0a][-20:])
+    print("SteamRT large reservations (pid, GiB rounded up, errno)",
+          [(p, opt, -rc) for p, nr, rc, opt in events if nr == 0x7f0b][-24:])
     # Decoder for vfs_diag_library(). A class is the last executable
     # file seen here by mmap, not a symbol or a stack trace.
     names = ["unknown", "libc.", "libc-", "ld-linux", "ld-2.",
@@ -330,7 +334,13 @@ def steam_issue(line):
                    "appid(steamsysinfo)", "appid(cefwebhelper)", "CefCrashReportingEnabled()",
                    "Failed to initialize CEF", "Missing X server", "The display server is missing",
                    "GPU process exited unexpectedly", "Failed to move to new namespace",
-                   "Failed to unshare", "No usable sandbox", "Check failed:",
+                   "Failed to unshare", "No usable sandbox", "Sending zygote magic failed",
+                   "rc >= 0 || errno == EINTR", "process.IsValid()", "boot_pid",
+                   "SendZygoteChildPing", "ReceiveFixedMessage", "zygote_pid",
+                   "ThreadHelpers::IsSingleThreaded", "DropAllCapabilities",
+                   "Credentials::MoveToNewUserNS", "ChrootToSafeEmptyDir",
+                   "Failed to initialize the V8 sandbox", "Failed to reserve",
+                   "Check failed:",
                    "Failed to launch zygote process", "Failed to receive boot message from zygote",
                    "Received invalid process ID for zygote", "Failed to receive hello message from zygote",
                    "Zygote process exited prematurely", "Zygote could not fork",
@@ -409,7 +419,10 @@ def steam_disk_logs(disk):
                        "gpu_process_host", "ozone_platform_x11", "browser_main_loop",
                        "process_singleton_posix", "process_linux", "partition_root", "v8_initializer",
                        "shared_memory_region_posix", "platform_shared_memory_region_posix",
-                       "network_service_instance_impl", "browser_main_runner_impl", "cef_main_runner")
+                       "network_service_instance_impl", "browser_main_runner_impl", "cef_main_runner",
+                       "zygote_communication_linux", "zygote_communication_linux_internal", "unix_domain_socket",
+                       "proc_util", "sandbox", "page_allocator", "partition_address_space",
+                       "platform-posix", "sandbox_seccomp_bpf_linux", "init_process_reaper")
             site = re.compile(r"(?:FATAL|ERROR):[^\r\n\]]{0,180}?\b(" + "|".join(origins)
                               + r")\.cc(?:\(|:)([0-9]{1,6})")
             sites = sorted(set(site.findall(out)))
@@ -513,7 +526,7 @@ def observe_steam(vm, download=False, reuse=False):
         launches = steam_start_count(log)
         print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
-            if re.fullmatch(rb"(?:X11 mapped window [0-9]+x[0-9]+|X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
+            if re.fullmatch(rb"(?:X11 Steam candidate [0-9]+x[0-9]+ title [01] geometry [01]|X11 mapped window [0-9]+x[0-9]+|X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
                 print("Steam stage", line.decode())
             elif line.startswith((b"User fault vector", b"X11 local peer verified",
                                   b"X11 pathname peer verified", b"X11 server and pixel readback OK")):

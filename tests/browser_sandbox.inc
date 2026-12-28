@@ -4,6 +4,7 @@
  * Covers credentials.cc, namespace_sandbox.cc and proc_util.cc. This
  * checks process isolation. It is not a browser or login test. */
 #include <sched.h>
+#include <poll.h>
 #include <linux/capability.h>
 
 static void id_line(const char *path, const char *line)
@@ -59,6 +60,10 @@ static int probe_zygote(void *arg)
     int channel = *(int *)arg;
     CHECK(getpid() == 1 && getppid() == 0);
     id_maps();
+    struct pollfd listening = {.fd = channel, .events = POLLIN};
+    unsigned long mask = 0;
+    struct timespec zero = {0, 0};
+    CHECK(!syscall(SYS_ppoll, &listening, 1, &zero, &mask, sizeof mask));
     CHECK(send(channel, "B", 1, MSG_NOSIGNAL) == 1);
     int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct stat s;

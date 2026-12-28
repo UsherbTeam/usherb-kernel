@@ -1289,18 +1289,37 @@ static long invoke(struct regs *r)
         return rc == BLOCKED && expired(&current) ? -11 : rc;
     }
 #endif
+#ifdef NATIVE_DESKTOP
+    case 130: /* rt_sigsuspend */
+        if (b != sizeof(word)) return -22;
+        if (!a) return -14;
+        rc = runtime_wait_mask(a, b, 0);
+        return rc ? rc : BLOCKED;
+#endif
     case 270: /* pselect6 */
+#ifdef NATIVE_DESKTOP
+        if ((rc = runtime_wait_mask(f, 0, 1))) return rc;
+#else
         if (f && !user_ok(f, 16)) return -14;
         if (f && *(word *)f) return -38;
+#endif
         return select_read(a, b, c, d, e, 1);
     case 271: { /* ppoll */
+#ifdef NATIVE_DESKTOP
+        if ((rc = runtime_wait_mask(d, e, 0))) return rc;
+#else
         if (d) return e != 8 ? -22 : !user_ok(d, 8) ? -14 : -38;
+#endif
         word timeout;
         rc = read_timeout(c, 1000000000, &timeout);
         return rc ? rc : poll_read(a, b, timeout);
     }
     case 232: case 281: case 441: { /* epoll_wait, epoll_pwait, epoll_pwait2 */
+#ifdef NATIVE_DESKTOP
+        if (nr != 232 && (rc = runtime_wait_mask(e, f, 0))) return rc;
+#else
         if (nr != 232 && e) return f != 8 ? -22 : !user_ok(e, 8) ? -14 : -38;
+#endif
         word timeout = (int)d < 0 ? FOREVER : (unsigned)d;
         if (nr == 441 && (rc = read_timeout(d, 1000000000, &timeout))) return rc;
         rc = poll_result(vfs_epoll((int)a, b, (int)c), timeout);
@@ -1592,9 +1611,13 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f09;
-    static unsigned controls, libraries, sockets, sandbox;
-    if (nr == 0x7f08 || nr == 0x7f09) {
+    int extra = nr >= 0x7c01 && nr <= 0x7f0b;
+    static unsigned controls, libraries, sockets, sandbox, waits, reserves;
+    if (nr == 0x7f0a) {
+        if (waits++ >= 128) return;
+    } else if (nr == 0x7f0b) {
+        if (reserves++ >= 128) return;
+    } else if (nr == 0x7f08 || nr == 0x7f09) {
         if (sandbox++ >= 512) return;
     } else if (nr == 0x7f07) {
         if (sockets++ >= 256) return;
@@ -1711,6 +1734,17 @@ void syscall_dispatch(struct regs *r)
         diagnostic(current.pid, 0x7f08, rc, nr | (mask << 10));
         if (nr == 56 && rc > 0) diagnostic(current.pid, 0x7f09, 0, rc);
     }
+    if (nr == 271 && r->r10 && process_mntns()) {
+        static unsigned poller[SLOTS];
+        if (poller[active] != (unsigned)current.pid) {
+            poller[active] = current.pid;
+            diagnostic(current.pid, 0x7f0a, rc, rc == BLOCKED);
+        }
+    }
+    if (nr == 9 && (r->r10 & 0x20) && r->rsi >= (1UL << 30) && process_mntns()) {
+        word gib = 1 + ((r->rsi - 1) >> 30);
+        diagnostic(current.pid, 0x7f0b, rc, gib > 65535 ? 65535 : (unsigned)gib);
+    }
     /* Fixed numeric errno/syscall pairs only, even after the large
        updater download has exhausted the general trace budget. */
     if (rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && rc != -25 &&
@@ -1719,16 +1753,15 @@ void syscall_dispatch(struct regs *r)
         !(rc == -17 && (nr == 83 || nr == 258)) && process_mntns()) {
         /* ldconfig may issue thousands of identical probes. A flood
            from one child must not exhaust unrelated launch diagnostics. */
-        static unsigned last_pid, last_nr, repeats;
-        static long last_rc;
-        if (last_pid != (unsigned)current.pid || last_nr != nr || last_rc != rc) {
-            last_pid = current.pid;
-            last_nr = nr;
-            last_rc = rc;
-            repeats = 0;
-        }
-        if (repeats < 8) diagnostic(current.pid, 0x7ff5, rc, nr);
-        ++repeats;
+        /* Two loader children can alternate hundreds of identical opens.
+           Count per task so they cannot erase each other's diagnostic budget. */
+        struct burst { unsigned pid, repeats; long nr, rc; };
+        static struct burst last[SLOTS];
+        struct burst *b = last + active;
+        if (b->pid != (unsigned)current.pid || b->nr != nr || b->rc != rc)
+            *b = (struct burst){(unsigned)current.pid, 0, nr, rc};
+        unsigned repeats = ++b->repeats;
+        if (repeats <= 8) diagnostic(current.pid, 0x7ff5, rc, nr);
         /* Only ABI flags, object type and presence of a child stack.
            No raw pointers, fds, host names or command lines. */
         if ((nr == 9 || nr == 56 || nr == 285) && repeats <= 8) {

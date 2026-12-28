@@ -186,7 +186,8 @@ static struct thread_state {
     word fs, gs, mask, clear_tid;
 #ifdef NATIVE_DESKTOP
     struct altstack alt;
-    word robust64;
+    word robust64, before_wait;
+    int wait_mask_active;
     uint32_t robust32;
     uint16_t cancels, cancel_uid;
     struct signal_queue signals;
@@ -2066,7 +2067,10 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
     save->stack = sp;
     save->synchronous = fault != NULL;
     save->alt = local.alt;
-    save->mask = local.mask;
+    /* ppoll/pselect save the pre-syscall mask in the signal frame.
+       During the handler the temporary wait mask is still in effect. */
+    save->mask = local.wait_mask_active ? local.before_wait : local.mask;
+    local.wait_mask_active = 0;
     save->frame = *r;
     __asm__ volatile ("fxsave64 %0" : "=m"(save->fx));
     struct signal_frame *sf = (struct signal_frame *)sp;
@@ -2100,7 +2104,7 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
         .rdx = r->rdx, .rax = r->rax, .rcx = r->rcx,
         .rsp = r->rsp, .rip = r->rip, .eflags = r->flags,
         .selectors = r->cs | (r->ss << 48), .fpstate = fp,
-        .oldmask = local.mask, .mask = local.mask
+        .oldmask = save->mask, .mask = save->mask
     };
     if (fault) {
         sf->context.error = fault->error;
@@ -2127,8 +2131,43 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
     return 1;
 }
 
+/* The scheduler retries a blocked syscall without returning to userspace.
+   Copy a replacement signal set once, even if a sibling alters or unmaps
+   the source. Kernel entry and the first test for readiness are atomic. */
+int runtime_wait_mask(word set, word bytes, int packed)
+{
+    if (local.wait_mask_active || !set) return 0;
+    if (packed) { /* pselect6's sixth argument is {sigmask, size}. */
+        word pair[2];
+        if (!user_ok(set, sizeof pair)) return -EFAULT;
+        memcpy(pair, (const void *)set, sizeof pair);
+        set = pair[0];
+        bytes = pair[1];
+        if (!set) return 0;
+    }
+    if (bytes != sizeof(word)) return -EINVAL;
+    if (!user_ok(set, sizeof(word))) return -EFAULT;
+    word mask;
+    memcpy(&mask, (const void *)set, sizeof mask);
+    local.before_wait = local.mask;
+    local.wait_mask_active = 1;
+    local.mask = mask & ~CANT_MASK;
+    return 0;
+}
+
 int runtime_deliver_signal(struct regs *r)
 {
+    if (local.wait_mask_active) {
+        /* Only an interrupted wait delivers under the temporary mask.
+           On readiness, timeout or error restore before testing for the
+           caller's newly deliverable pending signals. */
+        if ((long)r->rax == -4) {
+            unsigned sig = pending_signal(running);
+            if (sig) return deliver_one(r, sig, NULL);
+        }
+        local.mask = local.before_wait;
+        local.wait_mask_active = 0;
+    }
     return deliver_one(r, pending_signal(running), NULL);
 }
 
@@ -2154,7 +2193,8 @@ int runtime_trap(word *stack, word cr2)
         if ((fault.error & 12) != 4) return 0;
         sig = 11;
         fault.address = cr2;
-        volatile word *pte = leaf(cr2);
+        word unit;
+        volatile word *pte = wide_address(cr2) ? wide_find(cr2, &unit) : leaf(cr2);
         fault.code = pte && (MODE(*pte) & ALLOCATED) ? 2 : 1;
         break;
     }
