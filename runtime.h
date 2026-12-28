@@ -78,6 +78,7 @@ int runtime_has_nx(void);
 long runtime_getrlimit32(unsigned long resource, unsigned long addr, int legacy);
 long runtime_sigaltstack(unsigned long set, unsigned long get, unsigned long sp);
 int runtime_stack_map(unsigned long *start, unsigned long *end);
+void process_exec_commit(void);
 void runtime_init32(void);
 void runtime_finish32(unsigned long heap_start, int direct_loader);
 #else

@@ -13,8 +13,11 @@ static int home_busy(const char *path, unsigned *open_dirs)
     if (open_dirs)
         for (unsigned i = 0; i < NSOCK; ++i)
             if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, path)) return 1;
-    for (unsigned i = 0; i < VFS_SLOTS; ++i)
-        if (contexts[i].cwd[0] && beneath(contexts[i].cwd, path)) return 1;
+    for (unsigned i = 0; i < VFS_SLOTS; ++i) {
+        const struct context *ctx = &contexts[i];
+        if (!ctx->cwd[0]) continue;
+        if (beneath(ctx->cwd_alias[0] ? ctx->cwd_alias : ctx->cwd, path)) return 1;
+    }
     return 0;
 }
 
@@ -104,6 +107,11 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     if (bound_name(dest) || home_busy(dest, NULL)) return -EBUSY;
     for (unsigned i = 0; i < NSOCK; ++i)
         if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, old)) return -EBUSY;
+    /* A private cwd with a different logical name cannot follow a
+       rename of its backing directory or any of that directory's parents. */
+    if (m_active)
+        for (unsigned i = 0; i < VFS_SLOTS; ++i)
+            if (contexts[i].cwd_alias[0] && beneath(contexts[i].cwd_alias, old)) return -EBUSY;
     /* The disk checks the new length of every descendant before committing. */
     TRY(home_rename(old, dest));
     notify_moved(old, dest, type);
@@ -112,7 +120,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
                               files[i].kind == LINK_NODE))
             home_update_name(files[i].path, old, dest);
     for (unsigned i = 0; i < VFS_SLOTS; ++i)
-        home_update_name(contexts[i].cwd, old, dest);
+        if (!contexts[i].cwd_alias[0]) home_update_name(contexts[i].cwd, old, dest);
     return 0;
 }
 

@@ -4,6 +4,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -299,8 +301,75 @@ static void remove_open_dir(int parent)
     puts("guest open rmdir OK");
 }
 
+/* pressure-vessel execs bwrap from the leader while helpers are alive.
+   Synchronize with a real pthread, without relying on scheduling delays. */
+struct helper_pipes { int request[2], reply[2]; };
+
+static void *exec_helper(void *arg)
+{
+    struct helper_pipes *p = arg;
+    char byte;
+    if (write(p->reply[1], "R", 1) != 1 ||
+        read(p->request[0], &byte, 1) != 1 || byte != 'P' ||
+        write(p->reply[1], "A", 1) != 1) _exit(101);
+
+    /* The leader keeps the writer open. Only exec should end this wait. */
+    if (read(p->request[0], &byte, 1) < 0) _exit(102);
+    _exit(103);
+}
+
+static void threaded_exec(void)
+{
+    int proof[2];
+    CHECK(!pipe2(proof, O_CLOEXEC | O_NONBLOCK));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        struct helper_pipes p;
+        pthread_t worker;
+        char byte;
+        if (close(proof[0]) || pipe2(p.request, O_CLOEXEC) || pipe2(p.reply, O_CLOEXEC) ||
+            pthread_create(&worker, NULL, exec_helper, &p)) _exit(104);
+        if (read(p.reply[0], &byte, 1) != 1 || byte != 'R') _exit(105);
+
+        /* Fail after resolving a real binary. Its argv exceeds 32 pages.
+           The same helper must answer a new request after the error. */
+        static char too_long[128 * 1024 + 1];
+        memset(too_long, 'x', sizeof too_long - 1);
+        execl("/usr/bin/false", "false", too_long, (char *)NULL);
+        if (errno != E2BIG) _exit(106);
+        if (write(p.request[1], "P", 1) != 1 ||
+            read(p.reply[0], &byte, 1) != 1 || byte != 'A' ||
+            write(proof[1], &byte, 1) != 1) _exit(107);
+
+        execl("/usr/bin/true", "true", (char *)NULL);
+        _exit(108);
+    }
+
+    CHECK(!close(proof[1]));
+    int status = 0;
+    pid_t done = 0;
+    for (unsigned i = 0; i < 1000 && !done; ++i) {
+        done = waitpid(pid, &status, WNOHANG);
+        if (done == -1 && errno == EINTR) done = 0;
+        if (!done) usleep(10000);
+    }
+    if (!done) {
+        CHECK(!kill(pid, SIGKILL));
+        (void)waitpid(pid, NULL, WNOHANG);
+    }
+    if (done != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+        fprintf(stderr, "threaded exec waitpid=%d status=%d\n", done, status);
+    CHECK(done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    char byte;
+    CHECK(read(proof[0], &byte, 1) == 1 && byte == 'A');
+    CHECK(read(proof[0], &byte, 1) == 0 && !close(proof[0]));
+    puts("guest threaded exec OK");
+}
+
 static void stage(void)
 {
+    threaded_exec();
     missing(SCRATCH);
     /* mkdir and O_EXCL refuse a preexisting fixture, even on a repeated run. */
     CHECK(!mkdir(FIXTURE, 0700));

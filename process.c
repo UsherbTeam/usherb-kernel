@@ -370,6 +370,24 @@ static void parent_exiting(unsigned group, int tid)
     }
 }
 
+/* Like de_thread() in Linux fs/exec.c. The new image passed all checks,
+ * but the old user mappings are still installed. No task can run during
+ * commit. Cancel the workers' blocked calls and run their per-thread
+ * teardown against the old VM. Shared descriptors and the waitable
+ * process remain owned by the caller, which must be the group leader. */
+void process_exec_commit(void)
+{
+    for (unsigned i = 1; i < task_end; ++i) {
+        if (i == active || !live(i) || tasks[i].leader != active) continue;
+        parent_exiting(active, tasks[i].pid);
+        vfs_release_send(i);
+        runtime_switch(i);
+        runtime_thread_exit();
+        runtime_switch(active);
+        tasks[i].state = FREE;
+    }
+}
+
 static void notify_parent(const struct task *t)
 {
     struct child_info info = child_info((unsigned)(t - tasks), t->status);
@@ -772,6 +790,19 @@ static const char *script_shell(const unsigned char *file, unsigned long bytes,
     return NULL;
 }
 
+static int exec_busy(void)
+{
+    if (active != current.leader) return 1;
+#ifdef NATIVE_DESKTOP
+    /* A vfork child may still share these pages. Do not clear sibling
+       TIDs in a VM owned by another group. Single-threaded posix_spawn
+       children detach from the parent's VM as usual. */
+    return !runtime_private_vm() && has_siblings();
+#else
+    return has_siblings();
+#endif
+}
+
 static int exec_arg(word base, unsigned index, size_t width, const char **arg)
 {
     word offset = index * width;
@@ -1085,7 +1116,7 @@ static long invoke(struct regs *r)
 #ifdef NATIVE_DESKTOP
     case 322: /* execveat: only a sealed memfd and the empty pathname */
         if (process_uid() != DESKTOP_UID) return -1;
-        if (active != current.leader || has_siblings()) return -16;
+        if (exec_busy()) return -16;
         if (e != 0x1000) return -22;
         if (!user_ok(b, 1)) return -14;
         if (*(const char *)b) return -22;
@@ -1094,7 +1125,7 @@ static long invoke(struct regs *r)
         return exec_image("/memfd:sealed (deleted)", 0, (int)a, c, d, sizeof(word));
 #endif
     case 59:
-        if (active != current.leader || has_siblings()) return -16; /* EBUSY */
+        if (exec_busy()) return -16;
         return exec_tool(r);
     case 60: exit_thread((a & 255) << 8); return 0;
     case 231: finish((a & 255) << 8); return 0;

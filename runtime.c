@@ -2670,7 +2670,10 @@ void runtime_init(void)
         initialized = 1;
     } else {
 #ifdef NATIVE_DESKTOP
-        /* The previous user mappings still belong to the calling thread. */
+        /* Native ELF, i386, sealed descriptors and built-in applets all
+           reach this point only after successful image and argument checks.
+           A failed exec must leave every worker and its pending calls live. */
+        process_exec_commit();
         robust_exit32(&local);
 #endif
         record_peak(private_pages());

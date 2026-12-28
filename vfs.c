@@ -105,6 +105,9 @@ struct context {
     unsigned detached_cwd;
 #ifdef NATIVE_DESKTOP
     unsigned home_cwd, home_root;
+    /* Private cwd backing when a mount gives it a different name. Kept in
+       the shared fs context across exec and copied by vfs_fork. */
+    char cwd_alias[PATH];
 #endif
 };
 static uint64_t generation[VFS_SLOTS], next_generation;
@@ -482,7 +485,7 @@ void vfs_close_all(void)
 {
 #ifdef NATIVE_DESKTOP
     sem_exit();
-    current.cwd[0] = 0;
+    current.cwd[0] = current.cwd_alias[0] = 0;
 #endif
     for (int i = 0; i < NFD; ++i) drop(i);
 }
@@ -2698,8 +2701,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         TRY(is_directory(path));
 #ifdef NATIVE_DESKTOP
         if (process_mntns()) {
-            strcpy(current.cwd, m_logical);
-            current.cwd_tag = current.detached_cwd = 0;
+            m_set_cwd(m_logical, path);
             current.home_cwd = direct;
             current.home_root = direct && home_path(path) && !m_home_change(direct, path, 1) ?
                                 m_home_root() : 0;

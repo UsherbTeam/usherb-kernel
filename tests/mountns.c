@@ -235,11 +235,21 @@ static void private_tree(int proc, int syncfd)
     CHECK(!mkdir("/state/sub", 0700));
     write_all("/state/sub/new", "ok", O_CREAT | O_EXCL);
     starts_with("/state/sub/new", "ok");
-    CHECK(!unlink("/state/sub/new") && !rmdir("/state/sub"));
+    CHECK(!unlink("/state/sub/new"));
+    /* Home keeps the cwd busy even when it is reached by a bind alias.
+       Closing the last fd must not drop a separate cwd reference. */
+    int sub = dir("/state/sub");
+    CHECK(!chdir("/state/sub"));
+    CHECK(rmdir("/state/sub") == -1 && errno == EBUSY);
+    CHECK(!chdir("/") && !close(sub) && !rmdir("/state/sub"));
     write_all("/state/data", "after", O_TRUNC);
     starts_with("/freeze/data", "after");
     starts_with("/usr" ELF_FILE, "\177ELF");
-    char ch;
+    CHECK(!mkdir("/state/held", 0700));
+    int held = dir("/state/held");
+    CHECK(!fchdir(held) && !close(held));
+    char cwd[64], ch;
+    CHECK(getcwd(cwd, sizeof cwd) && !strcmp(cwd, "/state/held"));
     CHECK(write(syncfd, "r", 1) == 1 && read(syncfd, &ch, 1) == 1);
 }
 
@@ -294,12 +304,17 @@ int main(void)
     CHECK(read(pair[0], &ch, 1) == 1 && ch == 'r');
     initial_tree(proc, &before);
     CHECK(rename(sample, moved) == -1 && errno == EBUSY);
+    char held[256];
+    snprintf(held, sizeof held, "%s/held", scratch);
+    CHECK(rename(held, moved) == -1 && errno == EBUSY);
+    CHECK(rmdir(held) == -1 && errno == EBUSY);
     CHECK(write(pair[0], "x", 1) == 1);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     initial_tree(proc, &before);
     starts_with(payload, "runtime");
     starts_with(state, "after");
+    CHECK(!rmdir(held)); /* child exit releases the cwd */
     CHECK(!unlink(alias) && !unlink(escape) && !unlink(state) && !rmdir(scratch));
     base = dir(sample);
     CHECK(!unlinkat(base, "elf", 0) && !unlinkat(base, "hidden", 0) && !close(base));

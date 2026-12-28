@@ -182,7 +182,7 @@ static long invoke32(struct regs *r)
         if (nr == 114 && d) return -38; /* i386 rusage has 32-bit timeval */
         return wait_child((int)a, b, (unsigned)c, 0);
     case 11: {
-        if (active != current.leader || has_siblings()) return -16;
+        if (exec_busy()) return -16;
         struct regs args = *r;
         args.rdi = a; args.rsi = b; args.rdx = c;
         long rc = exec_tool(&args);

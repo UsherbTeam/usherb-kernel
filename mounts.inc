@@ -471,6 +471,7 @@ static int m_pivot(unsigned long addr, unsigned long put)
         }
     }
     strcpy(current.cwd, "/");
+    current.cwd_alias[0] = 0;
     current.cwd_tag = current.detached_cwd = 0;
     current.home_cwd = current.home_root = 0;
     return 0;
@@ -643,17 +644,27 @@ static int m_remove(const char *path, int dir)
     return 0;
 }
 
+/* Only the logical name is visible to getcwd and proc. The backing
+   path is for Home busy checks, never for resolution or authorization. */
+static void m_set_cwd(const char *logical, const char *backing)
+{
+    strcpy(current.cwd, logical);
+    current.cwd_tag = current.detached_cwd = 0;
+    if (EQ(logical, backing)) current.cwd_alias[0] = 0;
+    else strcpy(current.cwd_alias, backing);
+}
+
 static int m_chdir_fd(const struct file *f)
 {
     if (f->mnt_id && f->mnt_id == m_current()->detached &&
         f->mnt_serial == process_mnt_serial()) {
         current.detached_cwd = f->mnt_id;
+        current.cwd_alias[0] = 0;
         return 0;
     }
     char path[PATH];
     TRY(m_fd_name(f, path));
-    strcpy(current.cwd, path);
-    current.cwd_tag = current.detached_cwd = 0;
+    m_set_cwd(path, f->path);
     current.home_cwd = f->mnt_id;
     current.home_root = f->home_root;
     return 0;
