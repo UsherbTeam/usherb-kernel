@@ -24,6 +24,8 @@ int home_stat(const char *p, unsigned long *size);
 /* home_ino and home_listing_id identify the shared inode, never a hardlink
    name slot. M3 and M4 support hardlinks to regular files. */
 int home_ino(const char *p);
+/* Nonzero only for a live M3/M4 regular file. Never persisted. */
+unsigned long home_image_key(unsigned id);
 unsigned home_nlink(unsigned id);
 int home_link(const char *old, const char *to);
 unsigned home_mode(unsigned id);

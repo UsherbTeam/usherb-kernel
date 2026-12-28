@@ -210,7 +210,32 @@ static void mark(unsigned page)
     }
 }
 
-static void touch(unsigned id) { mark(inode_page(id)); }
+/* A short list of identities for files currently being mapped. An
+   eviction, metadata change or remount can only cause a cache miss.
+   Never reuse a key, even if an inode number is recycled or the current
+   disk did not advance its selector after an I/O failure. */
+struct image_epoch { unsigned inode; unsigned long key; };
+static struct image_epoch epochs[512];
+static unsigned long image_serial;
+
+unsigned long home_image_key(unsigned id)
+{
+    if (mounted != 1 || format < 3 || !id || id > limit || node(id)->type != REG)
+        return 0;
+    struct image_epoch *slot = &epochs[id % 512];
+    if (slot->inode != id) {
+        if (image_serial == ~0UL) return 0;
+        *slot = (struct image_epoch){id, ++image_serial};
+    }
+    return slot->key;
+}
+
+static void touch(unsigned id)
+{
+    struct image_epoch *slot = &epochs[id % 512];
+    if (slot->inode == id) slot->inode = 0;
+    mark(inode_page(id));
+}
 static void touch_block(unsigned b) { mark(FILE_PAGES + b / 126); }
 
 static uint16_t *size_high(unsigned id)
@@ -492,6 +517,7 @@ static int build_indexes(void)
 
 int home_mount(void)
 {
+    memset(epochs, 0, sizeof epochs);
     static const char tags[][16] = {
         "USHERB-HOME-MAP", "USHERB-HOME-M2", "USHERB-HOME-M3", "USHERB-HOME-M4"
     };

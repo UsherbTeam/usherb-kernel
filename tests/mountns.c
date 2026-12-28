@@ -159,6 +159,50 @@ static void shared_writes(void)
     CHECK(!ftruncate(fd, 128) && !close(ro) && !close(fd));
 }
 
+/* Repeated loader mappings must not see an older inode revision, a
+   modified private copy, or bytes retained from an unrelated page. */
+static void image_reuse(void)
+{
+    const char *path = "/state/sub/image";
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && !ftruncate(fd, 8192) && pwrite(fd, "A", 1, 0) == 1);
+    int alias = open("/freeze/sub/image", O_RDONLY);
+    CHECK(alias >= 0);
+    unsigned char *a = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    unsigned char *b = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, alias, 0);
+    CHECK(a != MAP_FAILED && b != MAP_FAILED && a[0] == 'A' && b[0] == 'A');
+    CHECK(!mprotect(a, 4096, PROT_READ | PROT_WRITE));
+    a[0] = 'D';
+    CHECK(b[0] == 'A' && !munmap(a, 8192));
+    /* The last mapping can now become writable without a private copy. */
+    CHECK(!mprotect(b, 8192, PROT_READ | PROT_WRITE));
+    b[0] = 'B';
+    b[4096] = 'C';
+    a = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(a != MAP_FAILED && a[0] == 'A' && !a[4096]);
+    CHECK(!munmap(b, 8192));
+    CHECK(pwrite(fd, "P", 1, 0) == 1);
+    b = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, alias, 0);
+    CHECK(b != MAP_FAILED && b[0] == 'P' && a[0] == 'A');
+    /* A shared dirtied page is visible to a new private mapping before
+       msync. A writer may have been attached after the first snapshot. */
+    volatile unsigned char *rw = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(rw != MAP_FAILED);
+    rw[0] = 'W';
+    unsigned char *c = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, alias, 0);
+    CHECK(c != MAP_FAILED && c[0] == 'W' && b[0] == 'P');
+    CHECK(!munmap((void *)rw, 8192) && !munmap(c, 8192));
+    c = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, alias, 0);
+    CHECK(c != MAP_FAILED && c[0] == 'W');
+    CHECK(!close(fd) && !close(alias) && !unlink(path));
+    fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && !ftruncate(fd, 8192) && pwrite(fd, "R", 1, 0) == 1);
+    unsigned char *d = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(d != MAP_FAILED && d[0] == 'R' && a[0] == 'A' && b[0] == 'P' && c[0] == 'W');
+    CHECK(!munmap(a, 8192) && !munmap(b, 8192) && !munmap(c, 8192) && !munmap(d, 8192));
+    CHECK(!close(fd) && !unlink(path));
+}
+
 static void starts_with(const char *path, const char *s)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -489,6 +533,7 @@ static void private_tree(int proc, int syncfd)
     CHECK(handle >= 0 && !fallocate(handle, 0, 0, 4096));
     shared_reads(handle);
     shared_writes();
+    image_reuse();
     CHECK(!fchmod(handle, 0640) && !futimens(handle, NULL) && !close(handle));
     CHECK(!chmod("/state/sub/new", 0600) && !utimensat(AT_FDCWD, "/state/sub/new", NULL, 0));
     CHECK(chmod("/freeze/data", 0600) == -1 && utimensat(AT_FDCWD, "/freeze/data", NULL, 0) == -1);

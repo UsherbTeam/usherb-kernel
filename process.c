@@ -1675,6 +1675,11 @@ static void launch_outcome(unsigned nr, word arg, long rc)
     if (nr == 59) diagnostic(current.pid, 0x7f03, rc, op << 8);
 }
 
+void process_vm_reuse(unsigned units)
+{
+    if (process_mntns()) diagnostic(current.pid, 0x7f18, 0, units > 65535 ? 65535 : units);
+}
+
 void process_vm_packet(unsigned length, int sender, unsigned bad)
 {
     diagnostic(current.pid, length == 12 ? 0x7f0c : length == 11 ? 0x7f10 : 0x7f0d,
@@ -1781,11 +1786,14 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f17;
+    int extra = nr >= 0x7c01 && nr <= 0x7f18;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
-    if (nr == 0x7f17) {
+    static unsigned reuse;
+    if (nr == 0x7f18) {
+        if (reuse++ >= 2048) return;
+    } else if (nr == 0x7f17) {
         if (options++ >= 384) return;
     } else if (nr == 0x7f16) {
         if (remaps++ >= 256) return;

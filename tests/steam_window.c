@@ -13,6 +13,7 @@
 #include <sys/syscall.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/vfs.h>
 #include <sys/un.h>
 #include <X11/Xlib.h>
@@ -39,17 +40,30 @@ static void shared_library(void)
     CHECK(alias && alias == lib);
     int (*test)(size_t, size_t) = symbol(lib, "usherb_dso_check");
     CHECK(test && test(25U << 20, (2U << 20) - 1) == 42);
+    /* A second descriptor maps the same library. Keep the explicit
+       alias live so a separate mapping by the child can reuse its pages. */
+    int fd = open("/home/guest/.steam/root/steamrt64/steam-test.so", O_RDONLY);
+    size_t bytes = 25U << 20;
+    CHECK(fd >= 0);
+    unsigned char *view = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(view != MAP_FAILED && view[0] == 127);
     /* Run actual PIC after fork while retaining the read-only segment,
        with a different value in the child's private BSS. */
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        unsigned char *copy = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(copy != MAP_FAILED && !memcmp(copy, view, bytes));
+        CHECK(!mprotect(copy, 4096, PROT_READ | PROT_WRITE));
+        copy[0] = 77;
+        CHECK(view[0] == 127 && copy[0] == 77 && !munmap(copy, bytes));
         CHECK(test(25U << 20, (2U << 20) - 1) == 0 && test(25U << 20, 1) == 42);
         CHECK(!close_lib(lib) && !close_lib(alias));
         _exit(0);
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && !status);
+    CHECK(view[0] == 127 && !munmap(view, bytes) && !close(fd));
     char child[64];
     int n = snprintf(child, sizeof child, "SteamRT DSO child %d\n", pid);
     CHECK(n > 0 && n < (int)sizeof child && write(1, child, n) == n);

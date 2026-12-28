@@ -299,7 +299,18 @@ _Static_assert(SPACE_LIMIT <= NATIVE_NET_MIB * (1UL << 20), "network and page ta
 #define EXT_END   (20UL << 30)
 /* One byte per physical page, including holes, in supervisor-only RAM.
    A zero means unique ownership. Saturated entries fall back to copying. */
-#define FRAME_FIRST (FORK_REFS + EXT_END / PAGE)
+/* A weak, two-way index for already resident Home library pages. It
+   holds no ownership of its own. Collisions evict a hint, never a page.
+   2.5 MiB of private metadata for up to 512 MiB of live mapped data. */
+enum { IMAGE_HINTS = 1u << 17 };
+struct image_page { word key; uint32_t offset, pfn; };
+struct image_hints {
+    struct image_page page[IMAGE_HINTS];
+    uint32_t reverse[IMAGE_HINTS];
+};
+#define IMAGE_INDEX (FORK_REFS + EXT_END / PAGE)
+static struct image_hints *const hints = (void *)IMAGE_INDEX;
+#define FRAME_FIRST (IMAGE_INDEX + sizeof(struct image_hints))
 static unsigned char *const fork_refs = (void *)FORK_REFS;
 _Static_assert(FRAME_FIRST % PAGE == 0 && SHM_END <= FORK_REFS, "private frame metadata");
 /* Keep the original one-GiB bank for both ABIs. Additional x86-64
@@ -415,6 +426,41 @@ static word take_frame(void)
     return frame;
 }
 
+/* Both directions must agree, including after a collision. On the
+   last release or an in-place transition to writable, remove the
+   reverse tag before the page can contain unrelated or dirty data. */
+static void forget_image_frame(word frame)
+{
+    uint32_t pfn = frame / PAGE;
+    uint32_t *p = &hints->reverse[pfn % IMAGE_HINTS];
+    if (*p && hints->page[*p - 1].pfn == pfn) *p = 0;
+}
+
+static unsigned image_hint(word key, word offset)
+{
+    return (key * 0x9e3779b1UL + offset / PAGE) % IMAGE_HINTS;
+}
+
+static void remember_image_frame(word key, word offset, word frame)
+{
+    unsigned slot = image_hint(key, offset), pfn = frame / PAGE;
+    hints->page[slot] = (struct image_page){key, offset / PAGE, pfn};
+    hints->reverse[pfn % IMAGE_HINTS] = slot + 1;
+}
+
+static word reuse_image_frame(word key, word offset)
+{
+    unsigned slot = image_hint(key, offset);
+    const struct image_page *old = &hints->page[slot];
+    if (old->key != key || old->offset != offset / PAGE ||
+        hints->reverse[old->pfn % IMAGE_HINTS] != slot + 1 ||
+        fork_refs[old->pfn] == 255) return 0;
+    /* Reserve the same private-copy budget as a read-only fork. */
+    ++fork_refs[old->pfn];
+    --available;
+    return (word)old->pfn * PAGE;
+}
+
 static void give_frame(word frame)
 {
     ++available;
@@ -422,6 +468,7 @@ static void give_frame(word frame)
         --fork_refs[frame / PAGE];
         return;
     }
+    forget_image_frame(frame);
     *(word *)frame_alias(frame) = recycled;
     recycled = frame;
 }
@@ -435,7 +482,11 @@ static void copy_bytes(word dst, word src, word count);
    MAP_FIXED keep their existing all-or-nothing allocation checks. */
 static word exclusive_frame(word frame, int preserve)
 {
-    if (!frame || !fork_refs[frame / PAGE]) return frame;
+    if (!frame) return 0;
+    if (!fork_refs[frame / PAGE]) {
+        forget_image_frame(frame);
+        return frame;
+    }
     give_frame(frame); /* another mapping still owns the original */
     word own = take_frame();
     if (preserve) copy_bytes(frame_alias(own), frame_alias(frame), PAGE);
@@ -1479,9 +1530,25 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
     word tables = table_cost(addr, span), count = 0;
     long err = -ENOMEM;
     if (offset > ~0UL - span) return -EOVERFLOW;
+    /* Keep this confined to the amd64 arena covered by exclusive_frame.
+       A private RW mapping always takes its own fresh copy. */
+    word key = !maps.compat && addr >= HIGH && addr < TOP && !(offset % PAGE) &&
+               (mode & (READ | WRITE)) == READ ? vfs_home_image_key(fd) : 0;
+#ifdef NATIVE_DIAGNOSTICS
+    word reused = 0;
+#endif
     while (count * PAGE < span) {
         if (count == (4UL << 20) / sizeof *staged || available <= tables) goto fail;
-        word page = take_frame();
+        word at = offset + count * PAGE;
+        word page = key ? reuse_image_frame(key, at) : 0;
+        if (page) {
+            staged[count++] = page;
+#ifdef NATIVE_DIAGNOSTICS
+            ++reused;
+#endif
+            continue;
+        }
+        page = take_frame();
         word used = 0;
         while (used < PAGE) {
             long n = vfs_read_at(fd, (void *)(frame_alias(page) + used),
@@ -1498,6 +1565,7 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
             give_frame(page);
             break;
         }
+        if (key && used == PAGE) remember_image_frame(key, at, page);
         staged[count++] = page;
         if (used < PAGE) {
             clear_bytes(frame_alias(page) + used, PAGE - used);
@@ -1521,6 +1589,12 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
         *p = native_entry(i < count ? staged[i] : 0, mode);
     }
     maps.resident += count;
+#ifdef NATIVE_DIAGNOSTICS
+    if (reused >= 16) {
+        extern void process_vm_reuse(unsigned);
+        process_vm_reuse(reused / 16);
+    }
+#endif
     if (addr >= HIGH && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
         maps.hint = addr + span;
     flush();
@@ -3184,6 +3258,7 @@ void runtime_init(void)
         nx = (msr(0xc0000080u) & (1u << 11)) ? 1UL << 63 : 0;
         vm_refs[VM_SLOT] = 1;
         clear_bytes((word)ptes, sizeof(low_ptes));
+        clear_bytes(IMAGE_INDEX, sizeof(struct image_hints));
         extend_memory();
         char digits[24];
         unsigned n = sizeof digits;

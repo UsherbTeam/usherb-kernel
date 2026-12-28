@@ -1495,6 +1495,18 @@ int vfs_is_home(int fd)
     return f && f->kind == FILE_NODE && !(f->flags & PATH_ONLY) && (f->flags & 3) != 1 && home_path(f->path);
 }
 
+unsigned long vfs_home_image_key(int fd)
+{
+    if (!vfs_is_home(fd)) return 0;
+    int id = home_ino(get(fd)->path);
+    if (id <= 0) return 0;
+    /* A writable shared VMA can change the bytes without a syscall.
+       In that case the coherent view is the sole source of truth. */
+    int map = home_mapped ? home_mapping(id) : -1;
+    if (map >= 0 && ipc->shared[map].home_writers) return 0;
+    return home_image_key(id);
+}
+
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset)
 {
     if (!vfs_is_home(fd)) return -EBADF;

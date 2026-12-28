@@ -39,6 +39,7 @@ int vfs_interp_snapshot(const char *requested, unsigned elf_class, int *slot,
 int vfs_runtime_shell(const char *path, const char *requested);
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes);
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
+unsigned long vfs_home_image_key(int fd);
 #else
 #define VFS_SLOTS 8
 #define VFS_FD_LIMIT 256

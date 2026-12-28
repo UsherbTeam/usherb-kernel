@@ -178,6 +178,11 @@ def test(session, runtime_abi):
         if shared_kib < 24 * 1024:
             raise AssertionError("Large read-only file was copied eagerly on fork")
         print("SteamRT large DSO fork retained KiB", shared_kib)
+        avoided = sum(units * 64 for p, event, _, units in events
+                      if p == pid and event == 0x7f18)
+        if avoided < 24 * 1024:
+            raise AssertionError("Guest read an already mapped library again from IDE")
+        print("SteamRT second DSO mapping reused KiB", avoided)
         sequence = iter(k for _, k in stages)
         if not all(want in sequence for want in (10, 4, 2, 3)):
             raise AssertionError("Expected srt-client-container, wrap, bwrap and pv-adverb")
