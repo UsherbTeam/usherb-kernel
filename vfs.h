@@ -48,6 +48,10 @@ long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset
 int vfs_init(void);
 /* Clone into an unused slot without switching away from the caller. */
 void vfs_fork(unsigned slot);
+#ifdef NATIVE_DESKTOP
+int vfs_chrooted(void);
+void vfs_copy_fs(unsigned parent);
+#endif
 /* Threads share their leader's descriptor and cwd context. Initialize
  * only the new TID's proc metadata, then switch using the leader slot. */
 void vfs_thread(unsigned slot);

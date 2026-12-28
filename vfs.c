@@ -105,6 +105,7 @@ struct context {
     unsigned detached_cwd;
 #ifdef NATIVE_DESKTOP
     unsigned home_cwd, home_root;
+    uint64_t empty_root; /* generation of the proc fdinfo owner */
     /* A proc exe link names a mount, not just its backing string. */
     unsigned exe_serial, exe_mount, next_exe_mount;
     /* Private cwd backing when a mount gives it a different name. Kept in
@@ -322,6 +323,7 @@ static int resolve_socket(const char *arg, char *out, int binding);
 #endif
 #ifdef NATIVE_DESKTOP
 static long m_report(struct file *, char *, size_t, int);
+static int empty_walk(int at, const char *path, char *out, int how);
 static int m_walk(int, const char *, char *, int);
 static int m_walk_view(int, const char *, char *, int, unsigned *);
 static int m_ram(const char *);
@@ -879,6 +881,7 @@ enum { RES_MKDIR = 1, RES_ENTRY = 2, RES_NOFOLLOW = 4 };
 static int resolve(int at, const char *p, char *out, int how)
 {
 #ifdef NATIVE_DESKTOP
+    if (current.empty_root) return empty_walk(at, p, out, how);
     if (process_mntns()) return m_walk(at, p, out, how);
 #endif
     const char *base = current.cwd;
@@ -1030,6 +1033,7 @@ static int user_path_view(int at, unsigned long addr, int flags, char *path, int
 #ifdef NATIVE_DESKTOP
     /* Private cwd stores a logical name. Resolve it through the mount tree
        even for AT_EMPTY_PATH so that a RAM /sys cannot reveal the real one. */
+    if (at == CWD && current.empty_root) return empty_walk(CWD, ".", path, how);
     if (at == CWD && process_mntns()) return m_walk(CWD, ".", path, how);
 #endif
     if (at != CWD && !get(at)) return -EBADF;
@@ -1158,6 +1162,7 @@ static int socket_path_allowed(const char *p)
     return b && b->uid == process_uid() && desktop_tree(p);
 }
 #include "mounts.inc"
+#include "empty_root.inc"
 #endif
 
 /* A pathname socket needs search permission through the same tree as
@@ -2224,6 +2229,8 @@ static long entries(int fd, unsigned long buf, size_t count)
     /* O_PATH directories work as dirfds without granting getdents64. */
     if (f->flags & PATH_ONLY) return -EBADF;
     if (removed_dir(f)) return -ENOENT; /* Linux iterate_dir: IS_DEADDIR */
+    if (current.empty_root && !root_handle(f) && !fd_dir(f->path) &&
+        !(proc_tree(f->path) && proc_dir(f->path) && !EQ(f->path, "/proc"))) return -EACCES;
     if (process_mntns()) {
         char logical[PATH];
         TRY(m_fd_name(f, logical));
@@ -2534,6 +2541,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #endif
         return control(fd, b, c);
 #ifdef NATIVE_DESKTOP
+    case 161: return fdinfo_root(a);
     case 442: return m_setattr(fd, b, c, d, e);
     case 155: return m_pivot(a, b);
     case 165: return m_mount(a, b, c, d, e);
@@ -2803,6 +2811,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #ifdef NATIVE_DESKTOP
         if (removed_dir(file)) return -ENOENT;
         if (foreign_home_fd(file)) return -EACCES;
+        if (current.empty_root) {
+            if (!root_handle(file)) return -EACCES;
+            empty_cwd();
+            return 0;
+        }
         if (process_mntns()) return m_chdir_fd(file);
 #endif
         strcpy(current.cwd, file->path);
@@ -2835,6 +2848,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     if ((nr == 89 || nr == 267) && (int)c <= 0) return -EINVAL;
     unsigned flags = nr == 332 ? b : (nr == 262 || nr == 439 ? c : 0);
 #ifdef NATIVE_DESKTOP
+    if (current.empty_root && nr == 262 && file && file->kind == DIR_NODE &&
+        fd_dir(file->path) && !proc_stale(file) && !flags) {
+        if (!user_str(a, PATH)) return -EFAULT;
+        int target = proc_fdinfo_number((const char *)a);
+        if (target < 0 || proc_stale(get(target))) return -ENOENT;
+        return attributes(get(target)->path, b, 0);
+    }
     /* readlinkat(fd, "", ...) addresses an O_PATH symlink itself.
        Leave other descriptors on the normal empty-name ENOENT path. */
     if (nr == 267 && a && file && file->kind == LINK_NODE && (file->flags & PATH_ONLY)) {
@@ -2914,6 +2934,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 80: /* chdir */
         TRY(is_directory(path));
 #ifdef NATIVE_DESKTOP
+        if (current.empty_root) { empty_cwd(); return 0; }
         if (process_mntns()) {
             m_set_cwd(m_logical, path);
             current.home_cwd = direct;

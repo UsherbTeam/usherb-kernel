@@ -278,6 +278,10 @@ static int m_self_path(const struct proc_view *v, char *logical, char *out)
 
 static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *direct)
 {
+    if (current.empty_root) {
+        if (direct) *direct = 0;
+        return empty_walk(at, arg, out, how);
+    }
     /* A direct path can supply a mount ID for this one operand. Traversal
        through symlinks, magic links or a different Home bind cannot.
        A checked parent inside the same writable directory mount is safe.
@@ -880,6 +884,14 @@ static int m_setattr(int fd, unsigned long name, unsigned flags,
     }
     struct m_entry *e = m_match(logical, 0);
     if (!e || !EQ(e->dst, logical)) return -EINVAL;
+    if (attr[0] & M_RO) {
+        struct m_tree *t = m_current();
+        for (unsigned i = 0; i < M_CAP; ++i) {
+            const struct m_entry *p = &t->mounts[i];
+            if (p->id && (p == e || ((flags & 0x8000u) && m_inside(p->dst, logical))) &&
+                home_writer_on(process_mnt_serial(), p->id)) return -EBUSY;
+        }
+    }
     e->flags |= attr[0];
     if (flags & 0x8000u) {
         struct m_tree *t = m_current();

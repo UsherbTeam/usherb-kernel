@@ -66,8 +66,16 @@ static int local_admin(void)
            (cred->effective & (1UL << CAP_SYS_ADMIN));
 }
 
+int process_chroot_admin(void)
+{
+    const struct ns_cred *cred = &credentials[active];
+    return process_uid() == DESKTOP_UID && cred->ns &&
+           (cred->effective & (1UL << 18)); /* CAP_SYS_CHROOT */
+}
+
 int process_mnt_admin(void)
 {
+    if (vfs_chrooted()) return 0;
     const struct mount_namespace *tree = &mount_spaces[process_mntns()];
     return tree->refs && local_admin() &&
            tree->owner_serial == user_spaces[credentials[active].ns].serial;
@@ -101,7 +109,7 @@ static void release_mount_namespace(unsigned leader)
  * only on namespace creation, while the single CPU cannot switch tasks. */
 static int unused_namespace(void)
 {
-    if (process_uid() != DESKTOP_UID) return -1;
+    if (process_uid() != DESKTOP_UID || vfs_chrooted()) return -1;
     unsigned parent = credentials[active].ns;
     if (parent) {
         const struct user_namespace *p = &user_spaces[parent];

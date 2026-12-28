@@ -97,6 +97,8 @@ static int proc_is_dir(const struct proc_view *v)
 {
 #ifdef NATIVE_DESKTOP
     if (EQ(v->leaf, "/ns")) return v->state != 'Z';
+    if (!v->task && EQ(v->leaf, "/fdinfo"))
+        return v->state != 'Z' && v->pid == process_local_pid(process_id());
 #endif
     return !*v->leaf || (!v->task && EQ(v->leaf, "/task"));
 }
@@ -138,6 +140,18 @@ static int proc_own_process(const struct proc_view *v)
     return v->pid == process_local_pid(process_id()) && v->state != 'Z';
 }
 
+static int proc_fdinfo_number(const char *digits)
+{
+    if (!*digits || (digits[0] == '0' && digits[1])) return -1;
+    unsigned n = 0;
+    for (; *digits; ++digits) {
+        if (*digits < '0' || *digits > '9') return -1;
+        n = n * 10 + *digits - '0';
+        if (n >= NFD) return -1;
+    }
+    return get(n) ? (int)n : -1;
+}
+
 static int proc_own_maps(const struct proc_view *v)
 {
     return !v->task && proc_own_process(v);
@@ -165,6 +179,8 @@ static int proc_kind(const char *p)
     if (proc_is_dir(&v)) return DIR_NODE;
 #ifdef NATIVE_DESKTOP
     if (proc_root_link(&v)) return LINK_NODE;
+    if (!v.task && proc_own_process(&v) && !strncmp(v.leaf, "/fdinfo/", 8))
+        return proc_fdinfo_number(v.leaf + 8) >= 0 ? PROC_NODE : -ENOENT;
     if (proc_own_process(&v) && (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")))
         return PROC_NODE;
     if ((EQ(v.leaf, "/ns/user") || EQ(v.leaf, "/ns/mnt") ||
@@ -354,6 +370,17 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
 #endif
     if (!proc_lookup(p, &v) || !proc_is_dir(&v)) return 0;
 #ifdef NATIVE_DESKTOP
+    if (EQ(v.leaf, "/fdinfo")) {
+        if (current.empty_root && current.empty_root != generation[active_slot]) return 1;
+        for (int i = 0; i < NFD; ++i) if (get(i)) {
+            char num[11];
+            proc_number(num, i);
+            proc_cookie = 2 + i;
+            emit(num, 0);
+        }
+        proc_cookie = 0;
+        return 1;
+    }
     if (EQ(v.leaf, "/ns")) {
         emit("user", 0);
         emit("mnt", 0);
@@ -366,7 +393,10 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
     else {
         if (proc_cwd(&v)) emit("cwd", 0);
 #ifdef NATIVE_DESKTOP
-        if (!v.task && proc_own_process(&v)) emit("fd", 1);
+        if (!v.task && proc_own_process(&v)) {
+            emit("fd", 1);
+            emit("fdinfo", 1);
+        }
 #else
         if (EQ(p, "/proc/self")) emit("fd", 1);
 #endif
@@ -664,6 +694,37 @@ static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
 }
 #endif
 
+#ifdef NATIVE_DESKTOP
+static char *proc_integer(char *out, unsigned long n, unsigned base)
+{
+    char digits[24];
+    unsigned count = 0;
+    do { digits[count++] = '0' + n % base; n /= base; } while (n);
+    while (count) *out++ = digits[--count];
+    *out++ = '\n';
+    return out;
+}
+
+static long proc_fdinfo(struct file *file, int fd, char *buf, size_t count)
+{
+    struct file *f = get(fd);
+    if (!f) return -ENOENT;
+    char text[96], *p = proc_text(text, "pos:\t");
+    p = proc_integer(p, f->pos, 10);
+    p = proc_text(p, "flags:\t0");
+    p = proc_integer(p, f->flags | (current.fd[fd].cloexec ? CLOEXEC : 0), 8);
+    p = proc_text(p, "mnt_id:\t");
+    p = proc_integer(p, f->mnt_id, 10);
+    size_t n = p - text;
+    if (file->pos >= n) return 0;
+    n -= file->pos;
+    if (count < n) n = count;
+    memcpy(buf, text + file->pos, n);
+    file->pos += n;
+    return n;
+}
+#endif
+
 static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
 #ifdef NATIVE_DESKTOP
@@ -684,6 +745,10 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
     struct proc_view v;
     if (!proc_lookup(f->path, &v) || generation[v.slot] != f->proc_tag) return -ENOENT;
 #ifdef NATIVE_DESKTOP
+    if (!v.task && !strncmp(v.leaf, "/fdinfo/", 8)) {
+        if (writing || !proc_own_process(&v)) return -EACCES;
+        return proc_fdinfo(f, proc_fdinfo_number(v.leaf + 8), buf, count);
+    }
     enum userns_field field = proc_ns_field(v.leaf);
     if (field) return proc_map_io(f, v.slot, field, buf, count, writing);
     if (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")) {

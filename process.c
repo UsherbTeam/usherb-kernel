@@ -79,7 +79,7 @@ static unsigned task_end = 1;
 #include "tls32.inc"
 /* Only leaders own credentials. Keep the assembly-visible task stride fixed.
  * A slot retains the ID through waitid and is overwritten on every reuse. */
-static unsigned char desktop_user[SLOTS];
+static unsigned char desktop_user[SLOTS], shared_fs[SLOTS];
 /* Kept outside the assembly-visible task records. The creating thread,
  * not necessarily its leader, owns PR_SET_PDEATHSIG notification. */
 static struct { int creator; unsigned char signal, no_new_privs, subreaper; } protection[SLOTS];
@@ -240,6 +240,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     desktop_user[slot] = desktop_user[current.leader];
     inherit_identity(slot, leader);
     pid_ns[slot] = pid_ns[active];
+    shared_fs[slot] = 0;
     protection[slot].creator = slot == leader ? current.pid : protection[current.leader].creator;
     protection[slot].signal = 0;
     /* This prctl flag belongs to the thread group. Fork starts with it
@@ -420,6 +421,20 @@ static void parent_exiting(unsigned group, int tid)
     }
 }
 
+/* The supported CLONE_FS combination suspends a single-threaded
+ * parent. Publish the shared cwd, umask and root just before waking it.
+ * A killed or recycled parent slot must never receive this state. */
+static void publish_fs(void)
+{
+    if (!shared_fs[current.leader]) return;
+    shared_fs[current.leader] = 0;
+    unsigned parent = owner.parent;
+    if (tasks[parent].state == VFORK && tasks[parent].held == current.leader) {
+        vfs_copy_fs(parent);
+        runtime_share_umask(parent);
+    }
+}
+
 /* Like de_thread() in Linux fs/exec.c. The new image passed all checks,
  * but the old user mappings are still installed. No task can run during
  * commit. Cancel the workers' blocked calls and run their per-thread
@@ -427,6 +442,7 @@ static void parent_exiting(unsigned group, int tid)
  * process remain owned by the caller, which must be the group leader. */
 void process_exec_commit(void)
 {
+    publish_fs();
 #ifdef NATIVE_DIAGNOSTICS
     /* Fixed numeric classes only. Never log argv, environment or paths. */
     const char *name = executable;
@@ -493,6 +509,7 @@ static void finish_group(int status, int drained)
 #ifdef NATIVE_DIAGNOSTICS
     if (leader) diagnostic(owner.pid, 0x7ff6, 0, (unsigned)status);
 #endif
+    if (!drained) publish_fs();
     if (leader && !drained) parent_exiting(leader, 0);
 #endif
     /* A group exit also cancels syscalls blocked in sibling threads. */
@@ -1297,6 +1314,19 @@ static long invoke(struct regs *r)
 #endif
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
 #ifdef NATIVE_DESKTOP
+        /* Chromium uses a fresh TLS area for a small vfork helper with
+           an independent FD table and a shared filesystem context. */
+        const word fs_vfork = 0x100 | 0x200 | 0x4000 | 17;
+        if ((a & ~0x80000UL) == fs_vfork) {
+            if (has_siblings() || active != current.leader || !runtime_private_vm()) return -22;
+            if (!b || ((a & 0x80000) && e && !user_ok(e, 1))) return -14;
+            long child = fork_child(r, 0, 0, 1, b);
+            if (child > 0) {
+                shared_fs[current.held] = 1;
+                if (a & 0x80000) runtime_child_tls(current.held, e);
+            }
+            return child;
+        }
         /* glibc posix_spawn falls back here when clone3 is unavailable.
            Its supplied child stack and the parent's errno record must both
            remain live in the same VM until execve or _exit. */
@@ -1562,9 +1592,11 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f07;
-    static unsigned controls, libraries, sockets;
-    if (nr == 0x7f07) {
+    int extra = nr >= 0x7c01 && nr <= 0x7f09;
+    static unsigned controls, libraries, sockets, sandbox;
+    if (nr == 0x7f08 || nr == 0x7f09) {
+        if (sandbox++ >= 512) return;
+    } else if (nr == 0x7f07) {
         if (sockets++ >= 256) return;
     } else if (nr == 0x7f06) {
         if (libraries++ >= 256) return;
@@ -1669,6 +1701,16 @@ void syscall_dispatch(struct regs *r)
     long rc = invoke(r);
 #ifdef NATIVE_DIAGNOSTICS
 #ifdef NATIVE_DESKTOP
+    if (process_mntns() && (nr == 272 || nr == 161 || nr == 126 || nr == 317 ||
+            (nr == 157 && (r->rdi == 22 || r->rdi == 38)) ||
+            (nr == 56 && !(r->rdi & 0x10000) &&
+             (r->rdi & (CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | 0x200))))) {
+        unsigned mask = nr == 56 || nr == 272 ? ((r->rdi >> 28) & 7) |
+            ((r->rdi & 0x200) ? 8 : 0) | ((r->rdi & 0x4000) ? 16 : 0) :
+            nr == 157 || nr == 317 ? r->rdi & 63 : 0;
+        diagnostic(current.pid, 0x7f08, rc, nr | (mask << 10));
+        if (nr == 56 && rc > 0) diagnostic(current.pid, 0x7f09, 0, rc);
+    }
     /* Fixed numeric errno/syscall pairs only, even after the large
        updater download has exhausted the general trace budget. */
     if (rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && rc != -25 &&

@@ -105,6 +105,93 @@ static ino_t namespace_id(const char *path)
     return s.st_ino;
 }
 
+#ifdef __x86_64__
+/* Same kernel contract as the Chromium namespace sandbox. The helper
+   must use independent TLS and files, sharing only VM and FS state. */
+static int lock_root(void *arg)
+{
+    unsigned long fs;
+    if (syscall(SYS_arch_prctl, 0x1003, &fs) || fs != (unsigned long)arg) return 1;
+    if (syscall(SYS_close, 1)) return 2;
+    if (syscall(SYS_chroot, SELF "fdinfo/")) return 3;
+    if (syscall(SYS_chdir, "/")) return 4;
+    syscall(SYS_umask, 0037);
+    return 0;
+}
+
+static void empty_root_test(void)
+{
+    CHECK(chroot(SELF "fdinfo") == -1 && errno == EPERM);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!unshare(USER_MNT));
+        put(SELF "uid_map", "1000 1000 1\n", 0);
+        put(SELF "setgroups", "deny", 0);
+        put(SELF "gid_map", "1000 1000 1\n", 0);
+        CHECK(chroot("/proc") == -1 && errno == EPERM);
+        int proc = file("/proc", O_RDONLY | O_DIRECTORY);
+        int home = file(DESKTOP_HOME, O_RDONLY | O_DIRECTORY);
+        int info = file(SELF "fdinfo/1", O_RDONLY);
+        char text[128] = {0};
+        CHECK(read(info, text, sizeof text - 1) > 0 && strstr(text, "pos:\t") &&
+              strstr(text, "flags:\t") && !close(info));
+        int safe = file("/dev/null", O_RDONLY);
+        unsigned long fs, after;
+        CHECK(!syscall(SYS_arch_prctl, 0x1003, &fs));
+        static unsigned char tls[32768] __attribute__((aligned(16)));
+        static unsigned char stack[65536] __attribute__((aligned(16)));
+        int flags = CLONE_FS | CLONE_VM | CLONE_VFORK | CLONE_SETTLS | SIGCHLD;
+        int helper = clone(lock_root, stack + sizeof stack, flags, tls, NULL, tls, NULL);
+        CHECK(helper > 1);
+        wait_ok(helper);
+        CHECK(!syscall(SYS_arch_prctl, 0x1003, &after) && fs == after);
+        CHECK(umask(0077) == 0037 && fcntl(1, F_GETFD) >= 0);
+        CHECK(getcwd(text, sizeof text) && !strcmp(text, "/"));
+        CHECK(!chdir("/../.") && !access("/", F_OK));
+        CHECK(access("/proc", F_OK) == -1 && access("../proc", F_OK) == -1);
+        CHECK(open("/etc/passwd", O_RDONLY) == -1 && read(safe, text, 1) == 0);
+        CHECK(fchdir(home) == -1 && openat(home, ".", O_DIRECTORY) < 0);
+        CHECK(openat(proc, "self/root", O_DIRECTORY) < 0);
+        CHECK(openat(proc, "self/fd/../root", O_DIRECTORY) < 0);
+        CHECK(chroot("/") == -1 && unshare(CLONE_NEWUSER) == -1);
+        DIR *r = opendir("/");
+        CHECK(r);
+        struct dirent *entry;
+        while ((entry = readdir(r))) {
+            CHECK(!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."));
+        }
+        CHECK(!closedir(r));
+        struct stat st;
+        CHECK(!fstatat(proc, "self/task/", &st, 0) && st.st_nlink == 3);
+        int list = openat(proc, "self/fd/", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+        CHECK(list >= 0);
+        snprintf(text, sizeof text, "%d", home);
+        CHECK(!fstatat(list, text, &st, 0) && S_ISDIR(st.st_mode));
+        CHECK(openat(list, text, O_RDONLY | O_DIRECTORY) == -1);
+        CHECK(fstatat(list, "../root", &st, 0) == -1 && fchdir(proc) < 0);
+        CHECK(!close(home));
+        DIR *d = fdopendir(list);
+        CHECK(d);
+        unsigned seen = 0;
+        while ((entry = readdir(d))) {
+            if (entry->d_name[0] == '.') continue;
+            CHECK(!fstatat(list, entry->d_name, &st, 0));
+            ++seen;
+        }
+        CHECK(seen >= 3 && !closedir(d));
+        pid_t descendant = fork();
+        CHECK(descendant >= 0);
+        if (!descendant) _exit(access("/proc", F_OK) == -1 ? 0 : 1);
+        wait_ok(descendant);
+        _exit(0);
+    }
+    wait_ok(pid);
+    CHECK(!access("/proc", F_OK));
+    puts("guest empty root, proc audit and shared FS OK");
+}
+#endif
+
 static void net_tree(void)
 {
     ino_t initial = namespace_id(SELF "ns/net");
@@ -772,6 +859,9 @@ int main(int argc, char **argv)
     reaper_test(argv[0]);
     pid_tree();
     net_tree();
+#ifdef __x86_64__
+    empty_root_test();
+#endif
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     root_view();
     CHECK(unshare(CLONE_NEWNS) == -1 && errno == EPERM);

@@ -248,6 +248,10 @@ def steam_start_count(data):
 def runtime_abi(events):
     """Only numeric kernel ABI fields. Do not print paths, pointers or argv."""
     from collections import Counter
+    print("SteamRT sandbox (pid, syscall, user/pid/net/fs/vfork bits or option, errno, child)",
+          [(p, opt & 1023, opt >> 10, -rc,
+            events[i+1][3] if i+1 < len(events) and events[i+1][:2] == (p, 0x7f09) else 0)
+           for i, (p, nr, rc, opt) in enumerate(events) if nr == 0x7f08][-36:])
     # Decoder for vfs_diag_library(). A class is the last executable
     # file seen here by mmap, not a symbol or a stack trace.
     names = ["unknown", "libc.", "libc-", "ld-linux", "ld-2.",
@@ -475,6 +479,11 @@ def observe_steam(vm, download=False, reuse=False):
             # The latter can download a second update before starting CEF.
             client_started = True
             deadline = max(deadline, time.monotonic() + 1200)
+        # A guest fault is already a hard failure below. Preserve
+        # diagnostics and allow 20 s for cleanup instead of spending
+        # the entire update timeout on a terminated helper.
+        if (download or reuse) and b"User fault vector=" in log:
+            deadline = min(deadline, time.monotonic() + 20)
         if log.endswith(PROMPT) or ((download or reuse) and b"native exit /usr/bin/steam status=" in log):
             break
     if download:

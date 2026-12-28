@@ -213,6 +213,8 @@ static unsigned free_vm(void)
 #define maps (spaces[VM_SLOT].memory)
 #ifdef NATIVE_DESKTOP
 unsigned runtime_umask(void) { return current.umask; }
+void runtime_child_tls(unsigned slot, word tls) { threads[slot].fs = tls; }
+void runtime_share_umask(unsigned parent) { spaces[parent].state.umask = current.umask; }
 
 /* The fixed low ELF/stack PTE array is the largest part of an address
    space. Reserve whole pages at the end of the supervisor-only low pool.
