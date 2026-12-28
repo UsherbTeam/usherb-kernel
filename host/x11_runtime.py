@@ -45,7 +45,7 @@ def libraries(volume, arch, roots, ident):
 
 
 def add_x11(volume):
-    for name in ("Xvfb", "xkbcomp", "xclock"):
+    for name in ("Xvfb", "xkbcomp", "xclock", "glxinfo"):
         exe = Path("/usr/bin") / name
         volume.add(exe)
         volume.dependencies(exe)
@@ -54,5 +54,13 @@ def add_x11(volume):
     session = Path("build/xsession").resolve()
     volume.add(session, "/usr/bin/xsession")
     volume.dependencies(session)
-    libraries(volume, "x86_64-linux-gnu", LIBS + WEB, 2)
+    # X clients must be able to load GLVND's vendor libraries with dlopen.
+    # This is explicitly the software renderer for the isolated X server.
+    # The VMware FIFO path is a separate device with separate tests.
+    arch = "x86_64-linux-gnu"
+    driver = Path("/usr/lib") / arch / "dri/swrast_dri.so"
+    volume.add(driver)
+    volume.dependencies(driver)
+    volume.tree("/usr/share/glvnd/egl_vendor.d", "*mesa*.json")
+    libraries(volume, arch, LIBS + WEB + ["libGLX_mesa.so.0", "libEGL_mesa.so.0"], 2)
     libraries(volume, "i386-linux-gnu", LIBS, 1)

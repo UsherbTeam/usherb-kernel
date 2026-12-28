@@ -384,7 +384,12 @@ def check_website(vm, log, direct):
 
 def enter_location(vm, scheme, path, label):
     """Give PS/2 focus and the address text time to appear before sending Enter."""
-    from kde import type_text
+    # Let the previous key-up reach the guest even if TCG is behind.
+    # A missing character may otherwise launch a search instead of a URL.
+    def type_text(vm, value):
+        for char in value:
+            key(vm, {"/": "slash", ".": "dot"}.get(char, char))
+            time.sleep(.14)
     def pump():
         # The first address has a separate reader thread. During the second
         # navigation drain startup messages while waiting for focus and paint.
@@ -410,6 +415,7 @@ def enter_location(vm, scheme, path, label):
     time.sleep(1)
     type_text(vm, scheme)
     key(vm, "semicolon", "shift")
+    time.sleep(.2)
     type_text(vm, path)
     # Firefox scrolls its selected location horizontally. Wait for the text
     # to be painted instead of assuming that a fixed sleep is enough.
@@ -422,6 +428,9 @@ def enter_location(vm, scheme, path, label):
                   for x in client[(800*y+222)*3:(800*y+580)*3:3])
         if ink > 160:
             break
+    else:
+        raise AssertionError("Firefox did not paint the entered location")
+    time.sleep(1)
     print("Firefox location input", label, "painted text pixels", ink)
     save_frame(vm, "native-firefox-address" if label == "local" else "native-address-" + label)
     key(vm, "ret")
@@ -756,6 +765,12 @@ if __name__ == "__main__":
             with session() as vm:
                 run_xclock(vm)
             (MACHINE.parent / "xwindow-ok").touch()
+        elif sys.argv[1:] == ["glinfo"]:
+            with session() as vm:
+                out = vm.run("xsession --glinfo; echo glx-rc=$?", "glx-rc=0", timeout=175)
+                if "OpenGL renderer string:" not in out:
+                    raise AssertionError("GLX could not create an OpenGL context")
+                (MACHINE.parent / "glx-ok").touch()
         elif sys.argv[1:] == ["x11"]:
             with session() as vm:
                 try:

@@ -40,6 +40,7 @@ runtime=(libstdc++6 libgcc-s1 libatomic1 zlib1g libx11-6 libxext6 libxfixes3
          libxxf86vm1 libxcb1 libdbus-1-3 libgl1 libegl1 libasound2t64 libpulse0
          libfontconfig1 libfreetype6 libudev1 libcurl4t64 libvulkan1 libsdl2-2.0-0)
 sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+  mesa-utils libglx-mesa0 libegl-mesa0 libgl1-mesa-dri \
   libibus-1.0-5 xvfb x11-apps xfonts-base libegl-dev libgles-dev x11-xkb-utils libx11-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \
   libcups2t64 libxcomposite1 libxdamage1 libatspi2.0-0t64 libatk-bridge2.0-0t64 \
   "${runtime[@]}" "${runtime[@]/%/:i386}"

@@ -272,6 +272,7 @@ static int launch(char *program, int amd64, int bootstrap)
     char *env[] = {
         "PATH=/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
         "USER=desktop", "LOGNAME=desktop", "LANG=en_US.UTF-8", "DISPLAY=:0",
+        "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
         "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11",
         "XDG_DATA_HOME=" USERHOME "/.local/share", "STEAMROOT=" ROOT,
         /* The first amd64 transition release shares CEF with ubuntu12_64. */

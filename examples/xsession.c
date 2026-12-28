@@ -233,7 +233,8 @@ int main(int argc, char **argv)
     int window = argc == 3 && !strcmp(argv[1], "--window");
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
-    if (argc != 1 && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
+    int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
+    if (argc != 1 && !glinfo && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
     if (window) {
@@ -254,13 +255,15 @@ int main(int argc, char **argv)
         }
     } else if (getuid() == 0) {
         execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
-              steam ? "--steam" : (char *)NULL, (char *)NULL);
+              steam ? "--steam" : glinfo ? "--glinfo" : (char *)NULL, (char *)NULL);
         perror("desktopuser");
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
     if (syscall(USHERB_PRIVATE_TMP) != 0) { perror("private /tmp"); return 1; }
-    const char *display = steam ? ":0" : ":1";
+    const char *display = steam ? ":0" : glinfo ? ":2" : ":1";
+    if ((steam || glinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
+                   setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
     if (setenv("DISPLAY", display, 1)) return 1;
     int ready[2];
     if (pipe2(ready, O_CLOEXEC)) return 1;
@@ -274,7 +277,7 @@ int main(int argc, char **argv)
         /* X.Org -displayfd notifies us once the local sockets and
            keyboard are ready. Unlike -nolock this also works as uid 1000. */
         execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
-              "-noreset", "-screen", "0", "800x600x24", "-extension", "GLX", NULL);
+              "-noreset", "-screen", "0", "800x600x24", (steam || glinfo) ? "+extension" : "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
@@ -314,6 +317,19 @@ int main(int argc, char **argv)
         }
         fputs("X11 local peer verified\n", stderr);
         result = check(d);
+        if (!result && glinfo) {
+            pid_t child = fork();
+            if (!child) {
+                execl("/usr/bin/glxinfo", "glxinfo", "-B", NULL);
+                perror("glxinfo");
+                _exit(126);
+            }
+            int rc = -1;
+            if (child > 0) {
+                do rc = waitpid(child, &status, 0); while (rc < 0 && errno == EINTR);
+            }
+            result = rc < 0 || !WIFEXITED(status) || WEXITSTATUS(status);
+        }
         if (!result && (steam || window))
             result = application(d, surface, fd, steam);
         XCloseDisplay(d);
