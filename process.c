@@ -292,7 +292,7 @@ static long clone_userns(struct regs *r, word flags, word stack,
     const word parent_set = 0x100000, clear = 0x200000, set = 0x1000000;
     /* Only separate processes with their own VM, files and fs context.
        Reject CLONE_FS, CLONE_THREAD and unsupported namespace requests. */
-    word requested = flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID);
+    word requested = flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET);
     if (!requested || (flags & ~(parent_set | set | clear)) != (requested | 17)) return -22;
     if ((flags & parent_set) && !user_writable(parent_tid, sizeof(int))) return -14;
     if ((flags & (set | clear)) && !user_writable(child_tid, sizeof(int))) return -14;
@@ -1253,6 +1253,7 @@ static long invoke(struct regs *r)
 #ifdef NATIVE_DESKTOP
         /* A logged-in console can inspect its current lease. Do not allow
            package operations, privileged network I/O or sandbox access. */
+        if (process_netns()) return -1;
         if (a == NET_STATUS && process_console_user()) return online_call(a, b, c);
 #endif
         return process_uid() ? -1 : online_call(a, b, c);
@@ -1292,7 +1293,7 @@ static long invoke(struct regs *r)
     case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
     case 56: {
 #ifdef NATIVE_DESKTOP
-        if (a & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)) return clone_userns(r, a, b, c, d);
+        if (a & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET)) return clone_userns(r, a, b, c, d);
 #endif
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
 #ifdef NATIVE_DESKTOP

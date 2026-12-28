@@ -6,7 +6,7 @@
  * Local capabilities never override the immutable kernel credential used
  * for device, signal, file and process authorization. */
 enum {
-    CLONE_NEWNS = 0x00020000, CLONE_NEWUSER = 0x10000000,
+    CLONE_NEWNS = 0x00020000, CLONE_NEWUSER = 0x10000000, CLONE_NEWNET = 0x40000000,
     CAP_SETPCAP = 8, CAP_SYS_ADMIN = 21, CAP_SETFCAP = 31, MAX_USER_DEPTH = 32,
     CAP_LAST_CAP = 40, OVERFLOW_ID = 65534
 };
@@ -23,7 +23,7 @@ struct user_namespace {
 };
 struct ns_cred {
     word group_serial;
-    unsigned ns, mnt;
+    unsigned ns, mnt, net_serial;
     word effective, permitted, inheritable, bounding;
 };
 struct mount_namespace {
@@ -37,6 +37,11 @@ static word identity_serial;
 /* Never recycle nsfs inodes while namespace handles may still exist.
    Linux v6.12 reserves 0xEFFFFFFD for the initial user namespace. */
 static unsigned next_ns_ino = 0xf0000000U;
+
+/* The socket holds its creating namespace's immutable serial, even if
+ * the task later unshares, exits or passes the fd over a UNIX socket. */
+unsigned process_netns(void) { return credentials[active].net_serial; }
+unsigned process_net_serial_at(unsigned slot) { return credentials[slot].net_serial; }
 
 unsigned process_mntns(void)
 {
@@ -126,13 +131,13 @@ static void install_namespace(unsigned slot, unsigned ns)
     };
     credentials[slot] = (struct ns_cred){
         .group_serial = credentials[slot].group_serial, .ns = ns,
-        .mnt = credentials[slot].mnt,
+        .mnt = credentials[slot].mnt, .net_serial = credentials[slot].net_serial,
         .permitted = NS_FULL_CAPS, .effective = NS_FULL_CAPS, .bounding = NS_FULL_CAPS
     };
     protection[slot].signal = 0;
 }
 
-struct new_namespaces { unsigned user, mnt; };
+struct new_namespaces { unsigned user, mnt, net; };
 
 /* No task switch between preparation and installation. The parent stays
    unchanged, including on failure to allocate a VM or copy a mount tree.
@@ -141,14 +146,16 @@ struct new_namespaces { unsigned user, mnt; };
 static int prepare_namespaces(word flags, struct new_namespaces *pending)
 {
     *pending = (struct new_namespaces){0};
-    if (flags & ~(word)(CLONE_NEWUSER | CLONE_NEWNS)) return -22;
+    if (flags & ~(word)(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET)) return -22;
     if ((flags & CLONE_NEWNS) && process_mntns()) return -95; /* no nested copy */
     if (flags & CLONE_NEWUSER) {
         int ns = unused_namespace();
         if (ns < 0) return ns;
         pending->user = ns;
     }
-    unsigned needed = !!pending->user + !!(flags & CLONE_NEWNS);
+    if ((flags & CLONE_NEWNET) && !pending->user && !local_admin()) return -1;
+    pending->net = !!(flags & CLONE_NEWNET);
+    unsigned needed = !!pending->user + !!(flags & CLONE_NEWNS) + pending->net;
     if (next_ns_ino > UINT32_MAX - needed) return -28;
     if (!(flags & CLONE_NEWNS)) return 0;
     if (!pending->user && !local_admin()) return -1;
@@ -164,6 +171,7 @@ static int prepare_namespaces(word flags, struct new_namespaces *pending)
 static void install_namespaces(unsigned slot, const struct new_namespaces *pending)
 {
     if (pending->user) install_namespace(slot, pending->user);
+    if (pending->net) credentials[slot].net_serial = next_ns_ino++;
     if (pending->mnt) {
         mount_spaces[pending->mnt] = (struct mount_namespace){
             .serial = next_ns_ino++, .refs = 1,

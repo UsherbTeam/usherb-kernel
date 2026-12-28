@@ -6,6 +6,8 @@
 #ifdef NATIVE_DESKTOP
 int process_uid(void);
 unsigned process_pid_serial(unsigned slot);
+unsigned process_netns(void);
+unsigned process_net_serial_at(unsigned slot);
 const char *process_exec_path_at(unsigned slot);
 int process_pid_for(unsigned viewer, int pid);
 int process_local_pid(int pid);
@@ -29,6 +31,7 @@ int process_id_matches(unsigned id, int group);
 #else
 static inline int process_local_pid(int pid) { return pid; }
 static inline int process_global_pid(int pid) { return pid; }
+static inline unsigned process_netns(void) { return 0; }
 static inline int process_uid(void) { return 0; }
 static inline unsigned process_map_id(unsigned id, int group) { (void)group; return id; }
 static inline int process_id_matches(unsigned id, int group) { (void)group; return !id; }

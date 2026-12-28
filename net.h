@@ -20,6 +20,7 @@ const char *net_error(void);
    host order. Call net_init() once before use. inet_pump() services all
    sockets without waiting for replies. Serialize with the legacy API. */
 int inet_open(int type);
+int inet_open_namespace(int type, unsigned netns);
 void inet_close(int id);
 int inet_bind(int id, const unsigned char ip[4], unsigned port);
 /* Guest-only loopback streams. A wildcard listener is never exposed

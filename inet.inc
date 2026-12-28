@@ -29,7 +29,7 @@ struct packets {
 };
 
 struct client {
-    unsigned type, phase, port, remote;
+    unsigned type, phase, port, remote, netns;
     struct peer peer;
     int error, bound_ip, detached, rd, wr;
     unsigned long until;
@@ -135,14 +135,15 @@ static void inet_invalidate(void)
 
 /* The synchronous kernel client uses a different ephemeral range and
    skips explicit binds, so packets can never be delivered to both APIs. */
-static int port_busy(unsigned type, unsigned port, int reuse)
+static int port_busy(unsigned type, unsigned port, int reuse, unsigned netns)
 {
     for (unsigned i = 0; i < CLIENTS; ++i) {
         const struct client *s = &pool->slots[i];
+        if (s->netns != netns) continue;
         if (reuse && s->type == STREAM && s->tcp.accepted && s->tcp.reuse) continue;
         if (s->type && (!type || s->type == type) && s->port == port) return 1;
     }
-    if (!type || type == STREAM) {
+    if (!netns && (!type || type == STREAM)) {
         for (unsigned i = 0; i < FINISHED; ++i) {
             const struct finished *t = &pool->closed[i];
             if (t->port == port && net_millis() < t->until) return 1;
@@ -153,14 +154,14 @@ static int port_busy(unsigned type, unsigned port, int reuse)
 
 static int port_used(unsigned type, unsigned port)
 {
-    return port_busy(type, port, 0);
+    return port_busy(type, port, 0, 0);
 }
 
-static unsigned ephemeral(unsigned type)
+static unsigned ephemeral(unsigned type, unsigned netns)
 {
     for (unsigned i = 0; i <= CLIENTS; ++i) {
         unsigned port = 32768 + (++port_counter & 16383u);
-        if (!port_used(type, port)) return port;
+        if (!port_busy(type, port, 0, netns)) return port;
     }
     return 0;
 }
@@ -635,7 +636,7 @@ static struct client *find_client(unsigned type, unsigned port,
     if (!port || !remote) return NULL;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *s = &pool->slots[i];
-        if (s->type != type || s->port != port || s->phase == LISTEN_LOCAL ||
+        if (s->netns || s->type != type || s->port != port || s->phase == LISTEN_LOCAL ||
             s->phase == CONNECTED_LOCAL || (type == STREAM && s->tcp.loop_ip[0])) continue;
         if (s->remote && (s->remote != remote || memcmp(ip, s->peer.ip, 4))) return NULL;
         return s;
@@ -777,7 +778,9 @@ int inet_dns_server(byte ip[4])
     return 0;
 }
 
-int inet_open(int type)
+int inet_open(int type) { return inet_open_namespace(type, 0); }
+
+int inet_open_namespace(int type, unsigned netns)
 {
     if (type != STREAM && type != DGRAM) return -94;
     for (unsigned i = 0; i < CLIENTS; ++i) {
@@ -785,6 +788,7 @@ int inet_open(int type)
         if (s->type) continue;
         memset(s, 0, sizeof *s);
         s->type = type;
+        s->netns = netns;
         s->phase = IDLE;
         if (type == STREAM) {
             s->tcp.rcvbuf = s->tcp.sndbuf = BUFSIZE;
@@ -875,9 +879,9 @@ int inet_bind(int id, const byte ip[4], unsigned port)
     if (s->port || port > 65535) return -22;
     int specific = ip && read32(ip);
     int loop = specific && s->type == STREAM && ip[0] == 127;
-    if (specific && !loop && (!online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
-    if (!port) port = ephemeral(s->type);
-    if (!port || port_busy(s->type, port, s->type == STREAM && s->tcp.reuse)) return -98;
+    if (specific && !loop && (s->netns || !online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
+    if (!port) port = ephemeral(s->type, s->netns);
+    if (!port || port_busy(s->type, port, s->type == STREAM && s->tcp.reuse, s->netns)) return -98;
     if (loop) memcpy(s->tcp.loop_ip, ip, 4);
     s->port = port;
     s->bound_ip = specific;
@@ -932,8 +936,8 @@ int inet_connect(int id, const byte ip[4], unsigned port)
         if (ip[0] == 127) return connect_local(s, ip, port);
         if (s->tcp.loop_ip[0]) return -101;
     }
-    if (!reachable(ip)) return -101;
-    if (!s->port) s->port = ephemeral(s->type);
+    if (s->netns || !reachable(ip)) return -101;
+    if (!s->port) s->port = ephemeral(s->type, s->netns);
     if (!s->port) return -99;
     if (s->type == DGRAM && (s->remote != port || memcmp(ip, s->peer.ip, 4)))
         s->udp.in.size = 0;
@@ -982,8 +986,8 @@ int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned p
         }
         if (!port || port > 65535) return -22;
         if (len > DATAGRAM) return -90;
-        if (!reachable(ip)) return -101;
-        if (!s->port) s->port = ephemeral(DGRAM);
+        if (s->netns || !reachable(ip)) return -101;
+        if (!s->port) s->port = ephemeral(DGRAM, s->netns);
         if (!s->port) return -11;
         struct datagram *d = enqueue(&s->udp.out);
         if (!d) return -11;

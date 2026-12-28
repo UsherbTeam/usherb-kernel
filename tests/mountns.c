@@ -103,8 +103,8 @@ static void shared_writes(void)
     CHECK(mprotect((void *)reader, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
     CHECK(mprotect((void *)rw, 4096, PROT_EXEC | PROT_READ) == -1 && errno == EACCES);
     CHECK(mount(NULL, "/state", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == -1 &&
-          errno == EBUSY);
-    CHECK(umount2("/state", MNT_DETACH) == -1 && errno == EBUSY);
+          errno == EPERM);
+    CHECK(umount2("/state", MNT_DETACH) == -1 && errno == EPERM);
     rw[7] = 'V';
     rw[4095] = 123; /* above EOF */
     char c = 0;
@@ -408,6 +408,16 @@ static void private_tree(int proc, int syncfd)
     CHECK(open("/state/alias", O_WRONLY | O_TRUNC) == -1);
     CHECK(open("/state/escape", O_WRONLY | O_TRUNC) == -1);
     starts_with("/state/data", "before");
+    /* An administrator sees an active writer as busy. Verify this
+       before dropping capabilities, then separately test EPERM. */
+    handle = open("/state/writer", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(handle >= 0 && !ftruncate(handle, 4096));
+    void *hold = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, handle, 0);
+    CHECK(hold != MAP_FAILED && !close(handle));
+    CHECK(mount(NULL, "/state", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == -1 &&
+          errno == EBUSY);
+    CHECK(umount2("/state", MNT_DETACH) == -1 && errno == EBUSY);
+    CHECK(!munmap(hold, 4096) && !unlink("/state/writer"));
     proc = dir("/proc");
     const char *info = mountinfo(proc);
     CHECK(mounted(info, "/usr", 1));

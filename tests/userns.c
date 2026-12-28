@@ -20,6 +20,8 @@
 #include <sys/signalfd.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/syscall.h>
@@ -96,10 +98,63 @@ static ino_t namespace_id(const char *path)
     CHECK(!stat(path, &s) && S_ISREG(s.st_mode) && s.st_ino);
     char expected[32], actual[32];
     const char *type = strstr(path, "/ns/mnt") ? "mnt" :
-                       strstr(path, "/ns/pid") ? "pid" : "user";
+                       strstr(path, "/ns/pid") ? "pid" :
+                       strstr(path, "/ns/net") ? "net" : "user";
     int n = snprintf(expected, sizeof expected, "%s:[%llu]", type, (unsigned long long)s.st_ino);
     CHECK(readlink(path, actual, sizeof actual) == n && !memcmp(actual, expected, n));
     return s.st_ino;
+}
+
+static void net_tree(void)
+{
+    ino_t initial = namespace_id(SELF "ns/net");
+    CHECK(unshare(CLONE_NEWNET) == -1 && errno == EPERM);
+    struct sockaddr_un u = {.sun_family = AF_UNIX, .sun_path = "\0usherb-net-probe"};
+    struct sockaddr_in l = {.sin_family = AF_INET, .sin_port = htons(30431),
+                            .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in remote = {.sin_family = AF_INET, .sin_port = htons(443),
+                                 .sin_addr.s_addr = htonl(0xc0000201)};
+    int outer = socket(AF_UNIX, SOCK_STREAM, 0), tcp = socket(AF_INET, SOCK_STREAM, 0);
+    int retained = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(outer >= 0 && tcp >= 0 && retained >= 0);
+    CHECK(!bind(outer, (struct sockaddr *)&u, sizeof u) && !listen(outer, 1));
+    CHECK(!bind(tcp, (struct sockaddr *)&l, sizeof l) && !listen(tcp, 1));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(outer); close(tcp);
+        CHECK(!unshare(CLONE_NEWUSER | CLONE_NEWNET));
+        ino_t ns = namespace_id(SELF "ns/net");
+        CHECK(ns != initial);
+        int nfd = file(SELF "ns/net", O_RDONLY);
+        CHECK(ioctl(nfd, NS_GET_NSTYPE, 0) == CLONE_NEWNET && !close(nfd));
+        int a = socket(AF_UNIX, SOCK_STREAM, 0), b = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(a >= 0 && b >= 0);
+        CHECK(connect(a, (struct sockaddr *)&u, sizeof u) < 0 && errno == ECONNREFUSED);
+        CHECK(connect(b, (struct sockaddr *)&l, sizeof l) < 0 && errno == ECONNREFUSED);
+        CHECK(connect(b, (struct sockaddr *)&remote, sizeof remote) < 0 && errno == ENETUNREACH);
+        CHECK(!bind(a, (struct sockaddr *)&u, sizeof u) && !listen(a, 1));
+        CHECK(!bind(b, (struct sockaddr *)&l, sizeof l) && !listen(b, 1));
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(c >= 0 && !connect(c, (struct sockaddr *)&l, sizeof l));
+        int server = accept(b, NULL, NULL);
+        CHECK(server >= 0 && send(c, "L", 1, MSG_NOSIGNAL) == 1);
+        char ch;
+        CHECK(read(server, &ch, 1) == 1 && ch == 'L');
+        /* A socket opened earlier keeps the issuing network namespace. */
+        CHECK(!connect(retained, (struct sockaddr *)&u, sizeof u));
+        CHECK(write(retained, "N", 1) == 1);
+        CHECK(!unshare(CLONE_NEWNET) && namespace_id(SELF "ns/net") != ns);
+        _exit(0);
+    }
+    close(retained);
+    wait_ok(pid);
+    CHECK(namespace_id(SELF "ns/net") == initial);
+    int accepted = accept4(outer, NULL, NULL, SOCK_CLOEXEC);
+    char c;
+    CHECK(accepted >= 0 && read(accepted, &c, 1) == 1 && c == 'N');
+    CHECK(!close(accepted) && !close(tcp) && !close(outer));
+    puts("guest network namespaces OK");
 }
 
 static void pid_tree(void)
@@ -111,7 +166,9 @@ static void pid_tree(void)
     CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
     CHECK(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &yes, sizeof yes));
     int parent_tid = 0, child_tid = 0;
-    unsigned flags = CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID;
+    ino_t network = namespace_id(SELF "ns/net");
+    unsigned flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD |
+                     CLONE_CHILD_SETTID | CLONE_PARENT_SETTID;
 #ifdef __i386__
     pid_t pid = syscall(SYS_clone, flags, 0, &parent_tid, 0, &child_tid);
 #else
@@ -120,6 +177,7 @@ static void pid_tree(void)
     CHECK(pid >= 0);
     if (!pid) {
         close(pair[0]);
+        CHECK(namespace_id(SELF "ns/net") != network);
         CHECK(getpid() == 1 && getppid() == 0 && syscall(SYS_gettid) == 1 && child_tid == 1);
         CHECK(!kill(1, 0) && kill(outside, 0) == -1 && errno == ESRCH);
         CHECK(!syscall(SYS_tgkill, 1, 1, 0));
@@ -713,12 +771,13 @@ int main(int argc, char **argv)
     task_links(1);
     reaper_test(argv[0]);
     pid_tree();
+    net_tree();
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     root_view();
     CHECK(unshare(CLONE_NEWNS) == -1 && errno == EPERM);
     CHECK(syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EPERM);
     CHECK(syscall(SYS_clone, USER_MNT | CLONE_FS | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
-    int mixed = USER_MNT | CLONE_NEWNET;
+    int mixed = USER_MNT | CLONE_NEWUTS;
     CHECK(unshare(mixed) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_clone, mixed | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
     pthread_t t;

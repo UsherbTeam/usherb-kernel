@@ -53,7 +53,7 @@ static int ip_open(unsigned type, int protocol)
     int fd = free_fd(0);
     struct file *f = free_file();
     if (fd < 0 || !f) return -EMFILE;
-    int id = inet_open(kind);
+    int id = inet_open_namespace(kind, process_netns());
     if (id < 0) return id;
     return ip_install(fd, f, id, kind, type);
 }

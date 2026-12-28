@@ -85,7 +85,7 @@ static long clone32(struct regs *r, word flags, word stack, word parent_tid,
 {
     /* i386 passes a pointer to a descriptor, not an FS base. Install it
      * only in the new thread, inheriting the caller's selector number. */
-    if (flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID))
+    if (flags & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET))
         return clone_userns(r, flags, stack, parent_tid, child_tid);
     if (flags & 0x10000) {
         struct user_desc32 desc = {0};

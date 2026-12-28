@@ -7,7 +7,7 @@ static struct client *local_partner(const struct client *s)
 {
     if (!s->tcp.partner) return NULL;
     struct client *t = client(s->tcp.partner - 1);
-    if (!t || t->phase != CONNECTED_LOCAL ||
+    if (!t || t->netns != s->netns || t->phase != CONNECTED_LOCAL ||
         t->tcp.partner != (unsigned)(s - pool->slots) + 1) return NULL;
     return t;
 }
@@ -27,7 +27,7 @@ int inet_listen(int id, unsigned backlog)
     if (s->phase != IDLE && s->phase != LISTEN_LOCAL) return -22;
     /* A bind to the VM's NIC address does not silently start a server. */
     if (s->bound_ip && !s->tcp.loop_ip[0]) return -99;
-    if (!s->port) s->port = ephemeral(STREAM);
+    if (!s->port) s->port = ephemeral(STREAM, s->netns);
     if (!s->port) return -98;
     s->phase = LISTEN_LOCAL;
     s->tcp.backlog = smaller(backlog ? backlog : 1, LOCAL_BACKLOG);
@@ -40,16 +40,17 @@ static int connect_local(struct client *s, const byte ip[4], unsigned port)
     struct client *listener = NULL;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *t = &pool->slots[i];
-        if (t->type != STREAM || t->phase != LISTEN_LOCAL || t->port != port) continue;
+        if (t->netns != s->netns || t->type != STREAM ||
+            t->phase != LISTEN_LOCAL || t->port != port) continue;
         if (t->bound_ip && memcmp(ip, t->tcp.loop_ip, 4)) continue;
         listener = t;
         break;
     }
     if (!listener) return -111; /* ECONNREFUSED */
     if (listener->tcp.pending >= listener->tcp.backlog) return -11;
-    if (!s->port) s->port = ephemeral(STREAM);
+    if (!s->port) s->port = ephemeral(STREAM, s->netns);
     if (!s->port) return -99;
-    int id = inet_open(STREAM);
+    int id = inet_open_namespace(STREAM, s->netns);
     if (id < 0) return id;
     struct client *t = &pool->slots[id];
     t->tcp.accepted = 1;

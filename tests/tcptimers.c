@@ -61,6 +61,33 @@ static void reply(unsigned long now, uint32_t ack)
     tcp_input(&flow, p, sizeof p);
 }
 
+static void namespace_transport(void)
+{
+    reset();
+    const byte loop[] = {127,0,0,1}, wildcard[] = {0,0,0,0};
+    const byte external[] = {192,0,2,9};
+    int a = inet_open(STREAM), b = inet_open_namespace(STREAM, 123);
+    CHECK(a >= 0 && b >= 0 && !inet_bind(a, loop, 30616) && !inet_listen(a, 2));
+    int c = inet_open_namespace(STREAM, 123);
+    CHECK(c >= 0 && inet_connect(c, loop, 30616) == -111);
+    CHECK(!inet_bind(b, wildcard, 30616) && !inet_listen(b, 2));
+    CHECK(!inet_connect(c, loop, 30616));
+    int peer = inet_accept(b, NULL, NULL);
+    CHECK(peer >= 0 && client(peer)->netns == 123 && inet_accept(a, NULL, NULL) == -11);
+    int d = inet_open_namespace(DGRAM, 123);
+    CHECK(d >= 0 && !inet_bind(d, wildcard, 30616));
+    CHECK(!port_used(DGRAM, 30616) && !find_client(DGRAM, 30616, external, 53));
+    CHECK(inet_connect(d, external, 53) == -101);
+    CHECK(inet_send(d, "x", 1, external, 53) == -101);
+    inet_close(d);
+    inet_close(c);
+    inet_close(peer);
+    inet_close(b);
+    inet_close(a);
+    CHECK(!clients && !sends);
+    puts("per-namespace TCP, UDP and NIC isolation OK");
+}
+
 static void local_transport(void)
 {
     reset();
@@ -128,6 +155,7 @@ static void local_transport(void)
 
 int main(void)
 {
+    namespace_transport();
     local_transport();
     reset();
     flow.tcp.keepalive = 1;

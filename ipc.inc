@@ -89,7 +89,7 @@ struct ep_wakes { uint64_t input, output; };
 struct endpoint {
     struct ep_wakes wakes;
     enum { UNUSED, FRESH, LISTENER, CONNECTED, CLOSING } state;
-    unsigned type;
+    unsigned type, netns;
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
     int no_read, no_write, peer_pid, listener_pid, peer_uid;
@@ -976,6 +976,7 @@ static struct endpoint *new_endpoint(void)
         if (s->state == UNUSED) {
             memset(s, 0, sizeof *s);
             s->state = FRESH;
+            s->netns = process_netns();
             s->type = SOCK_STREAM;
             return s;
         }
@@ -1119,12 +1120,14 @@ static int socket_path(unsigned long addr, unsigned len, struct unix_key *key,
     return 0;
 }
 
-static struct binding *socket_binding(const struct unix_key *key, const char *backing)
+static struct binding *socket_binding(const struct unix_key *key, const char *backing,
+                                      unsigned netns)
 {
     if (*key->path) return bound_name(backing);
     for (unsigned i = 0; i < NSOCK; ++i) {
         struct binding *b = &ipc->bindings[i];
-        if (b->abstract_len == key->len && b->uid == process_uid() &&
+        if (b->abstract_len == key->len && b->owner && b->owner->netns == netns &&
+            b->uid == process_uid() &&
             !memcmp(b->path, key->path, key->len)) return b;
     }
     return NULL;
@@ -1143,7 +1146,7 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
         int kind = inspect(path, &size);
         if (kind >= 0) return -EADDRINUSE;
         if (kind != -ENOENT) return kind;
-    } else if (socket_binding(&key, path)) return -EADDRINUSE;
+    } else if (socket_binding(&key, path, s->netns)) return -EADDRINUSE;
     for (unsigned i = 0; i < NSOCK; ++i) {
         struct binding *b = &ipc->bindings[i];
         if (b->path[0] || b->abstract_len) continue;
@@ -1179,7 +1182,7 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     struct unix_key key = {0};
     char backing[PATH];
     TRY(socket_path(addr, len, &key, backing, 0));
-    struct binding *b = socket_binding(&key, backing);
+    struct binding *b = socket_binding(&key, backing, s->netns);
     if (!b) return *key.path ? -ENOENT : -ECONNREFUSED;
     /* Sharing an AF_UNIX connection also permits SCM_RIGHTS. */
     if (b->uid != process_uid()) return -EACCES;
@@ -1188,6 +1191,7 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     if (listener->waiting >= listener->backlog) return would_block(f, 0);
     struct endpoint *accepted = new_endpoint();
     if (!accepted) return -ENOSPC;
+    accepted->netns = listener->netns;
     accepted->passcred = listener->passcred;
     accepted->name = listener->name;
     link_endpoints(s, accepted, listener->listener_pid);

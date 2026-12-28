@@ -167,7 +167,8 @@ static int proc_kind(const char *p)
     if (proc_root_link(&v)) return LINK_NODE;
     if (proc_own_process(&v) && (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")))
         return PROC_NODE;
-    if ((EQ(v.leaf, "/ns/user") || EQ(v.leaf, "/ns/mnt") || EQ(v.leaf, "/ns/pid")) && v.state != 'Z') return NS_NODE;
+    if ((EQ(v.leaf, "/ns/user") || EQ(v.leaf, "/ns/mnt") ||
+         EQ(v.leaf, "/ns/pid") || EQ(v.leaf, "/ns/net")) && v.state != 'Z') return NS_NODE;
     if (proc_ns_field(v.leaf) || (EQ(v.leaf, "/maps") && proc_own_maps(&v)))
         return PROC_NODE;
 #endif
@@ -219,6 +220,10 @@ static unsigned proc_ns_inode(const char *path)
 {
     struct proc_view v;
     if (!proc_lookup(path, &v) || v.state == 'Z') return 0;
+    if (EQ(v.leaf, "/ns/net")) {
+        unsigned serial = process_net_serial_at(v.slot);
+        return serial ? serial : 0xeffffffaU;
+    }
     if (EQ(v.leaf, "/ns/pid")) {
         unsigned serial = process_pid_serial(v.slot);
         return serial ? serial : 0xeffffffbU;
@@ -235,8 +240,9 @@ static unsigned proc_ns_inode(const char *path)
 static void proc_ns_name(char *out, unsigned ino, const char *path)
 {
     struct proc_view v;
-    if (proc_lookup(path, &v) && (EQ(v.leaf, "/ns/mnt") || EQ(v.leaf, "/ns/pid"))) {
-        strcpy(out, EQ(v.leaf, "/ns/pid") ? "pid:[" : "mnt:[");
+    if (proc_lookup(path, &v) && (EQ(v.leaf, "/ns/mnt") ||
+                                    EQ(v.leaf, "/ns/pid") || EQ(v.leaf, "/ns/net"))) {
+        strcpy(out, EQ(v.leaf, "/ns/pid") ? "pid:[" : EQ(v.leaf, "/ns/net") ? "net:[" : "mnt:[");
         strcpy(proc_number(out + 5, ino), "]");
         return;
     }
@@ -352,6 +358,7 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
         emit("user", 0);
         emit("mnt", 0);
         emit("pid", 0);
+        emit("net", 0);
         return 1;
     }
 #endif

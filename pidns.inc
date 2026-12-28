@@ -62,7 +62,7 @@ static int prepare_pidns(word flags)
     if (!(flags & CLONE_NEWPID)) return 0;
     if (!(flags & CLONE_NEWUSER) && !local_admin()) return -1;
     if (pid_spaces[pid_ns[active]].depth >= PID_MAX_DEPTH ||
-        next_ns_ino >= UINT32_MAX - 2) return -28;
+        next_ns_ino >= UINT32_MAX - 3) return -28;
     return 0;
 }
 
