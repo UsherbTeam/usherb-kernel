@@ -136,6 +136,37 @@ static void fb_print_hex(uint32_t v)
     send(1, hex);
 }
 
+/* The texture query submits no commands. Report the first unmet requirement,
+   independently from the triangle readback result above it on the console. */
+static void fb_texture_status(const struct fb3d_diagnostics *info)
+{
+    const char *why;
+    switch (info->reason) {
+    case FB3D_ELIGIBLE: why = "eligible, verify pixels with svga-guest in Native"; break;
+    case FB3D_NO_DEVICE: why = "SVGA II is not active, check the VM display adapter"; break;
+    case FB3D_NO_3D: why = "3D not advertised, power off and check Accelerate 3D graphics"; break;
+    case FB3D_NO_EXTENDED_FIFO: why = "extended FIFO unavailable, check VM hardware version"; break;
+    case FB3D_NO_RESERVE: why = "FIFO reservation unavailable, check VM hardware version"; break;
+    case FB3D_NO_FENCE: why = "FIFO fences unavailable, check VM hardware version"; break;
+    case FB3D_LOW_VRAM: why = "less than 16 MiB VRAM, increase graphics memory"; break;
+    case FB3D_QUARANTINED: why = "3D disabled after a device error, save vmware.log and reboot"; break;
+    case FB3D_BAD_PROTOCOL: why = "SVGA3D protocol 2.1 required, check VM hardware version"; break;
+    case FB3D_DISABLED: why = "no enabled 3D capability record, check vmware.log"; break;
+    case FB3D_BAD_VS: why = "no usable vertex shader 2.0, check host graphics driver"; break;
+    case FB3D_BAD_PS: why = "no usable pixel shader 2.0, check host graphics driver"; break;
+    case FB3D_NO_COLOR: why = "missing A8R8G8B8 render target, check host graphics driver"; break;
+    case FB3D_NO_DEPTH: why = "missing D24S8 depth support, check host graphics driver"; break;
+    case FB3D_NO_TEXTURE: why = "no A8R8G8B8 sampling, try svga-window without textures"; break;
+    default: why = "no capability report, check fbtest info"; break;
+    }
+    send(1, "SVGA3D texture query vram="); fb_print_hex(info->vram_bytes);
+    send(1, " vs="); fb_print_hex(info->vs);
+    send(1, " ps="); fb_print_hex(info->ps);
+    send(1, "\n");
+    send(1, why);
+    send(1, "\n");
+}
+
 /* No software drawing in this test. The rear triangle is submitted last.
  * Check the interpolated color, occlusion, exposed rim and clear separately. */
 static int fb_test_3d(int fd, int show)
@@ -179,7 +210,11 @@ static int fb_test_3d(int fd, int show)
             call(11, addr, FB3D_BYTES, 0);
         }
     }
-    if (fd >= 0) call(3, fd, 0, 0);
+    struct fb3d_texture status = {0};
+    if (fd >= 0) {
+        call(16, fd, USHERB_FB_3D_TEX, (long)&status);
+        call(3, fd, 0, 0);
+    }
     send(1, !rc ? "SVGA3D readback OK" : rc == -95 ? "SVGA3D unavailable" :
             rc == -110 ? "SVGA3D timeout" : "SVGA3D test failed");
     send(1, " caps="); fb_print_hex(f.caps);
@@ -189,6 +224,7 @@ static int fb_test_3d(int fd, int show)
     send(1, " center="); fb_print_hex(center);
     send(1, " errno="); fb_print_hex((uint32_t)-rc);
     send(1, "\n");
+    fb_texture_status(&status.diagnostics);
     return rc != 0;
 }
 

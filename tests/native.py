@@ -838,7 +838,10 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["lowvm"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/lowvm", "guest lowvm OK", timeout=70)
+                vm.run("desktopuser /usr/bin/traps", "guest traps OK", timeout=70)
                 (MACHINE.parent / "lowvm-ok").touch()
+                vm.run("desktopuser /usr/bin/devshm", "guest devshm OK", timeout=70)
+                (MACHINE.parent / "devshm-ok").touch()
         elif sys.argv[1:] == ["valve-wine"]:
             with session() as vm:
                 out = vm.run("desktopuser /usr/bin/wineservertest",
@@ -848,10 +851,12 @@ if __name__ == "__main__":
                 if "Valve Wine event create/set/reset/close OK" not in out:
                     raise AssertionError("Missing server event round trip")
                 vm.run("desktopuser /usr/lib/wine/x86_64-unix/wine --version", "wine-11.0", timeout=60)
+                vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/proton-check --wine",
+                       "Valve Proton Session.run_proc loaded wine-11.0 OK", timeout=100)
                 (MACHINE.parent / "valve-wine-ok").touch()
         elif sys.argv[1:] == ["wine-pe"]:
             with session() as vm:
-                vm.run("desktopuser /usr/bin/winepetest", "Valve Wine PE console OK", timeout=120)
+                vm.run("desktopuser /usr/bin/winepetest --trace", "Valve Wine PE console OK", timeout=120)
                 (MACHINE.parent / "valve-pe-ok").touch()
         elif sys.argv[1:] == ["mountns"]:
             with session() as vm:
@@ -866,6 +871,11 @@ if __name__ == "__main__":
                        "--ro-bind /lib64 /lib64 --bind /proc /proc "
                        "-- /usr/bin/test ! -e /proc/self/root/etc/passwd "
                        "&& echo BWRAP-HIDDEN-PASSED", "BWRAP-HIDDEN-PASSED", timeout=70)
+                vm.run("desktopuser /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib "
+                       "--ro-bind /lib64 /lib64 --proc /proc --dev-bind /dev /dev "
+                       "--tmpfs /tmp --dir /run/pressure-vessel --symlink usr/bin /bin "
+                       "-- /bin/test -d /run/pressure-vessel && echo BWRAP-BIND-PASSED",
+                       "BWRAP-BIND-PASSED", timeout=70)
                 (MACHINE.parent / "bwrap-ok").touch()
         elif sys.argv[1:] in (["srt-current"], ["srt-bridge"]):
             # Exercise each pinned steam-runtime-tools helper with its

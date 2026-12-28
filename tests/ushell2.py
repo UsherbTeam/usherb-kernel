@@ -210,7 +210,17 @@ def run_ushell2(vm, svga=False):
     samples(vm, "ushell2 command in the same session", shell + result)
     key(vm, "f3")
     samples(vm, "Linux applications menu", [(519, 201, ACCENT)])
-    key(vm, "f3")
+    if svga:
+        # Native, QEMU -vga vmware. F3 starts at index zero. Wrap to the
+        # final entry. Exit 77 means no 3D, never a successful GPU frame.
+        key(vm, "up")
+        key(vm, "ret")
+        output = vm.expect(b"native exit /usr/bin/svga-game status=19712\r\n", timeout=40)
+        assert "SVGA3D texture readback OK" not in output
+        key(vm, "f4", "alt")
+        samples(vm, "terminal after unsupported SVGA3D game", shell + result)
+    else:
+        key(vm, "f3")
     key(vm, "f1")
     samples(vm, "main menu", [(515, 203, ACCENT)])
     key(vm, "up")

@@ -27,7 +27,11 @@ def report():
               + ("PASS" if (BUILD / "inotify-ok").is_file() else "UNCONFIRMED"),
               "D-Bus session ListNames and shutdown    "
               + ("PASS" if (BUILD / "dbus-ok").is_file() else "UNCONFIRMED"),
-              "Valve wineserver IPC as UID 1000       "
+              "Named shared memory and unlink         "
+              + ("PASS" if (BUILD / "devshm-ok").is_file() else "UNCONFIRMED"),
+              "Low Win64 reservations and shared data "
+              + ("PASS" if (BUILD / "lowvm-ok").is_file() else "UNCONFIRMED"),
+              "Proton -> Wine loader and server IPC   "
               + ("PASS" if (BUILD / "valve-wine-ok").is_file() else "UNCONFIRMED"),
               "Proton 11 launcher and lock (no game)   "
               + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),

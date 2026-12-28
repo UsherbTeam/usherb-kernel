@@ -103,6 +103,17 @@ static void large_private(void)
     CHECK(p[0] == 42 && p[size-1] == 73);
     CHECK(!madvise(p, 4096, MADV_DONTNEED) && p[0] == 0);
     CHECK(!munmap(p, size));
+    /* The former VRAM alias is a private amd64-only reservation. Never
+       lend its page tables or the fixed memfd overlay to i386 tasks. */
+    void *data = (void *)0x7ffe0000u;
+    CHECK(mmap((void *)0x7f000000u, 4096, PROT_NONE,
+               flags | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED);
+    CHECK(mmap(data, 4096, PROT_READ, flags | MAP_FIXED, -1, 0) == MAP_FAILED);
+    CHECK(mprotect(data, 4096, PROT_READ) == -1);
+    fd = memfd_create("lowvm32", MFD_CLOEXEC);
+    CHECK(fd >= 0 && !ftruncate(fd, 4096));
+    CHECK(mmap(data, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED);
+    CHECK(!close(fd));
     CHECK(mmap((void *)((2048u << 20) - 4096), 8192, PROT_READ,
                flags | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED);
     CHECK(mmap((void *)((3072u << 20) - 4096), 8192, PROT_READ,

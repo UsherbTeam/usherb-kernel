@@ -1614,7 +1614,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
 struct saved_signal {
     struct regs frame;
     _Alignas(16) unsigned char fx[512];
-    word stack, mask;
+    word stack, mask, synchronous;
     struct altstack alt;
 };
 /* The task array occupies the lower half of the 504 MiB reserve. */
@@ -1665,7 +1665,9 @@ long runtime_sigaltstack(word set, word get, word sp)
             if (next.size < 2048) return -ENOMEM;
             /* Do not prefault a potentially large region or reject guard
                pages. Validate the actual writable frame on every delivery. */
-            word limit = next.base >= HIGH ? TOP : LAST;
+            /* Wine places its alternate signal stack in the same private
+               low mapping as its TEB. Keep the final 64 KiB guard intact. */
+            word limit = next.base >= HIGH ? TOP : low64(next.base) ? LOW64_END : LAST;
             if (next.base < FIRST || next.base >= limit ||
                 next.size > limit - next.base) return -EFAULT;
         }
@@ -1849,9 +1851,10 @@ int runtime_signal_ready(unsigned slot)
     return (p->actions[sig - 1].flags & 0x10000000UL) ? 2 : 1;
 }
 
-int runtime_deliver_signal(struct regs *r)
+struct trap_detail { word vector, error, address; int code; };
+
+static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *fault)
 {
-    unsigned sig = pending_signal(running);
     if (!sig) return 0;
     const struct action a = current.actions[sig - 1];
     /* A blocked termination signal regains its default effect when
@@ -1874,6 +1877,7 @@ int runtime_deliver_signal(struct regs *r)
 
     struct saved_signal *save = &saved_signals[running];
     save->stack = sp;
+    save->synchronous = fault != NULL;
     save->alt = local.alt;
     save->mask = local.mask;
     save->frame = *r;
@@ -1881,7 +1885,12 @@ int runtime_deliver_signal(struct regs *r)
     struct signal_frame *sf = (struct signal_frame *)sp;
     memset(sf, 0, sizeof *sf);
     sf->restorer = a.restorer;
-    if (sig == 32) {
+    if (fault) {
+        sf->info.signo = sig;
+        sf->info.code = fault->code;
+        /* _sigfault.si_addr shares the 16-byte preamble with _sigchld. */
+        memcpy((char *)&sf->info + 16, &fault->address, sizeof(word));
+    } else if (sig == 32) {
         sf->info = (struct child_info){
             .signo = 32, .code = -6, /* SI_TKILL */
             .pid = current.pid, .uid = local.cancel_uid
@@ -1895,7 +1904,7 @@ int runtime_deliver_signal(struct regs *r)
             ? &local.signals : &current.signals;
         remove_notice(q, sig, &sf->info);
     }
-    sf->info.uid = process_map_id(sf->info.uid, 0);
+    if (!fault) sf->info.uid = process_map_id(sf->info.uid, 0);
     sf->context = (struct signal_context){
         .flags = 2, .alt = local.alt, /* UC_SIGCONTEXT_SS */
         .r8 = r->r8, .r9 = r->r9, .r10 = r->r10, .r11 = r->r11,
@@ -1906,6 +1915,11 @@ int runtime_deliver_signal(struct regs *r)
         .selectors = r->cs | (r->ss << 48), .fpstate = fp,
         .oldmask = local.mask, .mask = local.mask
     };
+    if (fault) {
+        sf->context.error = fault->error;
+        sf->context.trap = fault->vector;
+        if (fault->vector == 14) sf->context.cr2 = fault->address;
+    }
     if (!local.alt.size) sf->context.alt.flags |= SS_DISABLE;
     if (local.alt.flags & SS_AUTODISARM) local.alt = (struct altstack){0};
     /* FXSAVE64 bytes 416..511 are reserved, not processor state. */
@@ -1926,11 +1940,68 @@ int runtime_deliver_signal(struct regs *r)
     return 1;
 }
 
+int runtime_deliver_signal(struct regs *r)
+{
+    return deliver_one(r, pending_signal(running), NULL);
+}
+
+/* Mirrors the Linux x86-64 signal context for a subset of synchronous
+ * user exceptions. Page population is tried first in the assembly gate.
+ * Kernel, i386, masked, recursive and unhandled faults keep the old path. */
+int runtime_trap(word *stack, word cr2)
+{
+    if (!initialized || maps.compat || saved_signals[running].stack) return 0;
+    _Static_assert(offsetof(struct regs, rip) == 15 * sizeof(word) &&
+                   sizeof(struct regs) == 20 * sizeof(word), "trap assembly layout");
+    struct regs r;
+    memcpy(&r, stack, offsetof(struct regs, rip));
+    memcpy(&r.rip, stack + 17, 5 * sizeof(word));
+    if (r.cs != 0x23 || r.ss != 0x1b) return 0;
+    struct trap_detail fault = {stack[15], stack[16], r.rip, 1};
+    unsigned sig;
+    switch (fault.vector) {
+    case 0: sig = 8; break; /* FPE_INTDIV */
+    case 6: sig = 4; fault.code = 2; break; /* ILL_ILLOPN */
+    case 13: sig = 11; fault.code = 128; fault.address = 0; break; /* SI_KERNEL */
+    case 14: {
+        if ((fault.error & 12) != 4) return 0;
+        sig = 11;
+        fault.address = cr2;
+        volatile word *pte = leaf(cr2);
+        fault.code = pte && (MODE(*pte) & ALLOCATED) ? 2 : 1;
+        break;
+    }
+    default: return 0;
+    }
+    if ((local.mask & (1UL << (sig - 1))) || current.actions[sig - 1].handler <= 1)
+        return 0;
+    if (deliver_one(&r, sig, &fault) != 1) return 0;
+    memcpy(stack, &r, offsetof(struct regs, rip));
+    memcpy(stack + 17, &r.rip, 5 * sizeof(word));
+    return 1;
+}
+
 int runtime_sigreturn(struct regs *r)
 {
     struct saved_signal *save = &saved_signals[running];
     if (!save->stack || r->rsp != save->stack + sizeof(word)) return -EINVAL;
     *r = save->frame;
+    if (save->synchronous) {
+        /* Wine's SEH machinery and SA_SIGINFO handlers can repair user
+         * GPRs/PC. Never load selectors, RFLAGS, fpstate or a privileged
+         * return frame from user memory. A bad context kills this task. */
+        struct signal_context c;
+        word addr = save->stack + offsetof(struct signal_frame, context);
+        if (!native_access(addr, sizeof c, READ)) return -EFAULT;
+        memcpy(&c, (const void *)addr, sizeof c);
+        if (!native_access(c.rip, 1, EXEC) || !c.rsp ||
+            !native_access(c.rsp - 1, 1, WRITE)) return -EFAULT;
+        r->r8 = c.r8; r->r9 = c.r9; r->r10 = c.r10; r->r11 = c.r11;
+        r->r12 = c.r12; r->r13 = c.r13; r->r14 = c.r14; r->r15 = c.r15;
+        r->rdi = c.rdi; r->rsi = c.rsi; r->rbp = c.rbp; r->rbx = c.rbx;
+        r->rdx = c.rdx; r->rax = c.rax; r->rcx = c.rcx;
+        r->rsp = c.rsp; r->rip = c.rip;
+    }
     local.mask = save->mask;
     local.alt = save->alt;
     __asm__ volatile ("fxrstor64 %0" :: "m"(save->fx) : "memory");

@@ -1345,7 +1345,13 @@ void syscall_dispatch(struct regs *r)
     /* rt_sigreturn restores RAX itself. Its original value might even equal
        the internal BLOCKED sentinel, so bypass the normal syscall epilogue. */
     if (nr == 15) {
-        if (runtime_sigreturn(r) < 0) r->rax = (word)-22;
+        int restored = runtime_sigreturn(r);
+        if (restored == -14) {
+            finish(11);
+            schedule(r);
+            return;
+        }
+        if (restored < 0) r->rax = (word)-22;
         int delivered = runtime_deliver_signal(r);
         if (delivered < 0) {
             finish(-delivered);

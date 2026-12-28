@@ -205,7 +205,11 @@ jobs:
         if: always() && !cancelled()
         run: |
           if [ -f build/native/Usherb-flat.vmdk ]; then
-            python3 -u tests/native.py wine-pe
+            set -o pipefail
+            if ! python3 -u tests/native.py wine-pe 2>&1 | tee build/wine-pe.log; then
+              python3 host/valve_wine_symbols.py build/wine-pe.log
+              exit 1
+            fi
           fi
 
   steam-installer-audit:

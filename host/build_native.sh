@@ -20,6 +20,8 @@ gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/mountns.c -o build/mountns
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/lowvm.c -o build/lowvm
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/traps.c -o build/traps
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/devshm.c -o build/devshm
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/userns.c -o build/userns64
 gcc -O2 -Wall -Wextra -pthread -m32 -fPIE -pie tests/userns.c -o build/userns32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/capabilities.c -o build/caps64

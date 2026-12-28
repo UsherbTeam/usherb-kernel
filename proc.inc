@@ -618,12 +618,15 @@ static long proc_maps(struct file *f, char *buf, size_t count)
 static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
 {
     if (process_mntns()) return m_report(f, buf, count, detailed);
-    char text[512], *p = text;
+    char text[640], *p = text;
     if (!archive_only) p = proc_text(p, detailed ?
         "1 0 0:1 / / rw - ext2 Usherb rw\n" : "Usherb / ext2 rw 0 0\n");
     p = proc_text(p, detailed ?
         "2 1 0:3 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" :
         "proc /proc proc rw,nosuid,nodev,noexec 0 0\n");
+    p = proc_text(p, detailed ?
+        "5 1 0:5 / /dev/shm rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n" :
+        "tmpfs /dev/shm tmpfs rw,nosuid,nodev,noexec 0 0\n");
     if (home_path("/home")) {
         p = proc_text(p, detailed ?
             "3 1 0:8 /home /home rw,nosuid,nodev - usherb Home rw\n" :

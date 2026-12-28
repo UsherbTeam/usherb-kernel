@@ -92,7 +92,7 @@ autoheader
 autoconf
 # Use Wine's own build rules for the Wine/Unix and NT/PE halves, never the
 # runner's Wine installation. x86_64 PE cross compilation is mandatory.
-CC=gcc CFLAGS="-O2 -g0" x86_64_CC=x86_64-w64-mingw32-gcc \
+CC=gcc CFLAGS="-O2 -g1 -ffile-prefix-map=$PWD=/usr/src/valve-wine" x86_64_CC=x86_64-w64-mingw32-gcc \
     ./configure --prefix=/usr --libdir=/usr/lib --enable-win64 \
     --enable-archs=x86_64 --disable-tests --without-x --without-freetype \
     --without-vulkan --without-hwloc --without-unwind \

@@ -248,6 +248,7 @@ int main(void)
     assert(svga_render_ioctl(FB_USER) == -14);
     assert(svga_render_ioctl(FB_KERNEL) == -14);
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_DEVICE);
     port = 0x1050;
     device = (struct svga_info){0,0,sizeof ring,sizeof vram};
     queue = ring;
@@ -260,9 +261,14 @@ int main(void)
     ring[4] = CAP_RESERVE | SVGA_FIFO_CAP_FENCE;
     registers[CAPS] = EXTENDED_FIFO;
     assert(request() == -95 && !batches);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_3D);
+    extended = 0;
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_EXTENDED_FIFO);
+    extended = 1;
     registers[CAPS] |= SVGA_CAP_3D;
     ring[7] = 0x20000;
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_BAD_PROTOCOL);
     ring[4] |= 1 << 8;
     ring[17] = 0x20001;
     ring[4] |= 1 << 10;
@@ -276,6 +282,7 @@ int main(void)
     ring[34] = 0;
     ring[35] = 0;
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_DISABLED);
     ring[35] = 1;
     assert(request() == -95); /* no shader versions */
     ring[32] = 8;
@@ -284,6 +291,8 @@ int main(void)
     ring[38] = 6;
     ring[39] = 9;  /* PS 1.4 */
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_BAD_PS &&
+           tex.diagnostics.vs == 5 && tex.diagnostics.ps == 9);
     ring[39] = 11; /* PS 2.0, default legacy color/depth ops */
     assert(!request() && !frame.fence && !batches);
     assert(!texture_request() && !tex.view.frame.fence); /* implicit legacy texture op */
@@ -291,9 +300,11 @@ int main(void)
     ring[40] = 33;
     ring[41] = 1; /* A8R8G8B8 sampled only */
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_COLOR);
     ring[41] = 8;
     assert(!request());
     assert(texture_request() == -95); /* target only */
+    assert(tex.diagnostics.reason == FB3D_NO_TEXTURE);
     ring[40] = 44;
     ring[41] = 0;
     assert(request() == -95 && !failed3d);
@@ -305,6 +316,7 @@ int main(void)
     devcaps[33] = 8;
     devcaps[44] = 64;
     assert(request() == -95); /* VS 1.1 cannot execute vs_2_0 */
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_BAD_VS);
     devcaps[4] = 5;
     devcaps[6] = UINT32_MAX;
     assert(request() == -95);
@@ -314,13 +326,20 @@ int main(void)
     devcaps[33] = 8;
     devcaps[44] = 0;
     assert(request() == -95 && !failed3d && !batches && !kicks);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_DEPTH);
     devcaps[44] = 64;
     assert(!request() && !frame.fence);
+    reserve = 0;
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_RESERVE);
+    reserve = 1;
     ring[4] &= ~1u;
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_FENCE);
     ring[4] |= 1;
     device.vram_bytes = 8u << 20;
     assert(request() == -95);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_LOW_VRAM &&
+           tex.diagnostics.vram_bytes == (8u << 20));
     device.vram_bytes = sizeof vram;
     frame.count = FB3D_TRIANGLES + 1;
     assert(request() == -22);
@@ -346,6 +365,7 @@ int main(void)
         assert(!frame.fence && !pixels[0] && failed3d);
         assert(pixels[128 * 256 + 7] == 0x19387f4c);
         assert(request() == -5);
+        assert(texture_request() == -5 && tex.diagnostics.reason == FB3D_QUARANTINED);
         assert(svga_update(0,0,800,600));
     }
     assert(updates == 4 && batches == 6);
@@ -417,7 +437,10 @@ int main(void)
     active_frame = &tex.view.frame;
     assert(texture_request() == -95 && !failed3d);
     devcaps[33] = 9;
+    devcaps[44] = UINT32_MAX; /* invalid primary depth record, valid alternate */
     assert(!texture_request() && !active_frame->fence);
+    assert(tex.diagnostics.reason == FB3D_ELIGIBLE &&
+           tex.diagnostics.vram_bytes == sizeof vram && !failed3d);
     assert(svga_render_tex_ioctl((uintptr_t)&sized) == -14);
     tex.view.width = want_width = 800;
     tex.view.height = want_height = 600;

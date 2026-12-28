@@ -125,7 +125,9 @@ struct in_group {
     struct in_record queue[IN_QUEUE + 1];
 };
 static void notify_created(const char *path, int directory);
+struct posix_key { char name[256]; int uid; unsigned mode; uint64_t ino; };
 struct desktop_files {
+    struct posix_key names[512];
     struct context tasks[VFS_SLOTS];
     struct file open[NOPEN];
     struct fifo fifos[NPIPE];
@@ -653,7 +655,7 @@ static const char *link_target(const char *p)
 static int base_dir(const char *p)
 {
 #ifdef NATIVE_DESKTOP
-    if (EQ(p, PTS_DIR)) return 1;
+    if (EQ(p, PTS_DIR) || EQ(p, "/dev/shm")) return 1;
 #endif
     return proc_dir(p) || fd_dir(p) || EQ(p, INPUT_DIR) || EQ(p, "/dev") || EQ(p, "/proc") ||
            (archive_only && EQ(p, "/tmp")) ||
@@ -690,6 +692,11 @@ static int is_directory(const char *p)
     if (*p != '/' || bound_name(p)) return -ENOTDIR;
 #ifdef NATIVE_DESKTOP
     if (!desktop_visible(p)) return -EACCES;
+    if (!strncmp(p, "/dev/shm/", 9)) {
+        size_t bytes;
+        int kind = inspect(p, &bytes);
+        return kind < 0 ? kind : -ENOTDIR;
+    }
     if (fifo_find(p)) return -ENOTDIR;
     if (home_path(p)) {
         unsigned long bytes;
@@ -845,6 +852,8 @@ static const struct file *internal_file(const char *path)
 }
 
 #ifdef NATIVE_DESKTOP
+#include "devshm.inc"
+
 static unsigned ns_handle_inode(const char *p)
 {
     if (*p == '/') return proc_ns_inode(p);
@@ -859,6 +868,12 @@ static int inspect(const char *path, size_t *size)
     *size = 0;
 #ifdef NATIVE_DESKTOP
     if (m_ram(path)) return m_inspect(path, size);
+    if (posix_child(path)) {
+        int id = posix_lookup(path);
+        if (id < 0) return id;
+        *size = ipc->shared[id].length;
+        return SHM_NODE;
+    }
 #endif
     /* Debian's runit looks for an executable transient marker. Keep it
        out of ext2 so a previous boot cannot force another reboot. */
@@ -949,6 +964,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
         if ((m_last->flags & M_RO) && (flags & (3 | TRUNC | CREATE))) return -EROFS;
         if (m_ram(p)) return m_open(p, flags, mode, fd, f);
     }
+    if (posix_child(p)) return posix_open(p, flags, mode, fd, f);
 #endif
     const char *target = link_target(p);
     if ((flags & NOFOLLOW) && (target || EQ(p, "/proc/self") || EQ(p, "/proc/thread-self")))
@@ -1532,6 +1548,19 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     else if (*p != '/') s.uid = s.gid = process_uid();
     if (type == FILE_NODE && EQ(p, "/etc/shadow")) s.mode = 0100600;
     if (type == NS_NODE) s.uid = s.gid = 0;
+    if (type == SHM_NODE) {
+        struct posix_key *key = posix_key(p);
+        if (key) {
+            s.mode = 0100000 | key->mode;
+            s.ino = key->ino;
+            s.uid = s.gid = key->uid;
+            s.links = !!key->name[0];
+        }
+    }
+    if (EQ(p, PSHM) && type == DIR_NODE) {
+        s.dev = 5;
+        s.mode = 0041777;
+    }
     s.uid = process_map_id(s.uid, 0);
     s.gid = process_map_id(s.gid, 1);
     if (s.dev == 8) {
@@ -1603,6 +1632,12 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
 {
 #ifdef NATIVE_DESKTOP
     if (m_ram(p)) return m_list(p, emit);
+    if (EQ(p, PSHM)) {
+        for (unsigned i = 0; i < SHM_COUNT; ++i)
+            if (table->names[i].name[0] && table->names[i].uid == process_uid())
+                emit(table->names[i].name, 0);
+        return 0;
+    }
     if (!desktop_visible(p)) return -EACCES;
     if (process_uid() && (EQ(p, "/tmp") || EQ(p, "/home"))) {
         emit("guest", 1);
@@ -1664,6 +1699,9 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (bin(p))
         for (unsigned i = 0; i < COUNT(commands); ++i) emit(commands[i], 0);
     if (EQ(p, "/dev")) {
+#ifdef NATIVE_DESKTOP
+        emit("shm", 1);
+#endif
         for (unsigned i = 0; i < COUNT(terminals); ++i)
             emit(terminals[i].path + sizeof("/dev/") - 1, 0);
         emit("null", 0); emit("urandom", 0); emit("fd", 1); emit("input", 1);
@@ -2157,6 +2195,12 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 84: case 263: case 87: {
         char path[PATH];
         TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, RES_ENTRY));
+        if (posix_child(path)) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
+            if (process_mntns() && (m_last->flags & M_RO)) return -EROFS;
+            return posix_unlink(path);
+        }
         if (m_ram(path)) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             return m_remove(path, nr == 84 || (nr == 263 && c));
@@ -2297,7 +2341,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE)) return -EACCES;
         if (process_mntns() && *p && !(flags & EMPTY_PATH) &&
             (b & 2) && (m_last->flags & M_RO)) return -EROFS;
-        if (process_uid() && (b & 2) && !m_ram(p) && !desktop_tree(p) && kind != NULL_NODE &&
+        if (process_uid() && (b & 2) && !m_ram(p) && !EQ(p, PSHM) && !desktop_tree(p) && kind != NULL_NODE &&
             kind != PIPE_NODE && kind != SHM_NODE && kind != RENDER_NODE &&
             !(process_console_user() && (kind == TTY_NODE || kind == FB_NODE)) &&
             !proc_can_write(p)) return -EACCES;

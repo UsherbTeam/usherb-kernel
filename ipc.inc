@@ -267,7 +267,7 @@ static unsigned long shm_address(unsigned id)
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
 {
     struct file *f = get(fd);
-    if (!f || f->kind != SHM_NODE) return -1;
+    if (!f || f->kind != SHM_NODE || (f->flags & 3) == 1) return -1;
     if (physical) *physical = shm_address(f->shm);
     if (length) *length = ipc->shared[f->shm].length;
     return f->shm;

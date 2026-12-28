@@ -55,6 +55,8 @@ static int isolated(void)
     int tex_result = ioctl(fd, USHERB_FB_3D_TEX, &tex);
     CHECK((!tex_result || (tex_result == -1 && errno == EOPNOTSUPP)) &&
           !tex.view.frame.fence && (!ret || tex_result));
+    CHECK(tex_result ? tex.diagnostics.reason > FB3D_ELIGIBLE :
+          tex.diagnostics.reason == FB3D_ELIGIBLE && tex.diagnostics.vram_bytes >= (16u << 20));
     if (!ret) {
         static uint32_t tile[FB3D_BYTES / 4];
         static const struct fb3d_vertex tri[] = {

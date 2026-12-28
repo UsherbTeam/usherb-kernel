@@ -190,16 +190,26 @@ static uint32_t read_devcap3d(unsigned id)
     return reg(SVGA_REG_DEV_CAP);
 }
 
-static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured)
+static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured,
+                       struct fb3d_diagnostics *info)
 {
     frame->caps = frame->fifo_caps = frame->hw_version = frame->fence = 0;
+    info->reason = FB3D_NO_DEVICE;
     if (!running || !queue) return -95; /* EOPNOTSUPP */
+    info->vram_bytes = device.vram_bytes;
     frame->caps = reg(CAPS);
+    info->reason = FB3D_NO_EXTENDED_FIFO;
     if (!extended || first <= 4 * SVGA_FIFO_GUEST_3D_HWVERSION) return -95;
     frame->fifo_caps = queue[Q_CAPS];
-    if (!(frame->caps & SVGA_CAP_3D) || !reserve ||
-        !(frame->fifo_caps & SVGA_FIFO_CAP_FENCE) ||
-        device.vram_bytes < FB_WINDOW) return -95;
+    info->reason = FB3D_NO_3D;
+    if (!(frame->caps & SVGA_CAP_3D)) return -95;
+    info->reason = FB3D_NO_RESERVE;
+    if (!reserve) return -95;
+    info->reason = FB3D_NO_FENCE;
+    if (!(frame->fifo_caps & SVGA_FIFO_CAP_FENCE)) return -95;
+    info->reason = FB3D_LOW_VRAM;
+    if (device.vram_bytes < FB_WINDOW) return -95;
+    info->reason = FB3D_QUARANTINED;
     if (failed3d) return -5;
 
     /* As in Mesa 24.0.0 svga_format.c, the original A8R8G8B8 and D24S8
@@ -208,6 +218,7 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured)
     struct formats3d fmt = {.color = SVGA3DFORMAT_OP_TEXTURE |
                                       SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET,
                             .depth = SVGA3DFORMAT_OP_ZSTENCIL};
+    info->reason = FB3D_DISABLED;
     if (frame->caps & SVGA_CAP_GBOBJECTS) {
         /* Modern hardware reports capabilities through the selector.
          * No MOB mappings or DirectX command buffers are requested. */
@@ -216,7 +227,7 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured)
         fmt.ps = read_devcap3d(SVGA3D_DEVCAP_FRAGMENT_SHADER_VERSION);
         fmt.color = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8);
         fmt.depth = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8);
-        if (!(fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
+        if (fmt.depth == UINT32_MAX || !(fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
             fmt.depth_int = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT);
         frame->hw_version = SVGA3D_HWVERSION_WS8_B1;
     } else {
@@ -224,18 +235,30 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured)
                          ? SVGA_FIFO_3D_HWVERSION_REVISED : SVGA_FIFO_3D_HWVERSION;
         frame->hw_version = queue[index];
         if (frame->hw_version < SVGA3D_HWVERSION_WS8_B1 ||
-            frame->hw_version == UINT32_MAX || !legacy_3d_enabled(&fmt)) return -95;
+            frame->hw_version == UINT32_MAX) {
+            info->reason = FB3D_BAD_PROTOCOL;
+            return -95;
+        }
+        if (!legacy_3d_enabled(&fmt)) return -95;
     }
-    if (fmt.vs < SVGA3DVSVERSION_20 || fmt.vs == UINT32_MAX ||
-        fmt.ps < SVGA3DPSVERSION_20 || fmt.ps == UINT32_MAX ||
-        fmt.color == UINT32_MAX || !(fmt.color & SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET))
+    info->vs = fmt.vs;
+    info->ps = fmt.ps;
+    info->reason = FB3D_BAD_VS;
+    if (fmt.vs < SVGA3DVSVERSION_20 || fmt.vs == UINT32_MAX) return -95;
+    info->reason = FB3D_BAD_PS;
+    if (fmt.ps < SVGA3DPSVERSION_20 || fmt.ps == UINT32_MAX) return -95;
+    info->reason = FB3D_NO_COLOR;
+    if (fmt.color == UINT32_MAX || !(fmt.color & SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET))
         return -95;
-    if (textured && !(fmt.color & SVGA3DFORMAT_OP_TEXTURE)) return -95;
+    info->reason = FB3D_NO_DEPTH;
     if (fmt.depth != UINT32_MAX && (fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
         *depth = SVGA3D_Z_D24S8;
     else if (fmt.depth_int != UINT32_MAX && (fmt.depth_int & SVGA3DFORMAT_OP_ZSTENCIL))
         *depth = SVGA3D_Z_D24S8_INT;
     else return -95;
+    info->reason = FB3D_NO_TEXTURE;
+    if (textured && !(fmt.color & SVGA3DFORMAT_OP_TEXTURE)) return -95;
+    info->reason = FB3D_ELIGIBLE;
     return 0;
 }
 
@@ -577,7 +600,9 @@ static int render_request(unsigned long arg, int abi)
     if (!render_memory(arg, bytes, 0) || !render_memory(arg, bytes, 1)) return -14;
     memcpy(&request, (const void *)arg, bytes);
     unsigned depth = 0;
-    int rc = render_caps(frame, &depth, abi == 2);
+    struct fb3d_diagnostics info = {0};
+    int rc = render_caps(frame, &depth, abi == 2, &info);
+    if (abi == 2 && !frame->count) request.diagnostics = info;
     if (!rc && frame->count) {
         unsigned w = request.view.width, h = request.view.height;
         if (w < 64 || w > FB3D_MAX_WIDTH || h < 64 || h > FB3D_MAX_HEIGHT)

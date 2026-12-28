@@ -194,7 +194,7 @@ _start:
     xorl %ecx, %ecx
 .Lpage:
 #ifdef NATIVE_DESKTOP
-    /* Both framebuffer aliases must remain unmapped until video init. */
+    /* Leave FB_USER and the private amd64 low window unmapped. */
     cmpl $1024, %ecx
     jae .Lidentity
     cmpl $1008, %ecx
@@ -506,23 +506,31 @@ fault_common:
 #ifdef NATIVE_DESKTOP
     /* A demand fault must resume the exact interrupted machine state,
        including in a kernel copy to a newly installed user image. */
-    cmpq $14, (%rsp)
-    jne .Lfatal
     save_gprs
     movq %rsp, %rbx
+    andq $-16, %rsp
+    cmpq $14, 120(%rbx)
+    jne .Ltry_signal
     movq %cr2, %rdi
     movq 128(%rbx), %rsi        /* 15 registers, then vector and error */
-    andq $-16, %rsp
     call runtime_fault
-    movq %rbx, %rsp
+    testl %eax, %eax
+    jnz .Lfault_return
+.Ltry_signal:
+    cmpq $0x23, 144(%rbx)       /* original CS must be 64-bit user mode */
+    jne .Lunhandled
+    movq %rbx, %rdi
+    movq %cr2, %rsi
+    call runtime_trap
     testl %eax, %eax
     jz .Lunhandled
+.Lfault_return:
+    movq %rbx, %rsp
     restore_gprs
     addq $16, %rsp
     iretq
 .Lunhandled:
-    addq $120, %rsp
-.Lfatal:
+    leaq 120(%rbx), %rsp
 #endif
     movq %rsp, %rdi
     movq %cr2, %rsi

@@ -96,6 +96,27 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
             result[1] = result[9] = 1024;
             result[4] = result[3]; /* mkfs.sh reserves no blocks */
             result[10] = 0x20;
+        } else if (st.dev == 5 && (EQ(path, PSHM) || posix_key(path))) {
+            result[0] = 0x01021994; /* TMPFS_MAGIC */
+            result[1] = result[9] = SHM_PAGE;
+            result[2] = result[3] = SHM_PAGES;
+            result[5] = result[6] = SHM_COUNT;
+            for (unsigned i = 0; i < SHM_COUNT; ++i) {
+                struct shared_file *m = &ipc->shared[i];
+                if (!m->open && !m->maps) continue;
+                result[3] -= shm_pages(m->length);
+                --result[6];
+            }
+            result[4] = result[3];
+            result[10] = 0x2e;
+        } else if (st.dev == 10 && m_ram(path)) {
+            result[0] = 0x01021994;
+            result[1] = result[9] = 4096;
+            result[2] = result[3] = result[5] = M_NODES;
+            for (unsigned i = 0; i < M_NODES; ++i)
+                if (m_current()->nodes[i].name[0]) --result[3];
+            result[4] = result[6] = result[3];
+            result[10] = 0x2e;
         } else if (proc_tree(path) && st.dev == 3) {
             result[0] = 0x9fa0; /* PROC_SUPER_MAGIC */
             result[1] = result[9] = 4096;

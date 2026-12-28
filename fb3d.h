@@ -63,10 +63,27 @@ struct fb3d_tex_vertex {
     struct fb3d_clip_vertex clip;
     int32_t u, v; /* normalized 16.16 in [0,65536], (0,0) at first texel */
 };
+/* The final 16 bytes are output-only for a zero-count USHERB_FB_3D_TEX
+ * capability query. Refill the texel pointer and dimensions before drawing.
+ * A reason of ELIGIBLE only permits a draw attempt, it proves no rendering. */
+enum fb3d_reason {
+    FB3D_UNKNOWN, FB3D_ELIGIBLE, FB3D_NO_DEVICE, FB3D_NO_3D,
+    FB3D_NO_EXTENDED_FIFO, FB3D_NO_RESERVE, FB3D_NO_FENCE, FB3D_LOW_VRAM,
+    FB3D_QUARANTINED, FB3D_BAD_PROTOCOL, FB3D_DISABLED, FB3D_BAD_VS, FB3D_BAD_PS,
+    FB3D_NO_COLOR, FB3D_NO_DEPTH, FB3D_NO_TEXTURE
+};
+struct fb3d_diagnostics {
+    uint32_t reason, vram_bytes, vs, ps; /* raw SVGA3D version enums */
+};
 struct fb3d_texture {
     struct fb3d_frame_size view;
-    uint64_t texels; /* user pointer to 4096 packed 0x00RRGGBB words */
-    uint32_t tex_width, tex_height; /* both FB3D_TEX_EDGE */
+    union {
+        struct {
+            uint64_t texels; /* user pointer to 4096 packed 0x00RRGGBB words */
+            uint32_t tex_width, tex_height; /* both FB3D_TEX_EDGE */
+        };
+        struct fb3d_diagnostics diagnostics;
+    };
 };
 _Static_assert(sizeof(struct fb3d_texture) == 64 &&
                sizeof(struct fb3d_tex_vertex) == 28, "Textured 3D request");
