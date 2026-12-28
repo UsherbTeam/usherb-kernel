@@ -299,6 +299,13 @@ def run_ushell2(vm, svga=False):
     wait_launcher(vm)
     key(vm, "f2")
     samples(vm, "Russian layout", text_samples("RU", 1280-84, 1, BAR, WHITE))
+    # US physical keys n-t-h-v give "терм" on the Russian layout.
+    # An empty result or more than one entry must not pass this probe.
+    for ch in "nthv":
+        key(vm, ch)
+    key(vm, "end")
+    wait_launcher(vm)
+    key(vm, "u", "ctrl")
     key(vm, "f2")
     samples(vm, "English layout", text_samples("EN", 1280-84, 1, BAR, WHITE))
 

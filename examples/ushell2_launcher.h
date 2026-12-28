@@ -85,16 +85,26 @@ static void u2_add(int scope, int index, int icon, const char *package)
     ++u2_count;
 }
 
+/* A minimized window still owns a live client. A withdrawn surface
+ * belongs to a process that is finishing or replacing its toplevel. */
+static int u2_switchable(int id)
+{
+    if (id < LOCAL_APPS) return win[id].open;
+#ifdef NATIVE_DESKTOP
+    if (native[id-LOCAL_APPS].withdrawn) return 0;
+#endif
+    return win[id].open || guest[id-LOCAL_APPS].state == YDE_CONNECTED;
+}
+
 static void u2_collect(void)
 {
     u2_count = 0;
     if (u2_windows) {
         for (int j = APPS-1; j >= 0; --j) {
             int id = order[j];
-            if (id < LOCAL_APPS) {
-                if (win[id].open) u2_add(MENU_MAIN, id, id, NULL);
-            } else if (win[id].open || guest[id-LOCAL_APPS].state == YDE_CONNECTED)
-                u2_add(MENU_LINUX, id, id, linux_names[id-LOCAL_APPS]);
+            if (!u2_switchable(id)) continue;
+            if (id < LOCAL_APPS) u2_add(MENU_MAIN, id, id, NULL);
+            else u2_add(MENU_LINUX, id, id, linux_names[id-LOCAL_APPS]);
         }
     } else {
         if (menu == MENU_MAIN)
@@ -134,8 +144,7 @@ static int u2_activate(void)
     struct u2_result r = u2_results[sel];
     if (u2_windows) {
         /* Do not retarget a click if a client vanished since composition. */
-        if (!win[r.index].open && (r.index < LOCAL_APPS ||
-            guest[r.index-LOCAL_APPS].state != YDE_CONNECTED)) return ACT_NONE;
+        if (!u2_switchable(r.index)) return ACT_NONE;
         menu = MENU_CLOSED;
         u2_desk = u2_home[r.index];
         raise_win(r.index);
@@ -225,6 +234,7 @@ static void u2_draw_menu(void)
         x = l.left+(i-first)/U2_ROWS*(l.card+l.gap);
         y = l.first+i%U2_ROWS*l.pitch;
         box(x, y, l.card, h, h/5, i == sel ? U2_SURFACE : 0x242424, i == sel ? 255 : 173);
+        if (i == sel) u2_outline(x, y, l.card, h, h/5, 0x46474c);
         int cy = y+h/2;
         u2_app_icon(x+h/3, cy-size/2, size, item->icon);
         int dot = x+h+h/4, start = dot+cell*3/2;
@@ -245,10 +255,12 @@ static void u2_draw_menu(void)
     int pages = (u2_count+U2_PAGE-1)/U2_PAGE;
     if (pages > 1) {
         int page = sel/U2_PAGE;
+        int bottom = l.first+U2_ROWS*l.pitch-l.gap;
+        int center = (bottom+l.tabs)/2;
         int n = pages < 7 ? pages : 7;
         int base = page < 4 ? 0 : page+4 >= pages ? pages-n : page-3;
         for (int i = 0; i < n; ++i)
-            box(W/2+(2*i-n+1)*cell/2-2, l.tabs-2*l.gap-2, 4, 4, 2,
+            box(W/2+(2*i-n+1)*cell/2-2, center-2, 4, 4, 2,
                 base+i == page ? U2_INK : 0x52545a, 255);
     }
     u2_tabs(&l);
@@ -279,8 +291,11 @@ static int u2_click(void)
         sel = row;
         return u2_activate();
     }
-    if (inside(l.left, l.tabs, l.inner, l.foot)) u2_tab(mx >= l.left+l.inner/2);
-    else if (!inside(l.x, l.y, l.w, l.h)) menu = MENU_CLOSED;
+    if (inside(l.left, l.tabs, l.inner, l.foot)) {
+        int tab = mx >= l.left+l.inner/2;
+        if (!tab && !u2_windows && menu != MENU_MAIN) u2_open(MENU_MAIN);
+        else u2_tab(tab);
+    } else if (!inside(l.x, l.y, l.w, l.h)) menu = MENU_CLOSED;
     return ACT_NONE;
 }
 

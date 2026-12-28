@@ -163,7 +163,20 @@ def run_windows(vm):
     wait("Dolphin minimized", lambda f: controls(f, k, True) and desktop_right(f))
     # The pointer covers the exact minimize-button pixel checked by both().
     move(1260, 48)
-    choose(0)
+    key(vm, "f1")
+    wait("Apps tab over Konsole", launcher_active)
+    key(vm, "tab")
+    wait("Windows lists minimized Dolphin", lambda f: launcher_active(f, windows=True)
+         and selected(f, 0))
+    key(vm, "down")
+    wait("second window", lambda f: selected(f, 1))
+    save_frame(vm, "native-ushell2-windows")
+    # Filter by the executable, independently of z-order. Returning to
+    # Dolphin must reuse the same client, not launch another process.
+    for ch in "dol":
+        key(vm, ch)
+    wait("Dolphin search", lambda f: selected(f, 0))
+    key(vm, "ret")
     wait("same Dolphin restored", lambda f: both(f, True) and painted(f, d)
          and log.count(FIRST) == 2 and EXIT not in log)
 
@@ -173,6 +186,15 @@ def run_windows(vm):
     before = wait("Dolphin closed and Konsole refocused",
                   lambda f: (CLOSED in log or withdrawn in log) and controls(f, k, True)
                   and title(f, k) == konsole and desktop_right(f) and uncovered(f), 60)
+    # The PID may survive a withdrawn surface. Only Konsole is selectable.
+    key(vm, "f1")
+    wait("Apps after close", launcher_active)
+    key(vm, "tab")
+    wait("Windows after close", lambda f: launcher_active(f, windows=True))
+    key(vm, "end")
+    key(vm, "ret")
+    before = wait("only Konsole remains", lambda f: controls(f, k, True)
+                  and title(f, k) == konsole and desktop_right(f) and uncovered(f))
     # The surviving process must still receive keystrokes and publish pixels.
     # A cached image, a focus decoration or a blinking caret cannot pass.
     for code in ("e", "c", "h", "o", "spc", "w", "i", "n", "d", "o", "w", "s", "ret"):
