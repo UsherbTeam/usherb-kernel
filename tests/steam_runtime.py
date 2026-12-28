@@ -3,9 +3,14 @@
 
 No guest archives are extracted onto the host. The private root is made
 via Usherb's actual Home code, never uploaded, and deleted at test exit.
-Only the pinned SteamRT archive is used here. No Steam client or account.
+One probe draws pixels. A separate offline probe runs the signed-off
+client entry point and verifies a fresh startup. Neither test logs in.
 """
+import hashlib
+import os
 from pathlib import Path
+import select
+import time
 import stat
 import struct
 import subprocess as sp
@@ -27,7 +32,7 @@ def emit(stream, kind, path, length=0):
     stream.write(name)
 
 
-def populate(package, stream):
+def populate(package, stream, client=None):
     entries = {}
     dirs = {"steamrt64"}
     size = 0
@@ -70,26 +75,71 @@ def populate(package, stream):
         with package.open(member) as content:
             while chunk := content.read(128 << 10):
                 stream.write(chunk)
+    if client:
+        for path, data in client.items():
+            if path in entries or path in dirs:
+                raise ValueError("Unexpected client/runtime overlap")
+            emit(stream, 4 if path == "steamrt64/steam" else 3, path, len(data))
+            stream.write(data)
     stream.write(bytes(12))
     print("SteamRT pinned fixture", len(entries), "files/links,", size, "bytes", flush=True)
 
 
-def test(session, runtime_abi):
+def client_files():
+    from steam64_audit import CLIENT, RELEASES, FONTS, STRINGS, SDL, collect_ui
+    release = "1797911173"
+    prefix = RELEASES[release]
+    work = Path.cwd()
+    assets = collect_ui(work, release, prefix)
+    if set(assets) != {*FONTS, STRINGS, *SDL}:
+        raise AssertionError("Original Steam UI resources unavailable")
+    pin, = (p for p in steam.ARCHIVES if p[0].startswith(prefix))
+    archive = work / "steam64.zip"
+    if not steam.acquire(archive, *pin):
+        raise AssertionError("Pinned Valve client unavailable")
+    with zipfile.ZipFile(archive) as package:
+        member, = (m for m in package.infolist()
+                   if m.filename.replace(chr(92), "/").removeprefix("./") == CLIENT)
+        if not (64 <= member.file_size <= 16 << 20 and
+                stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG)):
+            raise ValueError("Unexpected client program")
+        data = package.read(member)
+        if steam.inspect(work, CLIENT, data)[0] != "amd64":
+            raise ValueError("Invalid amd64 client")
+        assets[CLIENT] = data
+    return assets
+
+
+def prepare_disk(client=None):
     disk = Path.cwd() / "data.raw"
     home_disk.write_image(disk)
     helper = ROOT / "build/steam-home"
     archive = Path("runtime.zip")
     pin, = (p for p in steam.LD_ARCHIVES if "_steamrt64." in p[0])
-    if not steam.acquire(archive, *pin):
+    cache = (Path(os.environ["RUNNER_TEMP"]) / "usherb-srt.zip"
+             if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("RUNNER_TEMP") else None)
+    if cache and cache.is_file():
+        with cache.open("rb") as src:
+            if (cache.stat().st_size != pin[1] or
+                    hashlib.file_digest(src, "sha256").hexdigest() != pin[2]):
+                raise ValueError("SteamRT local archive verification failed")
+        archive = cache
+    elif not steam.acquire(archive, *pin):
         raise RuntimeError("Pinned SteamRT archive unavailable")
     with zipfile.ZipFile(archive) as package, disk.open("r+b") as output:
         fd = output.fileno()
         with sp.Popen([helper, str(fd)], stdin=sp.PIPE, pass_fds=(fd,)) as proc:
             with proc.stdin:
-                populate(package, proc.stdin)
+                populate(package, proc.stdin, client)
             if proc.wait():
                 raise RuntimeError("Could not prepare SteamRT home")
-    archive.unlink()
+    if archive != cache:
+        archive.unlink()
+    return disk
+
+
+def test(session, runtime_abi):
+    disk = prepare_disk()
     with session(disk) as vm:
         try:
             result = vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-probe"
@@ -111,3 +161,49 @@ def test(session, runtime_abi):
         if not all(want in sequence for want in (10, 4, 2, 3)):
             raise AssertionError("Expected srt-client-container, wrap, bwrap and pv-adverb")
         print("Valve client container and X11 end-to-end OK")
+
+
+def offline_client(session, runtime_abi, issue, read_logs):
+    """Diagnose the final executable in the real mount tree without
+    simulating the install database, updater flags or network. The full
+    F3 run from an empty Home remains the only online UI check."""
+    disk = prepare_disk(client_files())
+    cmd = "desktopuser /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-client"
+    with session(disk) as vm:
+        vm.process.stdin.write((cmd + "; echo CLIENT-STATUS=$?\n").encode())
+        vm.process.stdin.flush()
+        log = bytearray()
+        deadline = time.monotonic() + 160
+        while time.monotonic() < deadline:
+            if not select.select([vm.process.stdout], [], [], .25)[0]:
+                continue
+            data = os.read(vm.process.stdout.fileno(), 8192)
+            if not data:
+                raise AssertionError("Guest stopped in the SteamRT client check")
+            log.extend(data)
+            if b"CPU fault vector=" in log or len(log) > 1024 * 1024:
+                raise AssertionError("Guest fault or excessive diagnostic output")
+            if b"\nCLIENT-STATUS=" in log:
+                break
+        for line in log.decode("ascii", "replace").splitlines():
+            if message := issue(line):
+                print("SteamRT client stage", message)
+        trace = Path("trace.bin").read_bytes()
+        events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
+        stages = [(p, k) for p, nr, _, k in events if nr == 0x7ff7]
+        print("SteamRT client exec classes", stages)
+        print("SteamRT client statuses", [(p, k) for p, nr, _, k in events if nr == 0x7ff6][-36:])
+        runtime_abi(events)
+        for pid, kind in stages[-10:]:
+            if kind in (1, 5):
+                print("SteamRT client failures", pid,
+                      [(k, rc) for p, nr, rc, k in events if p == pid and nr == 0x7ff5][-40:])
+    counts = read_logs(disk)
+    sequence = iter(k for _, k in stages)
+    if not all(want in sequence for want in (10, 4, 2, 3, 1)):
+        raise AssertionError("Valve client was not executed inside SteamRT")
+    if b"User fault vector=" in log or b"Fatal Assertion Failed" in log:
+        raise AssertionError("Valve client faulted inside SteamRT")
+    if not any(counts.values()) and b"Steam Client launched with:" not in log:
+        raise AssertionError("No amd64 client startup inside SteamRT")
+    print("SteamRT offline client startup OK. No login or download tested.")

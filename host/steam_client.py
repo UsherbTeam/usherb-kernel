@@ -81,6 +81,12 @@ CONTAINER_ELFS = {
 CAPTURE_ELFS = {
     LIBEXEC + "x86_64-linux-gnu-capsule-capture-libs": (2, 62),
     LIBEXEC + "i386-linux-gnu-capsule-capture-libs": (1, 3),
+    # pv-adverb queries the loader's actual expansion for each ABI. Only
+    # accept the exact, architecture-matching executables from Valve.
+    **{LIBEXEC + arch + "-linux-gnu-detect-" + token: abi
+       for arch, abi in (("x86_64", (2, 62)), ("i386", (1, 3)))
+       for token in ("lib", "platform")},
+    "steamrt64/steamsysinfo": (2, 62),
 }
 PROGRAMS.update(CAPTURE_ELFS)
 PROGRAMS.update(CONTAINER_ELFS)
@@ -302,10 +308,21 @@ def collect(audit=None):
         for pin in ARCHIVES:
             if not acquire(path, *pin):
                 continue
+            # Keep the one large, verified container ZIP only on the
+            # disposable runner. Both offline probes re-hash it on read.
+            if (audit is not None and pin in LD_ARCHIVES and "_steamrt64." in pin[0]
+                    and os.getenv("RUNNER_TEMP") and os.getenv("GITHUB_ACTIONS") == "true"):
+                with (Path(os.environ["RUNNER_TEMP"]) / "usherb-srt.zip").open("xb") as out:
+                    with path.open("rb") as src:
+                        shutil.copyfileobj(src, out)
             with zipfile.ZipFile(path) as archive:
                 seen = set()
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
+                    if audit is not None and name.startswith(LD_ROOTS.get(pin, "!") + "bin/"):
+                        if name.rsplit("/", 1)[-1] in ("bash", "sh", "dash", "env", "dirname", "readlink"):
+                            print("SteamRT tool data only", name, member.file_size,
+                                  oct(member.external_attr >> 16))
                     linker = (pin, name) in LD_MEMBERS
                     if not linker and name not in PROGRAMS and name not in SCRIPTS:
                         if (pin in LD_ARCHIVES and name.startswith(RUNTIME)

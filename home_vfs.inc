@@ -28,6 +28,22 @@ static int home_busy(const char *path, unsigned *open_dirs)
     return 0;
 }
 
+/* A pinned executable is a verified snapshot, not an open disk handle.
+   Let the updater replace it, but never let a stale proc link resolve
+   to the replacement or to another object reusing that inode. */
+static void forget_exec_name(const char *path)
+{
+    if (!m_active) return;
+    for (unsigned i = 0; i < VFS_SLOTS; ++i) {
+        struct context *ctx = &contexts[i];
+        const char *program;
+        int ppid;
+        char state;
+        if (ctx->exe_mount && process_query(i, &ppid, &state, &program) &&
+            beneath(program, path)) ctx->exe_mount = 0;
+    }
+}
+
 static int home_remove(const char *path, int directory)
 {
     unsigned opens = 0;
@@ -54,6 +70,7 @@ static int home_remove(const char *path, int directory)
     } else {
         TRY(home_unlink(path, directory));
     }
+    forget_exec_name(path);
     notify_deleted(path, directory, 0);
     return 0;
 }
@@ -129,6 +146,8 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
             if (contexts[i].cwd_alias[0] && beneath(contexts[i].cwd_alias, old)) return -EBUSY;
     /* The disk checks the new length of every descendant before committing. */
     TRY(home_rename(old, dest));
+    forget_exec_name(old);
+    forget_exec_name(dest);
     notify_moved(old, dest, type);
     for (unsigned i = 0; i < NOPEN; ++i)
         if (files[i].refs && (files[i].kind == FILE_NODE || files[i].kind == DIR_NODE ||

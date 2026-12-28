@@ -217,6 +217,44 @@ static char m_logical[PATH];
 static struct m_entry *m_last;
 enum { M_BIND_SOURCE = 8 }; /* m_walk_view only, never from user flags */
 
+void vfs_stage_exec_mount(const char *path)
+{
+    current.next_exe_mount = 0;
+    if (!process_mntns() || !path || !m_last) return;
+    char expected[PATH];
+    if (m_match(m_logical, 0) == m_last &&
+        !m_replace(expected, m_logical, m_last->dst, m_last->src) && EQ(path, expected))
+        current.next_exe_mount = m_last->id;
+}
+
+/* Linux /proc/self/{exe,cwd} are magic links. A process may follow its
+   own still-visible object. Never interpret a backing name as a fresh
+   absolute path, disclose another namespace's path or grant a write ID. */
+static int m_self_path(const struct proc_view *v, char *logical, char *out)
+{
+    if (!proc_own_process(v)) return -EACCES;
+    if (EQ(v->leaf, "/exe")) {
+        if (current.exe_serial != process_mnt_serial() || !current.exe_mount)
+            return -ENOENT;
+        struct m_entry *e = m_by_id(current.exe_mount);
+        if (!e || !v->path || *v->path != '/' || !desktop_visible(v->path))
+            return -ENOENT;
+        TRY(m_replace(logical, v->path, e->src, e->dst));
+        if (m_match(logical, 0) != e) return -ENOENT;
+        strcpy(out, v->path);
+        return 0;
+    }
+    const char *cwd = proc_cwd(v);
+    if (!cwd || current.detached_cwd) return -ENOENT;
+    struct m_entry *e = m_match(cwd, 0);
+    if (!e) return -ENOENT;
+    TRY(m_replace(out, cwd, e->dst, e->src));
+    if (!EQ(out, current.cwd_alias[0] ? current.cwd_alias : cwd)) return -ENOENT;
+    if (!m_ram(out) && !desktop_visible(out)) return -EACCES;
+    strcpy(logical, cwd);
+    return 0;
+}
+
 static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *direct)
 {
     /* A direct path can supply a mount ID for this one operand. Traversal
@@ -329,7 +367,13 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
                 continue;
             }
             const char *target = link_target(out);
-            if (target && (*target == '/' || m_ram(target)) && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
+            if (proc_lookup(out, &v) && (EQ(v.leaf, "/exe") || EQ(v.leaf, "/cwd")) &&
+                (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
+                if (++links > MAXSYMLINKS) return -ELOOP;
+                TRY(m_self_path(&v, logical, out));
+                m_last = m_match(logical, 0);
+                if (!m_last) return -ENOENT;
+            } else if (target && (*target == '/' || m_ram(target)) && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
                 struct file *f = fd_target(out);
                 if (!f || ++links > MAXSYMLINKS) return -EACCES;
                 TRY(m_fd_name(f, logical));

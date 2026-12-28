@@ -403,7 +403,9 @@ void process_exec_commit(void)
     static const char *const classes[] = {
         "steam", "srt-bwrap", "pv-adverb", "pressure-vessel-wrap", "steamwebhelper",
         "steam-runtime-launcher-service", "ldconfig", "x86_64-linux-gnu-srt-launcher-service",
-        "x86_64-linux-gnu-exec", "srt-client-container", "srt-logger", "bash"
+        "x86_64-linux-gnu-exec", "srt-client-container", "srt-logger", "bash",
+        "steamsysinfo", "steam_monitor", "dirname", "steam-window",
+        "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform"
     };
     for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i)
         if (!strcmp(name, classes[i])) diagnostic(current.pid, 0x7ff7, 0, i + 1);
@@ -994,6 +996,7 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
     current.execed = 1;
     int rc;
 #ifdef NATIVE_DESKTOP
+    vfs_stage_exec_mount(fd < 0 ? executable : NULL);
     if (fd >= 0) rc = launch_memfd(fd, argc, vec[0], vec[1]);
     else
 #endif
@@ -1055,6 +1058,7 @@ static long exec_tool(struct regs *r)
     if (length > TOOL_ARG - TOOLS) return -8;
 #ifdef NATIVE_DESKTOP
     if (!runtime_exec_room(TOOL_TOP - TOOLS)) return -12;
+    vfs_stage_exec_mount(path);
 #endif
     runtime_init();
     runtime_clear_user();
@@ -1395,6 +1399,32 @@ void task_tick(struct regs *r)
 }
 
 #ifdef NATIVE_DIAGNOSTICS
+#ifdef NATIVE_DESKTOP
+/* This VM contains no user profile. Resolve only a closed list of
+   known startup components to numeric IDs. Never trace arbitrary paths. */
+static void launch_outcome(unsigned nr, word arg, long rc)
+{
+    static const char *const names[] = {
+        "steam", "steamwebhelper", "steamwebhelper.sh", "steamsysinfo", "steam_monitor",
+        "dirname", "bash", "sh", "pv-locale-gen", "env", "steamui.so",
+        "steamclient.so", "libcef.so", "steam.pipe", "steam.pid", "steam.lock",
+        "steamerrorreporter", "libX11.so.6", "libGL.so.1", "libGLX.so.0",
+        "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform",
+        "ld.so.cache", "machine-id", "steam-runtime-launch-client", "readlink",
+        "steam-runtime-launcher-service", "steam-runtime-supervisor"
+    };
+    if (!user_str(arg, 512)) return;
+    const char *base = (const char *)arg;
+    for (const char *q = base; *q; ++q) if (*q == '/') base = q + 1;
+    unsigned op = nr == 59 ? 1 : nr == 257 || nr == 2 ? 2 : nr == 21 ? 3 : 4;
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        if (strcmp(names[i], base)) continue;
+        diagnostic(current.pid, 0x7f03, rc, (op << 8) | (i + 1));
+        break;
+    }
+}
+#endif
+
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
@@ -1502,7 +1532,8 @@ void syscall_dispatch(struct regs *r)
        updater download has exhausted the general trace budget. */
     if (rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && rc != -25 &&
         (rc != -2 || nr == 59 || nr == 322 || nr == 42) &&
-        !(rc == -22 && (nr == 89 || nr == 267)) && process_mntns()) {
+        !(rc == -22 && (nr == 89 || nr == 267)) &&
+        !(rc == -17 && (nr == 83 || nr == 258)) && process_mntns()) {
         diagnostic(current.pid, 0x7ff5, rc, nr);
         /* Only ABI flags, object type and presence of a child stack.
            No raw pointers, fds, host names or command lines. */
@@ -1522,6 +1553,9 @@ void syscall_dispatch(struct regs *r)
             diagnostic(current.pid, 0x7e00 + kind, rc, option);
         }
     }
+    if ((nr == 59 || nr == 257 || nr == 2 || nr == 21 || nr == 259 || nr == 133) &&
+        rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && process_mntns())
+        launch_outcome(nr, nr == 257 || nr == 259 ? r->rsi : r->rdi, rc);
     if (nr == 234 && !rc && r->rdx < 65 && process_mntns())
         diagnostic(current.pid, 0x7f02, 0, r->rdx);
 #endif

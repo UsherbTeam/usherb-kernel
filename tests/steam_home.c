@@ -15,7 +15,14 @@ static void import_one(const uint32_t header[3])
     const unsigned base = sizeof ROOT;
     assert(header[1] && header[1] < sizeof path - base);
     assert(fread(path + base, 1, header[1], stdin) == header[1]);
-    assert(strlen(path + base) == header[1] && !strncmp(path + base, "steamrt64/", 10));
+    assert(strlen(path + base) == header[1]);
+    const char *entry = path + base;
+    /* Only these static data resources can exist outside steamrt64. */
+    assert(!strncmp(entry, "steamrt64/", 10) ||
+           (kind == 3 && (!strcmp(entry, "clientui/fonts/GoNotoKurrent-Regular.ttf") ||
+                          !strcmp(entry, "clientui/fonts/GoNotoKurrent-Bold.ttf") ||
+                          !strcmp(entry, "clientui/fonts/clientui.uifont") ||
+                          !strcmp(entry, "public/steambootstrapper_english.txt"))));
     assert(!strstr(path, "//") && !strstr(path, "/./") && !strstr(path, "/../"));
     const char *leaf = strrchr(path, '/') + 1;
     assert(*leaf && strcmp(leaf, ".") && strcmp(leaf, ".."));
@@ -55,6 +62,15 @@ int main(int argc, char **argv)
     assert(!home_create("/home/guest/.local/share", 1, 0700));
     assert(!home_create(ROOT, 1, 0700));
     assert(!home_create(ROOT "/steamrt64", 1, 0755));
+    assert(!home_create(ROOT "/logs", 1, 0700));
+    assert(!home_create(ROOT "/clientui", 1, 0700));
+    assert(!home_create(ROOT "/clientui/fonts", 1, 0700));
+    assert(!home_create(ROOT "/public", 1, 0700));
+    assert(!home_create("/home/guest/.cache", 1, 0700));
+    assert(!home_create("/home/guest/.config", 1, 0700));
+    assert(!home_create("/home/guest/.steam", 1, 0700));
+    assert(!home_symlink("/home/guest/.steam/root", ROOT "/"));
+    assert(!home_symlink("/home/guest/.steam/steam", ROOT));
     uint32_t header[3];
     for (;;) {
         assert(fread(header, sizeof *header, 3, stdin) == 3);

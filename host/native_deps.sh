@@ -5,7 +5,7 @@ set -euo pipefail
 sudo dpkg --add-architecture i386
 key=$(mktemp)
 trap 'rm -f "$key"' EXIT
-curl -fsSL --retry 3 https://packages.mozilla.org/apt/repo-signing-key.gpg > "$key"
+curl -fsSL --connect-timeout 10 --max-time 45 --retry 3 https://packages.mozilla.org/apt/repo-signing-key.gpg > "$key"
 fingerprint=35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
 test "$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="pub"{nextkey=1} nextkey && $1=="fpr"{print $10; nextkey=0}')" = "$fingerprint"
 gpg --dearmor < "$key" | sudo tee /etc/apt/keyrings/usherb-mozilla.gpg >/dev/null

@@ -105,6 +105,8 @@ struct context {
     unsigned detached_cwd;
 #ifdef NATIVE_DESKTOP
     unsigned home_cwd, home_root;
+    /* A proc exe link names a mount, not just its backing string. */
+    unsigned exe_serial, exe_mount, next_exe_mount;
     /* Private cwd backing when a mount gives it a different name. Kept in
        the shared fs context across exec and copied by vfs_fork. */
     char cwd_alias[PATH];
@@ -473,6 +475,9 @@ void vfs_exec(void)
 {
 #ifdef NATIVE_DESKTOP
     process_userns_exec();
+    current.exe_serial = process_mnt_serial();
+    current.exe_mount = current.next_exe_mount;
+    current.next_exe_mount = 0;
 #endif
     thread_names[active_slot] = (struct task_name){0};
     for (int i = 0; i < NFD; ++i)
@@ -488,6 +493,7 @@ void vfs_close_all(void)
 #ifdef NATIVE_DESKTOP
     sem_exit();
     current.cwd[0] = current.cwd_alias[0] = 0;
+    current.exe_serial = current.exe_mount = current.next_exe_mount = 0;
 #endif
     for (int i = 0; i < NFD; ++i) drop(i);
 }
@@ -2857,7 +2863,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
 #ifdef NATIVE_DESKTOP
         char logical[PATH];
-        if (process_mntns() && fd_target(path) &&
+        struct proc_view pv;
+        if (process_mntns() && proc_lookup(path, &pv) &&
+            (EQ(pv.leaf, "/exe") || EQ(pv.leaf, "/cwd"))) {
+            char backing[PATH];
+            TRY(m_self_path(&pv, logical, backing));
+            target = logical;
+        } else if (process_mntns() && fd_target(path) &&
             (m_ram(fd_target(path)->path) || *fd_target(path)->path == '/')) {
             TRY(m_fd_name(fd_target(path), logical));
             target = logical;

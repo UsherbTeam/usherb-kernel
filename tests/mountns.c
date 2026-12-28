@@ -252,6 +252,10 @@ static void private_tree(int proc, int syncfd)
     snprintf(fdpath, sizeof fdpath, "/proc/%d/fd/%d/files/private", getpid(), old);
     CHECK(open(fdpath, O_RDONLY) == -1);
     CHECK(!close(stale) && !close(old) && !close(proc));
+    /* The previous executable belonged to a now-detached initial
+       mount. A new /usr bind is not evidence that it is the same view. */
+    CHECK(open("/proc/self/exe", O_RDONLY) == -1);
+    CHECK(readlink("/proc/self/exe", fdpath, sizeof fdpath) == -1);
 
     starts_with("/usr" ELF_FILE, "\177ELF");
     CHECK(open("/etc/passwd", O_RDONLY) == -1);
@@ -313,6 +317,12 @@ static void private_tree(int proc, int syncfd)
        Closing the last fd must not drop a separate cwd reference. */
     int sub = dir("/state/sub");
     CHECK(!chdir("/state/sub"));
+    struct stat proc_here, real_here;
+    CHECK(!stat("/proc/self/cwd", &proc_here) && !stat(".", &real_here));
+    CHECK(proc_here.st_dev == real_here.st_dev && proc_here.st_ino == real_here.st_ino);
+    CHECK(readlink("/proc/self/cwd", fdpath, sizeof fdpath) == 10 &&
+          !memcmp(fdpath, "/state/sub", 10));
+    CHECK(open("/proc/self/cwd/hidden", O_CREAT | O_EXCL | O_RDWR, 0600) == -1);
     CHECK(rmdir("/state/sub") == -1 && errno == EBUSY);
     CHECK(!chdir("/") && !close(sub) && !rmdir("/state/sub"));
     write_all("/state/data", "after", O_TRUNC);
@@ -554,6 +564,24 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "--tmp-client")) {
         struct stat st;
         CHECK(!stat(argv[2], &st) && S_ISREG(st.st_mode));
+        char image[512] = {0};
+        CHECK(readlink("/proc/self/exe", image, sizeof image - 1) > 0);
+        CHECK(!strcmp(image, "/usr/bin/mountns"));
+        starts_with("/proc/thread-self/exe", "\177ELF");
+        struct stat proc, real;
+        CHECK(!stat("/proc/self/exe", &proc) && !stat(image, &real));
+        CHECK(proc.st_dev == real.st_dev && proc.st_ino == real.st_ino);
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            starts_with("/proc/self/exe", "\177ELF");
+            snprintf(image, sizeof image, "/proc/%d/exe", getppid());
+            CHECK(readlink(image, (char *)&proc, sizeof proc) < 0);
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && status == 0);
+        puts("guest private proc exe and cwd OK");
         write_all("/tmp/after-pivot", "ok", O_CREAT | O_EXCL);
         starts_with("/tmp/after-pivot", "ok");
         CHECK(!renameat2(AT_FDCWD, "/tmp/after-pivot", AT_FDCWD, "/tmp/after-rename",

@@ -258,6 +258,9 @@ def runtime_abi(events):
         nr = (9, 56, 285)[event - 0x7c01]
         details[pid, nr, -rc, hex(low | mid[3] << 16), end[3]] += 1
     print("SteamRT ABI flags (pid, syscall, errno, flags, detail)", list(details.items())[-40:])
+    print("SteamRT component checks (pid, op, class, errno)", list(Counter(
+        (p, opt >> 8, opt & 255, -rc) for p, nr, rc, opt in events if nr == 0x7f03
+    ).items())[-36:])
     print("SteamRT traps and tgkill (pid, event, signal, vector)", [
         (p, nr - 0x7f00, -rc or opt, opt if rc else 0)
         for p, nr, rc, opt in events if nr in (0x7f01, 0x7f02)][-32:])
@@ -1174,6 +1177,9 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["steam-runtime"]:
             import steam_runtime
             steam_runtime.test(session, runtime_abi)
+        elif sys.argv[1:] == ["steam-client"]:
+            import steam_runtime
+            steam_runtime.offline_client(session, runtime_abi, steam_issue, steam_disk_logs)
         elif sys.argv[1:] == ["steam-start"]:
             # Private, disposable Home. Never put proprietary files in the release.
             disk = Path.cwd() / "data.raw"

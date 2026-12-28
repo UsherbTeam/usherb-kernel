@@ -29,6 +29,9 @@ int vfs_memfd_noexec(int fd);
 /* Borrowed until close. Pin the returned SHM ID before replacing the VM. */
 int vfs_exec_memfd(int fd, const unsigned char **image, unsigned long *bytes);
 int vfs_installed32(const char *path);
+/* Capture the successful executable lookup before PT_INTERP changes
+   the last resolved mount. Publish only at vfs_exec(). */
+void vfs_stage_exec_mount(const char *path);
 int vfs_interp_snapshot(const char *requested, unsigned elf_class, int *slot,
                         const unsigned char **image, unsigned long *bytes);
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes);

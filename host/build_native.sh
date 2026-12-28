@@ -30,7 +30,7 @@ gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -pthread tests/guest_hardlinks.c 
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/mountns.c -o build/mountns
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/lowvm.c -o build/lowvm
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/traps.c -o build/traps
-gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/devshm.c -o build/devshm
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -pthread tests/devshm.c -o build/devshm
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/userns.c -o build/userns64
 gcc -O2 -Wall -Wextra -pthread -m32 -fPIE -pie tests/userns.c -o build/userns32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/capabilities.c -o build/caps64

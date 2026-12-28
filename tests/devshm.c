@@ -4,6 +4,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -105,6 +108,64 @@ static void anonymous_shared(void)
     puts("guest anonymous shared fork OK");
 }
 
+static void robust_locks(void)
+{
+    struct robust_list_head *head = NULL;
+    size_t size = 0;
+    CHECK(!syscall(SYS_get_robust_list, 0, &head, &size));
+    CHECK(head && size == sizeof *head);
+    CHECK(syscall(SYS_set_robust_list, head, size - 1) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_get_robust_list, 0, &head, (void *)1) == -1 && errno == EFAULT);
+
+    pthread_mutex_t *mutex = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(mutex != MAP_FAILED);
+    pthread_mutexattr_t attr;
+    CHECK(!pthread_mutexattr_init(&attr));
+    CHECK(!pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED));
+    CHECK(!pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST));
+    CHECK(!pthread_mutex_init(mutex, &attr) && !pthread_mutexattr_destroy(&attr));
+    for (int exec = 0; exec <= 1; ++exec) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            CHECK(syscall(SYS_get_robust_list, parent, &head, &size) == -1 && errno == EPERM);
+            CHECK(!pthread_mutex_lock(mutex));
+            if (exec) {
+                execl("/usr/bin/true", "true", (char *)NULL);
+                _exit(88);
+            }
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+        CHECK(pthread_mutex_trylock(mutex) == EOWNERDEAD);
+        CHECK(!pthread_mutex_consistent(mutex) && !pthread_mutex_unlock(mutex));
+    }
+    CHECK(!pthread_mutex_destroy(mutex));
+    /* A dying process cannot write a shared lock with read-only PTEs.
+       The malformed list is confined to the child. */
+    struct robust_list_head *fake = (void *)mutex;
+    struct robust_list *node = (struct robust_list *)(fake + 1);
+    unsigned *owner = (unsigned *)(node + 1);
+    fake->list.next = node;
+    fake->futex_offset = sizeof *node;
+    fake->list_op_pending = NULL;
+    node->next = &fake->list;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        *owner = getpid();
+        CHECK(!mprotect(mutex, PAGE, PROT_READ));
+        CHECK(!syscall(SYS_set_robust_list, fake, sizeof *fake));
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0 && *owner == (unsigned)pid);
+    CHECK(!munmap(mutex, PAGE));
+    puts("guest robust amd64 death and exec recovery OK");
+}
+
 int main(void)
 {
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID);
@@ -115,6 +176,7 @@ int main(void)
     struct statfs fs;
     CHECK(!statfs("/dev/shm", &fs) && fs.f_type == TMPFS_MAGIC);
     anonymous_shared();
+    robust_locks();
     missing();
     int fd = owned = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0);

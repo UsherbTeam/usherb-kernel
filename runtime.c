@@ -184,6 +184,7 @@ static struct thread_state {
     word fs, gs, mask, clear_tid;
 #ifdef NATIVE_DESKTOP
     struct altstack alt;
+    word robust64;
     uint32_t robust32;
     uint16_t cancels, cancel_uid;
     struct signal_queue signals;
@@ -2418,29 +2419,56 @@ long runtime_robust32(unsigned nr, word a, word b, word c)
     return put(b, &t->robust32, sizeof t->robust32);
 }
 
+struct robust_head64 { word first; long offset; word pending; };
+_Static_assert(sizeof(struct robust_head64) == 24, "amd64 robust_list_head");
+
+static long robust64(unsigned nr, word tid_or_head, word b, word c)
+{
+    const word size = sizeof(struct robust_head64);
+    if (nr == 273) {
+        if (b != size) return -EINVAL;
+        local.robust64 = tid_or_head;
+        return 0;
+    }
+    const struct thread_state *t = &local;
+    int tid = (int)tid_or_head;
+    if (tid) {
+        unsigned i = 0;
+        while (i < RUNTIME_SLOTS && threads[i].tid != tid) ++i;
+        if (i == RUNTIME_SLOTS) return -ESRCH;
+        t = &threads[i];
+        if (t->owner != active) return -EPERM;
+    }
+    if (put(c, &size, sizeof size)) return -EFAULT;
+    return put(b, &t->robust64, sizeof t->robust64);
+}
+
 /* Cleanup is best effort. Never allocate a demand page on a fatal exit
    or after exec's memory preflight. Exclude devices, kernel aliases,
    unmapped pages and read-only locks even though CR0.WP is clear. */
-static int robust_range32(word addr, word bytes, int write)
+static int robust_range(word addr, word bytes, int write)
 {
-    if (addr >= SHM_USER) {
+    if (!addr || addr >= SHM_TOP || bytes > SHM_TOP - addr) return 0;
+    if (addr >= SHM_USER && !sparse(addr)) {
         const struct mapping *m = shared_range(addr, bytes);
         return m && (m->prot & (write ? WRITE : READ | WRITE));
     }
-    if (addr < FIRST || addr >= LAST || bytes > LAST - addr) return 0;
-    word need = write ? 7 : 5; /* present, user and optionally writable */
-    for (word p = addr & ~(word)(PAGE - 1); p < addr + bytes; p += PAGE)
-        if ((ptes[(p - FIRST) / PAGE] & need) != need) return 0;
+    const word need = write ? 7 : 5; /* present, user and optionally writable */
+    for (word p = addr & ~(word)(PAGE - 1); p < addr + bytes; p += PAGE) {
+        volatile word *entry = leaf(p);
+        if (!entry || (*entry & need) != need) return 0;
+    }
     return 1;
 }
 
-static void owner_died32(uint32_t node, int32_t offset, unsigned tid, int pending)
+static void owner_died(word node, long offset, unsigned tid, int pending, word limit)
 {
     const uint32_t waiters = 0x80000000u, died = 0x40000000u, id = 0x3fffffffu;
-    int64_t at = (int64_t)node + offset;
-    if (at < 0 || at > UINT32_MAX - 3 || (at & 3) ||
-        !robust_range32(at, sizeof(uint32_t), 1)) return;
-    uint32_t *lock = (uint32_t *)(word)at;
+    /* Userspace owns both operands, including negative offsets and LONG_MIN. */
+    word at = node + (word)offset;
+    if (!node || (offset < 0 ? at > node : at < node) ||
+        at > limit - 3 || (at & 3) || !robust_range(at, sizeof(uint32_t), 1)) return;
+    uint32_t *lock = (uint32_t *)at;
     uint32_t value = __atomic_load_n(lock, __ATOMIC_RELAXED);
     if ((value & id) == tid) {
         uint32_t replace = (value & waiters) | died;
@@ -2458,7 +2486,7 @@ static void robust_exit32(struct thread_state *t)
     uint32_t addr = t->robust32;
     t->robust32 = 0;
     struct robust_head32 head;
-    if (!addr || !t->tid || !robust_range32(addr, sizeof head, 0)) return;
+    if (!addr || !t->tid || !robust_range(addr, sizeof head, 0)) return;
     memcpy(&head, (const void *)(word)addr, sizeof head);
     uint32_t link = head.first;
     /* Linux limits the walk to 2048 entries. The low bit tags a PI
@@ -2466,15 +2494,39 @@ static void robust_exit32(struct thread_state *t)
     for (unsigned i = 0; i < 2048; ++i) {
         uint32_t node = link & ~1u;
         uint32_t next;
-        if (!node || node == addr || !robust_range32(node, sizeof next, 0)) break;
+        if (!node || node == addr || !robust_range(node, sizeof next, 0)) break;
         memcpy(&next, (const void *)(word)node, sizeof next);
         if (!(link & 1) && node != (head.pending & ~1u))
-            owner_died32(node, head.offset, t->tid, 0);
+            owner_died(node, head.offset, t->tid, 0, UINT32_MAX);
         if ((next & ~1u) == node) break;
         link = next;
     }
     if (head.pending && !(head.pending & 1) && head.pending != addr)
-        owner_died32(head.pending, head.offset, t->tid, 1);
+        owner_died(head.pending, head.offset, t->tid, 1, UINT32_MAX);
+}
+
+/* Linux robust futex ABI, kernel/futex/core.c. Handle a death in the
+   middle of lock/unlock once, even if the entry is also in the list. */
+static void robust_exit(struct thread_state *t)
+{
+    if (t->robust32) robust_exit32(t);
+    word addr = t->robust64;
+    t->robust64 = 0;
+    struct robust_head64 head;
+    if (!addr || !t->tid || !robust_range(addr, sizeof head, 0)) return;
+    memcpy(&head, (const void *)addr, sizeof head);
+    word link = head.first;
+    for (unsigned i = 0; i < 2048; ++i) {
+        word node = link & ~1UL, next;
+        if (!node || node == addr || !robust_range(node, sizeof next, 0)) break;
+        memcpy(&next, (const void *)node, sizeof next);
+        if (!(link & 1) && node != (head.pending & ~1UL))
+            owner_died(node, head.offset, t->tid, 0, ~0UL);
+        if ((next & ~1UL) == node) break;
+        link = next;
+    }
+    if (head.pending && !(head.pending & 1) && head.pending != addr)
+        owner_died(head.pending, head.offset, t->tid, 1, ~0UL);
 }
 #endif
 
@@ -2694,7 +2746,7 @@ void runtime_init(void)
            reach this point only after successful image and argument checks.
            A failed exec must leave every worker and its pending calls live. */
         process_exec_commit();
-        robust_exit32(&local);
+        robust_exit(&local);
 #endif
         record_peak(private_pages());
     }
@@ -2973,7 +3025,7 @@ void runtime_clone_thread(unsigned slot, int tid, word tls, word clear_tid)
 void runtime_thread_exit(void)
 {
 #ifdef NATIVE_DESKTOP
-    robust_exit32(&local);
+    robust_exit(&local);
 #endif
     /* Recheck the address at exit: a sibling could have unmapped the
        stack. Store zero before waking the waiter in pthread_join(). */
@@ -3017,8 +3069,8 @@ void runtime_drop(unsigned parent_slot)
     current.pending.signo = 0;
     /* The whole group still has one installed VM at this point. */
     for (unsigned i = 0; i < RUNTIME_SLOTS; ++i)
-        if (threads[i].owner == active && threads[i].robust32)
-            robust_exit32(&threads[i]);
+        if (threads[i].owner == active && (threads[i].robust32 || threads[i].robust64))
+            robust_exit(&threads[i]);
     if (!--vm_refs[VM_SLOT]) {
         runtime_unmap_shared();
         release_private();
@@ -3226,6 +3278,9 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (put(c, &mask, sizeof mask)) return -EFAULT;
         return sizeof mask;
     }
+#ifdef NATIVE_DESKTOP
+    case 273: case 274: return robust64(nr, a, b, c);
+#endif
     case 218: /* set_tid_address */
         if (a && !user_writable(a, sizeof(int))) return -EFAULT;
         local.clear_tid = a;

@@ -44,6 +44,10 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
           write(1, "\n", 1) == 1);
     CHECK(strcmp(ver, "2.31") >= 0);
     CHECK(!access("/run/host/usr/bin/steam-window", R_OK));
+    char exe[512] = {0};
+    CHECK(readlink("/proc/self/exe", exe, sizeof exe - 1) > 0);
+    CHECK(!strcmp(exe, "/run/host/usr/bin/steam-window"));
+    CHECK(!access("/proc/self/exe", R_OK));
     CHECK(!access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK));
     const char *run = getenv("XDG_RUNTIME_DIR");
     if (run && !access(run, W_OK)) {
