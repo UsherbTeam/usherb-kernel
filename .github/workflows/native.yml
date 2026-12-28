@@ -109,7 +109,7 @@ jobs:
   firefox-diagnostics:
     # A disposable instrumented kernel runs independently of the VM archive.
     runs-on: ubuntu-24.04
-    timeout-minutes: 32
+    timeout-minutes: 45
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:

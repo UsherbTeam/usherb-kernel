@@ -170,7 +170,7 @@ def observe_steam(vm, download=False, reuse=False):
         if download and not watching and b"Starting Valve bootstrap on Usherb" in log:
             watching = True
             # The signed updater fetches about 500 MiB, then unpacks it.
-            deadline = time.monotonic() + 420
+            deadline = time.monotonic() + 1200
         if log.endswith(PROMPT):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
@@ -183,6 +183,8 @@ def observe_steam(vm, download=False, reuse=False):
             print("Steam update progress in KiB", *[n.decode() for n in progress[-1]])
         print("Steam updater observed unpack:", b"Extracting" in log)
         print("Steam updater observed install:", b"Installing update" in log)
+        print("Steam updater reported completion:", b"Update complete" in log)
+        print("Steam updater exit status:", re.findall(rb"bootstrap-rc=([0-9]+)", log))
         print("Observer ended at timeout:", not log.endswith(PROMPT))
         print("Valve update manifest received:", b"Downloaded new manifest:" in log)
     suffix = "cached" if reuse else "download" if download else "probe"
@@ -205,6 +207,12 @@ def observe_steam(vm, download=False, reuse=False):
         raise AssertionError("No sustained i386 execution from the Valve package")
     print("Steam i386 bootstrap entered the kernel", len(seen), "times")
     print("Steam i386 last calls", seen[-20:])
+    from collections import Counter
+    print("Steam i386 calls by count", Counter(n for _, n, _ in seen).most_common(20))
+    print("Steam i386 failures", Counter((n, s) for _, n, s in seen if -4096 < s < 0).most_common(32))
+    print("Steam i386 file operation failures", [(n, s) for _, n, s in seen
+          if n in (4, 38, 39, 83, 93, 118, 148, 181, 194, 296, 301, 302, 304, 353)
+          and -4096 < s < 0][-20:])
     print("Steam failed socket options (level, option, status)", sorted({
         (opt >> 8, opt & 255, status) for _, nr, status, opt in
         struct.iter_unpack("<HHhH", trace[:len(trace)//8*8])

@@ -10,9 +10,9 @@
 1. Войдите в GitHub с доступом к приватному репозиторию.
 2. Откройте [Boot GNU Bash on Usherb для ветки codex/usherb-console](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/boot.yml?query=branch%3Acodex%2Fusherb-console).
    Выберите успешный запуск нужного выпуска.
-3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.10`
-   это `usherb-bash-x86_64-0.6.10`. Соответствующие исходники находятся
-   в `usherb-sources-0.6.10`. Срок хранения в Actions — 14 дней.
+3. В разделе **Artifacts** скачайте архив с образом. Например, для версии `0.6.11`
+   это `usherb-bash-x86_64-0.6.11`. Соответствующие исходники находятся
+   в `usherb-sources-0.6.11`. Срок хранения в Actions — 14 дней.
 4. Распакуйте весь ZIP в новую папку. Сохраните структуру каталогов `build/` и `host/`.
 
 ### Обновление
