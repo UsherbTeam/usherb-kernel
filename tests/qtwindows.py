@@ -4,7 +4,7 @@ from functools import partial
 import time
 
 from qt import save_frame, until
-from ushell2 import absolute_axes, launch
+from ushell2 import absolute_axes, launch, open_terminal
 import windows
 from yde import key, serial_exit
 
@@ -18,15 +18,16 @@ def run_qt_windows(vm, absolute=False):
     if absolute:
         mice = vm.qmp("query-mice")
         assert any(m["current"] and m["absolute"] for m in mice), mice
+    open_terminal(vm, w, h)
     crop = partial(windows.crop, stride=w)
     pixel = partial(windows.pixel, stride=w)
     controls = partial(windows.controls, stride=w)
 
     def panel(frame):
-        return pixel(frame, 36, 10) == 0x68676e and pixel(frame, 155, 10) == 0x17161b
+        return pixel(frame, 146, 10) == 0xffffff and pixel(frame, 155, 10) == 0
 
     def terminal(frame):
-        return panel(frame) and pixel(frame, w//2 - 245, h//2 - 180) == 0x66e4d4
+        return panel(frame) and pixel(frame, w//2 - 245, h//2 - 104) == 0x9a9a9a
 
     desktop = until(vm, "uShell 2 terminal", terminal, mode)
     for code in ("q", "t", "spc", *"qt6pad", "ret"):

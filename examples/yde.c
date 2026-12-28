@@ -55,6 +55,7 @@ static void raise_win(int id);
 static void release_input(void);
 static void refresh_linux(void);
 static void linux_menu(void);
+static void u2_open(int scope);
 static void switch_theme(void);
 static int open_linux(int i);
 
@@ -394,6 +395,7 @@ static int term_submit(void)
             if (i >= 0 && (i < LINUX_BUILTINS || guest[i].installed)) action = open_linux(i);
             else launch_error("Неизвестное приложение. Нажмите F3 для выбора.");
         } else if (remote) linux_menu();
+        else if (!len && u2) u2_open(MENU_QT);
         else if (!len) qt_menu();
         else action = qt_request(name);
     } else if (!busy && !strcmp(line, "clear")) emit('\f');
@@ -1158,6 +1160,7 @@ static void refresh_linux(void)
 
 static void linux_menu(void)
 {
+    if (u2) { u2_open(MENU_LINUX); return; }
     release_input();
     menu = MENU_LINUX;
     sel = 0;
@@ -1201,6 +1204,8 @@ static void draw_linux_menu(void)
     }
 }
 
+#include "ushell2_launcher.h"
+
 static void ui_draw(void)
 {
     memcpy(pix, wall, (size_t)W * H * sizeof *pix);
@@ -1218,8 +1223,9 @@ static void ui_draw(void)
         box(W - 52, 6, 40, 22, 7, 0xffffff, 24);
         text(W - 41, 7, russian ? L"RU" : L"EN", TEXT, 1);
     }
+    if (menu && u2) { u2_draw_menu(); return; }
     if (menu) {
-        int bar = u2 ? U2_BAR : BAR;
+        int bar = BAR;
         box(0, bar, W, H-bar, 0, 0, 90);
         int h = menu == MENU_QT ? MENU_H - ROW : MENU_H;
         shadow(menu_x, menu_y, MENU_W, h);
@@ -1256,9 +1262,9 @@ static void switch_theme(void)
     u2 = !u2;
     u2_next = 0;
     wallpaper();
-    if (u2 && !win[TERM].open) {
+    if (u2 && top_win() < 0) {
         if (shell_pid < 0 && !strcmp(cwd, "/root") && access(cwd, F_OK)) strcpy(cwd, "/");
-        app_open(TERM);
+        u2_open(MENU_MAIN);
     } else if (!u2) {
         for (int i = 0; i < APPS; ++i)
             if (win[i].y < BAR) win[i].y = BAR;
@@ -1384,6 +1390,7 @@ static void next_page(void)
 
 static void toggle_menu(void)
 {
+    if (u2 && !menu) { u2_open(MENU_MAIN); return; }
     release_input();
     menu = menu ? MENU_CLOSED : MENU_MAIN;
     sel = 0;
@@ -1421,8 +1428,8 @@ static int in_client(const struct win *w)
 
 static int u2_panel_click(void)
 {
-    if (mx < 26) toggle_menu();
-    else if (mx >= 28 && mx < 28 + 20*U2_DESKS) u2_workspace((mx-28)/20, 0);
+    if (u2_menu_at(mx)) toggle_menu();
+    else if (u2_desk_at(mx) >= 0) u2_workspace(u2_desk_at(mx), 0);
     else {
         menu = MENU_CLOSED;
         switch (u2_action()) {
@@ -1452,6 +1459,7 @@ static int click(unsigned code)
     if (!u2 && left && inside(W - 56, 0, 56, BAR)) { russian = !russian; return ACT_NONE; }
     if (menu) {
         if (!left) return ACT_NONE;
+        if (u2) return u2_click();
         int row = menu_row();
         if (row >= 0) return choose(row);
         if (menu == MENU_QT && !qt_count && inside(menu_x + 20, menu_y + 218, 234, 28))
@@ -1499,6 +1507,8 @@ static int ui_move(int x, int y, int wheel)
         changed = left != w->x || upper != w->y;
         w->x = left;
         w->y = upper;
+    } else if (menu && u2) {
+        changed = u2_move(wheel);
     } else if (menu) {
         int before = sel, row = menu_row();
         if (wheel) menu_step(wheel > 0 ? -1 : 1);
@@ -1582,7 +1592,8 @@ static int ui_key(const struct input_event *event)
             if (menu == MENU_LINUX) menu = MENU_CLOSED;
             else linux_menu();
         }
-    } else if (menu) {
+    } else if (menu && u2) return u2_key(code, value);
+    else if (menu) {
         if (code == KEY_UP) menu_step(-1);
         else if (code == KEY_DOWN || code == KEY_TAB) menu_step(1);
         else if ((code == KEY_ENTER || code == KEY_KPENTER) && value == 1) return choose(sel);
@@ -1603,7 +1614,7 @@ static int ui_key(const struct input_event *event)
     } else if (code == KEY_ESC) {
         if (top == FILES && naming) naming = 0;
         else if (top >= 0) hide_window(top, 0);
-        else menu = MENU_MAIN, sel = 0;
+        else toggle_menu();
     } else if (code == KEY_TAB) {
         if (value == 1) cycle_focus();
     } else if (top == TERM) return term_key(code);
@@ -1902,7 +1913,7 @@ static int tick(void)
     struct tm *t = localtime(&now);
     if (t) strftime(clock_text, sizeof clock_text, "%H:%M", t);
     t = gmtime(&now);
-    if (t) strftime(u2_time, sizeof u2_time, "%A %H:%M", t);
+    if (t) strftime(u2_time, sizeof u2_time, "%H:%M", t);
     return 1;
 }
 

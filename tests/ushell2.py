@@ -4,19 +4,20 @@ import os
 import tempfile
 import time
 
-from boot import boot
-from qt import check_pixels, save_frame, until
-from yde import ACCENT, FOCUSED, READY, exit_yde, key, serial_exit, text_samples
+from boot import ROOT, boot
+from u2launcher import launcher_active, selected, card_center
+from qt import save_frame, until
+from yde import ACCENT, FOCUSED, READY, key, serial_exit, text_samples
 
 
 MODE = (1280, 720)
 X, Y = 395, 173
-RIM, PINK, SAND = 0x66e4d4, 0xffc1cd, 0xffd497
-BAR, ACTIVE = 0x17161b, 0x68676e
+RIM, WHITE = 0x9a9a9a, 0xffffff
+BAR, ACTIVE = 0, WHITE
 
 
-def pixel(frame, x, y):
-    i = 3 * (y * MODE[0] + x)
+def pixel(frame, x, y, width=1280):
+    i = 3 * (y * width + x)
     return int.from_bytes(frame[i:i+3], "big")
 
 
@@ -42,6 +43,38 @@ def launch(vm, command):
     return output
 
 
+def wait_launcher(vm, w=1280, h=720, windows=False, index=0):
+    tab = "Windows" if windows else "Apps"
+    until(vm, f"{tab} launcher row {index}", lambda f:
+          launcher_active(f, w, h, windows=windows) and selected(f, index, w, h), (w, h))
+
+
+def panel(w):
+    # Usherb, network, console, selected desk, display and notification bell.
+    screen = w - (205 if w >= 1600 else 197)
+    return [(170, 21, BAR), (12, 7, WHITE), (90, 8, WHITE), (118, 7, 0xff6969),
+            (146, 10, ACTIVE), (screen, 6, WHITE), (w-15, 15, WHITE)]
+
+
+def terminal(w, h):
+    x, y = (w-490)//2, (h-386)//2+6
+    return panel(w) + [(x, y+96, RIM), (x+489, y+300, RIM), (x+246, y+385, RIM)]
+
+
+def open_terminal(vm, w, h, capture=None):
+    wait_launcher(vm, w, h)
+    if capture:
+        if capture == "ushell2":
+            capture_launcher(vm, capture)
+        else:
+            save_frame(vm, capture)
+    key(vm, "ret")
+    # Opaque diagonal of the native 9x20 terminal glyph, above the prompt.
+    expected = terminal(w, h) + [((w-490)//2+22, (h-386)//2+6+57, WHITE)]
+    until(vm, "terminal from launcher", lambda f:
+          all(pixel(f, x, y, w) == color for x, y, color in expected), (w, h))
+
+
 def workspace(vm, number):
     vm.qmp("send-key", keys=[{"type": "qcode", "data": k}
                              for k in ("ctrl", "alt", str(number))],
@@ -50,7 +83,7 @@ def workspace(vm, number):
 
 
 def glass(rgb):
-    return sum((((0x100b1e >> n & 255)*157 + (rgb >> n & 255)*98) // 255) << n
+    return sum((((0x111111 >> n & 255)*206 + (rgb >> n & 255)*49) // 255) << n
                for n in (16, 8, 0))
 
 
@@ -75,11 +108,11 @@ def run_absolute(vm, modes):
 
 def check_large_pointer(vm, w, h, absolute=False):
     """Match the visible tip to real hit targets and catch stale cursor pixels."""
+    open_terminal(vm, w, h, None if absolute else f"ushell2-{h}p")
     x, y = w - 80, h - 60
 
     def rgb(frame, px, py):
-        offset = 3 * (py * w + px)
-        return int.from_bytes(frame[offset:offset+3], "big")
+        return pixel(frame, px, py, w)
 
     def tip(frame, px, py):
         return (rgb(frame, px, py) == 0x0b0c12 and
@@ -132,70 +165,110 @@ def check_large_pointer(vm, w, h, absolute=False):
 
     # Adjacent pixels belong to different workspaces. A stale hit position
     # or a hotspot at the centre of the sprite will select the wrong one.
-    for target, active in ((48, 58), (47, 38)):
+    for target, active in ((156, 166), (155, 146)):
         move(target, 10)
         button(True)
         button(False)
         verify(f"workspace hit at x={target}", lambda frame: rgb(frame, active, 10) == ACTIVE)
 
-    # Drag across the central terminal by a non-square vector. Verify its
-    # border both while held and after moving the released cursor away.
+    # The card on the Windows tab must focus the actual terminal on desk
+    # one, even when clicked from the otherwise empty second desk.
     left, top = (w-490)//2, (h-386)//2+6
+    workspace(vm, 2)
+    verify("second desk", lambda f: rgb(f, 166, 10) == ACTIVE)
+    key(vm, "f1")
+    wait_launcher(vm, w, h)
+    key(vm, "tab")
+    wait_launcher(vm, w, h, windows=True)
+    move(*card_center(0, w, h))
+    button(True)
+    button(False)
+    verify("window card restores desk and focus", lambda f:
+           rgb(f, 146, 10) == ACTIVE and rgb(f, left, top+96) == RIM)
+
+    # Drag across the central terminal by a non-square vector.
     move(w//2, h//2)
     button(True)
     move(w//2+69, h//2-43)
+    verify("terminal follows drag", lambda f: rgb(f, left+69, top-43+96) == RIM)
     button(False)
     move(w//2+106, h//2+8)
     verify("terminal moved by pointer delta", lambda f:
-           rgb(f, left+69, top-43+96) == RIM and rgb(f, left, top+96) != RIM)
+           rgb(f, left+69, top-43+96) == RIM and
+           any(rgb(f, left, top+j) != RIM for j in range(90, 102)))
     device = "vmmouse" if absolute else "ps2"
     save_frame(vm, f"ushell2-pointer-{device}-{h}p")
-    # Far right panel slot switches themes. Wait for the pointer itself
+    # The leaf next to the bell switches themes. Wait for the pointer itself
     # before clicking, independent of the number of input or video frames.
-    move(w-11, 10)
+    move(w-45, 10)
     button(True)
     button(False)
-    verify("far right theme control", lambda f: rgb(f, 23, 17) == ACCENT)
-    print(f"{device} pointer pixels, restoration, one-pixel hit boundary, drag and theme OK at {w}x{h}",
+    verify("theme control", lambda f: rgb(f, 23, 17) == ACCENT)
+    print(f"{device} pointer pixels, restoration, one-pixel hit boundary, card, drag and theme OK at {w}x{h}",
           flush=True)
+
+
+def capture_launcher(vm, name):
+    """Only capture the test VM's clean launchers, never a user's session."""
+    save_frame(vm, name)
+    path = ROOT / "build" / (name + ".png")
+    if os.getenv("GITHUB_ACTIONS") and path.is_file():
+        from base64 import b64encode
+        encoded = b64encode(path.read_bytes()).decode("ascii")
+        print(f"::group::{name} framebuffer")
+        for i in range(0, len(encoded), 2048):
+            print(f"QMP-{name}", encoded[i:i+2048])
+        print("::endgroup::", flush=True)
 
 
 def run_ushell2(vm, svga=False):
     vm.run("type -P ushell2", "/usr/bin/ushell2")
     old_mode = vm.screenshot()[:2]
     launch(vm, "ushell2")
-    shell = [(170, 21, BAR), (13, 5, 0xf3eeeb), (38, 10, ACTIVE),
-             (X, Y+96, RIM), (X+489, Y+300, RIM), (X+246, Y+385, RIM)]
-    logo = [(X+x, Y+y, SAND) for x, y in ((20, 24), (133, 27), (205, 67),
-                                           (296, 25), (337, 40), (467, 46))]
-    samples(vm, "panel, window and USHERB wordmark", shell + logo)
+    shell = terminal(*MODE)
+    open_terminal(vm, *MODE, capture="ushell2")
 
     # The diskless system starts at / instead of /root. The block cursor is
     # after the actual working directory followed by a space, dollar and space.
     def cursor(frame):
-        return any(all(pixel(frame, X+x+i, Y+195+j) == PINK
+        return any(all(pixel(frame, X+x+i, Y+195+j) == WHITE
                        for j in range(12) for i in range(6)) for x in (41, 65, 113))
 
     until(vm, "cursor off", lambda f: not cursor(f), MODE)
     initial = until(vm, "cursor on", cursor, MODE)
-    save_frame(vm, "ushell2")
+    save_frame(vm, "ushell2-terminal")
 
     workspace(vm, 2)
-    # Check translucency against the unobscured pixels on an empty workspace.
-    points = [(X+dx, Y+dy) for dx in (35, 198, 445) for dy in (256, 330)]
-    plain = until(vm, "workspace 2", lambda f:
-                  pixel(f, 58, 10) == ACTIVE and pixel(f, X, Y+96) != RIM and
+    # The wallpaper is mostly black. Check both the black background and
+    # fine white lines in the clear interior, excluding text, cursor and rim.
+    points = [(X+dx, Y+dy) for dx in range(16, 475, 6)
+              for dy in (*range(16, 48, 5), *range(216, 370, 5))]
+    plain = until(vm, "workspace 2 and translucent terminal", lambda f:
+                  pixel(f, 166, 10) == ACTIVE and
                   all(pixel(initial, x, y) == glass(pixel(f, x, y)) for x, y in points),
                   MODE)
-    assert len({pixel(plain, x, y) for x in range(10, 1280, 40) for y in range(36, 720, 24)}) > 64
-    assert any(pixel(plain, x, y) != pixel(initial, x, y) for x, y in points)
+    tones = {pixel(plain, x, y) for x in range(8, 1270, 7) for y in range(36, 720, 7)}
+    assert 0 in tones and max(tones) >= 0x808080 and len(tones) > 8, "Missing wave detail"
+    assert len({pixel(initial, x, y) for x, y in points}) > 1, "Opaque terminal"
     workspace(vm, 1)
-    samples(vm, "terminal restored", shell + logo)
+    samples(vm, "terminal restored", shell)
+
+    key(vm, "f1")
+    wait_launcher(vm)
+    key(vm, "down")
+    wait_launcher(vm, index=1)
+    key(vm, "up")
+    wait_launcher(vm)
+    key(vm, "tab")
+    wait_launcher(vm, windows=True)
+    capture_launcher(vm, "ushell2-windows")
+    key(vm, "ret")
+    samples(vm, "Windows tab focused Bash", shell)
 
     for code in ("e", "c", "h", "o", "spc", "4", "2", "ret"):
         key(vm, code)
     # Opaque strokes of 42 in the result row, distinct from the echoed command.
-    result = [(X+17+dx, Y+31+dy, PINK) for dx, dy in ((3, 8), (4, 8), (10, 5), (8, 9))]
+    result = [(X+17+dx, Y+31+dy, WHITE) for dx, dy in ((3, 8), (4, 8), (10, 5), (8, 9))]
     samples(vm, "Bash result", shell + result)
     key(vm, "f8")
     samples(vm, "same terminal in classic YDE",
@@ -209,7 +282,7 @@ def run_ushell2(vm, svga=False):
         key(vm, code)
     samples(vm, "ushell2 command in the same session", shell + result)
     key(vm, "f3")
-    samples(vm, "Linux applications menu", [(519, 201, ACCENT)])
+    until(vm, "Linux applications menu", lambda f: selected(f, 0), MODE)
     if svga:
         # Native, QEMU -vga vmware. F3 starts at index zero. Wrap to the
         # final entry. Exit 77 means no 3D, never a successful GPU frame.
@@ -221,31 +294,44 @@ def run_ushell2(vm, svga=False):
         samples(vm, "terminal after unsupported SVGA3D game", shell + result)
     else:
         key(vm, "f3")
+        samples(vm, "terminal after Linux menu", shell + result)
     key(vm, "f1")
-    samples(vm, "main menu", [(515, 203, ACCENT)])
-    key(vm, "up")
-    key(vm, "up")
+    wait_launcher(vm)
+    key(vm, "f2")
+    samples(vm, "Russian layout", text_samples("RU", 1280-84, 1, BAR, WHITE))
+    key(vm, "f2")
+    samples(vm, "English layout", text_samples("EN", 1280-84, 1, BAR, WHITE))
+
+    def no_matches(frame):
+        return launcher_active(frame) and not selected(frame, 0)
+
+    for code in "exitz":
+        key(vm, code)
+    until(vm, "empty search", no_matches, MODE)
+    key(vm, "ret")
+    until(vm, "empty search ignored Enter", no_matches, MODE)
+    key(vm, "backspace")
+    wait_launcher(vm)
+    key(vm, "z")
+    until(vm, "empty search before Ctrl+U", no_matches, MODE)
+    key(vm, "u", "ctrl")
+    wait_launcher(vm)
+    for code in "exit":
+        key(vm, code)
+    wait_launcher(vm)
     key(vm, "ret")
     vm.expect(timeout=30)
     vm.run("echo ushell2-status=$?", "ushell2-status=0")
     until(vm, "VGA console restored", any, old_mode)
 
     launch(vm, "yde --ushell2 800x600")
-    check_pixels(vm, "uShell 2 option", [(155, 113, RIM), (175, 137, SAND)])
-    exit_yde(vm, old_mode)
+    open_terminal(vm, 800, 600)
+    serial_exit(vm, old_mode)
 
     output = launch(vm, "ushell2 2560x1440")
     reduced = "2560x1440 unavailable, using 1920x1080" in output
     assert not reduced or svga, "Standard VGA must support the requested QHD mode"
     w, h = (1920, 1080) if reduced else (2560, 1440)
-    def large(frame):
-        def at(x, y):
-            i = 3 * (y*w + x)
-            return int.from_bytes(frame[i:i+3], "big")
-        return at(38, 10) == ACTIVE and all(
-            at(x+(w-1280)//2, y+(h-720)//2) == ink for x, y, ink in shell[3:] + logo)
-    until(vm, "large uShell 2", large, (w, h))
-    save_frame(vm, f"ushell2-{h}p")
     check_large_pointer(vm, w, h)
     serial_exit(vm, old_mode)
 
@@ -256,4 +342,4 @@ if __name__ == "__main__":
         with boot(None) as guest:
             guest.expect(timeout=60)
             run_ushell2(guest)
-        print("uShell 2 passed with workspace switching, Bash, F8 and VGA restoration.")
+        print("uShell 2 launcher, search, Windows, workspaces, Bash, F8 and VGA restoration passed.")

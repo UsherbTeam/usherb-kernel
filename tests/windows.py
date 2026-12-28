@@ -5,6 +5,7 @@ import select
 import time
 
 from qt import save_frame
+from u2launcher import launcher_active, selected
 from yde import READY, key
 
 
@@ -106,20 +107,19 @@ def run_windows(vm):
                 move(*drag)
 
     def choose(row):
-        # The selected F3 row uses the blue two-window icon.
         key(vm, "f3")
-        wait("F3 menu", lambda f: pixel(f, 519, 245) == 0x7c9cff)
+        wait("F3 menu", lambda f: selected(f, 0))
         for i in range(row):
             key(vm, "down")
-            wait("next F3 item", lambda f: pixel(f, 519, 245 + (i + 1) * 44) == 0x7c9cff)
+            wait("next F3 item", lambda f: selected(f, i+1))
         key(vm, "ret")
 
     desktop = wait("Ushell2 desktop", lambda f: cursor(f, mx, my)
-                   and pixel(f, 36, 10) == 0x68676e and pixel(f, 395, 180) == 0x66e4d4)
+                   and pixel(f, 146, 10) == 0xffffff and launcher_active(f))
 
     def uncovered(frame):
         # The panel and wallpaper stay visible outside both client rectangles.
-        return (pixel(frame, 36, 10) == 0x68676e and pixel(frame, 155, 10) == 0x17161b
+        return (pixel(frame, 146, 10) == 0xffffff and pixel(frame, 155, 10) == 0
                 and crop(frame, 4, 80, 16, 512) == crop(desktop, 4, 80, 16, 512))
 
     def desktop_right(frame):

@@ -4,7 +4,8 @@ import os
 import select
 import time
 from qt import save_frame
-from windows import pixel, controls, crop
+from u2launcher import launcher_active, selected
+from windows import controls, crop
 from yde import READY, key
 
 
@@ -34,12 +35,12 @@ def launch(vm, slot):
         save_frame(vm, "native-xclock-failed")
         raise AssertionError(f"X11 {label}: {data[-2000:]!r}")
 
-    base = wait("desktop", lambda f: pixel(f, 395, 180) == 0x66e4d4)
+    base = wait("desktop", launcher_active)
     key(vm, "f3")
     for row in range(slot + 1):
         if row:
             key(vm, "down")
-        wait("F3 selection", lambda f: pixel(f, 519, 245 + row*44) == 0x7c9cff)
+        wait("F3 selection", lambda f: selected(f, row))
     key(vm, "ret")
     return data, base, wait
 

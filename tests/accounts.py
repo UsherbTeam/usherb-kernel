@@ -104,10 +104,10 @@ def test(session, machine):
             assert expected in vm.expect(prompt, timeout=40).splitlines()[1:-1]
         # Run the compositor as the authenticated, non-root seat owner.
         from yde import READY, key
-        import time
+        from ushell2 import open_terminal
         send(vm, b"ushell2")
         vm.expect(READY, timeout=60)
-        time.sleep(.5)
+        open_terminal(vm, 1280, 720)
         for k in (*"svga", "minus", *"window", "ret"):
             key(vm, k)
         vm.expect(b"native exit /usr/bin/svga-window status=19712\r\n", timeout=60)
