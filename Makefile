@@ -177,7 +177,7 @@ INSTALL_OBJECTS := $(filter-out build/loader.o build/process.o,$(INSTALL_OBJECTS
 build/setup-loader.o build/setup-process.o: $(MODE_STAMP)
 build/enroll: examples/usherb-login.c desktop.h Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -DUSHERB_ENROLL_ONLY -static -fno-pie -no-pie -s $< -o $@ -lcrypt
-	test "$(stat -c %s $@)" -le 3145728
+	test "$$(stat -c %s $@)" -le 3145728
 build/install.iso: build/enroll
 endif
 -include $(filter build/setup-%.d,$(INSTALL_OBJECTS:.o=.d))
