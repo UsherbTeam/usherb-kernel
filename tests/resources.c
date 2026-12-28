@@ -286,9 +286,11 @@ static size_t meminfo_total(void)
 }
 
 #include "file_advice.inc"
+#include "packet_pipe.inc"
 
 int main(int argc, char **argv)
 {
+    packet_pipe();
     file_advice();
     cpu_clocks();
     priorities();

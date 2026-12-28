@@ -39,6 +39,7 @@ static int fifo_create(const char *p, unsigned mode)
     if (slot == NPIPE || used >= 16) return -ENOSPC;
     struct fifo *fifo = &table->fifos[slot];
     ipc->pipes[slot].head = ipc->pipes[slot].length = 0;
+    ipc->chunks[slot] = (struct pipe_chunks){0};
     *fifo = (struct fifo){ .ino = ++next_generation, .mode = mode & ~runtime_umask() & 0777 };
     strcpy(fifo->path, p);
     return 0;
@@ -49,6 +50,7 @@ static void fifo_idle(struct channel *q)
     if (q->readers || q->writers) return;
     struct fifo *fifo = fifo_meta(q);
     q->head = q->length = 0;
+    ipc->chunks[q - ipc->pipes] = (struct pipe_chunks){0};
     if (!fifo->path[0]) fifo->ino = 0;
 }
 

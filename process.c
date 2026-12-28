@@ -1967,6 +1967,12 @@ void syscall_dispatch(struct regs *r)
         diagnostic(current.pid, 0x7f08, rc, nr | (mask << 10));
         if (nr == 56 && rc > 0) diagnostic(current.pid, 0x7f09, 0, rc);
     }
+    if (nr == 293 && process_mntns() && (rc < 0 || (r->rsi & 040000))) {
+        /* Only the ABI flags, no pipe descriptors or payload. */
+        diagnostic(current.pid, 0x7c04, rc, r->rsi & 0xffff);
+        diagnostic(current.pid, 0x7d04, rc, (r->rsi >> 16) & 0xffff);
+        diagnostic(current.pid, 0x7e04, rc, 0);
+    }
     if (nr == 271 && r->r10 && process_mntns()) {
         static unsigned poller[SLOTS];
         if (poller[active] != (unsigned)current.pid) {

@@ -284,12 +284,12 @@ def runtime_abi(events):
             else "other-mapped") for p, nr, rc, opt in events if nr == 0x7f04][:20])
     details = Counter()
     for i, (pid, event, rc, low) in enumerate(events):
-        if not (0x7c01 <= event <= 0x7c03) or i + 2 >= len(events):
+        if not (0x7c01 <= event <= 0x7c04) or i + 2 >= len(events):
             continue
         mid, end = events[i+1:i+3]
         if mid[:3] != (pid, event + 256, rc) or end[:3] != (pid, event + 512, rc):
             continue
-        nr = (9, 56, 285)[event - 0x7c01]
+        nr = (9, 56, 285, 293)[event - 0x7c01]
         details[pid, nr, -rc, hex(low | mid[3] << 16), end[3]] += 1
     print("SteamRT ABI flags (pid, syscall, errno, flags, detail)", list(details.items())[-40:])
     print("SteamRT library mappings (pid, object, prot, shared, fixed, large, errno)",
@@ -396,6 +396,7 @@ def steam_issue(line):
                    "Writable and read-only inodes don't match", "X connection error received",
                    "Failed to create shared memory", "Failed to create a ProcessSingleton",
                    "SingletonCookie", "SingletonSocket", "SingletonLock",
+                   "XInput", "WebUITransportController", "Assertion Failed", "Steam Controller",
                    "Steam logging initialized", "XOpenIM() failed", "XRRGetOutputInfo Workaround",
                    "XRRGetCrtcInfo Workaround", "Running query: 1 - GpuTopology",
                    "Response: gpu_topology", "Saving response to:", "browser_subprocess_path",

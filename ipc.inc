@@ -164,6 +164,7 @@ struct ipc_pool {
     uint64_t subscribers[NOPEN]; /* bitmap of sets, not of descriptor numbers */
     struct ep_wakes file_wakes[NOPEN], pipe_wakes[NPIPE];
     struct channel pipes[NPIPE];
+    struct pipe_chunks chunks[NPIPE];
     struct endpoint endpoints[NSOCK];
     struct binding bindings[NSOCK];
     /* Each worklist admits an endpoint at most once per traversal. */

@@ -36,7 +36,7 @@ enum {
 #endif
     NFD = VFS_FD_LIMIT, PATH = 512, CWD = -100, EMPTY_PATH = 0x1000,
     CREATE = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000,
-    NONBLOCK = 04000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000,
+    NONBLOCK = 04000, PACKET_PIPE = 040000, DIRECTORY = 0200000, NOFOLLOW = 0400000, CLOEXEC = 02000000,
     PATH_ONLY = 010000000
 };
 enum kind {
@@ -54,6 +54,15 @@ enum { NPIPE = 64, PIPE_SIZE = 65536 };
 #else
 enum { NPIPE = 16, PIPE_SIZE = 65536 };
 #endif
+/* Like Linux fs/pipe.c, each write allocates page-sized buffers. Keep
+ * the payload contiguous in the existing channel ring. Boundaries need
+ * only 16 lengths, the offset into the first page, and one mode bit
+ * per page. Stream sockets do not use these records. */
+enum { PIPE_CHUNK = 4096, PIPE_SLOTS = PIPE_SIZE / PIPE_CHUNK, PACKET_END = 0x8000 };
+struct pipe_chunks {
+    uint16_t size[PIPE_SLOTS], offset;
+    unsigned char head, used;
+};
 struct channel {
     unsigned readers, writers;
     size_t head, length;
@@ -370,7 +379,8 @@ static short file_poll(struct file *f, short events)
             if (hung) ready |= HUP;
         }
         if (f->flags & 3) {
-            if (q->length < PIPE_SIZE) ready |= events & (OUT | WRNORM);
+            if (ipc->chunks[q - ipc->pipes].used < PIPE_SLOTS)
+                ready |= events & (OUT | WRNORM);
             if (!q->readers) ready |= ERR;
         }
         return ready;
@@ -589,7 +599,7 @@ static int pipe_end(struct channel *q, unsigned flags)
     f->kind = PIPE_NODE;
     f->pipe = q;
     f->refs = 1;
-    f->flags = flags & (NONBLOCK | 3);
+    f->flags = flags & (NONBLOCK | PACKET_PIPE | 3);
     if ((flags & 3) != 1) ++q->readers;
     if (flags & 3) ++q->writers;
     unsigned index = q - ipc->pipes;
@@ -603,7 +613,8 @@ static int pipe_end(struct channel *q, unsigned flags)
 static int make_pipe(unsigned long addr, unsigned flags)
 {
     int pair[2];
-    if (flags & ~(CLOEXEC | NONBLOCK)) return -EINVAL;
+    if (flags & ~(CLOEXEC | NONBLOCK | PACKET_PIPE | EXCL)) return -EINVAL;
+    if (flags & EXCL) return -65; /* O_NOTIFICATION_PIPE, no watch queue (ENOPKG) */
     if (!user_writable(addr, sizeof pair)) return -EFAULT;
     for (unsigned i = 0; i < NPIPE; ++i) {
         struct channel *q = &ipc->pipes[i];
@@ -612,7 +623,8 @@ static int make_pipe(unsigned long addr, unsigned flags)
 #endif
         if (q->readers || q->writers) continue;
         q->head = q->length = 0;
-        pair[0] = pipe_end(q, flags);
+        ipc->chunks[i] = (struct pipe_chunks){0};
+        pair[0] = pipe_end(q, flags & ~PACKET_PIPE);
         if (pair[0] < 0) return pair[0];
         pair[1] = pipe_end(q, flags | 1);
         if (pair[1] < 0) {
@@ -632,19 +644,65 @@ static long pipe_io(struct file *f, const struct vector *iov, size_t iovlen,
     struct channel *q = f->pipe;
     if (writing) {
         if (!q->readers) return -EPIPE;
-        size_t room = PIPE_SIZE - q->length;
-        /* PIPE_BUF atomicity applies to the whole writev. */
-        if (!room || (count <= 4096 && count > room)) return would_block(f, 0);
-        if (count > room) count = room;
+        struct pipe_chunks *c = &ipc->chunks[q - ipc->pipes];
+        /* A partial page can be appended only to a mergeable stream
+         * buffer. O_DIRECT selects the mode of newly allocated buffers,
+         * including after F_SETFL on a duplicated write descriptor. */
+        size_t done = 0, part = count % PIPE_CHUNK;
+        if (part && c->used) {
+            uint16_t *last = &c->size[(c->head + c->used - 1) % PIPE_SLOTS];
+            unsigned occupied = *last + (c->used == 1 ? c->offset : 0);
+            if (occupied + part <= PIPE_CHUNK) {
+                *last += part;
+                done = part;
+            }
+        }
+        while (done < count && c->used < PIPE_SLOTS) {
+            size_t n = count - done;
+            if (n > PIPE_CHUNK) n = PIPE_CHUNK;
+            c->size[(c->head + c->used) % PIPE_SLOTS] =
+                n | ((f->flags & PACKET_PIPE) ? PACKET_END : 0);
+            ++c->used;
+            done += n;
+        }
+        /* A writev of at most PIPE_BUF bytes was merged or fits a
+         * single page, otherwise it made no progress. */
+        if (!done) return would_block(f, 0);
+        count = done;
         queue_vectors(q, iov, iovlen, count, 1);
         q->length += count;
         ++ipc->pipe_wakes[q - ipc->pipes].input;
     } else {
         if (!q->length) return q->writers ? would_block(f, 0) : 0;
-        if (count > q->length) count = q->length;
+        struct pipe_chunks *c = &ipc->chunks[q - ipc->pipes];
+        int full = c->used == PIPE_SLOTS;
+        size_t copied = 0, discarded = 0;
+        while (copied < count && c->used) {
+            unsigned n = c->size[c->head];
+            int packet = n & PACKET_END;
+            n &= ~PACKET_END;
+            size_t take = count - copied;
+            if (take > n) take = n;
+            copied += take;
+            if (!packet && take < n) {
+                c->offset += take;
+                c->size[c->head] -= take;
+                break;
+            }
+            c->offset = 0;
+            c->head = (c->head + 1) % PIPE_SLOTS;
+            --c->used;
+            if (packet) {
+                /* A short read consumes the remainder of this packet,
+                 * never the beginning of the next one. */
+                discarded = n - take;
+                break;
+            }
+        }
+        count = copied;
         queue_vectors(q, iov, iovlen, count, 0);
-        if (q->length == PIPE_SIZE) ++ipc->pipe_wakes[q - ipc->pipes].output;
-        queue_consume(q, count);
+        if (full && c->used < PIPE_SLOTS) ++ipc->pipe_wakes[q - ipc->pipes].output;
+        queue_consume(q, count + discarded);
     }
     return count;
 }
@@ -676,7 +734,9 @@ static int control(int fd, int cmd, int arg)
     case 3: return f->flags;
     case 4:
         if (f->flags & PATH_ONLY) return -EBADF;
-        f->flags = (f->flags & ~(APPEND | NONBLOCK)) | (arg & (APPEND | NONBLOCK));
+        unsigned mask = APPEND | NONBLOCK;
+        if (f->kind == PIPE_NODE) mask |= PACKET_PIPE;
+        f->flags = (f->flags & ~mask) | (arg & mask);
         return 0;
     default: return -EINVAL;
     }

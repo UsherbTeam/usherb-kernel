@@ -380,9 +380,11 @@ static void links(void)
 }
 
 #include "file_advice.inc"
+#include "packet_pipe.inc"
 
 int main(void)
 {
+    packet_pipe();
     file_advice();
     CHECK(getuid() == 1000);
     CHECK(!getpriority(PRIO_PROCESS, 0));
