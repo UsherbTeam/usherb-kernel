@@ -23,6 +23,7 @@ void vfs_mount_destroy(unsigned slot);
 unsigned long vfs_shm_used_bytes(void);
 int vfs_is_home(int fd);
 int vfs_is_tmpfs(int fd);
+int vfs_mount_noexec(int fd);
 unsigned long vfs_shm_key(int id, unsigned long physical);
 /* A private copy must retain this restriction independently of its fd. */
 int vfs_memfd_noexec(int fd);
@@ -34,6 +35,7 @@ int vfs_installed32(const char *path);
 void vfs_stage_exec_mount(const char *path);
 int vfs_interp_snapshot(const char *requested, unsigned elf_class, int *slot,
                         const unsigned char **image, unsigned long *bytes);
+int vfs_runtime_shell(const char *path, const char *requested);
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes);
 long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
 #else
@@ -71,6 +73,7 @@ int vfs_framebuffer(int fd);
 int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length);
 #ifdef NATIVE_DESKTOP
 int vfs_shm_anonymous(unsigned long length, unsigned long *physical);
+int vfs_shm_home(int fd, unsigned long needed, unsigned long *physical, unsigned long *bytes);
 #endif
 /* Store this access restriction with the mapping. It survives close(fd)
  * and is independent of the object-wide seals checked below. */

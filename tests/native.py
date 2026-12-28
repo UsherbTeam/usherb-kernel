@@ -248,6 +248,21 @@ def steam_start_count(data):
 def runtime_abi(events):
     """Only numeric kernel ABI fields. Do not print paths, pointers or argv."""
     from collections import Counter
+    # Decoder for vfs_diag_library(). A class is the last executable
+    # file seen here by mmap, not a symbol or a stack trace.
+    names = ["unknown", "libc.", "libc-", "ld-linux", "ld-2.",
+             "libpthread", "libstdc++", "libgcc_s", "libX11", "libxcb",
+             "libXrandr", "libGL", "libEGL", "libvulkan", "libSDL",
+             "libpulse", "libaudio", "libpipewire", "libasound", "libdbus-",
+             "libglib-", "steamui.so", "steamclient.so", "libtier0_s.", "libcef.so",
+             "libvstdlib_s.", "libgtk", "crashhandler", "libavcodec", "libnss",
+             "libfontconfig", "libfreetype", "libpango", "libcairo", "libgobject-",
+             "libgio-", "libsystemd", "libcurl", "libm.", "libm-",
+             "libdl.", "librt.", "libffi", "libudev", "libtcmalloc",
+             "libopenal", "libXext", "libXrender", "libXfixes"]
+    print("SteamRT first traps (pid, vector, error, address category, mapped object)",
+          [(p, -rc-1, opt & 31, (opt >> 5) & 7, names[opt >> 8] if opt >> 8 < len(names)
+            else "other-mapped") for p, nr, rc, opt in events if nr == 0x7f04][:20])
     details = Counter()
     for i, (pid, event, rc, low) in enumerate(events):
         if not (0x7c01 <= event <= 0x7c03) or i + 2 >= len(events):
@@ -273,6 +288,10 @@ def steam_issue(line):
     line = re.sub(r"^\[[0-9+:\- ]+\]\s*", "", line)
     for phrase in ("Steam is already running", "command line was forwarded",
                    "No more messages are expected", "CProcessEnvironmentManager is ready",
+                   "Steam needs to be online to update", "ProcessNextMessage: socket disconnected",
+                   "Using update UI: sdl", "Using update UI: xwin", "Create window",
+                   "Startup - Steam Client launched with", "Unable to read and verify install manifest",
+                   "Steam Client launched with:", "Failed to write", "Failed to create",
                    "re-launching steam in SteamRT runtime", "ReexecToLauncher",
                    "Failed to load steamui.so", "Fatal Assertion Failed", "assertion failed",
                    "X Error of failed request", "undefined symbol", "cannot open shared object file",

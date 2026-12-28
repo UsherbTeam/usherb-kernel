@@ -12,7 +12,7 @@ static int socket_below(const char *path)
 
 static int home_busy(const char *path, unsigned *open_dirs)
 {
-    if (m_busy(path) || fifo_below(path) || guest_link_below(path)) return 1;
+    if (m_busy(path) || fifo_below(path) || guest_link_below(path) || home_map_busy(path)) return 1;
     for (unsigned i = 0; i < NOPEN; ++i) {
         const struct file *f = &files[i];
         if (!f->refs || !beneath(f->path, path)) continue;
@@ -311,8 +311,13 @@ static long file_utimes(unsigned nr, unsigned long a, unsigned long b, unsigned 
         flags = EMPTY_PATH;
     }
     char path[PATH];
-    TRY(user_path(at, path_arg, flags, path, 0));
-    if (!may_change(path)) return -EACCES;
+    unsigned direct;
+    TRY(user_path_view(at, path_arg, flags, path, 0, &direct));
+    if ((flags & EMPTY_PATH) && at != CWD && (!path_arg || !*(const char *)path_arg)) {
+        struct file *f = get(at);
+        if (!f || (f->flags & PATH_ONLY)) return -EBADF;
+        TRY(m_home_fd_write(f));
+    } else TRY(m_home_change(direct, path, 0));
     if (!home_path(path)) return -EROFS;
     unsigned mask = 0;
     unsigned long now = 0;
@@ -351,7 +356,7 @@ static long file_allocate(struct file *file, unsigned mode, long offset, long le
     if (offset < 0 || len <= 0) return -EINVAL;
     if (mode) return -EOPNOTSUPP;
     if (!(file->flags & 3)) return -EBADF;
-    if (foreign_home_fd(file) || !may_change(file->path)) return -EACCES;
+    TRY(m_home_fd_write(file));
     if (len > INT64_MAX - offset) return -EFBIG;
     return notify_change(file->path, IN_MODIFY, home_allocate(file->path, offset, len));
 }

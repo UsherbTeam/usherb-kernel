@@ -409,8 +409,17 @@ static int runtime_window(int client)
             setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
             setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
             setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);
-        if (client && setenv("LD_LIBRARY_PATH", DESKTOP_HOME "/.local/share/Steam/steamrt64", 1))
-            _exit(125);
+        if (client) {
+            struct stat st;
+            if ((mkdir("/tmp/dumps", 0700) && errno != EEXIST) ||
+                lstat("/tmp/dumps", &st) || !S_ISDIR(st.st_mode) ||
+                st.st_uid != getuid() || (st.st_mode & 0077) ||
+                setenv("LANG", "en_US.UTF-8", 1) ||
+                setenv("SHELL", "/bin/bash", 1) ||
+                setenv("LD_LIBRARY_PATH", DESKTOP_HOME "/.local/share/Steam/steamrt64:"
+                       DESKTOP_HOME "/.local/share/Steam/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32", 1))
+                _exit(125);
+        }
         execl(DESKTOP_HOME "/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/"
               "pressure-vessel/libexec/steam-runtime-tools-0/srt-client-container",
               "srt-client-container", "--",

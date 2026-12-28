@@ -146,6 +146,11 @@ LD_MEMBERS = {
     for abi, triplet in [((2, 62), "x86_64-linux-gnu"), ((1, 3), "i386-linux-gnu")]
     for leaf in ("ld-2.31.so", ABI[abi][1].rsplit("/", 1)[1])
 }
+# These five tools are only available under the matching SteamRT paths in
+# the private mount namespace. Do not mix with the generic ELF policy.
+RT_TOOLS = ("dash", "bash", "env", "dirname", "readlink")
+RT_MEMBERS = {(pin, root + "bin/" + name): name
+              for pin, root in LD_ROOTS.items() for name in RT_TOOLS}
 LD_LIMIT = 2 << 20
 SHARE = "/usr/share/usherb/"
 MAX_APPROVED = 48  # Per ABI, including local fixtures. Matches packages.c.
@@ -319,12 +324,9 @@ def collect(audit=None):
                 seen = set()
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
-                    if audit is not None and name.startswith(LD_ROOTS.get(pin, "!") + "bin/"):
-                        if name.rsplit("/", 1)[-1] in ("bash", "sh", "dash", "env", "dirname", "readlink"):
-                            print("SteamRT tool data only", name, member.file_size,
-                                  oct(member.external_attr >> 16))
+                    tool = RT_MEMBERS.get((pin, name))
                     linker = (pin, name) in LD_MEMBERS
-                    if not linker and name not in PROGRAMS and name not in SCRIPTS:
+                    if not linker and not tool and name not in PROGRAMS and name not in SCRIPTS:
                         if (pin in LD_ARCHIVES and name.startswith(RUNTIME)
                                 and re.fullmatch(r"ld-(?:linux[^/]*|[0-9.]+)\.so(?:\.[0-9]+)?",
                                                  name.rsplit("/", 1)[-1])):
@@ -359,6 +361,17 @@ def collect(audit=None):
                         print("Skipping unsupported program size", name, member.file_size)
                         continue
                     data = archive.read(member)
+                    if tool:
+                        if (not member.external_attr >> 16 & 0o111 or
+                                data[:7] != b"\x7fELF\x02\x01\x01" or
+                                int.from_bytes(data[16:18], "little") not in (2, 3) or
+                                int.from_bytes(data[18:20], "little") != 62):
+                            raise ValueError(f"Bad SteamRT utility: {name}")
+                        inspected = inspect(work, name, data)
+                        if not inspected or inspected[0] != "amd64":
+                            raise ValueError(f"Unexpected SteamRT tool interpreter: {name}")
+                        records.add(("rt-" + tool, *inspected[1:]))
+                        continue
                     record = inspect(work, name, data)
                     if (audit is not None and record and record[0] == "amd64" and
                             name == LIBEXEC + "srt-bwrap" and pin[0].startswith("runtime_steamrt_")):
@@ -412,7 +425,7 @@ def add_client(volume):
                 volume.files[SHARE + "approved-" + kind] = b"".join(sorted(digests))
     volume.files[SHARE + "test-script"] = TEST_SCRIPT
     volume.files[SHARE + "approved-shell"] = hashlib.sha256(TEST_SCRIPT).digest()
-    for arch in ("i386", "amd64", "shell"):
+    for arch in ("i386", "amd64", "shell", *("rt-" + name for name in RT_TOOLS)):
         key = SHARE + "approved-" + arch
         original = volume.files.get(key, b"")
         digests = {bytes.fromhex(row[3]) for row in records if row[0] == arch}

@@ -39,6 +39,7 @@ static void handler(int sig, siginfo_t *info, void *raw)
     stack_t now;
     REQUIRE(info->si_signo == sig);
     REQUIRE((uintptr_t)&marker - STACK < BYTES && (uintptr_t)raw - STACK < BYTES);
+    REQUIRE((uintptr_t)raw <= STACK + BYTES - sizeof(ucontext_t));
     REQUIRE((uintptr_t)uc->uc_stack.ss_sp == STACK && uc->uc_stack.ss_size == BYTES);
     REQUIRE(!sigaltstack(NULL, &now) && now.ss_flags == SS_ONSTACK);
     if (sig == SIGSEGV) {

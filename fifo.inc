@@ -62,7 +62,7 @@ static void fifo_cancel(unsigned slot)
 
 static int pipe_end(struct channel *q, unsigned flags);
 
-static int fifo_open(struct channel *q, unsigned flags)
+static int fifo_open(struct channel *q, unsigned flags, unsigned direct, unsigned root)
 {
     struct fifo *fifo = fifo_meta(q);
     if (flags & 010000000u) return -EOPNOTSUPP; /* O_PATH */
@@ -76,6 +76,9 @@ static int fifo_open(struct channel *q, unsigned flags)
     int fd = pipe_end(q, flags);
     if (fd < 0) return fd;
     struct file *f = get(fd);
+    f->mnt_serial = process_mnt_serial();
+    f->mnt_id = direct;
+    f->home_root = root;
     if (access != 1) ++fifo->readers;
     if (access) ++fifo->writers;
     /* A nonblocking reader opened before any writer sees no initial HUP. */

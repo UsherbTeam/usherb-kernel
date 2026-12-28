@@ -44,6 +44,34 @@ static void write_all(const char *path, const char *s, int flags)
     CHECK(!close(fd));
 }
 
+/* A shared read must survive close and fork without granting write
+   permission, even if a different alias has a writable descriptor. */
+static void shared_reads(int writer)
+{
+    int reader = open("/freeze/sub/new", O_RDONLY);
+    CHECK(reader >= 0);
+    volatile unsigned char *view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, reader, 0);
+    CHECK(view != MAP_FAILED && view[0] == 'o' && view[15] == 0);
+    CHECK(mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, reader, 0) == MAP_FAILED && errno == EACCES);
+    CHECK(!close(reader));
+    CHECK(mprotect((void *)view, 4096, PROT_WRITE | PROT_READ) == -1 && errno == EACCES);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(pwrite(writer, "Z", 1, 15) == 1 && view[15] == 'Z');
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0 && view[15] == 'Z');
+    CHECK(ftruncate(writer, 0) == -1 && errno == EBUSY);
+    CHECK(pwrite(writer, "Y", 1, 8192) == 1);
+    volatile unsigned char *more = mmap(NULL, 12288, PROT_READ, MAP_SHARED, writer, 0);
+    CHECK(more != MAP_FAILED && more[15] == 'Z' && !more[4096] && more[8192] == 'Y');
+    CHECK(pwrite(writer, "R", 1, 15) == 1 && more[15] == 'R' && view[15] == 'R');
+    CHECK(!munmap((void *)more, 12288) && !munmap((void *)view, 4096));
+    CHECK(!ftruncate(writer, 128));
+}
+
 static void starts_with(const char *path, const char *s)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -193,6 +221,16 @@ static void private_tree(int proc, int syncfd)
     starts_with("/tmp/bin" ELF_FILE, "\177ELF");
     CHECK(open("/tmp/bin" ELF_FILE, O_WRONLY) == -1);
     CHECK(mkdir("/tmp/bin/forbidden", 0700) == -1);
+    int noexec = open("/tmp/bin" ELF_FILE, O_RDONLY);
+    CHECK(noexec >= 0);
+    CHECK(!mount("none", "/tmp/bin", NULL, MS_REMOUNT | MS_BIND | MS_NOEXEC | MS_RDONLY, NULL));
+    CHECK(access("/tmp/bin" ELF_FILE, X_OK) == -1 && errno == EACCES);
+    CHECK(mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, noexec, 0) == MAP_FAILED &&
+          errno == EACCES);
+    void *bytes = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, noexec, 0);
+    CHECK(bytes != MAP_FAILED && !close(noexec));
+    CHECK(mprotect(bytes, 4096, PROT_READ | PROT_EXEC) == -1 && errno == EACCES);
+    CHECK(!munmap(bytes, 4096));
 
     CHECK(!chdir("/tmp"));
     CHECK(!mkdir("newroot", 0755));
@@ -277,6 +315,8 @@ static void private_tree(int proc, int syncfd)
     handle = open("/freeze/data", O_WRONLY);
     CHECK(handle >= 0 && !mount("none", "/freeze", NULL,
                                 MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
+    CHECK(fchmod(handle, 0600) == -1 && futimens(handle, NULL) == -1);
+    CHECK(fallocate(handle, 0, 0, 4096) == -1);
     CHECK(write(handle, "X", 1) == -1 && ftruncate(handle, 0) == -1 && !close(handle));
     CHECK(open("/freeze/data", O_WRONLY | O_TRUNC) == -1);
     CHECK(open("/state/../runtime/data", O_WRONLY | O_TRUNC) == -1);
@@ -306,10 +346,20 @@ static void private_tree(int proc, int syncfd)
     struct sockaddr_un u = {.sun_family = AF_UNIX, .sun_path = "/freeze/socket"};
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(sock >= 0 && bind(sock, (struct sockaddr *)&u, sizeof u) < 0 && !close(sock));
+    handle = open("/state/sub/new", O_RDWR);
+    CHECK(handle >= 0 && !fallocate(handle, 0, 0, 4096));
+    shared_reads(handle);
+    CHECK(!fchmod(handle, 0640) && !futimens(handle, NULL) && !close(handle));
+    CHECK(!chmod("/state/sub/new", 0600) && !utimensat(AT_FDCWD, "/state/sub/new", NULL, 0));
+    CHECK(chmod("/freeze/data", 0600) == -1 && utimensat(AT_FDCWD, "/freeze/data", NULL, 0) == -1);
     CHECK(!unlink("/state/sub/new"));
     CHECK(mkfifo("/freeze/test-pipe", 0600) == -1);
     CHECK(!mkfifo("/state/test-pipe", 0600));
     CHECK(!access("/state/test-pipe", W_OK));
+    handle = open("/freeze/test-pipe", O_RDONLY | O_NONBLOCK);
+    CHECK(handle >= 0 && fchmod(handle, 0700) == -1 && !close(handle));
+    handle = open("/state/test-pipe", O_RDWR);
+    CHECK(handle >= 0 && !fchmod(handle, 0600) && !close(handle));
     CHECK(open("/freeze/test-pipe", O_WRONLY | O_NONBLOCK) == -1);
     CHECK(unlink("/freeze/test-pipe") == -1);
     CHECK(!unlink("/state/test-pipe"));

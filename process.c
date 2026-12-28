@@ -961,16 +961,22 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
             interpreter = script_shell(file, bytes, &declared);
         }
     }
+    const char *program = path;
+#ifdef NATIVE_DESKTOP
+    char backing[512];
+#endif
     if (interpreter) {
 #ifdef NATIVE_DESKTOP
-        /* launch_bash uses a boot module. The executable selected for the
-           shebang and its normalized shell must both remain reachable in
-           this mount view, without substituting a hidden backing object. */
+        /* Resolve both names under the active root. If /usr/bin is
+           supplied by Valve, use that exact pinned interpreter rather
+           than a boot module hidden under the mount. */
         if (process_mntns()) {
-            char backing[512];
-            if (vfs_resolve(declared, backing) || strcmp(backing, declared)) return -2;
+            if (vfs_resolve(declared, backing) ||
+                (strcmp(backing, declared) && !vfs_runtime_shell(backing, declared))) return -2;
             if (strcmp(declared, interpreter) &&
-                (vfs_resolve(interpreter, backing) || strcmp(backing, interpreter))) return -2;
+                (vfs_resolve(interpreter, backing) ||
+                 (strcmp(backing, interpreter) && !vfs_runtime_shell(backing, interpreter)))) return -2;
+            if (strcmp(backing, interpreter)) program = backing;
         }
 #endif
         /* Immutable packages retain normal script argv insertion. For
@@ -987,11 +993,11 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
         }
         vec[0][added] = path;
         argc += added;
-        shell = 1;
+        shell = program == path;
     } else if (shell && argc == 1) vec[0][argc++] = "--noediting";
     char previous[512];
     strcpy(previous, executable);
-    strcpy(executable, interpreter ? "/bin/bash" : path);
+    strcpy(executable, interpreter && shell ? "/bin/bash" : program);
     int was_execed = current.execed;
     current.execed = 1;
     int rc;
@@ -1001,7 +1007,7 @@ static long exec_image(const char *path, int shell, int fd, word argv, word envp
     else
 #endif
         rc = shell ? launch_bash(argc, vec[0], vec[1]) :
-                     launch_program(path, argc, vec[0], vec[1]);
+                     launch_program(program, argc, vec[0], vec[1]);
     current.execed = was_execed;
     strcpy(executable, previous); /* exec only returns on failure */
     return rc;
@@ -1411,29 +1417,45 @@ static void launch_outcome(unsigned nr, word arg, long rc)
         "steamerrorreporter", "libX11.so.6", "libGL.so.1", "libGLX.so.0",
         "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform",
         "ld.so.cache", "machine-id", "steam-runtime-launch-client", "readlink",
-        "steam-runtime-launcher-service", "steam-runtime-supervisor"
+        "steam-runtime-launcher-service", "steam-runtime-supervisor",
+        "dash", "gldriverquery", "xdg-open", "steamerrorreporter64", "bootstrap_log.txt",
+        "console-linux.txt", "logs", "package", "steam_client_steamrt64.installed",
+        "steam_client_steamrt64.manifest", "root", "dumps", "steam_client_metrics.bin",
+        "steam.token", "steam.pid.lock", "crashhandler.so", "steamrt64", "distro-info"
     };
     if (!user_str(arg, 512)) return;
     const char *base = (const char *)arg;
     for (const char *q = base; *q; ++q) if (*q == '/') base = q + 1;
-    unsigned op = nr == 59 ? 1 : nr == 257 || nr == 2 ? 2 : nr == 21 ? 3 : 4;
+    unsigned op = nr == 59 ? 1 : nr == 257 || nr == 2 ? 2 : nr == 21 ? 3 :
+                  nr == 87 ? 5 : nr == 88 ? 6 : nr == 90 ? 7 : 4;
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
         if (strcmp(names[i], base)) continue;
         diagnostic(current.pid, 0x7f03, rc, (op << 8) | (i + 1));
-        break;
+        return;
     }
+    if (nr == 59) diagnostic(current.pid, 0x7f03, rc, op << 8);
+}
+
+void process_vm_trap(unsigned vector, unsigned error, unsigned address_class, unsigned library)
+{
+    diagnostic(current.pid, 0x7f04, -(long)(vector + 1),
+               (library << 8) | (address_class << 5) | (error & 31));
 }
 #endif
 
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
-    static unsigned calls, launches, setup_errors, stages, exits, private_errors, details;
+    static unsigned calls, launches, setup_errors, stages, exits, private_errors, details[4], components, exceptions;
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
     int extra = nr >= 0x7c01 && nr <= 0x7f04;
-    if (extra && details++ >= 1536) return;
+    if (nr == 0x7f03) {
+        if (components++ >= 1024) return;
+    } else if (nr >= 0x7f01 && nr <= 0x7f04) {
+        if (exceptions++ >= 512) return;
+    } else if (extra && details[nr & 3]++ >= 768) return;
     int event = nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7ff5 || extra;
     if (calls < 300000) ++calls;
     else {
@@ -1534,10 +1556,21 @@ void syscall_dispatch(struct regs *r)
         (rc != -2 || nr == 59 || nr == 322 || nr == 42) &&
         !(rc == -22 && (nr == 89 || nr == 267)) &&
         !(rc == -17 && (nr == 83 || nr == 258)) && process_mntns()) {
-        diagnostic(current.pid, 0x7ff5, rc, nr);
+        /* ldconfig may issue thousands of identical probes. A flood
+           from one child must not exhaust unrelated launch diagnostics. */
+        static unsigned last_pid, last_nr, repeats;
+        static long last_rc;
+        if (last_pid != (unsigned)current.pid || last_nr != nr || last_rc != rc) {
+            last_pid = current.pid;
+            last_nr = nr;
+            last_rc = rc;
+            repeats = 0;
+        }
+        if (repeats < 8) diagnostic(current.pid, 0x7ff5, rc, nr);
+        ++repeats;
         /* Only ABI flags, object type and presence of a child stack.
            No raw pointers, fds, host names or command lines. */
-        if (nr == 9 || nr == 56 || nr == 285) {
+        if ((nr == 9 || nr == 56 || nr == 285) && repeats <= 8) {
             unsigned kind = nr == 9 ? 1 : nr == 56 ? 2 : 3;
             unsigned flags = nr == 9 ? r->r10 : nr == 56 ? r->rdi : r->rsi;
             unsigned option = nr == 56 && r->rsi != 0;
@@ -1553,9 +1586,10 @@ void syscall_dispatch(struct regs *r)
             diagnostic(current.pid, 0x7e00 + kind, rc, option);
         }
     }
-    if ((nr == 59 || nr == 257 || nr == 2 || nr == 21 || nr == 259 || nr == 133) &&
+    if ((nr == 59 || nr == 257 || nr == 2 || nr == 21 || nr == 259 || nr == 133 ||
+         nr == 87 || nr == 88 || nr == 90) &&
         rc < 0 && rc >= -4095 && rc != -11 && rc != -4 && process_mntns())
-        launch_outcome(nr, nr == 257 || nr == 259 ? r->rsi : r->rdi, rc);
+        launch_outcome(nr, nr == 257 || nr == 259 || nr == 88 ? r->rsi : r->rdi, rc);
     if (nr == 234 && !rc && r->rdx < 65 && process_mntns())
         diagnostic(current.pid, 0x7f02, 0, r->rdx);
 #endif

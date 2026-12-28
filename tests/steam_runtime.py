@@ -145,7 +145,8 @@ def test(session, runtime_abi):
             result = vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-probe"
                             "; echo SRT-STATUS=$?", "SRT-STATUS=0", timeout=250)
             if not all(s in result.splitlines() for s in (
-                    "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK")):
+                    "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
+                    "SteamRT sh, bash and dirname OK")):
                 raise AssertionError("Container display or pixel check missing")
         finally:
             trace = Path("trace.bin").read_bytes()
@@ -204,6 +205,17 @@ def offline_client(session, runtime_abi, issue, read_logs):
         raise AssertionError("Valve client was not executed inside SteamRT")
     if b"User fault vector=" in log or b"Fatal Assertion Failed" in log:
         raise AssertionError("Valve client faulted inside SteamRT")
+    # This disk has no installed manifest and intentionally has no NIC.
+    # Require the actual updater exchange and matching wait statuses, not
+    # just exec of the main binary or a nonempty log left by the launcher.
+    clients = [p for p, k in stages if k == 1]
+    status = {p: k for p, nr, _, k in events if nr == 0x7ff6}
     if not any(counts.values()) and b"Steam Client launched with:" not in log:
-        raise AssertionError("No amd64 client startup inside SteamRT")
-    print("SteamRT offline client startup OK. No login or download tested.")
+        if not (len(clients) >= 2 and status.get(clients[0]) == 254 << 8 and
+                status.get(clients[1]) == 0 and
+                log.count(b"CProcessEnvironmentManager is ready") >= 2 and
+                b"No more messages are expected" in log):
+            raise AssertionError("Missing Steam client and updater handshake")
+        print("SteamRT offline bootstrap and UI child finished (254/0). No installed client tested.")
+    else:
+        print("SteamRT client wrote startup logs. No login or download tested.")

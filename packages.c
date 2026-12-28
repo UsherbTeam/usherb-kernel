@@ -343,6 +343,19 @@ static int approved_hash(const char *policy, const unsigned char digest[32])
     return 0;
 }
 
+int pkg_approved_tool(const char *tool, const unsigned char digest[32])
+{
+    static const char *const paths[] = {
+        "/usr/share/usherb/approved-rt-dash", "/usr/share/usherb/approved-rt-bash",
+        "/usr/share/usherb/approved-rt-env", "/usr/share/usherb/approved-rt-dirname",
+        "/usr/share/usherb/approved-rt-readlink"
+    };
+    for (unsigned i = 0; i < sizeof paths / sizeof *paths; ++i)
+        if (!strcmp(tool, paths[i] + sizeof("/usr/share/usherb/approved-rt-") - 1))
+            return approved_hash(paths[i], digest);
+    return 0;
+}
+
 int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32])
 {
     /* 0 is reserved for verified, immutable shell snapshots. */

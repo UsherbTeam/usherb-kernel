@@ -63,6 +63,7 @@ int main(int argc, char **argv)
     assert(!home_create(ROOT, 1, 0700));
     assert(!home_create(ROOT "/steamrt64", 1, 0755));
     assert(!home_create(ROOT "/logs", 1, 0700));
+    assert(!home_create(ROOT "/ubuntu12_32", 1, 0700));
     assert(!home_create(ROOT "/clientui", 1, 0700));
     assert(!home_create(ROOT "/clientui/fonts", 1, 0700));
     assert(!home_create(ROOT "/public", 1, 0700));

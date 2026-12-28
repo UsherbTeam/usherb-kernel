@@ -75,7 +75,8 @@ struct vm_state {
     int compat, direct_loader, dumpable;
 #ifdef NATIVE_DIAGNOSTICS
     struct moz_image moz[3];
-    unsigned shared_full;
+    unsigned shared_full, recent_text;
+    struct code_interval { uint32_t first, pages, library; } text[160];
 #endif
 #endif
 };
@@ -1002,7 +1003,7 @@ static word shm_slot(word addr)
 static long map_shared(word length, word prot, word flags, int fd, word offset)
 {
     word physical, bytes;
-    int id, anonymous = 0;
+    int id, anonymous = 0, file_view = 0;
 #ifdef NATIVE_DESKTOP
     if (flags & MAP_ANONYMOUS) {
         if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != (MAP_SHARED | MAP_ANONYMOUS)
@@ -1013,6 +1014,14 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
         id = vfs_shm_anonymous(bytes, &physical);
         if (id < 0) return id == -ENOSPC ? -ENOMEM : id;
         anonymous = 1;
+    } else if (vfs_is_home(fd)) {
+        if ((flags & ~(word)(MAP_NORESERVE | MAP_POPULATE)) != MAP_SHARED ||
+            !length || offset % PAGE || length > WINDOW || offset > WINDOW - length)
+            return -EINVAL;
+        if (prot & ~(word)READ) return -13;
+        id = vfs_shm_home(fd, offset + length, &physical, &bytes);
+        if (id < 0) return id == -ENOSPC ? -ENOMEM : id;
+        file_view = 1;
     } else
 #endif
     {
@@ -1024,11 +1033,11 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (prot & ~(word)(READ | WRITE)) return -13; /* EACCES */
     /* Preserve the original fd's access limit across close, reuse and fork.
        A writable descriptor for the same object cannot grant this map access. */
-    int readonly = !anonymous && vfs_shm_readonly(fd);
+    int readonly = file_view || (!anonymous && vfs_shm_readonly(fd));
     if ((prot & WRITE) && readonly) return -13; /* EACCES */
     /* Snapshot the write ceiling when the mapping is created. A later
        F_SEAL_FUTURE_WRITE must not revoke pre-existing writable aliases. */
-    if (!anonymous && !vfs_shm_new_writer(id)) {
+    if (!anonymous && !file_view && !vfs_shm_new_writer(id)) {
         if (prot & WRITE) return -EPERM;
         readonly = 1;
     }
@@ -1517,6 +1526,34 @@ static long placement(word hint, word count, word flags)
 /* Private mappings. ld.so first reserves the object's complete span,
    then overlays its PT_LOAD segments and anonymous BSS with MAP_FIXED.
    No file storage or supervisor mapping is ever exposed directly to ring 3. */
+#if defined(NATIVE_DIAGNOSTICS) && defined(NATIVE_DESKTOP)
+static void diagnostic_text(word addr, word bytes, int fd)
+{
+    if (!bytes || !process_mntns()) return;
+    extern unsigned vfs_diag_library(int);
+    unsigned index = maps.recent_text++ % 160;
+    maps.text[index] = (struct code_interval){
+        addr / PAGE, (bytes + PAGE - 1) / PAGE, vfs_diag_library(fd)
+    };
+}
+
+static void diagnostic_trap(word pc, unsigned vector, unsigned error, word address)
+{
+    extern void process_vm_trap(unsigned, unsigned, unsigned, unsigned);
+    unsigned library = 0;
+    for (unsigned i = 0; i < 160 && i < maps.recent_text; ++i) {
+        const struct code_interval *r = &maps.text[(maps.recent_text - 1 - i) % 160];
+        if (pc / PAGE - r->first < r->pages) {
+            library = r->library ? r->library : 254;
+            break;
+        }
+    }
+    unsigned area = vector != 14 ? 0 : !address ? 1 : address < PAGE ? 2 :
+                    address < 65536 ? 3 : address >= TOP ? 4 : 5;
+    process_vm_trap(vector, error, area, library);
+}
+#endif
+
 static long map_private(word hint, word length, word prot, word flags,
                         int fd, word offset)
 {
@@ -1553,9 +1590,15 @@ static long map_private(word hint, word length, word prot, word flags,
     }
 #endif
     if (flags & MAP_FIXED) record_peak(private_pages());
+#ifdef NATIVE_DESKTOP
+    if (!(flags & MAP_ANONYMOUS) && vfs_mount_noexec(fd)) {
+        if ((prot & EXEC) || !runtime_has_nx()) return -13;
+        shared |= DENY_EXEC;
+    }
+#endif
     if (!(flags & MAP_ANONYMOUS)) {
 #ifdef NATIVE_DESKTOP
-        if (vfs_is_home(fd)) return map_home(addr, span, ALLOCATED | prot, fd, offset, flags);
+        if (vfs_is_home(fd)) return map_home(addr, span, ALLOCATED | shared | prot, fd, offset, flags);
 #endif
         file = vfs_mapping(fd, &size);
         if (!file) return -EBADF;
@@ -1650,6 +1693,9 @@ struct signal_frame {
     struct signal_context context;
     struct child_info info;
     unsigned char fpstate[512];
+    /* A glibc handler may copy all of ucontext_t, including its reserved
+       tail. Keep that read inside the alternate stack even at a guard page. */
+    unsigned char tail[64];
 };
 _Static_assert(sizeof(struct signal_context) == 304 &&
                offsetof(struct signal_frame, fpstate) == 440, "x86-64 signal frame");
@@ -1891,7 +1937,7 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
     int enter = (a.flags & SA_ONSTACK) && local.alt.size && !already;
     if (!enter && r->rsp < sizeof(struct signal_frame) + 192) return -11;
     word top = enter ? local.alt.base + local.alt.size : r->rsp - 128;
-    word fp = (top - 512) & ~63UL;
+    word fp = (top - 512 - 64) & ~63UL;
     word sp = fp - offsetof(struct signal_frame, fpstate);
     if (((enter || already) && sp <= local.alt.base) ||
         !native_access(sp, sizeof(struct signal_frame), WRITE)) return -11;
@@ -1994,6 +2040,9 @@ int runtime_trap(word *stack, word cr2)
     }
     default: return 0;
     }
+#ifdef NATIVE_DIAGNOSTICS
+    if (process_mntns()) diagnostic_trap(r.rip, fault.vector, fault.error, fault.address);
+#endif
     if ((local.mask & (1UL << (sig - 1))) || current.actions[sig - 1].handler <= 1)
         return 0;
     if (deliver_one(&r, sig, &fault) != 1) return 0;
@@ -3103,7 +3152,16 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
 #endif
         if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);
+#if defined(NATIVE_DIAGNOSTICS) && defined(NATIVE_DESKTOP)
+        {
+            long mapped = map_private(a, b, c, d, (int)e, f);
+            if (mapped >= 0 && (c & EXEC) && !(d & MAP_ANONYMOUS))
+                diagnostic_text(mapped, b, (int)e);
+            return mapped;
+        }
+#else
         return map_private(a, b, c, d, (int)e, f);
+#endif
     case 25: return remap_shm(a, b, c, d);
 #ifdef NATIVE_DESKTOP
     case 28: return advise(a, b, c);

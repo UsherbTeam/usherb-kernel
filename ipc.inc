@@ -108,6 +108,7 @@ struct shared_file {
     size_t length;
 #ifdef NATIVE_DESKTOP
     unsigned long sequence;
+    int home_node; /* read-only file-backed shared extent, zero for anonymous */
 #endif
 };
 
@@ -302,14 +303,27 @@ int vfs_shm_range(int id, unsigned long physical, unsigned long length)
     return physical >= base && physical - base <= m->length - length;
 }
 
+#ifdef NATIVE_DESKTOP
+static unsigned home_mapped;
+#endif
 void vfs_shm_ref(int id)
 {
-    if ((unsigned)id < SHM_COUNT) ++ipc->shared[id].maps;
+    if ((unsigned)id >= SHM_COUNT) return;
+    struct shared_file *m = &ipc->shared[id];
+#ifdef NATIVE_DESKTOP
+    if (m->home_node && !m->maps) ++home_mapped;
+#endif
+    ++m->maps;
 }
 
 void vfs_shm_put(int id)
 {
-    if ((unsigned)id < SHM_COUNT && ipc->shared[id].maps) --ipc->shared[id].maps;
+    if ((unsigned)id >= SHM_COUNT || !ipc->shared[id].maps) return;
+    struct shared_file *m = &ipc->shared[id];
+    --m->maps;
+#ifdef NATIVE_DESKTOP
+    if (m->home_node && !m->maps) --home_mapped;
+#endif
 }
 
 #ifdef NATIVE_DESKTOP
@@ -526,6 +540,81 @@ int vfs_shm_anonymous(unsigned long length, unsigned long *physical)
     return -ENOSPC;
 }
 
+/* One coherent read-only extent per Home inode. Different bind aliases
+ * and hard links share the same pages. Userspace cannot modify the cache.
+ * Keep unlink/replacement and shrinking busy while referenced, just like
+ * other path-backed handles for which there is no detached file or SIGBUS. */
+static int home_mapping(int ino)
+{
+    if (!home_mapped || ino <= 0) return -1;
+    for (unsigned i = 0; i < SHM_COUNT; ++i)
+        if (ipc->shared[i].maps && ipc->shared[i].home_node == ino) return (int)i;
+    return -1;
+}
+
+static int home_map_busy(const char *path)
+{
+    return home_mapped && home_mapping(home_ino(path)) >= 0;
+}
+
+static int home_resize_file(const char *path, size_t length)
+{
+    if (home_map_busy(path)) {
+        size_t bytes;
+        TRY(home_stat(path, &bytes));
+        if (length < bytes) return -EBUSY;
+    }
+    return home_truncate(path, length);
+}
+
+static int home_refresh(const char *path, size_t offset, size_t length)
+{
+    if (!home_mapped) return 0;
+    int id = home_mapping(home_ino(path));
+    if (id < 0 || offset >= ipc->shared[id].length) return 0;
+    size_t left = ipc->shared[id].length - offset;
+    if (length > left) length = left;
+    /* The original write buffer can itself alias this mapping. Read the
+       committed interval from the disk cache, not the user pointer. */
+    return home_read(path, offset, (void *)(shm_address(id) + offset), length) ==
+           (long)length ? 0 : -EIO;
+}
+
+int vfs_shm_home(int fd, size_t needed, unsigned long *physical, unsigned long *bytes)
+{
+    if (!vfs_is_home(fd)) return -EBADF;
+    const char *path = get(fd)->path;
+    int ino = home_ino(path);
+    if (ino <= 0) return -ENOENT;
+    size_t length;
+    TRY(home_stat(path, &length));
+    if (!length || !needed || needed > SHM_MAX ||
+        needed > ((length + SHM_PAGE - 1) & ~(size_t)(SHM_PAGE - 1))) return -EINVAL;
+    size_t span = (needed + SHM_PAGE - 1) & ~(size_t)(SHM_PAGE - 1);
+    int id = home_mapping(ino);
+    size_t start = id < 0 ? 0 : ipc->shared[id].length;
+    if (id < 0) {
+        id = vfs_shm_anonymous(span, physical);
+        if (id < 0) return id;
+        ipc->shared[id].home_node = ino;
+        ipc->shared[id].seals = 8; /* F_SEAL_WRITE */
+    } else if (start < span) {
+        struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
+        TRY(shm_resize(&temp, span));
+    }
+    *physical = shm_address(id);
+    *bytes = ipc->shared[id].length;
+    if (start < span) {
+        size_t end = length < span ? length : span;
+        if (home_read(path, start, (void *)(*physical + start), end - start) != (long)(end - start)) {
+            /* No new map will see an incomplete extension. */
+            ipc->shared[id].length = start;
+            return -EIO;
+        }
+    }
+    return id;
+}
+
 #include "sha256.h"
 _Static_assert(HOME_SNAPSHOT_MAX <= SHM_BYTES, "Home executable snapshot fits the IPC pool");
 /* The UID 1000 session can execute only a release-pinned ELF binary from
@@ -537,6 +626,22 @@ int vfs_installed32(const char *path)
         !beneath(path, DESKTOP_HOME) || !desktop_tree(path)) return 0;
     int id = home_ino(path);
     return id > 0 && !home_is_link(id) && (home_mode(id) & 06100u) == 0100u;
+}
+
+/* Utilities that Steam expects from its mounted /usr/bin are not
+ * general Home approvals. Keep the two Valve platform roots in sync
+ * with host/steam_client.py. No caller-supplied prefix or basename. */
+static const char *runtime_tool(const char *path)
+{
+    static const char prefix[] = DESKTOP_HOME "/.local/share/Steam/steamrt64/"
+        "pv-runtime/steam-runtime-steamrt/steamrt3c_platform_3c.0.";
+    if (!process_mntns() || strncmp(path, prefix, sizeof prefix - 1)) return NULL;
+    const char *suffix = path + sizeof prefix - 1;
+    static const char stable[] = "20261110.268876/files/bin/";
+    static const char bridge[] = "20260824.257593/files/bin/";
+    if (!strncmp(suffix, stable, sizeof stable - 1)) return suffix + sizeof stable - 1;
+    if (!strncmp(suffix, bridge, sizeof bridge - 1)) return suffix + sizeof bridge - 1;
+    return NULL;
 }
 
 static int home_image(const char *path, const unsigned char **image, unsigned long *bytes,
@@ -569,6 +674,9 @@ static int home_image(const char *path, const unsigned char **image, unsigned lo
         if (interpreter_class) {
             if (kind != interpreter_class || !pkg_approved_interpreter(kind, hash.bytes))
                 return -EACCES;
+        } else if (runtime_tool(path)) {
+            if (kind != 2 || !pkg_approved_tool(runtime_tool(path), hash.bytes))
+                return -EACCES;
         } else if (!pkg_approved_elf(kind, hash.bytes)) return -EACCES;
         /* No descriptor exposes this slot. Caller immediately pins it
            before the first operation that can allocate another object. */
@@ -577,6 +685,20 @@ static int home_image(const char *path, const unsigned char **image, unsigned lo
         return id;
     }
     return -ENOSPC;
+}
+
+/* An env shebang is normalized only after its declared interpreter
+ * and its final shell have both passed matching, name-specific pins. */
+int vfs_runtime_shell(const char *path, const char *requested)
+{
+    const char *tool = runtime_tool(path);
+    if (!tool) return 0;
+    int match = (EQ(requested, "/usr/bin/env") && EQ(tool, "env")) ||
+                ((EQ(requested, "/bin/bash") || EQ(requested, "/usr/bin/bash")) && EQ(tool, "bash")) ||
+                ((EQ(requested, "/bin/sh") || EQ(requested, "/usr/bin/sh")) && EQ(tool, "dash"));
+    const unsigned char *image;
+    unsigned long bytes;
+    return match && home_image(path, &image, &bytes, 0) >= 0;
 }
 
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes)

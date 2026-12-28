@@ -1296,7 +1296,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
         struct channel *q = pipe_target(p);
         if (!q) return -ENOENT;
 #ifdef NATIVE_DESKTOP
-        if (fifo_meta(q)->ino) return fifo_open(q, flags);
+        if (fifo_meta(q)->ino) return fifo_open(q, flags, direct, m_home_root());
 #endif
         return pipe_end(q, flags);
     }
@@ -1329,7 +1329,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
         (type == PACKAGE_NODE || (type == PROC_NODE && !proc_can_write(p)))) return -EROFS;
     if (type == FILE_NODE && size && (flags & TRUNC) && (flags & 3)) {
 #ifdef NATIVE_DESKTOP
-        if (home_path(p)) TRY(notify_change(p, IN_MODIFY, home_truncate(p, 0)));
+        if (home_path(p)) TRY(notify_change(p, IN_MODIFY, home_resize_file(p, 0)));
         else
 #endif
         TRY(status(fs_write(p, "")));
@@ -1396,11 +1396,47 @@ int vfs_init(void)
 }
 
 #ifdef NATIVE_DESKTOP
+/* Recheck the mount at mmap time, including descriptors held over a
+   restrict-only remount. A detached or foreign mount cannot grant exec. */
+int vfs_mount_noexec(int fd)
+{
+    struct file *f = get(fd);
+    if (!f || !f->mnt_serial || (f->kind != FILE_NODE && f->kind != PACKAGE_NODE)) return 0;
+    if (!process_mntns() || f->mnt_serial != process_mnt_serial()) return 1;
+    struct m_entry *e = m_from_fd(f);
+    return !e || (e->flags & M_NOEXEC);
+}
+
 int vfs_is_tmpfs(int fd)
 {
     struct file *f = get(fd);
     return f && f->kind == FILE_NODE && m_ram(f->path);
 }
+
+#ifdef NATIVE_DIAGNOSTICS
+/* Classify only known file-backed code. Never publish an address, file
+   name, memory content or an instruction stream. */
+unsigned vfs_diag_library(int fd)
+{
+    const struct file *f = get(fd);
+    if (!f || (f->kind != FILE_NODE && f->kind != PACKAGE_NODE)) return 0;
+    const char *base = f->path;
+    for (const char *q = base; *q; ++q) if (*q == '/') base = q + 1;
+    static const char *const names[] = {
+        "libc.", "libc-", "ld-linux", "ld-2.", "libpthread", "libstdc++",
+        "libgcc_s", "libX11", "libxcb", "libXrandr", "libGL", "libEGL",
+        "libvulkan", "libSDL", "libpulse", "libaudio", "libpipewire", "libasound",
+        "libdbus-", "libglib-", "steamui.so", "steamclient.so", "libtier0_s.", "libcef.so",
+        "libvstdlib_s.", "libgtk", "crashhandler", "libavcodec", "libnss", "libfontconfig",
+        "libfreetype", "libpango", "libcairo", "libgobject-", "libgio-", "libsystemd",
+        "libcurl", "libm.", "libm-", "libdl.", "librt.", "libffi",
+        "libudev", "libtcmalloc", "libopenal", "libXext", "libXrender", "libXfixes"
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof *names; ++i)
+        if (!strncmp(base, names[i], strlen(names[i]))) return i + 1;
+    return 0;
+}
+#endif
 
 int vfs_is_home(int fd)
 {
@@ -1590,6 +1626,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
         long result = writing ? home_write(f->path, pos, buf, count) :
                                 home_read(f->path, pos, buf, count);
         if (result > 0) {
+            if (writing) TRY(home_refresh(f->path, pos, (size_t)result));
             f->pos = pos + result;
             notify_event(f->path, writing ? IN_MODIFY : IN_ACCESS, 0, 0);
         }
@@ -2483,6 +2520,11 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (nr == 91) {
             if (!file || (file->flags & PATH_ONLY)) return -EBADF;
             if (file->kind == PIPE_NODE && fifo_meta(file->pipe)->ino) {
+                if (process_mntns()) {
+                    if (file->mnt_serial != process_mnt_serial() ||
+                        !file->home_root || file->home_root != m_home_root()) return -EACCES;
+                    TRY(m_bind_access(file->mnt_id, fifo_meta(file->pipe)->path, 0));
+                }
                 fifo_meta(file->pipe)->mode = b & 0777;
                 return 0;
             }
@@ -2494,18 +2536,22 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                 n->mode = b & 01777;
                 return 0;
             }
+            if ((file->kind == FILE_NODE || file->kind == DIR_NODE) && home_path(file->path)) {
+                TRY(m_home_fd_write(file));
+                return notify_change(file->path, IN_ATTRIB, home_chmod(file->path, b));
+            }
             if (foreign_home_fd(file) || !may_change(file->path)) return -EACCES;
             if (pt_fd(file) && file->device < 0) {
                 pt_get(file)->mode = b & 07777;
                 return 0;
             }
             if (file->kind != FILE_NODE && file->kind != DIR_NODE) return -EOPNOTSUPP;
-            return home_path(file->path) ?
-                notify_change(file->path, IN_ATTRIB, home_chmod(file->path, b)) : -EROFS;
+            return -EROFS;
         }
         if (nr == 452 && (d & ~0x1100UL)) return -EINVAL;
-        TRY(user_path(nr == 90 ? CWD : fd, nr == 90 ? a : b,
-                      nr == 452 ? d : 0, path, 0));
+        unsigned direct;
+        TRY(user_path_view(nr == 90 ? CWD : fd, nr == 90 ? a : b,
+                           nr == 452 ? d : 0, path, 0, &direct));
         if (m_ram(path)) {
             if (nr == 452 && (d & EMPTY_PATH)) return -EOPNOTSUPP;
             struct m_node *n = m_find(path);
@@ -2515,8 +2561,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             return 0;
         }
         if (guest_link_find(path)) return -EOPNOTSUPP;
-        if (!may_change(path)) return -EACCES;
         struct channel *q = fifo_find(path);
+        if (q) TRY(m_bind_access(direct, path, 0));
+        else TRY(m_home_change(direct, path, 0));
         if (q) {
             fifo_meta(q)->mode = (nr == 90 ? b : c) & 0777;
             return 0;
@@ -2616,7 +2663,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         TRY(user_path_view(CWD, a, 0, path, 0, &direct));
         if (m_ram(path)) return (m_last->flags & M_RO) ? -EROFS : m_resize(m_find(path), b);
         TRY(m_home_change(direct, path, 0));
-        return home_path(path) ? notify_change(path, IN_MODIFY, home_truncate(path, b)) : -EOPNOTSUPP;
+        return home_path(path) ? notify_change(path, IN_MODIFY, home_resize_file(path, b)) : -EOPNOTSUPP;
     }
 #endif
     case 77: /* ftruncate */
@@ -2630,7 +2677,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (file && file->kind == FILE_NODE && home_path(file->path)) {
             TRY(m_home_fd_write(file));
             return (file->flags & 3) ?
-                notify_change(file->path, IN_MODIFY, home_truncate(file->path, b)) : -EINVAL;
+                notify_change(file->path, IN_MODIFY, home_resize_file(file->path, b)) : -EINVAL;
         }
         if (file && file->kind == FILE_NODE && !may_change(file->path)) return -EACCES;
 #endif
@@ -2756,6 +2803,8 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (kind == SOCKET_NODE && (b & 2) && !(b & ~6UL))
             return socket_path_allowed(p) ? 0 : -EACCES;
         if ((b & 2) && sysfs_tree(p)) return -EROFS;
+        if ((b & 1) && kind != DIR_NODE && process_mntns() && !(flags & EMPTY_PATH) &&
+            (m_last->flags & M_NOEXEC)) return -EACCES;
         struct channel *fifo = fifo_find(p);
         if ((b & 2) && process_mntns() && home_path(p)) {
             if (fifo) TRY(m_bind_access(direct, p, 0));

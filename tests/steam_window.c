@@ -5,6 +5,8 @@
 #define _GNU_SOURCE
 #include <gnu/libc-version.h>
 #include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -32,6 +34,30 @@ static void verify_peer(Display *d)
           fs.uid == xl.uid && fs.pid == xl.pid && !close(fd));
 }
 
+static int write_test(const char *path)
+{
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return 0;
+    CHECK(write(fd, "1", 1) == 1 && !close(fd) && !unlink(path));
+    return 1;
+}
+
+static void helpers(void)
+{
+    pid_t pid;
+    char *args[] = {"sh", "-c", "exit 37", NULL};
+    char *env[] = {"PATH=/usr/bin:/bin", NULL};
+    int status = -1;
+    CHECK(!posix_spawn(&pid, "/bin/sh", NULL, NULL, args, env));
+    CHECK(waitpid(pid, &status, 0) == pid && status == (37 << 8));
+    char *bash[] = {"bash", "--noprofile", "--norc", "-c",
+                    "test \"$(/usr/bin/dirname /usr/bin/env)\" = /usr/bin", NULL};
+    CHECK(!posix_spawn(&pid, "/bin/bash", NULL, NULL, bash, env));
+    CHECK(waitpid(pid, &status, 0) == pid && !status);
+    static const char ok[] = "SteamRT sh, bash and dirname OK\n";
+    CHECK(write(1, ok, sizeof ok - 1) > 0);
+}
+
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
 {
     CHECK(getuid() == 1000 && geteuid() == 1000);
@@ -50,13 +76,12 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(!access("/proc/self/exe", R_OK));
     CHECK(!access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK));
     const char *run = getenv("XDG_RUNTIME_DIR");
-    if (run && !access(run, W_OK)) {
-        static const char ok[] = "SteamRT runtime directory writable\n";
-        CHECK(write(1, ok, sizeof ok - 1) > 0);
-    }
-    const char *path = "/tmp/steam-window-write";
-    int tmp = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    CHECK(tmp >= 0 && write(tmp, "1", 1) == 1 && !close(tmp) && !unlink(path));
+    const char *result = !run ? "SteamRT runtime directory unset\n" :
+                         *run != '/' ? "SteamRT runtime directory is relative\n" :
+                         access(run, W_OK) ? "SteamRT runtime directory not writable\n" :
+                         "SteamRT runtime directory writable\n";
+    CHECK(write(1, result, strlen(result)) > 0);
+    CHECK(write_test("/tmp/steam-window-write"));
     Display *d = XOpenDisplay(NULL);
     CHECK(d);
     verify_peer(d);
@@ -76,5 +101,9 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     XCloseDisplay(d);
     static const char message[] = "SteamRT 3c X11 draw and readback OK\n";
     CHECK(write(1, message, sizeof message - 1) == (long)sizeof message - 1);
+    const char *home = write_test("/home/guest/.local/share/Steam/logs/.window-probe") ?
+                       "SteamRT logs direct write OK\n" : "SteamRT logs direct write failed\n";
+    CHECK(write(1, home, strlen(home)) > 0);
+    helpers();
     _exit(0);
 }
