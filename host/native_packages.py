@@ -150,12 +150,20 @@ def collect():
                  "mktemp", "head", "tail", "sed", "grep", "cut", "id", "env",
                  "install", "find", "xargs", "flock", "sort", "tr", "uniq", "wc",
                  "cp", "ln", "mv", "chmod", "sha256sum", "cmp", "tar", "xz",
-                 "gzip", "bzip2", "zstd", "timeout"):
+                 "gzip", "bzip2", "zstd", "timeout", "date", "diff", "rmdir", "file",
+                 "mkfifo", "du", "getconf", "nproc"):
         path = Path("/usr/bin") / name
         blob = volume.add(path)
         if not blob.startswith(b"\x7fELF\x02\x01"):
             raise ValueError(f"Expected a native Ubuntu program at {path}")
         volume.dependencies(path)
+    # These are the distribution's shell wrapper and static cache tool,
+    # neither is a dynamically linked ELF suitable for dependencies().
+    volume.add("/usr/bin/which")
+    volume.add("/usr/sbin/ldconfig")
+    volume.add("/usr/sbin/ldconfig", "/sbin/ldconfig")
+    volume.add("/usr/share/misc/magic.mgc")
+    volume.add("/usr/share/misc/magic.mgc", "/usr/lib/file/magic.mgc")
     # Steam's PATH is private. Leave the kernel's small built-ins intact
     # for the rest of the system, including the recovery console.
     for name in ("ls", "cat", "mkdir", "rm", "touch"):

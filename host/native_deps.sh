@@ -53,7 +53,8 @@ for library in "${media[@]}"; do
   fi
 done
 sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
-  coreutils util-linux findutils diffutils sed grep tar xz-utils gzip bzip2 mesa-utils "${media[@]}" \
+  coreutils util-linux findutils diffutils sed grep tar xz-utils gzip bzip2 mesa-utils \
+  libxft2 libcap2 libseccomp2 libelf1t64 debianutils file "${media[@]}" \
   libibus-1.0-5 xvfb x11-apps xfonts-base libegl-dev libgles-dev x11-xkb-utils libx11-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \
   libcups2t64 libxcomposite1 libxdamage1 libatspi2.0-0t64 libatk-bridge2.0-0t64 \
   "${runtime[@]}" "${runtime[@]/%/:i386}"

@@ -4,6 +4,7 @@
  * The actual startup is a separate run through xsession and steam-probe. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -93,6 +94,14 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "sdl")) {
         CHECK(!stage(argv[1], "steamrt64/libSDL3.so.0"));
         CHECK(!stage(argv[1], "steamrt64/libSDL3_ttf.so.0"));
+        /* Resolve under the same uid and loader as the client. A failed
+           dlopen is actionable even when the updater silently tries Xlib. */
+        const char *libs[] = { ROOT "/steamrt64/libSDL3.so.0", ROOT "/steamrt64/libSDL3_ttf.so.0" };
+        for (unsigned i = 0; i < 2; ++i) {
+            void *handle = dlopen(libs[i], RTLD_NOW | RTLD_GLOBAL);
+            if (!handle) fprintf(stderr, "Steam audit dlopen %s: %s\n", libs[i], dlerror());
+            else printf("Steam audit dlopen OK %s\n", libs[i]);
+        }
     }
     /* Usherb checks the native-disk allowlist at X_OK and again on exec. */
     CHECK(!access(CLIENT, X_OK) && !chdir(ROOT));

@@ -171,6 +171,43 @@ def multilib():
     (MACHINE.parent / "crossmsg-ok").touch()
 
 
+def steam_start_count(data):
+    import re
+    return len(re.findall(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)", data))
+
+
+def steam_disk_logs(disk):
+    """Inspect only the private, freshly generated test Home, using its guest VFS.
+    SteamRT may move all output to its own files after starting srt-logger.
+    Do not include an old startup record in the evidence for the next boot.
+    """
+    from contextlib import redirect_stdout
+    import io
+    records = {}
+    with session(disk, prefer_kvm=True) as vm:
+        for name in ("bootstrap_log.txt", "console-linux.txt", "console_log.txt",
+                     "webhelper-linux.txt", "cef_log.txt"):
+            path = "/home/guest/.local/share/Steam/logs/" + name
+            # This disposable VM never accepts input from a real Steam user.
+            # Only print a few startup diagnostics, never the entire logs.
+            with redirect_stdout(io.StringIO()):
+                command = f"desktopuser /usr/bin/tail -c 65536 {path}\n"
+                vm.process.stdin.write(command.encode("ascii"))
+                vm.process.stdin.flush()
+                out = vm.expect(timeout=60)
+            lines = out.splitlines()[1:-1]
+            records[name] = steam_start_count("\n".join(lines).encode())
+            hits = [line[:220] for line in lines if any(word in line.lower() for word in
+                    ("steam client launched with:", "reexecsteamlinux", "command not found",
+                     "pressure-vessel", "bwrap:", "error while loading", "failed to exec",
+                     "fatal:", "permission denied", "not permitted", "cannot open",
+                     "failed to create", "unshare", "sandbox", "not supported"))]
+            print("Steam log", name, "amd64 launches", records[name])
+            for line in hits[-14:]:
+                print("Steam runtime", line)
+    return records
+
+
 def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
@@ -243,8 +280,8 @@ def observe_steam(vm, download=False, reuse=False):
         import re
         # The installer's message has the same prefix. Require a message
         # from the real amd64 executable itself, not just our exec attempt.
-        launches = re.findall(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)", log)
-        print("Valve amd64 startup count", len(launches), flush=True)
+        launches = steam_start_count(log)
+        print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
             if line.startswith((b"steam-probe:", b"steam:", b"FATAL:", b"Starting Valve ",
                                 b"X11 mapped window", b"Steam requested restart", b"User fault",
@@ -275,10 +312,7 @@ def observe_steam(vm, download=False, reuse=False):
         if tail:
             print("Late process and allocation events (pid, nr, status, MiB)",
                   list(struct.iter_unpack("<HHhH", tail[:len(tail)//8*8]))[-40:])
-    if reuse and updated:
-        if b"Steam Client launched with:" not in log and b"Startup - " not in log:
-            raise AssertionError("Reused Steam client did not reach its startup message")
-    elif len(seen) < 10:
+    if not (reuse and updated) and len(seen) < 10:
         raise AssertionError("No sustained i386 execution from the Valve package")
     print("Steam i386 bootstrap entered the kernel", len(seen), "times")
     print("Steam i386 last calls", seen[-20:])
@@ -300,8 +334,6 @@ def observe_steam(vm, download=False, reuse=False):
     if download or reuse:
         if b"FATAL: Steam cannot run." in log or b"Fatal Assertion Failed" in log:
             raise AssertionError("Steam reported a fatal initialization failure")
-        if not launches:
-            raise AssertionError("Steam failed to start its updated amd64 executable")
     if b"User fault" in log:
         raise AssertionError("A Valve process faulted in the test VM")
     if download or reuse:
@@ -309,6 +341,7 @@ def observe_steam(vm, download=False, reuse=False):
             raise AssertionError("Steam bootstrap did not reach its startup message")
         if b"The futex facility returned an unexpected error code" in log:
             raise AssertionError("i386 glibc aborted a futex wait")
+        return launches
 
 
 def check_valve_libraries():
@@ -828,23 +861,24 @@ if __name__ == "__main__":
             subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
             print("Steam observer KVM available:", os.access("/dev/kvm", os.R_OK | os.W_OK))
             failures = []
-            try:
-                with session(disk, nat=True, prefer_kvm=True) as vm:
-                    observe_steam(vm, download=True)
-            except AssertionError as error:
-                # A child can fault even though both updates were installed.
-                # Preserve the failure and independently exercise the disk.
-                print("Steam online assertion", error)
-                failures.append(error)
-            finally:
+            baseline = {}
+            for online in (True, False):
+                phase = "online" if online else "restart"
+                started = 0
+                try:
+                    with session(disk, nat=online, prefer_kvm=True) as vm:
+                        started = observe_steam(vm, download=online, reuse=not online)
+                except AssertionError as error:
+                    print("Steam", phase, "assertion", error)
+                    failures.append(error)
                 home_summary(disk)
-            try:
-                with session(disk, prefer_kvm=True) as vm:
-                    observe_steam(vm, reuse=True)
+                current = steam_disk_logs(disk)
+                if not started and not any(count > baseline.get(name, 0)
+                                           for name, count in current.items()):
+                    failures.append(AssertionError(f"No new amd64 startup record on {phase}"))
+                baseline = current
+            if not failures:
                 print("Steam offline executable reuse OK")
-            except AssertionError as error:
-                print("Steam restart assertion", error)
-                failures.append(error)
             if failures:
                 raise ExceptionGroup("Valve guest checks", failures)
         elif sys.argv[1:] == ["steam-fetch"]:

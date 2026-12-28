@@ -13,6 +13,7 @@ libICE.so.6 libSM.so.6 libX11-xcb.so.1 libxcb-res.so.0 libopenal.so.1
 libgtk-x11-2.0.so.0 libGLX_mesa.so.0 libEGL_mesa.so.0
 """.split()
 WEB = """
+libXft.so.2 libcap.so.2 libseccomp.so.2 libelf.so.1
 libibus-1.0.so.5 libnss3.so libsmime3.so libnspr4.so libgtk-3.so.0 libgbm.so.1 libdrm.so.2 libcups.so.2
 libXcomposite.so.1 libXdamage.so.1 libxkbcommon.so.0 libatspi.so.0 libatk-bridge-2.0.so.0
 """.split()
@@ -52,6 +53,8 @@ def add_x11(volume):
         volume.add(exe)
         volume.dependencies(exe)
     volume.tree("/usr/share/fonts/X11/misc")
+    volume.tree("/usr/share/X11/locale")
+    volume.add("/usr/share/X11/XErrorDB")
     volume.tree("/usr/share/X11/app-defaults", "XClock*")
     session = Path("build/xsession").resolve()
     volume.add(session, "/usr/bin/xsession")

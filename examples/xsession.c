@@ -2,6 +2,7 @@
 /* Exercise a real Ubuntu X server and exchange pixels over local X11. */
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
@@ -19,8 +20,52 @@
 #include <unistd.h>
 #include "../desktop.h"
 
+/* A bridged display owns one desktop. Describe its usable client area
+ * in EWMH coordinates so clients can place transient windows even without
+ * an external X11 window manager. Xlib uses longs for 32-bit properties. */
+static int desktop_properties(Display *d)
+{
+    Window root = DefaultRootWindow(d);
+    unsigned long width = DisplayWidth(d, DefaultScreen(d));
+    unsigned long height = DisplayHeight(d, DefaultScreen(d));
+    unsigned long area[] = {0, 0, width, height}, one = 1;
+    if (width != DESKTOP_W || height != DESKTOP_H) return -1;
+    struct {
+        const char *name;
+        unsigned long *values;
+        int n;
+    } props[] = {
+        {"_NET_NUMBER_OF_DESKTOPS", &one, 1},
+        {"_NET_CURRENT_DESKTOP", area, 1},
+        {"_NET_DESKTOP_VIEWPORT", area, 2},
+        {"_NET_DESKTOP_GEOMETRY", area + 2, 2},
+        {"_NET_WORKAREA", area, 4}
+    };
+    for (unsigned i = 0; i < sizeof props / sizeof *props; ++i) {
+        Atom atom = XInternAtom(d, props[i].name, False);
+        XChangeProperty(d, root, atom, XA_CARDINAL, 32, PropModeReplace,
+                        (unsigned char *)props[i].values, props[i].n);
+        unsigned long n, after;
+        Atom type;
+        int format;
+        unsigned char *data = NULL;
+        int rc = XGetWindowProperty(d, root, atom, 0, props[i].n, False, XA_CARDINAL,
+                                    &type, &format, &n, &after, &data);
+        int ok = rc == Success && type == XA_CARDINAL && format == 32 &&
+                 n == (unsigned)props[i].n && after == 0 && data &&
+                 !memcmp(data, props[i].values, n * sizeof(long));
+        if (data) XFree(data);
+        if (!ok) return -1;
+    }
+    return 0;
+}
+
 static int check(Display *d)
 {
+    if (desktop_properties(d)) {
+        fputs("X11 desktop geometry unavailable\n", stderr);
+        return 1;
+    }
     Window root = DefaultRootWindow(d);
     Window w = XCreateSimpleWindow(d, root, 0, 0, 64, 64, 0, 0, 0);
     GC gc = XCreateGC(d, w, 0, NULL);

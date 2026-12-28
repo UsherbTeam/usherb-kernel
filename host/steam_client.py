@@ -64,9 +64,11 @@ RUNTIME = "steamrt64/pv-runtime/steam-runtime-steamrt/"
 PV = RUNTIME + "pressure-vessel/"
 # bin/srt-logger is a 43-byte relative link in both pinned releases.
 # Pin only the known ELF member, never follow a path supplied by a ZIP.
-PROGRAMS.add(PV + "libexec/steam-runtime-tools-0/srt-logger")
+PROGRAMS.update(PV + "libexec/steam-runtime-tools-0/" + p for p in (
+    "srt-logger", "pv-adverb", "srt-bwrap",
+))
 PROGRAMS.update(PV + "bin/" + p for p in (
-    "pressure-vessel-wrap",
+    "pressure-vessel-wrap", "pv-verify",
     "steam-runtime-check-requirements", "steam-runtime-supervisor",
     "steam-runtime-launch-client", "steam-runtime-launcher-service",
 ))
@@ -154,7 +156,7 @@ def inspect(work, name, data):
         return
     digest = hashlib.sha256(data).hexdigest()
     print("Steam update ELF", arch, name, len(data), digest)
-    if name.endswith(("/steam", "/steamwebhelper", "/srt-logger")):
+    if name.endswith(("/steam", "/steamwebhelper", "/srt-logger", "/pressure-vessel-wrap", "/srt-bwrap")):
         for line in info.splitlines():
             if line.strip().startswith(("LOAD ", "Type:", "Entry point")) or "NEEDED" in line:
                 print(line.strip())
