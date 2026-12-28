@@ -5,6 +5,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -31,6 +33,18 @@ static void scalar(int fd, int level, int name, int value)
     CHECK(!setsockopt(fd, level, name, &value, sizeof value));
     CHECK(!getsockopt(fd, level, name, &got, &len));
     CHECK(len == sizeof got && got == value);
+}
+
+static atomic_int receiving;
+
+static void *disable_timeout(void *arg)
+{
+    int fd = *(int *)arg;
+    struct timeval zero = {0};
+    while (!atomic_load(&receiving)) sched_yield();
+    CHECK(!usleep(40000));
+    CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero));
+    return NULL;
 }
 
 static void timeouts(int fd)
@@ -66,8 +80,16 @@ static void timeouts(int fd)
         CHECK(recv(alias, &c, 1, 0) < 0 && errno == EAGAIN);
         CHECK(millis() - start >= 49);
     }
-    t = (struct timeval){0};
+    /* A concurrent update through dup affects only the next recv. */
+    pthread_t thread;
+    t = (struct timeval){.tv_usec = 160000};
     CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t));
+    CHECK(!pthread_create(&thread, NULL, disable_timeout, &alias));
+    int64_t start = millis();
+    atomic_store(&receiving, 1);
+    CHECK(recv(fd, &c, 1, 0) < 0 && errno == EAGAIN);
+    CHECK(millis() - start >= 159);
+    CHECK(!pthread_join(thread, NULL));
     n = sizeof wide;
     CHECK(!syscall(SYS_getsockopt, alias, SOL_SOCKET, 66, wide, &n));
     CHECK(n == sizeof wide && !wide[0] && !wide[1]);
@@ -80,6 +102,17 @@ int main(void)
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(udp >= 0 && tcp >= 0);
     timeouts(udp);
+    scalar(tcp, IPPROTO_TCP, TCP_NODELAY, 0);
+    scalar(tcp, IPPROTO_TCP, TCP_NODELAY, 1);
+    for (int name = SO_SNDBUF; name <= SO_RCVBUF; ++name) {
+        int wanted = 8192, got;
+        socklen_t len = sizeof got;
+        CHECK(!setsockopt(tcp, SOL_SOCKET, name, &wanted, sizeof wanted));
+        CHECK(!getsockopt(tcp, SOL_SOCKET, name, &got, &len) && got == 16384);
+        wanted = 4 << 20;
+        CHECK(!setsockopt(tcp, SOL_SOCKET, name, &wanted, sizeof wanted));
+        CHECK(!getsockopt(tcp, SOL_SOCKET, name, &got, &len) && got == 65536);
+    }
     scalar(tcp, SOL_SOCKET, SO_KEEPALIVE, 1);
     scalar(tcp, IPPROTO_TCP, TCP_KEEPIDLE, 13);
     scalar(tcp, IPPROTO_TCP, TCP_KEEPINTVL, 3);

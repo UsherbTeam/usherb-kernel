@@ -3,6 +3,7 @@
    Only host/home_disk.py creates volumes. All storage is little-endian. */
 #ifdef NATIVE_DESKTOP
 #include "home.h"
+#include "disk_crc.h"
 #include "ide.h"
 #include <stdint.h>
 #include <string.h>
@@ -50,7 +51,7 @@ struct volume {
     uint16_t changed[PAGES], free[BLOCKS], pending[BLOCKS];
     uint16_t names[NAME_BUCKETS], sibling[FILES + 1];
     uint16_t maps[MAP_BUCKETS], next[BLOCKS], allocated[FILES + 1];
-    uint32_t crc_table[256];
+    struct disk_crc crc_table;
     /* Last verified data block, shared by successive 4 KiB mmap reads. */
     unsigned cached;
     uint8_t buf[V2_BLOCK];
@@ -88,10 +89,7 @@ static unsigned data_lba(unsigned b)
 
 static uint32_t checksum(const void *data, unsigned n)
 {
-    const uint8_t *p = data;
-    uint32_t c = ~0u;
-    while (n--) c = vol->crc_table[(c ^ *p++) & 255] ^ (c >> 8);
-    return ~c;
+    return disk_crc32(&vol->crc_table, data, n);
 }
 
 static struct inode *node(unsigned id)
@@ -270,11 +268,7 @@ int home_mount(void)
     file_limit = (unsigned long)sectors * 512;
     const char *tag = sectors == HOME_V2_SECTORS ? tag_v2 : tag_v1;
     memset(vol, 0, sizeof *vol);
-    for (unsigned i = 0; i < 256; ++i) {
-        uint32_t x = i;
-        for (int j = 0; j < 8; ++j) x = (x >> 1) ^ ((x & 1) ? 0xedb88320u : 0);
-        vol->crc_table[i] = x;
-    }
+    disk_crc_init(&vol->crc_table);
 
     int found = 0;
     for (unsigned j = 0; j < 2; ++j) {

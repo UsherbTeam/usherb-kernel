@@ -310,6 +310,25 @@ static int usable_lease(const struct lease *l)
            l->dns != network && l->dns != last;
 }
 
+/* Offer and lease checks are identical for foreground and background
+   acquisition. A rejection applies only to the server we selected. */
+static int dhcp_result(uint32_t xid, const byte *udp, int n,
+                       const struct lease *offer, struct lease *result)
+{
+    if (n < 8) return 0;
+    struct lease l = {0};
+    int type = dhcp_reply(xid, udp + 8, (unsigned)n - 8, &l);
+    if (offer) {
+        if (l.server != offer->server) return 0;
+        if (type == NAK) return -1;
+        if (type != DHCP_ACK || l.address != offer->address || !usable_lease(&l)) return 0;
+    } else if (type != OFFER || !unicast(l.address) ||
+               l.address == l.server || !l.seconds) return 0;
+    *result = l;
+    return 1;
+}
+
+#ifndef NATIVE_DESKTOP
 static int dhcp_step(uint32_t xid, unsigned long started,
                      const struct lease *offer, struct lease *result)
 {
@@ -321,23 +340,15 @@ static int dhcp_step(uint32_t xid, unsigned long started,
             int n = packet(NULL, UDP, 67, 68, &udp);
             if (n < 0) return -1;
             if (n < 8) continue;
-            struct lease l = {0};
-            int type = dhcp_reply(xid, udp + 8, (unsigned)n - 8, &l);
-            if (offer) {
-                if (l.server != offer->server) continue;
-                if (type == NAK) return fail("DHCP request rejected");
-                if (type != DHCP_ACK || l.address != offer->address ||
-                    !usable_lease(&l)) continue;
-            } else if (type != OFFER || !unicast(l.address) ||
-                       l.address == l.server || !l.seconds) continue;
-            *result = l;
-            return 0;
+            int rc = dhcp_result(xid, udp, n, offer, result);
+            if (rc < 0) return fail("DHCP request rejected");
+            if (rc > 0) return 0;
         }
     }
     return fail(offer ? "No valid DHCP ACK" : "No DHCP offer");
 }
 
-#ifdef NATIVE_DESKTOP
+#else
 static struct {
     struct peer server;
     unsigned long next, rebind, sent;
@@ -415,6 +426,16 @@ static int renewal_reply(int n)
 }
 #endif
 
+static void install_lease(const struct lease *l, unsigned long sent)
+{
+    put32(local, l->address);
+    put32(router, l->gateway);
+    put32(resolver, l->dns);
+    mask = l->mask;
+    lease_timers(l, sent);
+}
+
+#ifndef NATIVE_DESKTOP
 static int configure_dhcp(void)
 {
     unsigned long started = net_millis();
@@ -423,13 +444,93 @@ static int configure_dhcp(void)
     memset(local, 0, 4); /* DISCOVER and REQUEST use 0.0.0.0 */
     if (dhcp_step(xid, started, NULL, &offer) ||
         dhcp_step(xid, started, &offer, &lease)) return -1;
-    put32(local, lease.address);
-    put32(router, lease.gateway);
-    put32(resolver, lease.dns);
-    mask = lease.mask;
-    lease_timers(&lease, net_millis());
+    install_lease(&lease, net_millis());
     return 0;
 }
+#else
+/* A selected E1000 retains its MAC and rings across a cable disconnect.
+   No device discovery or waiting for the server in the scheduler. */
+static struct {
+    struct lease offer;
+    unsigned long poll, deadline, sent;
+    unsigned phase, backoff;
+    uint32_t xid;
+} acquire;
+static unsigned long next_link_check;
+
+static void reset_acquisition(unsigned long poll)
+{
+    memset(&acquire, 0, sizeof acquire);
+    acquire.poll = poll;
+    renewal.pending = 0;
+    next_link_check = 0;
+}
+
+/* At most eight frames and one transmit per pass. New transaction IDs
+   also discard replies left in the ring from the previous network. */
+static void acquire_step(unsigned long now)
+{
+    if (now < acquire.poll) return;
+    if (!nic_connected()) {
+        reset_acquisition(now + 100);
+        return;
+    }
+    if (!acquire.phase || now >= acquire.deadline) {
+        memset(local, 0, 4);
+        acquire.phase = DISCOVER;
+        acquire.xid = transaction_id(now);
+        acquire.deadline = now + (1000UL << acquire.backoff);
+        if (acquire.backoff < 3) ++acquire.backoff;
+        if (dhcp_send(acquire.xid, NULL, 0, NULL)) reset_acquisition(now + 1000);
+        return;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        int n = receive_frame();
+        if (n < 0) { reset_acquisition(now + 100); return; }
+        if (!n) { acquire.poll = now + 5; return; }
+        const byte *udp;
+        int length = payload_in(n, NULL, UDP, 67, 68, &udp);
+        if (length < 8) continue;
+        struct lease l = {0};
+        const struct lease *offer = acquire.phase == REQUEST ? &acquire.offer : NULL;
+        int rc = dhcp_result(acquire.xid, udp, length, offer, &l);
+        if (!rc) continue;
+        if (rc < 0) {
+            fail("DHCP request rejected");
+            reset_acquisition(now + 10000);
+        } else if (!offer) {
+            acquire.offer = l;
+            acquire.phase = REQUEST;
+            acquire.sent = now;
+            acquire.deadline = now + 2000;
+            if (dhcp_send(acquire.xid, &l, 0, NULL)) reset_acquisition(now + 1000);
+        } else if (now - acquire.sent < l.seconds * 1000UL) {
+            install_lease(&l, acquire.sent);
+            reset_acquisition(0);
+            inet_was_online = online = 1;
+            reason = "OK";
+        }
+        return;
+    }
+}
+
+/* Preserve the immediate boot status on responsive NATs. A missing
+   server only costs a short bounded grace period on first bring-up.
+   Subsequent net_init calls must not restart a pending transaction. */
+static int configure_dhcp(void)
+{
+    unsigned long start = net_millis();
+    int fresh = !acquire.phase && !acquire.poll;
+    for (unsigned i = 0; i < 100000; ++i) {
+        unsigned long now = net_millis();
+        acquire_step(now);
+        if (online) return 0;
+        if (!fresh || !acquire.phase || now - start >= 100) break;
+        __asm__ volatile ("pause");
+    }
+    return fail("Waiting for DHCP or Ethernet link");
+}
+#endif
 
 int net_init(void)
 {
@@ -443,7 +544,9 @@ int net_init(void)
     }
     if (!online || lease_expired()) {
 #ifdef NATIVE_DESKTOP
-        inet_invalidate();
+        if (online || inet_was_online) inet_invalidate();
+        /* Reprobing a disconnected adapter would lose the selected NIC. */
+        if (!online && dynamic) return configure_dhcp();
 #endif
         if (!online) {
             if (nic_init(mac) < 0) return fail("Ethernet adapter or link unavailable");

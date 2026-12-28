@@ -549,8 +549,9 @@ static int expired(const struct task *t)
 #ifdef NATIVE_DESKTOP
 int task_socket_expired(word ms)
 {
-    if (!ms) return 0;
-    timer(ms);
+    /* A timeout is a property of the in-flight call. Changing the option
+       on a duplicate must not cancel an armed deadline, or add a new one. */
+    timer(ms ? ms : FOREVER);
     return expired(&current);
 }
 #endif
@@ -973,9 +974,11 @@ static long invoke(struct regs *r)
 static void interrupt_call(struct task *t, int restart)
 {
     word nr = t->frame.rax;
+    int stream = nr <= 1 || nr == 19 || nr == 20;
+    /* Restarting a timed socket syscall would reset its deadline. */
     if (restart == 2 && t->frame.rip >= 2 &&
-        (nr <= 1 || nr == 19 || nr == 20 || nr == 61 || nr == 247 ||
-         (nr == 202 && t->timeout == FOREVER))) {
+        ((stream && (!t->timed || t->timeout == FOREVER)) ||
+         nr == 61 || nr == 247 || (nr == 202 && t->timeout == FOREVER))) {
         t->frame.rip -= 2;
     } else {
         t->frame.rax = (word)-4;

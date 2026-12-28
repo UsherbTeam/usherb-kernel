@@ -31,6 +31,8 @@ def report():
               + ("PASS" if (BUILD / "inet32-ok").is_file() else "UNCONFIRMED"),
               "E1000 parallel TCP transfers            "
               + ("PASS" if (BUILD / "tcp-ok").is_file() else "UNCONFIRMED"),
+              "E1000 DHCP after link down / link up    "
+              + ("PASS" if (BUILD / "reconnect-ok").is_file() else "UNCONFIRMED"),
               "Resolver and certificate-verified HTTPS "
               + ("PASS" if (BUILD / "https-ok").is_file() else "UNCONFIRMED"),
               "Firefox public HTTPS                    "
@@ -43,6 +45,8 @@ def report():
               + ("PASS" if (BUILD / "windows-ok").is_file() else "UNCONFIRMED"),
               "Windowed Qt 6, keyboard, mouse and exit "
               + ("PASS" if (BUILD / "qt-window-ok").is_file() else "UNCONFIRMED"),
+              "Early close and unsaved editor data     "
+              + ("PASS" if (BUILD / "window-exit-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
               + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
               "Steam is not bundled. The optional steam-probe does not test login or gameplay.",

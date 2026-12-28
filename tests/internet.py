@@ -2,6 +2,7 @@
 """Separate driver/transport regressions from external DNS and HTTPS availability."""
 import http.server
 import threading
+import time
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -18,6 +19,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def await_interface(vm, prefix):
+    # Reading resolv.conf reports the kernel's current lease. Do not call
+    # 'net status' here, as that command explicitly retries configuration.
+    deadline = time.monotonic() + 22
+    while time.monotonic() < deadline:
+        lines = vm.run("cat /etc/resolv.conf").splitlines()[1:-1]
+        if any(line.startswith(prefix) for line in lines):
+            return
+        time.sleep(.5)
+    raise AssertionError(f"Network did not reach {prefix!r}")
+
+
 def test_network(session, build):
     errors = []
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
@@ -28,6 +41,13 @@ def test_network(session, build):
                 vm.run("cat /etc/resolv.conf")
                 vm.run(f"webcheck --fixture {server.server_port}", "guest parallel TCP OK", timeout=95)
                 (build / "tcp-ok").touch()
+                vm.qmp("set_link", name="nic0", up=False)
+                await_interface(vm, "# Interface offline")
+                vm.qmp("set_link", name="nic0", up=True)
+                await_interface(vm, "nameserver ")
+                vm.run(f"webcheck --fixture {server.server_port}", "guest parallel TCP OK", timeout=95)
+                print("E1000 link down, DHCP reconnect and three new transfers OK")
+                (build / "reconnect-ok").touch()
         except (RuntimeError, TimeoutError, AssertionError) as error:
             print(repr(error), flush=True)
             errors.append("E1000 TCP")

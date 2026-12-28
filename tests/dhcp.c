@@ -17,11 +17,14 @@ static const byte server_hw[] = {2, 0, 0, 0, 0, 2};
 static unsigned long ms = 100;
 static unsigned pending, unicast_count, broadcast_count;
 static byte frame[ETH + IP + 8 + 300];
-static enum { ACCEPT, STALE, REJECT, DROP } response;
+static enum { ACCEPT, STALE, REJECT, DROP, SILENT, OLD_ACK } response;
+static int cable = 1;
+static unsigned init_count, discovers;
+static uint32_t client_ip = CLIENT, dns_ip = ROUTER;
 
 unsigned long net_millis(void) { return ms; }
-int nic_init(byte addr[6]) { memcpy(addr, client_hw, 6); return 0; }
-int nic_connected(void) { return 1; }
+int nic_init(byte addr[6]) { ++init_count; memcpy(addr, client_hw, 6); return 0; }
+int nic_connected(void) { return cable; }
 int nic_is_e1000(void) { return 1; }
 
 int nic_recv(void *buf, unsigned capacity)
@@ -43,7 +46,7 @@ static byte *option(byte *q, unsigned code, uint32_t value)
 
 int nic_send(const void *buf, unsigned bytes)
 {
-    CHECK(!pending && bytes == sizeof frame);
+    CHECK(cable && !pending && bytes == sizeof frame);
     const byte *eth = buf, *src = eth + ETH, *req = src + IP + 8;
     CHECK(read16(eth + 12) == 0x0800 && !checksum(src, IP, 0));
     CHECK(src[9] == UDP && read16(src + IP) == 68 && read16(src + IP + 2) == 67);
@@ -51,7 +54,7 @@ int nic_send(const void *buf, unsigned bytes)
     CHECK(!memcmp(req + 28, client_hw, 6) && req[240] == 53 && req[241] == 1);
     int renewing = read32(src + 12) != 0;
     if (renewing) {
-        CHECK(read32(src + 12) == CLIENT && read32(req + 12) == CLIENT);
+        CHECK(read32(src + 12) == client_ip && read32(req + 12) == client_ip);
         CHECK(req[242] == REQUEST && !read16(req + 10));
         for (unsigned i = 240; i < 300 && req[i] != 255;) {
             unsigned code = req[i++];
@@ -69,7 +72,11 @@ int nic_send(const void *buf, unsigned bytes)
             ++broadcast_count;
         }
         if (response == DROP) return 0;
-    } else CHECK(!read32(req + 12) && read32(src + 16) == UINT32_MAX);
+    } else {
+        CHECK(!read32(req + 12) && read32(src + 16) == UINT32_MAX);
+        if (req[242] == DISCOVER) ++discovers;
+        if (response == SILENT) return 0;
+    }
 
     unsigned type = req[242] == DISCOVER ? OFFER : renewing && response == REJECT ? NAK : DHCP_ACK;
     int broad = !renewing || type == NAK || read32(src + 16) == UINT32_MAX;
@@ -81,12 +88,13 @@ int nic_send(const void *buf, unsigned bytes)
     ip[0] = 0x45; ip[8] = 64; ip[9] = UDP;
     put16(ip + 2, IP + 308);
     put32(ip + 12, SERVER);
-    put32(ip + 16, broad ? UINT32_MAX : CLIENT);
+    put32(ip + 16, broad ? UINT32_MAX : client_ip);
     put16(ip + 10, checksum(ip, IP, 0));
     put16(udp, 67); put16(udp + 2, 68); put16(udp + 4, 308);
     p[0] = 2; p[1] = 1; p[2] = 6;
-    put32(p + 4, read32(req + 4) ^ (renewing && response == STALE));
-    if (type != NAK) put32(p + 16, CLIENT);
+    int stale = (renewing && response == STALE) || (type == DHCP_ACK && response == OLD_ACK);
+    put32(p + 4, read32(req + 4) ^ stale);
+    if (type != NAK) put32(p + 16, client_ip);
     memcpy(p + 28, client_hw, 6);
     put32(p + 236, 0x63825363);
     p[240] = 53; p[241] = 1; p[242] = type;
@@ -98,7 +106,7 @@ int nic_send(const void *buf, unsigned bytes)
         if (!renewing) {
             q = option(q, 1, 0xffffff00u);
             q = option(q, 3, ROUTER);
-            q = option(q, 6, ROUTER);
+            q = option(q, 6, dns_ip);
         }
     }
     *q = 255;
@@ -152,6 +160,52 @@ int main(void)
     ms += 9000;
     inet_pump();
     CHECK(inet_dns_server(ip) == -101 && ms < expires);
+    /* Even with no open descriptors the scheduler observes cable loss.
+       net_init is never needed to reconnect, nor is the NIC reprobed. */
+    response = ACCEPT;
+    for (int i = 0; i < 3; ++i) inet_pump();
+    CHECK(online && !inet_dns_server(ip));
+    cable = 0;
+    ms += 200;
+    inet_pump();
+    CHECK(!online && inet_dns_server(ip) == -101);
+    unsigned before = discovers;
+    for (int i = 0; i < 50; ++i) { ms += 10; inet_pump(); }
+    CHECK(!online && discovers == before);
+
+    /* A silent DHCP server must not cause a blocking loop or a flood. */
+    cable = 1;
+    response = SILENT;
+    ms += 100;
+    unsigned long start = ms;
+    for (int i = 0; i < 50; ++i) { ms += 10; inet_pump(); }
+    CHECK(!online && discovers == before + 1 && ms - start < 600);
+
+    /* Require a new ACK before publishing the replacement address/DNS. */
+    response = OLD_ACK;
+    client_ip = CLIENT + 1;
+    dns_ip = ROUTER + 1;
+    ms += 1000;
+    for (int i = 0; i < 3; ++i) inet_pump();
+    CHECK(discovers == before + 2 && inet_dns_server(ip) == -101);
+    response = ACCEPT;
+    ms += 2100;
+    for (int i = 0; i < 3; ++i) inet_pump();
+    CHECK(online && !inet_dns_server(ip) && read32(ip) == dns_ip);
+    CHECK(read32(local) == client_ip && expires == ms + 20000 && init_count == 1);
+
+    /* An attached socket must report the loss, even on a short second
+       outage, and an explicit status query must not reinitialize the NIC. */
+    id = inet_open(DGRAM);
+    CHECK(id >= 0 && !inet_connect(id, ip, 53));
+    cable = 0;
+    inet_pump();
+    CHECK(!online && inet_error(id) == 101 && net_init() < 0);
+    inet_close(id);
+    cable = 1;
+    ms += 110;
+    for (int i = 0; i < 3; ++i) inet_pump();
+    CHECK(online && init_count == 1);
     CHECK(!munmap(pool, sizeof *pool));
     puts("DHCP renewal OK");
 #else

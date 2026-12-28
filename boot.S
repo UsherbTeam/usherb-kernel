@@ -10,7 +10,7 @@
 .global native_desktop
 .set native_desktop, 1            /* select the high .bss layout in link.ld */
 .set E820_COPY, 510*1024*1024
-.set MEM_MIB, 2880                /* includes supervisor app disk at 2048..2880 MiB */
+.set MEM_MIB, NATIVE_DISK_END_MIB                /* includes supervisor app disk at 2048..2880 MiB */
 #else
 .set MEM_MIB, 2016
 #endif
@@ -187,7 +187,9 @@ _start:
     movl $(pd+7), pdpt
     movl $(pd+4096+7), pdpt+8
 #ifdef NATIVE_DESKTOP
-    movl $(pd+8192+3), pdpt+16
+    /* The cache still uses physical 2048..2880 MiB. Keep its only
+       mapping supervisor-only, out of the i386 virtual address space. */
+    movl $(pd+8192+3), pdpt+8*NATIVE_DISK_ALIAS_GIB
 #endif
     xorl %ecx, %ecx
 .Lpage:

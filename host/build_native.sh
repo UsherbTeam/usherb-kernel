@@ -22,8 +22,8 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
 gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/desktopuser.c -o build/desktopuser
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/webcheck.c -o build/webcheck -lssl -lcrypto
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/sockscale.c -o build/sockscale
-gcc -Os -Wall -Wextra -fno-pie -no-pie tests/sockopts.c -o build/sockopts
-gcc -m32 -Os -Wall -Wextra -fPIE -pie tests/sockopts.c -o build/sockopts32
+gcc -Os -Wall -Wextra -fno-pie -no-pie -pthread tests/sockopts.c -o build/sockopts
+gcc -m32 -Os -Wall -Wextra -fPIE -pie -pthread tests/sockopts.c -o build/sockopts32
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/pthreadcancel.c -o build/pthreadcancel
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/threadscale.c -o build/threadscale
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/sigstack.c -o build/sigstack

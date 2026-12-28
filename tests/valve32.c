@@ -12,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/sem.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -67,6 +68,52 @@ static void cpuinfo(void)
         if (a & 0xffff) CHECK(mhz == (a & 0xffff));
     }
     printf("guest CPU %lu MHz\n", mhz);
+}
+
+/* Bigger than the old 76 MiB arena. Check lazy pages, fork isolation,
+   syscall buffers and both edges of the second, private i386 range. */
+static void large_private(void)
+{
+    size_t size = 128u << 20;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    CHECK(p != MAP_FAILED && (uintptr_t)p >= (2048u << 20));
+    CHECK((uintptr_t)p <= (3072u << 20) - size);
+    for (size_t i = 0; i < size; i += 2u << 20) {
+        CHECK(!p[i]);
+        p[i] = 42;
+    }
+    p[size-1] = 73;
+    CHECK(!mprotect(p, 4096, PROT_NONE));
+    CHECK(!mprotect(p, 4096, PROT_READ | PROT_WRITE));
+    CHECK(p[0] == 42);
+    int fd = open("/proc/cpuinfo", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, p + 4094, 16) == 16 && !close(fd));
+    CHECK(!memcmp(p + 4094, "processor", 9));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        if (p[0] != 42 || p[size-1] != 73) _exit(1);
+        p[0] = 11;
+        p[size-1] = 22;
+        _exit(munmap(p, size) != 0);
+    }
+    reaped(pid);
+    CHECK(p[0] == 42 && p[size-1] == 73);
+    CHECK(!madvise(p, 4096, MADV_DONTNEED) && p[0] == 0);
+    CHECK(!munmap(p, size));
+    CHECK(mmap((void *)((2048u << 20) - 4096), 8192, PROT_READ,
+               flags | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED);
+    CHECK(mmap((void *)((3072u << 20) - 4096), 8192, PROT_READ,
+               flags | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED);
+    /* A Steam update can reserve several large archives concurrently.
+       Only the pages touched by the test should consume physical RAM. */
+    size = 768u << 20;
+    p = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    CHECK(p != MAP_FAILED);
+    p[size-1] = 9;
+    CHECK(!p[0] && p[size-1] == 9 && !munmap(p, size));
+    puts("i386 private 128 MiB mapping and fork, 768 MiB reservation OK");
 }
 
 static void semaphores(void)
@@ -222,6 +269,7 @@ int main(void)
 {
     CHECK(getuid() == 1000);
     cpuinfo();
+    large_private();
     semaphores();
     events();
     fifo();

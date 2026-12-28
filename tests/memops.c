@@ -19,6 +19,7 @@
 #undef strchr
 #undef strcmp
 #undef strncmp
+#include "../disk_crc.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -44,13 +45,25 @@ static long now_ms(void)
     return t.tv_sec * 1000L + t.tv_nsec / 1000000;
 }
 
+static struct disk_crc table;
+
+static uint32_t byte_crc(const unsigned char *p, unsigned n)
+{
+    uint32_t c = ~0u;
+    while (n--) c = table.slice[0][(c ^ *p++) & 255] ^ (c >> 8);
+    return ~c;
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < sizeof src; ++i) src[i] = (unsigned char)(13*i + 31);
+    disk_crc_init(&table);
+    CHECK(disk_crc32(&table, "123456789", 9) == 0xcbf43926u);
     for (unsigned i = 0; i <= 144; ++i) {
         unsigned n = i < 128 ? i : BYTES - (144 - i);
         for (unsigned j = 0; j < 8; ++j) {
             unsigned k = (3*j + i) % 8;
+            CHECK(disk_crc32(&table, src+k, n) == byte_crc(src+k, n));
             memset(a, 0xa5, sizeof a);
             memset(b, 0xa5, sizeof b);
             CHECK(guest_copy(a+j, src+k, n) == a+j);
@@ -84,6 +97,18 @@ int main(void)
                pass ? "kernel" : "byte loop", middle-start, end-middle);
         for (unsigned i = 0; i < BYTES; ++i) CHECK(a[i] == (unsigned char)(ROUNDS-1));
     }
+    uint32_t sums[2] = {0};
+    for (int pass = 0; pass < 2; ++pass) {
+        long start = now_ms();
+        for (unsigned i = 0; i < ROUNDS; ++i) {
+            __asm__ volatile ("" ::: "memory");
+            sums[pass] += pass ? disk_crc32(&table, src + (i & 7), BYTES)
+                               : byte_crc(src + (i & 7), BYTES);
+        }
+        printf("Guest CRC-32, 32 MiB, %s: %ld ms\n", pass ? "eight bytes" : "one byte",
+               now_ms() - start);
+    }
+    CHECK(sums[0] == sums[1]);
     puts("memopstest OK");
     return 0;
 }

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by packages.c for NATIVE_DESKTOP. See host/native_disk.py.
-   The index and lazy object cache share a supervisor-only identity map.
+   The index and lazy object cache share a supervisor-only alias.
    Never recycle storage: a loader can hold program and interpreter pointers
    across further lookups, and multiple paths can refer to the same bytes. */
 enum { NATIVE_NODES = 200000, NATIVE_INDEX = 32u << 20,
-       NATIVE_OBJECT = 800u << 20, NATIVE_BYTES = (2880u - 2048u) << 20 };
-#define NATIVE_BASE ((unsigned char *)(2048UL << 20))
+       NATIVE_OBJECT = 800u << 20, NATIVE_BYTES = (NATIVE_DISK_END_MIB - 2048u) << 20 };
+#define NATIVE_BASE ((unsigned char *)(NATIVE_DISK_ALIAS_GIB * (1UL << 30)))
 
 struct native_header {
     char magic[16];
@@ -24,13 +24,12 @@ _Static_assert(sizeof(struct native_header) == SECTOR &&
 static const struct native_node *const native_nodes = (const void *)NATIVE_BASE;
 static struct native_object *native_objects;
 static unsigned native_count, native_used;
-static uint32_t crc_table[256];
+#include "disk_crc.h"
+static struct disk_crc crc_table;
 
 static uint32_t native_crc(const unsigned char *p, unsigned length)
 {
-    uint32_t c = ~0u;
-    while (length--) c = crc_table[(c ^ *p++) & 255] ^ (c >> 8);
-    return ~c;
+    return disk_crc32(&crc_table, p, length);
 }
 
 static const char *native_name(unsigned i)
@@ -136,12 +135,7 @@ int pkg_native_mount(void)
     unsigned sectors = ide_native_sectors();
     if (!sectors) return 0;
     if (ide_native_read(0, 1, &h) || memcmp(h.magic, magic, sizeof magic)) return -1;
-    for (unsigned i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int bit = 0; bit < 8; ++bit)
-            c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
-        crc_table[i] = c;
-    }
+    disk_crc_init(&crc_table);
     if (h.header_crc != native_crc((const unsigned char *)&h, SECTOR - 4) ||
         h.sectors != sectors || !h.nodes || h.nodes > NATIVE_NODES ||
         !h.objects || h.objects > h.nodes || !h.bytes || h.bytes > NATIVE_INDEX)

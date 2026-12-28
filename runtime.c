@@ -83,7 +83,11 @@ struct runtime {
 /* Large sparse reservations (including browser JIT arenas) do not
    allocate physical RAM until user pages are touched. */
 #define TOP (48UL << 30)
-#define DIRECTORIES ((TOP - HIGH) >> 21)
+/* The Desktop cache is mapped above the physical frame aliases.
+   PDPT slot 2 is now private to each VM and used only by i386. */
+#define EXT32_START (2UL << 30)
+#define EXT32_COUNT ((SHM_USER - EXT32_START) >> 21)
+#define DIRECTORIES (EXT32_COUNT + ((TOP - HIGH) >> 21))
 #endif
 
 /* boot.S clears this supervisor-only region. Each address space owns
@@ -109,6 +113,7 @@ struct space {
 #define SPACE_BASE (NATIVE_SPACES_MIB * (1UL << 20))
 #define SPACE_LIMIT (SPACE_BASE + NATIVE_SPACES_SIZE_MIB * (1UL << 20))
 #define spaces ((struct space *)SPACE_BASE)
+_Static_assert(EXT32_COUNT == 512, "one private directory for i386");
 _Static_assert(VFS_SHM_END <= SPACE_BASE, "shared data overlaps page tables");
 _Static_assert(SPACE_BASE + sizeof(struct space) * RUNTIME_SLOTS <= SPACE_LIMIT,
                "native page tables overlap the frame pool");
@@ -263,6 +268,9 @@ _Static_assert(EXT_ALIAS >= TOP, "upper RAM alias must stay outside the user ran
 #define EXT_FIRST (4UL << 30)
 #define EXT_END   (20UL << 30)
 #define EXT_BLOCKS ((EXT_END - EXT_FIRST) / BLOCK)
+_Static_assert((NATIVE_DISK_ALIAS_GIB * (1UL << 30)) >= EXT_ALIAS + EXT_END - EXT_FIRST &&
+               NATIVE_DISK_ALIAS_GIB < 512 && NATIVE_DISK_END_MIB <= 3072,
+               "Desktop cache must have a separate supervisor-only PDPT entry");
 #define E820_BASE (510UL << 20)
 static word *const upper_directory = (word *)(511UL << 20);
 static word recycled, virgin = FRAME_FIRST, available = FRAME_COUNT;
@@ -360,11 +368,24 @@ static word native_entry(word frame, unsigned mode)
     return META(mode) | (frame ? private_entry(frame, mode, 0) : 0);
 }
 
+static int extended32(word addr)
+{
+    return maps.compat && addr >= EXT32_START && addr < SHM_USER;
+}
+
+/* Caller has checked that addr lies in one of the two private arenas. */
+static word *directory_entry(word addr)
+{
+    word i = addr < HIGH ? (addr - EXT32_START) / BLOCK :
+                         EXT32_COUNT + (addr - HIGH) / BLOCK;
+    return &spaces[VM_SLOT].directory[i];
+}
+
 static volatile word *leaf(word addr)
 {
     if (addr >= FIRST && addr < LAST) return &ptes[(addr - FIRST) / PAGE];
-    if (addr < HIGH || addr >= TOP) return NULL;
-    word dir = spaces[VM_SLOT].directory[(addr - HIGH) / BLOCK];
+    if ((addr < HIGH && !extended32(addr)) || addr >= TOP) return NULL;
+    word dir = *directory_entry(addr);
     if (!dir) return NULL;
     volatile word *table = (volatile word *)frame_alias(dir & PHYSICAL);
     return &table[(addr / PAGE) & 511];
@@ -502,7 +523,7 @@ int runtime_fault(word addr, word error)
    to the caller instead of faulting halfway through a kernel memcpy. */
 static int native_access(word addr, word size, unsigned mask)
 {
-    word limit = addr >= HIGH ? TOP : LAST;
+    word limit = addr >= HIGH ? TOP : extended32(addr) ? SHM_USER : LAST;
     if (addr < FIRST || addr >= limit || size > limit - addr ||
         size > (available + maps.resident) * PAGE) return 0;
     for (word a = addr & ~(word)(PAGE - 1); a < addr + size; a += PAGE) {
@@ -605,8 +626,9 @@ static void install_space(void)
     word *video = (word *)(l3[FB_USER >> 30] & mask);
     struct space *s = &spaces[VM_SLOT];
 #ifdef NATIVE_DESKTOP
-    for (word i = 0; i < DIRECTORIES; i += 512)
-        l3[(HIGH >> 30) + i / 512] = (word)&s->directory[i] | 7;
+    l3[EXT32_START >> 30] = (word)s->directory | 7;
+    for (word i = EXT32_COUNT; i < DIRECTORIES; i += 512)
+        l3[(HIGH >> 30) + (i - EXT32_COUNT) / 512] = (word)&s->directory[i] | 7;
 #endif
     for (word i = 0; i < PAGES; i += 512)
         l2[(FIRST >> 21) + i / 512] = (word)&ptes[i] | 7;
@@ -614,7 +636,7 @@ static void install_space(void)
         video[((FB_USER >> 21) & 511) + i / 512] = i * PAGE < maps.fb_length ?
             ((word)&s->pixels[i] | 7) : 0;
 #ifdef NATIVE_DESKTOP
-    /* PDPT slot 3 is above the supervisor-only app disk and below HIGH.
+    /* PDPT slot 3 is above i386 private mappings and below HIGH.
        The RAM backing the objects is never directly user accessible. */
     l3[SHM_USER >> 30] = (word)s->shared | 7;
 #else
@@ -833,7 +855,8 @@ static const struct mapping *shared_range(word addr, word size)
 static int user_access(word addr, word size, unsigned mask)
 {
 #ifdef NATIVE_DESKTOP
-    if (addr >= HIGH || addr < LAST) return native_access(addr, size, mask);
+    if (addr >= HIGH || addr < LAST || extended32(addr))
+        return native_access(addr, size, mask);
 #endif
     if (addr >= FB_USER && addr - FB_USER < FB_WINDOW) {
         word offset = addr - FB_USER;
@@ -868,7 +891,7 @@ int user_str(word addr, word max)
            Only shared objects and the framebuffer can end mid-page. */
         word n = PAGE - addr % PAGE;
 #ifdef NATIVE_DESKTOP
-        if (addr >= LAST && addr < HIGH) n = 1;
+        if (addr >= LAST && addr < HIGH && !extended32(addr)) n = 1;
 #else
         if (addr >= LAST) n = 1;
 #endif
@@ -951,6 +974,7 @@ static int native_range(word addr, word bytes)
 {
     if (maps.compat) {
         if (!maps.heap32_start) return 0;
+        if (extended32(addr)) return bytes <= SHM_USER - addr;
         if (addr >= ELF32_MAP_LOW && addr < ELF32_LD_LOW)
             return bytes <= ELF32_LD_LOW - addr;
         /* The diagnostic interpreter may map an ET_EXEC at its fixed
@@ -985,7 +1009,8 @@ static long placement(word hint, word count, word flags)
 {
     word bytes = count * PAGE;
     if (maps.compat && (!maps.heap32_start ||
-        bytes > ELF32_LD_LOW - ELF32_MAP_LOW)) return -ENOMEM;
+        (bytes > ELF32_LD_LOW - ELF32_MAP_LOW && bytes > SHM_USER - EXT32_START)))
+        return -ENOMEM;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (hint % PAGE) return -EINVAL;
         if (!native_range(hint, bytes)) return -ENOMEM;
@@ -997,8 +1022,11 @@ static long placement(word hint, word count, word flags)
     if (native_range(hint, bytes) && (!(flags & MAP_32BIT) || hint < HIGH) &&
         free_run(hint, hint + bytes, bytes)) return hint;
     word addr;
-    if (maps.compat) addr = free_run(ELF32_MAP_LOW, ELF32_LD_LOW, bytes);
-    else if (flags & MAP_32BIT) addr = free_run(MAP_START, MAP_END, bytes);
+    if (maps.compat) {
+        addr = bytes <= ELF32_LD_LOW - ELF32_MAP_LOW ?
+               free_run(ELF32_MAP_LOW, ELF32_LD_LOW, bytes) : 0;
+        if (!addr) addr = free_run(EXT32_START, SHM_USER, bytes);
+    } else if (flags & MAP_32BIT) addr = free_run(MAP_START, MAP_END, bytes);
     else {
         addr = free_run(maps.hint, TOP, bytes);
         if (!addr && maps.hint != HIGH) addr = free_run(HIGH, TOP, bytes);
@@ -1009,7 +1037,7 @@ static long placement(word hint, word count, word flags)
 static word table_cost(word addr, word span)
 {
     word needed = 0;
-    if (addr >= HIGH)
+    if (addr >= HIGH || extended32(addr))
         for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK)
             if (!leaf(a)) ++needed;
     return needed;
@@ -1017,9 +1045,9 @@ static word table_cost(word addr, word span)
 
 static void install_tables(word addr, word span)
 {
-    if (addr < HIGH) return;
+    if (addr < HIGH && !extended32(addr)) return;
     for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK) {
-        word *dir = &spaces[VM_SLOT].directory[(a - HIGH) / BLOCK];
+        word *dir = directory_entry(a);
         if (*dir) continue;
         word page = take_frame();
         clear_bytes(frame_alias(page), PAGE);
@@ -1030,10 +1058,10 @@ static void install_tables(word addr, word span)
 
 static void trim_tables(word addr, word span)
 {
-    if (addr < HIGH) return;
-    if (addr < maps.hint) maps.hint = addr;
+    if (addr < HIGH && !extended32(addr)) return;
+    if (addr >= HIGH && addr < maps.hint) maps.hint = addr;
     for (word a = addr & ~(BLOCK - 1); a < addr + span; a += BLOCK) {
-        word *dir = &spaces[VM_SLOT].directory[(a - HIGH) / BLOCK];
+        word *dir = directory_entry(a);
         if (!*dir) continue;
         word frame = *dir & PHYSICAL;
         volatile word *table = (volatile word *)frame_alias(frame);
@@ -1143,6 +1171,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
     if (addr % PAGE || (prot & ~7UL)) return -EINVAL;
     if (unmap && (!length || !native_range(addr, length))) return -EINVAL;
     if (!(addr >= FIRST && addr < LAST && length <= LAST - addr) &&
+        !(extended32(addr) && length <= SHM_USER - addr) &&
         !(addr >= HIGH && addr < TOP && length <= TOP - addr)) return -ENOMEM;
     if (!length) return 0;
     word span = (length + PAGE - 1) & ~(word)(PAGE - 1);

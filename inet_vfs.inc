@@ -92,7 +92,7 @@ static int ip_retry(struct file *f, int writing, unsigned flags, int error)
     if (would_block(f, flags) != VFS_RETRY) return error;
     long ms = inet_timeout_ms(f->inet.id, writing, -1);
     if (ms < 0) return (int)ms;
-    return ms && task_socket_expired(ms) ? error : VFS_RETRY;
+    return task_socket_expired(ms) ? error : VFS_RETRY;
 }
 
 /* Vectors are already checked by the VFS; keep the contiguous path free of
@@ -248,16 +248,15 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
         if (len < sizeof result) return -EINVAL;
         if (!user_ok(value, sizeof result)) return -EFAULT;
         memcpy(&result, (const void *)value, sizeof result);
-        /* Segments are always sent immediately. The transport uses fixed
-           buffers, so accept only requests satisfiable by those buffers. */
         if (!level && opt == 11) { /* IP_RECVERR, requested by glibc's DNS resolver */
             TRY(inet_recverr(f->inet.id, !!result));
             return 0;
         }
-        if (level == 6 && opt == 1 && result && f->inet.type == SOCK_STREAM) return 0;
-        if (level == 6 || (level == 1 && opt == 9))
+        if (level == 6 || (level == 1 && (opt == 9 ||
+            ((opt == 7 || opt == 8) && f->inet.type == SOCK_STREAM))))
             return inet_tcp_option(f->inet.id, level, opt, 1, result);
-        if (level == 1 && (opt == 7 || opt == 8) && result > 0 && result <= 65536) return 0;
+        /* Datagram queues have a fixed number of packet slots. */
+        if (level == 1 && (opt == 7 || opt == 8) && result > 0) return 0;
         return -ENOPROTOOPT;
     }
     if (!user_writable(len, sizeof cap)) return -EFAULT;
@@ -268,8 +267,8 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
     if (!level && opt == 11) {
         result = inet_recverr(f->inet.id, -1);
         if (result < 0) return result;
-    } else if (level == 6 && opt == 1 && f->inet.type == SOCK_STREAM) result = 1;
-    else if (level == 6 || (level == 1 && opt == 9 && f->inet.type == SOCK_STREAM)) {
+    } else if (level == 6 || (level == 1 && (opt == 7 || opt == 8 || opt == 9) &&
+                             f->inet.type == SOCK_STREAM)) {
         result = inet_tcp_option(f->inet.id, level, opt, 0, 0);
         if (result < 0) return result;
     } else if (level == 1) {

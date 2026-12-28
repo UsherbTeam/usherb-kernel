@@ -15,11 +15,14 @@ struct native_window {
     uint32_t sequence;
     const char *status;
     struct input_event pending[96];
-    int count, withdrawn;
+    int count, withdrawn, pending_close;
 };
 static struct native_window native[LINUX_APPS];
 
-static const char *linux_status(int i) { return native[i].status; }
+static const char *linux_status(int i)
+{
+    return native[i].pending_close ? "Closing after startup..." : native[i].status;
+}
 static const uint32_t *linux_pixels(int i)
 {
     return native[i].surface ? native[i].surface->pixels : NULL;
@@ -159,8 +162,12 @@ static void linux_input(int i, int type, int code, int value, int x, int y)
 
 static void native_request_close(int i)
 {
-    /* A client may still need its window to display a Save dialog. */
-    linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
+    /* Before publication neither QPA nor the Wayland seat necessarily has
+     * a close target. Coalesce early clicks, then issue one normal close.
+     * A client may still need its window to display a Save dialog. */
+    struct native_window *w = &native[i];
+    w->pending_close = w->status != NULL;
+    if (!w->pending_close) linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
 }
 
 enum { NATIVE_VISIBILITY = 3 };
@@ -173,12 +180,14 @@ static int linux_tick(int i)
     int status;
     pid_t done = waitpid(w->pid, &status, WNOHANG);
     if (done == w->pid) {
+        w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
         w->status = "Application exited unexpectedly.";
         return -1;
     }
     if (done < 0 && errno != EINTR) {
+        w->pending_close = 0;
         w->status = "Cannot wait for the application.";
         return -1;
     }
@@ -194,6 +203,7 @@ static int linux_tick(int i)
     if ((n & 1) || n == w->sequence) return 0;
     w->sequence = n;
     w->status = NULL;
+    if (w->pending_close) native_request_close(i);
     return 1;
 }
 #endif

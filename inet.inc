@@ -44,7 +44,7 @@ struct client {
             struct ring input, output;
             byte ahead[BUFSIZE]; /* out-of-order bytes indexed like input */
             uint32_t una, next, end, window_seq;
-            unsigned buffered, probes;
+            unsigned buffered, probes, rcvbuf, sndbuf, nodelay;
             unsigned flight, mss, window, congestion, advertised, tries, duplicates;
             int sent_fin, ack_fin, got_fin, pending_fin;
             unsigned long retry, progress, last_rx, last_probe;
@@ -108,6 +108,7 @@ static void broken(struct client *s, int error)
 static void inet_invalidate(void)
 {
     inet_was_online = 0;
+    reset_acquisition(0);
     memset(pool->arp, 0, sizeof pool->arp);
     memset(pool->closed, 0, sizeof pool->closed);
     retired = 0;
@@ -230,7 +231,8 @@ static void discard(struct ring *r, unsigned n)
 
 static unsigned receive_window(const struct client *s)
 {
-    return smaller(65535, BUFSIZE - s->tcp.input.size);
+    unsigned limit = s->tcp.rcvbuf ? s->tcp.rcvbuf : BUFSIZE;
+    return s->tcp.input.size >= limit ? 0 : smaller(65535, limit - s->tcp.input.size);
 }
 
 static uint32_t next_seq(const struct client *s)
@@ -402,6 +404,9 @@ static void drive_tcp(struct client *s, unsigned long now)
             }
             return;
         }
+        /* Coalesce a short tail behind outstanding data only if the
+           caller requested Nagle. Drain it on the next ACK or shutdown. */
+        if (!s->tcp.nodelay && off && n < s->tcp.mss && !s->wr) return;
         if (emit_tcp(s, next_seq(s), ACK | PSH, off, n)) return;
         s->tcp.flight += n;
         if (!s->tcp.retry) arm(s, now);
@@ -693,21 +698,27 @@ void inet_pump(void)
     if (!online) {
         /* A synchronous transfer may have noticed a NIC failure first. */
         if (inet_was_online) inet_invalidate();
+        if (dynamic) acquire_step(net_millis());
         return;
     }
     unsigned long now = net_millis();
     int due = dynamic && expires && now >= renewal.next;
+    /* Check carrier even with no sockets. An idle VM can move to a
+       different NAT while the old lease still has hours left. */
+    if (clients || due || (dynamic && now >= next_link_check)) {
+        next_link_check = now + 100;
+        if ((expires && now >= expires) || !nic_connected()) {
+            inet_invalidate();
+            online = 0;
+            return;
+        }
+    }
     if (!clients && !due) {
         /* After each request allow a brief receive window even if the
            browser closed every fd. Avoid polling an idle NIC indefinitely. */
         if (retired && pool->closed[(retired - 1) % FINISHED].until <= now)
             retired = 0;
         if (!retired && !(dynamic && renewal.pending && now - renewal.sent < 4000)) return;
-    }
-    if ((expires && now >= expires) || !nic_connected()) {
-        inet_invalidate();
-        online = 0;
-        return;
     }
     if (due) renew_lease(now);
     for (unsigned i = 0; i < 48 && online; ++i) {
@@ -754,6 +765,8 @@ int inet_open(int type)
         s->type = type;
         s->phase = IDLE;
         if (type == STREAM) {
+            s->tcp.rcvbuf = s->tcp.sndbuf = BUFSIZE;
+            s->tcp.nodelay = 1;
             s->tcp.keepidle = 7200;
             s->tcp.keepintvl = 75;
             s->tcp.keepcnt = 9;
@@ -777,6 +790,25 @@ int inet_tcp_option(int id, int level, int name, int set, int value)
     struct client *s = client(id);
     if (!s) return -9;
     if (s->type != STREAM) return -92;
+    if (level == 1 && (name == 7 || name == 8)) {
+        /* Like Linux, double for accounting and clamp to the system
+           maximum. Never drop buffered or unacknowledged bytes on shrink. */
+        unsigned *limit = name == 7 ? &s->tcp.sndbuf : &s->tcp.rcvbuf;
+        if (!set) return (int)*limit;
+        if (value < 0) return -22;
+        unsigned next = smaller((unsigned)value, BUFSIZE / 2) * 2;
+        if (next < 4096) next = 4096;
+        *limit = next;
+        if (name == 8 && s->phase == ESTABLISHED && receive_window(s) > s->tcp.advertised)
+            acknowledge(s);
+        return 0;
+    }
+    if (level == 6 && name == 1) { /* TCP_NODELAY */
+        if (!set) return (int)s->tcp.nodelay;
+        s->tcp.nodelay = !!value;
+        if (s->tcp.nodelay && s->phase == ESTABLISHED) drive_tcp(s, net_millis());
+        return 0;
+    }
     if (level == 1 && name == 9) { /* SO_KEEPALIVE */
         if (!set) return s->tcp.keepalive;
         if (s->tcp.keepalive != (unsigned)!!value) {
@@ -922,7 +954,8 @@ int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned p
     if (s->phase != ESTABLISHED) return -11;
     if (!len) return 0;
     struct ring *q = &s->tcp.output;
-    unsigned n = smaller(len, BUFSIZE - q->size);
+    if (q->size >= s->tcp.sndbuf) return -11;
+    unsigned n = smaller(len, s->tcp.sndbuf - q->size);
     if (!n) return -11;
     unsigned long now = net_millis();
     if (!q->size) s->tcp.progress = now;
@@ -995,7 +1028,7 @@ int inet_events(int id)
     if (s->phase != ESTABLISHED) return events;
     if (s->tcp.input.size) events |= IN;
     if (s->tcp.got_fin) events |= IN | RDHUP;
-    if (s->tcp.output.size < BUFSIZE || s->wr) events |= OUT;
+    if (s->tcp.output.size < s->tcp.sndbuf || s->wr) events |= OUT;
     if (s->wr && (s->rd || s->tcp.got_fin)) events |= HUP;
     return events;
 }

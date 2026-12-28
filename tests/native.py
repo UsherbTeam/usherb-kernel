@@ -17,7 +17,9 @@ MACHINE = ROOT / "build/native"
 
 @contextmanager
 def session(home=None, video="vmware", expect_home=True, nat=False):
-    args = ["-nic", "user,model=e1000" if nat else "none", "-debugcon", "file:trace.bin"]
+    args = (["-netdev", "user,id=nat0", "-device", "e1000,netdev=nat0,id=nic0"]
+            if nat else ["-nic", "none"])
+    args += ["-debugcon", "file:trace.bin"]
     for i, name in enumerate(("Usherb", "Packages", "Home", "Desktop")):
         path = MACHINE / (name + "-flat.vmdk")
         if name == "Home" and not path.exists():
@@ -159,17 +161,21 @@ def observe_steam(vm, download=False, reuse=False):
         if not data:
             raise RuntimeError("VM stopped during bootstrap")
         log.extend(data)
-        if b"CPU fault" in log or b"Halted." in log or len(log) > 160000:
-            raise RuntimeError("Unexpected kernel failure during bootstrap")
+        if b"CPU fault" in log or b"Halted." in log or len(log) > 1024 * 1024:
+            raise RuntimeError("Kernel failure or excessive output during bootstrap")
         if download and not watching and b"Starting Valve bootstrap on Usherb" in log:
             watching = True
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + 180
         if log.endswith(PROMPT):
             break
     print(log[:5000].decode("ascii", "replace"), flush=True)
     if len(log) > 5000:
         print("End of updater output", log[max(5000, len(log)-3400):].decode("ascii", "replace"))
     if download:
+        import re
+        progress = re.findall(rb"Downloading update \(([0-9,]+) of ([0-9,]+) KB\)", log)
+        if progress:
+            print("Steam update progress in KiB", *[n.decode() for n in progress[-1]])
         print("Valve update manifest received:", b"Downloaded new manifest:" in log)
     suffix = "cached" if reuse else "download" if download else "probe"
     save_frame(vm, "native-steam-" + suffix)
@@ -391,6 +397,7 @@ def check_navigation(vm):
                     return client_pixels(*vm.screenshot())[800*150*3:800*500*3:15]
                 time.sleep(.5)
             print("Cross-site change, expected title observed:", marker in tail)
+            print("Last navigation messages", tail[-2500:].decode(errors="replace"))
             scheduler_snapshot(vm)
             raise AssertionError("Browser did not finish " + name)
         finally:
@@ -658,6 +665,15 @@ if __name__ == "__main__":
                     scheduler_snapshot(vm)
                     raise
             (MACHINE.parent / "windows-ok").touch()
+        elif sys.argv[1:] == ["window-exit"]:
+            from window_exit import run_window_exit
+            with session() as vm:
+                try:
+                    run_window_exit(vm)
+                except (AssertionError, TimeoutError, RuntimeError):
+                    save_frame(vm, "native-exit-failed")
+                    raise
+            (MACHINE.parent / "window-exit-ok").touch()
         elif sys.argv[1:] == ["qt-window"]:
             from qtwindows import run_qt_windows
             with session() as vm:

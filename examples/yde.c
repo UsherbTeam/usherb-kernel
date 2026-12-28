@@ -485,8 +485,22 @@ static int doc_bytes(void)
     return n;
 }
 
+/* A discard confirmation is valid only while the same warning is visible.
+ * Editing, a failed save or returning to work all require a new warning. */
+static void cancel_discard(void)
+{
+    if (discard) {
+        discard = 0;
+        note[0] = 0;
+    }
+}
+
 static void raise_win(int id)
 {
+    if (id != EDIT) cancel_discard();
+#ifdef NATIVE_DESKTOP
+    if (id >= LOCAL_APPS) native[id - LOCAL_APPS].pending_close = 0;
+#endif
     if (top_win() != id) release_input();
     if (u2 && win[id].open) u2_desk = u2_home[id];
     else u2_home[id] = u2 ? u2_desk : 0;
@@ -569,9 +583,9 @@ static int line_end(int i) { while (i < dlen && doc[i] != '\n') ++i; return i; }
 
 static void edit_key(unsigned code)
 {
+    cancel_discard();
     if (ctrl) { if (code == KEY_S) edit_save(); return; }
     if (!file[0]) return;
-    discard = 0;
     int start = line_start(cur), column = cur - start;
     if (code == KEY_LEFT) { if (cur) --cur; }
     else if (code == KEY_RIGHT) { if (cur < dlen) ++cur; }
@@ -898,6 +912,7 @@ static int open_linux(int i)
 
 static void hide_window(int id, int close_session)
 {
+    if (id == EDIT) cancel_discard();
     release_input();
 #ifdef NATIVE_DESKTOP
     if (id >= LOCAL_APPS && close_session && guest[id-LOCAL_APPS].state == YDE_CONNECTED) {
@@ -1240,6 +1255,7 @@ static void app_open(int id)
  * the editor, guest applications and their stacking order are preserved. */
 static void switch_theme(void)
 {
+    cancel_discard();
     release_input();
     menu = MENU_CLOSED;
     struct win old = win[TERM];
@@ -1260,6 +1276,7 @@ static void switch_theme(void)
 
 static void u2_workspace(int desk, int move)
 {
+    cancel_discard();
     int id = top_win();
     release_input();
     menu = MENU_CLOSED;
@@ -1274,6 +1291,27 @@ static void menu_back(void)
         sel = menu == MENU_QT ? QT_ITEM : LINUX_ITEM;
         menu = MENU_MAIN;
     } else menu = MENU_CLOSED;
+}
+
+/* Serial Enter and menu logout share one interactive shutdown. An active
+ * client must be able to ask about unsaved files or reject its close. */
+static int request_exit(void)
+{
+    menu = MENU_CLOSED;
+#ifdef NATIVE_DESKTOP
+    if (logout_window >= 0) return ACT_NONE;
+#endif
+    if (dirty && !discard) {
+        raise_win(EDIT);
+        discard = 1;
+        snprintf(note, sizeof note, "Не сохранено! Выйти ещё раз?");
+        return ACT_NONE;
+    }
+    cancel_discard();
+#ifdef NATIVE_DESKTOP
+    if (close_next_window()) return ACT_NONE;
+#endif
+    return ACT_EXIT;
 }
 
 static int choose(int i)
@@ -1298,11 +1336,7 @@ static int choose(int i)
 #else
     else if (i == 5) return ACT_PLOT;
 #endif
-    else if (dirty && !discard) {
-        discard = 1;
-        raise_win(EDIT);
-        snprintf(note, sizeof note, "Не сохранено! Выйти ещё раз?");
-    } else return ACT_EXIT;
+    else return request_exit();
     return ACT_NONE;
 }
 
@@ -1488,6 +1522,10 @@ static int client_key(int i, const struct input_event *event)
     if (event->code < BTN_MISC && guest[i].state == YDE_CONNECTED) {
         owner[event->code] = event->value ? i+1 : 0;
         native_key(i, event);
+        if (event->value == 1 && native[i].pending_close) {
+            native[i].pending_close = 0;
+            return ACT_NONE;
+        }
         return ACT_FORWARDED;
     }
 #endif
@@ -1502,7 +1540,10 @@ static int ui_key(const struct input_event *event)
     int value = event->value;
     if (code >= KEY_CNT) return ACT_NONE;
 #ifdef NATIVE_DESKTOP
-    if (value == 1) logout_window = -1;
+    if (value == 1 && logout_window >= 0) {
+        native[logout_window - LOCAL_APPS].pending_close = 0;
+        logout_window = -1;
+    }
 #endif
     if (code == KEY_LEFTALT || code == KEY_RIGHTALT) {
         unsigned bit = code == KEY_LEFTALT ? 1 : 2;
@@ -1841,6 +1882,7 @@ int main(int argc, char **argv)
     puts("yde ready. Enter in the serial console returns.");
     fflush(stdout);
     int running = 1, result = 0, repaint = 1;
+    int serial = STDIN_FILENO, after_cr = 0;
     while (running) {
         int visible;
         int changed = update_linux(&visible);
@@ -1862,7 +1904,7 @@ int main(int argc, char **argv)
 #endif
         if (repaint || changed) show();
         struct pollfd p[4] = {
-            { keyboard, POLLIN, 0 }, { mouse, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 },
+            { keyboard, POLLIN, 0 }, { mouse, POLLIN, 0 }, { serial, POLLIN, 0 },
             { out_fd, POLLIN, 0 }
         };
         int delay = u2 && u2_flash ? 180 : u2 && !menu && top_win() == TERM ? 540 : 1000;
@@ -1874,7 +1916,19 @@ int main(int argc, char **argv)
         }
         if (p[2].revents) {
             char c;
-            if (read(STDIN_FILENO, &c, 1) <= 0 || c == '\r' || c == '\n') break;
+            ssize_t n = read(serial, &c, 1);
+            if (n == 1) {
+                /* The serial tty already folds CRLF. Pipes may deliver it
+                 * as two records. Never confirm a discard with the LF. */
+                int enter = c == '\r' || (c == '\n' && !after_cr);
+                after_cr = c == '\r';
+                if (enter && request_exit() == ACT_EXIT) break;
+            } else if (!n) {
+                /* A tty reports Ctrl+D once. A closed pipe will report EOF
+                 * forever. Neither event authorizes a discard. */
+                after_cr = 0;
+                if ((p[2].revents & (POLLHUP | POLLERR)) || !isatty(serial)) serial = -1;
+            } else if (errno != EAGAIN && errno != EINTR) serial = -1;
         }
         if (p[3].revents) term_read();
         for (int i = 0; i < 2 && running; ++i) {
@@ -1888,12 +1942,8 @@ int main(int argc, char **argv)
                 continue;
             }
             if (action == ACT_NONE) continue;
-            if (action == ACT_EXIT) {
-#ifdef NATIVE_DESKTOP
-                if (close_next_window()) break;
-#endif
-                running = 0;
-            } else {
+            if (action == ACT_EXIT) running = 0;
+            else {
                 char *const *argv = windows;
 #ifndef NATIVE_DESKTOP
                 if (action == ACT_PLOT) argv = plot;
@@ -1906,8 +1956,8 @@ int main(int argc, char **argv)
     }
     release_input();
 #ifdef NATIVE_DESKTOP
-    /* Serial return or display failure: cap the wait for unresponsive
-     * clients, then let EOF wake remaining compositors. */
+    /* A normal logout has already closed the interactive windows.
+     * Bound cleanup after a display failure or a withdrawn client. */
     for (int i = 0; i < LINUX_APPS; ++i)
         if (guest[i].state == YDE_CONNECTED && !native[i].withdrawn) native_request_close(i);
     for (int pass = 0; pass < 100; ++pass) {
