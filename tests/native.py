@@ -679,6 +679,13 @@ def check_firefox_page(vm, direct, online=False):
             events = [msg for msg in lines if any(x in msg for x in
                       ("wl_surface@", "wl_callback@", "wl_buffer@"))]
             print("Post-frame attaches:", sum(".attach(" in msg for msg in events))
+            first_key = next((i for i, msg in enumerate(lines) if
+                              "wl_keyboard@" in msg and ".key(" in msg and ", 38, 1)" in msg), None)
+            if first_key is not None:
+                from collections import Counter
+                print("Buffer attaches per surface after first Ctrl+L",
+                      Counter(msg.split("wl_surface@", 1)[1].split(".", 1)[0]
+                              for msg in lines[first_key:] if "wl_surface@" in msg and ".attach(" in msg))
             last = max((i for i, msg in enumerate(lines) if "wl_keyboard@" in msg and
                         ".key(" in msg and ", 28, 1)" in msg), default=None)
             if last is not None:
@@ -716,7 +723,12 @@ def application(name, direct=False, online=False):
             # Do not change sandbox prefs or the distributed user profile.
             profile = "/home/desktop/" + ("test-profile" if direct else ".mozilla-usherb")
             vm.run(f"mkdir {profile} && echo created", "created")
-            for pref in ('"browser.preonboarding.enabled", false',
+            # Keep the offline keyboard probe independent of Mozilla's
+            # first-run background HTTPS tab. Only touch this disposable
+            # profile. Hosted navigation and the shipped defaults are unchanged.
+            local_prefs = ('"datareporting.policy.firstRunURL", ""',) if not online and not direct else ()
+            for pref in (*local_prefs,
+                         '"browser.preonboarding.enabled", false',
                          '"datareporting.healthreport.uploadEnabled", false',
                          '"telemetry.fog.test.localhost_port", -1',
                          '"termsofuse.bypassNotification", true',
@@ -936,6 +948,8 @@ if __name__ == "__main__":
                        "--bind /home /home --bind /home/guest /home/guest "
                        "-- /usr/bin/test -d /home/guest && echo VALVE-HOME-PASSED",
                        "VALVE-HOME-PASSED", timeout=80)
+                vm.run("desktopuser /usr/bin/mountns --steam-tmp /opt/audit/" + sys.argv[1],
+                       "guest private Steam tmp OK", timeout=80)
                 vm.run("desktopuser /opt/audit/" + sys.argv[1] + " " + args +
                        " --ro-bind /usr /usr --proc /proc --dev-bind /dev /dev --ro-bind /sys /sys"
                        " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)

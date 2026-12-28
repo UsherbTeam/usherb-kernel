@@ -278,7 +278,10 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
     /* desktopuser dropped inherited credentials and descriptors. Keep root's
      * session environment out of the child, including loader overrides. */
     char *env[] = {
-        "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=" DESKTOP_TMP,
+        /* desktop_prepare_launch has made /tmp private. Pressure Vessel
+         * already exports /tmp, so spelling TMPDIR with its backing path
+         * would ask Bubblewrap to bind the same directory inside itself. */
+        "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=/tmp",
         account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
         "XDG_RUNTIME_DIR=" DESKTOP_TMP, "XDG_SESSION_TYPE=x11", bus_env,

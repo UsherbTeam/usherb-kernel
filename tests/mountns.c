@@ -278,9 +278,49 @@ static void initial_tree(int proc, const struct stat *before)
     starts_with("/usr" ELF_FILE, "\177ELF");
 }
 
-int main(void)
+/* Run the real Steam Runtime helper after the same per-process /tmp
+   transition as the launcher. Ordinary desktopuser lacks this alias. */
+static void steam_tmp(char *helper)
+{
+    CHECK(!syscall(USHERB_PRIVATE_TMP));
+    struct stat logical, backing;
+    CHECK(!stat("/tmp", &logical) && !stat(DESKTOP_TMP, &backing));
+    CHECK(S_ISDIR(logical.st_mode) && logical.st_uid == DESKTOP_UID);
+    CHECK(logical.st_dev == backing.st_dev && logical.st_ino == backing.st_ino);
+    CHECK(!setenv("TMPDIR", "/tmp", 1));
+    char file[] = DESKTOP_TMP "/steam-tmp-XXXXXX";
+    int fd = mkstemp(file);
+    CHECK(fd >= 0 && !close(fd));
+    char visible[sizeof file + sizeof "/tmp/"];
+    snprintf(visible, sizeof visible, "/tmp/%s", strrchr(file, '/') + 1);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        char *probe[] = {helper, "--ro-bind", "/usr", "/usr",
+                         "--ro-bind-try", "/bin", "/bin",
+                         "--ro-bind-try", "/lib", "/lib",
+                         "--ro-bind-try", "/lib64", "/lib64",
+                         "--bind", "/proc", "/proc", "--bind", "/tmp", "/tmp",
+                         "--", "/usr/bin/test", "-f", visible, NULL};
+        execv(probe[0], probe);
+        perror("steam tmp exec");
+        _exit(127);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(!unlink(file));
+    CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("guest private Steam tmp OK");
+}
+
+int main(int argc, char **argv)
 {
     CHECK(getuid() == DESKTOP_UID);
+    if (argc == 3 && !strcmp(argv[1], "--steam-tmp")) {
+        steam_tmp(argv[2]);
+        return 0;
+    }
+    CHECK(argc == 1);
     CHECK(mount("tmpfs", "/tmp", "tmpfs", RESTRICTED, NULL) == -1 && errno == EPERM);
     int proc = dir("/proc"), pair[2];
     struct stat before;
