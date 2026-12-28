@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Exercise the Linux ABI used by Chromium's namespace sandbox from the
+ * actual unprivileged Valve container, before downloading the client.
+ * Covers credentials.cc, namespace_sandbox.cc and proc_util.cc. This
+ * checks process isolation. It is not a browser or login test. */
+#include <sched.h>
+#include <linux/capability.h>
+
+static void id_line(const char *path, const char *line)
+{
+    int fd = open(path, O_WRONLY);
+    CHECK(fd >= 0);
+    CHECK(write(fd, line, strlen(line)) == (long)strlen(line));
+    CHECK(!close(fd));
+}
+
+static void id_maps(void)
+{
+    id_line("/proc/self/setgroups", "deny");
+    id_line("/proc/self/gid_map", "1000 1000 1\n");
+    id_line("/proc/self/uid_map", "1000 1000 1\n");
+    CHECK(geteuid() == 1000 && getegid() == 1000);
+}
+
+static void caps(unsigned bits)
+{
+    struct __user_cap_header_struct h = {.version = _LINUX_CAPABILITY_VERSION_3};
+    struct __user_cap_data_struct d[2] = {{.permitted = bits, .effective = bits}};
+    CHECK(!syscall(SYS_capset, &h, d));
+    memset(d, 0xff, sizeof d);
+    CHECK(!syscall(SYS_capget, &h, d));
+    CHECK(d[0].permitted == bits && d[0].effective == bits && !d[1].effective);
+}
+
+static int empty_directory(void *unused)
+{
+    (void)unused;
+    if (syscall(SYS_chroot, "/proc/self/fdinfo/")) return 5;
+    return syscall(SYS_chdir, "/") ? 6 : 0;
+}
+
+static void sandbox_wait(pid_t p)
+{
+    int status;
+    CHECK(p > 1 && waitpid(p, &status, 0) == p && !status);
+}
+
+static int probe_user(void *unused)
+{
+    (void)unused;
+    id_maps();
+    caps(0);
+    CHECK(!syscall(SYS_unshare, CLONE_NEWUSER));
+    return 0;
+}
+
+static int probe_zygote(void *arg)
+{
+    int channel = *(int *)arg;
+    CHECK(getpid() == 1 && getppid() == 0);
+    id_maps();
+    CHECK(send(channel, "B", 1, MSG_NOSIGNAL) == 1);
+    int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat s;
+    CHECK(proc >= 0 && !syscall(SYS_newfstatat, proc, "self/task/", &s, 0));
+    CHECK(s.st_nlink == 3 && !syscall(SYS_unshare, CLONE_NEWUSER));
+    id_maps();
+    static unsigned char tls[32768] __attribute__((aligned(16)));
+    static unsigned char stack[65536] __attribute__((aligned(16)));
+    int flags = CLONE_FS | CLONE_VM | CLONE_VFORK | CLONE_SETTLS | SIGCHLD;
+    sandbox_wait(clone(empty_directory, stack + sizeof stack, flags, NULL, NULL, tls, NULL));
+    CHECK(access("/proc", F_OK) < 0 && access("/run/host", F_OK) < 0);
+    int files = openat(proc, "self/fd/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(files >= 0 && !syscall(SYS_newfstatat, files, "1", &s, 0));
+    CHECK(!S_ISDIR(s.st_mode) && !close(files));
+    CHECK(!syscall(SYS_newfstatat, proc, "self/task/", &s, 0) && s.st_nlink == 3);
+    CHECK(!close(proc));
+    caps(1u << CAP_SYS_ADMIN);
+    pid_t worker = fork();
+    CHECK(worker >= 0);
+    if (!worker) {
+        CHECK(getppid() == 1 && getpid() > 1 && access("/proc", F_OK) < 0);
+        pid_t nested = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+        CHECK(nested >= 0);
+        if (!nested) {
+            caps(0);
+            CHECK(getpid() == 1 && !getppid() && access("/usr", F_OK) < 0);
+            _exit(0);
+        }
+        sandbox_wait(nested);
+        CHECK(send(channel, "H", 1, MSG_NOSIGNAL) == 1);
+        _exit(0);
+    }
+    sandbox_wait(worker);
+    return 0;
+}
+
+static void probe_browser_sandbox(void)
+{
+    static unsigned char stack[65536] __attribute__((aligned(16)));
+    sandbox_wait(clone(probe_user, stack + sizeof stack, CLONE_NEWUSER | SIGCHLD, NULL));
+    int pair[2], yes = 1;
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    CHECK(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &yes, sizeof yes));
+    int flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD;
+    pid_t p = clone(probe_zygote, stack + sizeof stack, flags, &pair[1]);
+    CHECK(p > 1 && !close(pair[1]));
+    for (int i = 0; i < 2; ++i) {
+        char c;
+        struct iovec vec = {&c, 1};
+        union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct ucred))]; } buf;
+        struct msghdr m = {.msg_iov = &vec, .msg_iovlen = 1,
+                           .msg_control = buf.data, .msg_controllen = sizeof buf.data};
+        CHECK(recvmsg(pair[0], &m, 0) == 1 && c == "BH"[i]);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+        CHECK(cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
+              cm->cmsg_len == CMSG_LEN(sizeof(struct ucred)));
+        struct ucred u;
+        memcpy(&u, CMSG_DATA(cm), sizeof u);
+        CHECK(u.uid == 1000 && u.gid == 1000 && u.pid > 1);
+        CHECK(i ? u.pid != p : u.pid == p);
+    }
+    sandbox_wait(p);
+    CHECK(!close(pair[0]) && !access("/proc", F_OK));
+    static const char ok[] = "SteamRT user, PID, network, filesystem and credentials OK\n";
+    CHECK(write(1, ok, sizeof ok - 1) > 0);
+}

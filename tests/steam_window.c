@@ -125,6 +125,8 @@ static void helpers(void)
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }
 
+#include "browser_sandbox.inc"
+
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
 {
     CHECK(getuid() == 1000 && geteuid() == 1000);
@@ -188,6 +190,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     static const char link[] = "SteamRT aliases readable\n";
     CHECK(write(1, link, sizeof link - 1) > 0);
     shared_library();
+    probe_browser_sandbox();
     struct stat runtime;
     CHECK(run && !strcmp(run, "/run/user/1000"));
     CHECK(!syscall(SYS_newfstatat, AT_FDCWD, run, &runtime, 0));

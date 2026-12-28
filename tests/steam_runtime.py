@@ -151,7 +151,8 @@ def test(session, runtime_abi):
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
                     "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
                     "SteamRT 25 MiB dlopen, alias and private BSS OK",
-                    "SteamRT private XDG runtime directory OK")):
+                    "SteamRT private XDG runtime directory OK",
+                    "SteamRT user, PID, network, filesystem and credentials OK")):
                 raise AssertionError("Container display or pixel check missing")
         finally:
             trace = Path("trace.bin").read_bytes()
