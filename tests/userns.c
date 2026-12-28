@@ -390,9 +390,96 @@ static void mapped_self(const char *path)
     wait_ok(pid);
 }
 
+static int is_reaper(void)
+{
+    int flag = -1;
+    CHECK(!prctl(PR_GET_CHILD_SUBREAPER, &flag, 0, 0, 0));
+    return flag;
+}
+
+static void *set_reaper(void *unused)
+{
+    (void)unused;
+    CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 7, 0, 0, 0));
+    return NULL;
+}
+
+/* Model pv-adverb: one supervisor, an intermediate launcher, and its
+   worker. Gate each transition with pipes, never a timing assumption. */
+static void reaper_test(const char *self)
+{
+    CHECK(is_reaper() == 0);
+    CHECK(prctl(PR_GET_CHILD_SUBREAPER, NULL, 0, 0, 0) < 0 && errno == EFAULT);
+    pthread_t helper;
+    CHECK(!pthread_create(&helper, NULL, set_reaper, NULL));
+    CHECK(!pthread_join(helper, NULL) && is_reaper() == 1);
+    pid_t supervisor = getpid(), probe = fork();
+    CHECK(probe >= 0);
+    if (!probe) {
+        CHECK(!is_reaper());
+        CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0));
+        execl(self, self, "--reaper-exec", (char *)NULL);
+        _exit(127);
+    }
+    wait_ok(probe);
+    int status, gate[2], ready[2];
+    CHECK(!pipe2(gate, O_CLOEXEC) && !pipe2(ready, O_CLOEXEC));
+    pid_t launcher = fork(), worker;
+    CHECK(launcher >= 0);
+    char c;
+    if (!launcher) {
+        CHECK(!is_reaper());
+        worker = fork();
+        CHECK(worker >= 0);
+        if (!worker) {
+            /* The supervisor releases the worker only after adoption. */
+            close(gate[1]);
+            close(ready[0]);
+            close(ready[1]);
+            CHECK(read(gate[0], &c, 1) == 1);
+            CHECK(getppid() == supervisor);
+            _exit(42);
+        }
+        CHECK(write(ready[1], &worker, sizeof worker) == sizeof worker);
+        _exit(0);
+    }
+    close(gate[0]);
+    close(ready[1]);
+    CHECK(read(ready[0], &worker, sizeof worker) == sizeof worker);
+    wait_ok(launcher);
+    CHECK(waitpid(worker, &status, WNOHANG) == 0);
+    CHECK(write(gate[1], "x", 1) == 1);
+    CHECK(waitpid(-1, &status, 0) == worker && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    CHECK(waitpid(worker, &status, WNOHANG) == -1 && errno == ECHILD);
+    close(gate[1]);
+    close(ready[0]);
+#ifdef __x86_64__
+    /* Transfer an already-exited grandchild, including its wait status. */
+    launcher = fork();
+    CHECK(launcher >= 0);
+    if (!launcher) {
+        worker = fork();
+        CHECK(worker >= 0);
+        if (!worker) _exit(43);
+        siginfo_t info;
+        CHECK(!waitid(P_PID, worker, &info, WEXITED | WNOWAIT) && info.si_pid == worker);
+        _exit(0);
+    }
+    wait_ok(launcher);
+    CHECK(waitpid(-1, &status, WNOHANG) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 43);
+    CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+#endif
+    CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) && !is_reaper());
+    printf("guest subreaper %zu OK\n", 8 * sizeof(void *));
+}
+
 int main(int argc, char **argv)
 {
     CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1);
+    if (argc == 2 && !strcmp(argv[1], "--reaper-exec")) {
+        CHECK(is_reaper() == 1);
+        return 0;
+    }
     if (argc == 2 || argc == 3) {
         int nonroot = !strcmp(argv[1], "--nonroot");
         CHECK(argc == (nonroot ? 3 : 2));
@@ -408,6 +495,7 @@ int main(int argc, char **argv)
         return 0;
     }
     CHECK(argc == 1);
+    reaper_test(argv[0]);
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     root_view();
     CHECK(unshare(CLONE_NEWNS) == -1 && errno == EPERM);

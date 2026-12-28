@@ -17,7 +17,9 @@ gcc -O2 -Wall -Wextra tests/svga_gl.c -lm -o build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest --icon build/steam.png
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
-gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
+xflags=()
+if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 ]]; then xflags+=(-DNATIVE_DIAGNOSTICS); fi
+gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/guest_interp.c -o build/guest_interp
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -pthread tests/guest_hardlinks.c -o build/guest_hardlinks
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/mountns.c -o build/mountns

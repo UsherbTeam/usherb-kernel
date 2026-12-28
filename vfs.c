@@ -44,7 +44,7 @@ enum kind {
     PACKAGE_NODE, FB_NODE, INPUT_NODE, SHM_NODE, SOCKET_NODE, EPOLL_NODE, EVENT_NODE, PROC_NODE, INET_NODE,
     RENDER_NODE, SIGNAL_NODE, NS_NODE, INOTIFY_NODE,
 #ifdef NATIVE_DESKTOP
-    SYSFS_NODE,
+    SYSFS_NODE, SOCKET_PATH_NODE,
 #endif
 };
 enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32, RDNORM = 64, WRNORM = 256,
@@ -306,6 +306,7 @@ static int may_change(const char *p)
 static int may_change(const char *p) { (void)p; return 1; }
 #endif
 
+static int resolve_socket(const char *arg, char *out);
 #include "ipc.inc"
 #ifdef NATIVE_DESKTOP
 #include "signalfd.inc"
@@ -327,6 +328,7 @@ static int m_inspect(const char *, size_t *);
 static int file_readable(struct file *f)
 {
     if (!f) return -EBADF;
+    if (f->flags & PATH_ONLY) return -EBADF;
     if ((f->flags & 3) == 1) return 0;
 #ifdef NATIVE_DESKTOP
     if (f->kind == INOTIFY_NODE) return table->notify[f->device].pending != 0;
@@ -347,7 +349,7 @@ int vfs_readable(int fd) { return file_readable(get(fd)); }
 
 static short file_poll(struct file *f, short events)
 {
-    if (!f) return NVAL;
+    if (!f || (f->flags & PATH_ONLY)) return NVAL;
     /* Adapted from Linux v6.8 fs/pipe.c, pipe_poll (GPL-2.0-only).
        An empty pipe with no writers signals HUP, not readable data. */
     if (f->kind == PIPE_NODE) {
@@ -663,6 +665,7 @@ static int control(int fd, int cmd, int arg)
     case 1032: return f->kind == PIPE_NODE ? PIPE_SIZE : -EINVAL; /* F_GETPIPE_SZ */
     case 3: return f->flags;
     case 4:
+        if (f->flags & PATH_ONLY) return -EBADF;
         f->flags = (f->flags & ~(APPEND | NONBLOCK)) | (arg & (APPEND | NONBLOCK));
         return 0;
     default: return -EINVAL;
@@ -1131,8 +1134,26 @@ static int inspect(const char *path, size_t *size)
 }
 
 #ifdef NATIVE_DESKTOP
+/* A bound socket name is a VFS object, distinct from a live endpoint.
+   Permit metadata-only access to the caller's own desktop names. */
+static int socket_path_allowed(const char *p)
+{
+    struct binding *b = bound_name(p);
+    return b && b->uid == process_uid() && desktop_tree(p);
+}
 #include "mounts.inc"
 #endif
+
+/* A pathname socket needs search permission through the same tree as
+   openat, but connecting is not program execution (including on noexec). */
+static int resolve_socket(const char *arg, char *out)
+{
+    TRY(resolve(CWD, arg, out, 0));
+#ifdef NATIVE_DESKTOP
+    if (m_ram(out)) return -EACCES;
+#endif
+    return 0;
+}
 
 int vfs_resolve(const char *arg, char *out)
 {
@@ -1203,6 +1224,14 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
     int type = inspect(p, &size);
 #ifdef NATIVE_DESKTOP
     if (sysfs_tree(p) && (flags & (3 | TRUNC | CREATE))) return -EROFS;
+    if (type == SOCKET_NODE && (flags & PATH_ONLY)) {
+        if (!socket_path_allowed(p)) return -EACCES;
+        if (flags & DIRECTORY) return -ENOTDIR;
+        /* No f->socket, no endpoint reference. Standard fd setup below
+           preserves the owning mount identity for /proc/self/fd/N. */
+        type = SOCKET_PATH_NODE;
+        flags &= PATH_ONLY | NOFOLLOW | CLOEXEC;
+    }
     if (type == LINK_NODE) {
         /* Linux open(2): O_PATH|O_NOFOLLOW obtains a handle to the
            symlink, without looking up or opening its target. Restrict
@@ -1454,8 +1483,8 @@ static long transfer(int fd, char *buf, size_t count, int writing)
 #ifdef NATIVE_DESKTOP
     if (m_ram(f->path)) return m_io(f, buf, count, writing);
     if (f->kind == SYSFS_NODE) return writing ? -EROFS : sysfs_read(f, buf, count);
-    if ((f->kind == DIR_NODE || f->kind == LINK_NODE) && (f->flags & PATH_ONLY))
-        return -EBADF;
+    if ((f->kind == DIR_NODE || f->kind == LINK_NODE || f->kind == SOCKET_PATH_NODE) &&
+        (f->flags & PATH_ONLY)) return -EBADF;
     if (f->kind == INOTIFY_NODE) {
         struct vector v = {(unsigned long)buf, count};
         return writing ? -EBADF : notify_read(f, &v, 1, count);
@@ -1631,7 +1660,7 @@ static long seek(int fd, long offset, int whence)
 {
     struct file *f = get(fd);
     if (!f) return -EBADF;
-    if (f->kind == LINK_NODE && (f->flags & PATH_ONLY)) return -EBADF;
+    if (f->flags & PATH_ONLY) return -EBADF;
     if (f->kind == NULL_NODE || f->kind == URANDOM_NODE) return 0;
     if (unseekable(f)) return -ESPIPE;
     if (proc_stale(f)) return -ENOENT;
@@ -2535,6 +2564,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         }
         struct binding *bound = bound_name(path);
         if (bound && process_uid() && bound->uid != process_uid()) return -EACCES;
+        /* Keep a pinned name or bind mount from silently following a
+           different listener when the original path is replaced. */
+        if (bound && home_busy(path, NULL)) return -EBUSY;
         if (home_path(path) && !bound) {
             if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
             return home_remove(path, nr == 84 || (nr == 263 && c));

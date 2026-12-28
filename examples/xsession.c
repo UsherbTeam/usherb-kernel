@@ -131,6 +131,81 @@ static int input(Display *d, int fd)
     return 0;
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+/* Only classify window properties in the disposable test image. Never
+   print arbitrary titles, X property bytes, image data or QR contents. */
+static int login_title(Display *d, Window w, Atom atom)
+{
+    Atom type;
+    int format;
+    unsigned long n, left;
+    unsigned char *data = NULL;
+    int matched = 0;
+    if (XGetWindowProperty(d, w, atom, 0, 64, False, AnyPropertyType, &type,
+                           &format, &n, &left, &data) == Success &&
+        format == 8 && data && !left && strlen((char *)data) == n) {
+        const char *names[] = {"Sign in to Steam", "Steam Login", "Steam - Sign In",
+                               "Steam Sign In", "Log in to Steam"};
+        for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i)
+            if (!strcasecmp((char *)data, names[i])) matched = 1;
+    }
+    if (data) XFree(data);
+    return matched;
+}
+
+static int (*old_x_error)(Display *, XErrorEvent *);
+static int stale_window(Display *d, XErrorEvent *e)
+{
+    /* A transient popup may go away between QueryTree and GetProperty. */
+    return e->error_code == BadWindow ? 0 : old_x_error(d, e);
+}
+
+static void observe_steam_windows(Display *d, const struct desktop_surface *surface)
+{
+    static Window previous;
+    static unsigned seen;
+    static long last = -1;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) || last == now.tv_sec) return;
+    last = now.tv_sec;
+    Window root = DefaultRootWindow(d), p, r, *children = NULL, found = None;
+    unsigned count = 0;
+    Atom title = XInternAtom(d, "_NET_WM_NAME", False);
+    old_x_error = XSetErrorHandler(stale_window);
+    if (XQueryTree(d, root, &r, &p, &children, &count)) {
+        for (unsigned i = 0; i < count; ++i) {
+            Window w = children[i];
+            XWindowAttributes a;
+            if (!XGetWindowAttributes(d, w, &a) || a.map_state != IsViewable ||
+                a.class != InputOutput || a.width < 450 || a.height < 270) continue;
+            if (!login_title(d, w, title) && !login_title(d, w, XA_WM_NAME)) continue;
+            /* Reject empty surfaces and the 400x129 bootstrap updater. */
+            unsigned light = 0, dark = 0, blue = 0;
+            int x0 = a.x < 0 ? 0 : a.x, y0 = a.y < 0 ? 0 : a.y;
+            for (int y = y0; y < DESKTOP_H && y < a.y + a.height; y += 2)
+                for (int x = x0; x < DESKTOP_W && x < a.x + a.width; x += 2) {
+                    unsigned rgb = surface->pixels[y * DESKTOP_W + x];
+                    unsigned red = rgb >> 16 & 255, green = rgb >> 8 & 255, b = rgb & 255;
+                    light += red > 180 && green > 180 && b > 180;
+                    dark += red < 80 && green < 90 && b < 110;
+                    blue += b > 155 && b > red + 70;
+                }
+            if (light >= 80 && dark >= 6000 && blue >= 400) {
+                found = w;
+                if (previous != w) seen = 0;
+                if (++seen == 3)
+                    fprintf(stderr, "X11 Steam sign-in title and painted window %dx%d\n", a.width, a.height);
+                break;
+            }
+        }
+    }
+    previous = found;
+    if (children) XFree(children);
+    XSync(d, False);
+    XSetErrorHandler(old_x_error);
+}
+#endif
+
 static int mirror(Display *d, struct desktop_surface *s)
 {
     Window root = DefaultRootWindow(d);
@@ -262,6 +337,9 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
                 idle = 0;
                 if (damage) XDamageSubtract(d, damage, None, None);
                 if (mirror(d, s)) { result = 1; break; }
+#ifdef NATIVE_DIAGNOSTICS
+                if (steam && s->sequence) observe_steam_windows(d, s);
+#endif
             }
         }
         struct pollfd p = {fd, POLLIN, 0};

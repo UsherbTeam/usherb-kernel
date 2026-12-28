@@ -95,6 +95,16 @@ static long desktop_prctl(unsigned op, word b, word c, word d, word e)
         runtime_set_dumpable(b);
         return 0;
     }
+    if (op == 36) { /* PR_SET_CHILD_SUBREAPER */
+        protection[current.leader].subreaper = !!b;
+        return 0;
+    }
+    if (op == 37) { /* PR_GET_CHILD_SUBREAPER, int on both ABIs */
+        if (!user_writable(b, sizeof(int))) return -14;
+        int value = protection[current.leader].subreaper;
+        memcpy((void *)b, &value, sizeof value);
+        return 0;
+    }
     if (op == 23 || op == 24) return cap_bound(op, b);
     if (process_uid() != DESKTOP_UID)
         return vfs_call(157, op, b, c, d, e, 0);

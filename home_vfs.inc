@@ -106,7 +106,7 @@ static int home_move(long nr, unsigned long a, unsigned long b, unsigned long c,
     /* home_rename also rejects moving linked subtrees across ownership domains. */
     if (bound_name(dest) || home_busy(dest, NULL)) return -EBUSY;
     for (unsigned i = 0; i < NSOCK; ++i)
-        if (ipc->bindings[i].owner && beneath(ipc->bindings[i].path, old)) return -EBUSY;
+        if (ipc->bindings[i].path[0] && beneath(ipc->bindings[i].path, old)) return -EBUSY;
     /* A private cwd with a different logical name cannot follow a
        rename of its backing directory or any of that directory's parents. */
     if (m_active)

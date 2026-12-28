@@ -841,7 +841,7 @@ static int socket_path(unsigned long addr, unsigned len, struct unix_key *key)
     while (n < sizeof un.sun_path && un.sun_path[n]) ++n;
     if (n == sizeof un.sun_path) return -ENAMETOOLONG;
     char path[PATH];
-    TRY(vfs_resolve(un.sun_path, path));
+    TRY(resolve_socket(un.sun_path, path));
     n = strlen(path) + 1;
     if (n > UNIX_PATH) return -ENAMETOOLONG;
     key->len = n;

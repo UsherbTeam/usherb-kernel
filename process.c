@@ -82,7 +82,7 @@ static unsigned task_end = 1;
 static unsigned char desktop_user[SLOTS];
 /* Kept outside the assembly-visible task records. The creating thread,
  * not necessarily its leader, owns PR_SET_PDEATHSIG notification. */
-static struct { int creator; unsigned char signal, no_new_privs; } protection[SLOTS];
+static struct { int creator; unsigned char signal, no_new_privs, subreaper; } protection[SLOTS];
 int process_uid_at(unsigned slot)
 {
     return desktop_user[tasks[slot].leader] ? DESKTOP_UID : 0;
@@ -222,6 +222,9 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
     inherit_identity(slot, leader);
     protection[slot].creator = slot == leader ? current.pid : protection[current.leader].creator;
     protection[slot].signal = 0;
+    /* This prctl flag belongs to the thread group. Fork starts with it
+       clear, clone threads use the leader, and exec leaves it intact. */
+    protection[slot].subreaper = 0;
     protection[slot].no_new_privs = protection[active].no_new_privs;
 #endif
     save_fx(t);
@@ -357,6 +360,9 @@ static struct child_info child_info(unsigned slot, int status)
     return info;
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option);
+#endif
 static long send_signal(int target, unsigned sig);
 
 static void parent_exiting(unsigned group, int tid)
@@ -377,6 +383,17 @@ static void parent_exiting(unsigned group, int tid)
  * process remain owned by the caller, which must be the group leader. */
 void process_exec_commit(void)
 {
+#ifdef NATIVE_DIAGNOSTICS
+    /* Fixed numeric classes only. Never log argv, environment or paths. */
+    const char *name = executable;
+    for (const char *q = name; *q; ++q) if (*q == '/') name = q + 1;
+    static const char *const classes[] = {
+        "steam", "srt-bwrap", "pv-adverb", "pressure-vessel-wrap", "steamwebhelper",
+        "steam-runtime-launcher-service", "ldconfig"
+    };
+    for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i)
+        if (!strcmp(name, classes[i])) diagnostic(current.pid, 0x7ff7, 0, i + 1);
+#endif
     for (unsigned i = 1; i < task_end; ++i) {
         if (i == active || !live(i) || tasks[i].leader != active) continue;
         parent_exiting(active, tasks[i].pid);
@@ -392,6 +409,28 @@ static void notify_parent(const struct task *t)
 {
     struct child_info info = child_info((unsigned)(t - tasks), t->status);
     runtime_queue_child(t->parent, &info);
+}
+
+/* Linux child subreapers, as used by Steam Runtime's process manager.
+   There is one PID namespace. The ancestor chain is made of group
+   leaders even when the last thread alive is not itself the leader. */
+static unsigned adoption_parent(unsigned dying, int *tid)
+{
+    for (unsigned p = tasks[dying].parent; p && group_live(p); p = tasks[p].parent) {
+        if (!protection[p].subreaper) continue;
+        if (live(p)) {
+            *tid = tasks[p].pid;
+            return p;
+        }
+        for (unsigned i = 1; i < task_end; ++i) {
+            if (live(i) && tasks[i].leader == p) {
+                *tid = tasks[i].pid;
+                return p;
+            }
+        }
+    }
+    *tid = tasks[0].pid;
+    return 0;
 }
 #endif
 
@@ -423,11 +462,30 @@ static void finish(int status)
 #endif
         machine_halt();
     }
+#ifdef NATIVE_DESKTOP
+    int parent_tid;
+    unsigned reaper = adoption_parent(leader, &parent_tid);
+#else
+    unsigned reaper = 0;
+#endif
     for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (t->state == FREE) continue;
         if (i != leader && t->leader == leader) t->state = FREE;
-        else if (t->leader == i && t->parent == leader) t->parent = 0;
+        else if (t->leader == i && t->parent == leader) {
+            t->parent = reaper;
+#ifdef NATIVE_DESKTOP
+            if (t->state == ZOMBIE) {
+                /* Its resources were already released at exit. Transfer
+                   the pending wait status and report it to the new parent. */
+                t->changed = 1;
+                notify_parent(t);
+                if (runtime_no_zombie(reaper)) t->state = FREE;
+            } else {
+                protection[i].creator = parent_tid;
+            }
+#endif
+        }
     }
     owner.group = runtime_pgid();
     owner.status = status;
@@ -1310,13 +1368,19 @@ void task_tick(struct regs *r)
 /* QEMU debugcon. No buffers, file names or addresses are exported. */
 static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
-    static unsigned calls, launches;
+    static unsigned calls, launches, setup_errors, stages;
+    if (nr == 0x7ff7) {
+        if (stages++ >= 512) return;
+    }
     if (calls < 300000) ++calls;
     else {
         /* Large downloads can fill the trace before the updater execs
          * its replacement. Keep a small, bounded tail for child startup,
          * failed allocation sizes and resource errors. No addresses. */
-        if (nr != 59 && nr != 322 && nr != 56 && nr != 435 &&
+        int setup = status < 0 && status >= -4095 &&
+                    (nr == 157 || nr == 317 || nr == 272 || nr == 308 ||
+                     nr == 155 || nr == 165 || nr == 442 || nr == 166);
+        if (!setup && nr != 0x7ff7 && nr != 59 && nr != 322 && nr != 56 && nr != 435 &&
             nr != (0x8000 | 11) && nr != (0x8000 | 358) &&
             nr != (0x8000 | 120) && nr != (0x8000 | 435) &&
             nr != 0x7ff8 && nr != 0x7ff9 &&
@@ -1324,9 +1388,10 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
             !((nr == 285 || nr == 77 || nr == 25 || nr == 319 || nr == 9) &&
               status < 0 && status >= -4095))
             return;
-        if (launches >= 2048) return;
-        ++launches;
-        if (nr != 0x7ff8 && nr != 0x7ff9) option = 0;
+        if (setup) {
+            if (setup_errors++ >= 512) return;
+        } else if (nr != 0x7ff7 && launches++ >= 2048) return;
+        if (nr != 0x7ff7 && nr != 0x7ff8 && nr != 0x7ff9 && nr != 157) option = 0;
     }
     uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
     for (unsigned i = 0; i < sizeof(record); ++i)

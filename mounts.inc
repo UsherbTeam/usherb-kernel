@@ -390,6 +390,7 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
         if (kind < 0) return kind;
         if ((type == DIR_NODE) != (kind == DIR_NODE)) return -ENOTDIR;
         if (kind == LINK_NODE || kind == NS_NODE || kind == SHM_NODE) return -EOPNOTSUPP;
+        if (kind == SOCKET_NODE && !socket_path_allowed(source)) return -EACCES;
         for (unsigned i = 0; i < M_CAP; ++i) {
             struct m_entry *other = &t->mounts[i];
             if (other->id && !EQ(other->dst, from) && m_inside(other->dst, from))

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -278,6 +279,72 @@ static void initial_tree(int proc, const struct stat *before)
     starts_with("/usr" ELF_FILE, "\177ELF");
 }
 
+/* A real pathname listener, never an abstract fallback. The client
+   sees exactly the one socket bind under an otherwise private /tmp. */
+#define ORIGINAL "/tmp/usherb-listener"
+#define INSIDE "/tmp/.X11-unix/X42"
+#define NEIGHBOUR "/tmp/usherb-neighbour"
+
+static void socket_client(void)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = INSIDE};
+    struct stat st;
+    CHECK(!stat(INSIDE, &st) && S_ISSOCK(st.st_mode));
+    CHECK(stat(NEIGHBOUR, &st) < 0 && errno == ENOENT);
+    CHECK(stat(ORIGINAL, &st) < 0 && errno == ENOENT);
+    CHECK(unlink(INSIDE) < 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0 && !connect(fd, (struct sockaddr *)&addr, sizeof addr));
+    CHECK(write(fd, "X", 1) == 1 && !close(fd));
+}
+
+/* Run both the Ubuntu and Steam Runtime copies of bwrap. The O_PATH
+   descriptors must never act like a reference to the listening endpoint. */
+static void bind_socket(char *helper)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = ORIGINAL};
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(listener >= 0 && !bind(listener, (struct sockaddr *)&addr, sizeof addr));
+    CHECK(!listen(listener, 2));
+    write_all(NEIGHBOUR, "private", O_CREAT | O_EXCL);
+    int fd = open(ORIGINAL, O_PATH | O_CLOEXEC);
+    CHECK(fd >= 0);
+    struct stat a, b;
+    CHECK(!stat(ORIGINAL, &a) && S_ISSOCK(a.st_mode));
+    CHECK(!fstat(fd, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino);
+    CHECK(!fstatat(fd, "", &b, AT_EMPTY_PATH) && S_ISSOCK(b.st_mode));
+    CHECK(fcntl(fd, F_GETFL) == O_PATH && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    char c;
+    CHECK(read(fd, &c, 1) == -1 && errno == EBADF);
+    CHECK(write(fd, "Y", 1) == -1 && errno == EBADF);
+    CHECK(lseek(fd, 0, SEEK_SET) == -1 && errno == EBADF);
+    CHECK(open(ORIGINAL, O_PATH | O_DIRECTORY) < 0 && errno == ENOTDIR);
+    CHECK(open(ORIGINAL, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(unlink(ORIGINAL) < 0 && errno == EBUSY);
+    int copy = dup(fd);
+    CHECK(copy >= 0 && !close(fd) && !close(copy));
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        execl(helper, helper, "--ro-bind", "/usr", "/usr",
+              "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib",
+              "--ro-bind-try", "/lib64", "/lib64", "--bind", "/proc", "/proc",
+              "--tmpfs", "/tmp", "--dir", "/tmp/.X11-unix",
+              "--ro-bind", ORIGINAL, INSIDE,
+              "--", "/usr/bin/mountns", "--socket-client", (char *)NULL);
+        perror("bwrap pathname socket");
+        _exit(127);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    int peer = accept(listener, NULL, NULL);
+    CHECK(peer >= 0 && read(peer, &c, 1) == 1 && c == 'X');
+    CHECK(!close(peer) && !close(listener));
+    CHECK(!unlink(ORIGINAL) && !unlink(NEIGHBOUR));
+    puts("guest private X11 socket bind OK");
+}
+
 /* Run the real Steam Runtime helper after the same per-process /tmp
    transition as the launcher. Ordinary desktopuser lacks this alias. */
 static void steam_tmp(char *helper)
@@ -310,11 +377,16 @@ static void steam_tmp(char *helper)
     CHECK(waitpid(pid, &status, 0) == pid);
     CHECK(!unlink(file));
     CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
+    bind_socket(helper);
     puts("guest private Steam tmp OK");
 }
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--socket-client")) {
+        socket_client();
+        return 0;
+    }
     CHECK(getuid() == DESKTOP_UID);
     if (argc == 3 && !strcmp(argv[1], "--steam-tmp")) {
         steam_tmp(argv[2]);

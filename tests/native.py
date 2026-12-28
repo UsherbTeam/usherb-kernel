@@ -245,6 +245,19 @@ def steam_start_count(data):
     return len(re.findall(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)", data))
 
 
+def steam_issue(line):
+    """Emit bounded diagnostics from the empty account test only.
+    Reject arbitrary URLs, command lines and possible credential material."""
+    import re
+    line = re.sub(r"^\[[0-9+:\- ]+\]\s*", "", line)
+    if re.search(r"(?i)token|cookie|login|password|credential|sessionid|authorization|://|[?=&]|[A-Za-z0-9_-]{40}", line):
+        return None
+    if not re.match(r"^(?:bwrap:|pv-adverb\[|pressure-vessel-|srt-|steamwebhelper\[|ReexecSteamLinux:|"
+                    r"/[\w./+-]+: |[\w.+-]+: error while loading shared libraries:)", line):
+        return None
+    return "".join(c for c in line if " " <= c <= "~")[:300]
+
+
 def steam_disk_logs(disk):
     """Inspect only the private, freshly generated test Home, using its guest VFS.
     SteamRT may move all output to its own files after starting srt-logger.
@@ -263,22 +276,11 @@ def steam_disk_logs(disk):
                 command = f"desktopuser /usr/bin/tail -c 65536 {path}\n"
                 vm.process.stdin.write(command.encode("ascii"))
                 vm.process.stdin.flush()
-                out = vm.expect(timeout=60)
+                out = vm.expect(timeout=60, sensitive=True)
             lines = out.splitlines()[1:-1]
             records[name] = steam_start_count("\n".join(lines).encode())
-            hits = [line[:220] for line in lines if any(word in line.lower() for word in
-                    ("steam client launched with:", "reexecsteamlinux", "command not found",
-                     "pressure-vessel", "bwrap:", "error while loading", "failed to exec",
-                     "fatal:", "permission denied", "not permitted", "cannot open",
-                     "failed to create", "unshare", "sandbox", "not supported",
-                     "srt-", "launcher-service", "dbus", "d-bus", "steamwebhelper",
-                     "not implemented", "no such file", "cannot", "exit status"))]
             print("Steam log", name, "amd64 launches", records[name])
-            errors = [line for line in lines if any(word in line.lower() for word in
-                      ("fatal:", ": e: ", "reexecsteamlinux", "unable to", "steamwebhelper",
-                       "segmentation fault", "assertion failed", "symbol lookup error"))]
-            for line in errors[-12:]:
-                print("Steam diagnostic", line[:500])
+            hits = [msg for line in lines if (msg := steam_issue(line))]
             for line in hits[-24:]:
                 print("Steam runtime", line)
     return records
@@ -287,19 +289,18 @@ def steam_disk_logs(disk):
 def observe_steam(vm, download=False, reuse=False):
     """No personal profile, account or stored client files in this VM."""
     import struct
-    if download:
-        # Exercise the same F3 path as the user on a disposable disk.
+    if download or reuse:
+        # Both boots need a live X server and the same desktop environment.
         # No account data or simulated keyboard input inside the client.
         from xdesktop import launch
         log, _, _ = launch(vm, 4)
     else:
-        cmd = "steam-probe --run" if reuse else "desktopuser --lib32 /opt/audit/steam"
+        cmd = "desktopuser --lib32 /opt/audit/steam"
         vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
         vm.process.stdin.flush()
         log = bytearray()
     offset = 0
     captured = False
-    next_frame = 0
     deadline = time.monotonic() + (300 if download else (160 if reuse else 45))
     watching = False
     client_started = False
@@ -307,15 +308,10 @@ def observe_steam(vm, download=False, reuse=False):
     while time.monotonic() < deadline:
         if monitor is not None:
             monitor.sample(log)
-        if download and b"X11 mapped window" in log and time.monotonic() > next_frame:
-            # The updater and sign-in UI are different stages. A mapped
-            # window by itself is not proof of login.
-            if not captured:
-                save_frame(vm, "native-steam-first")
-                captured = True
-            if b"Starting Valve client on Usherb" in log:
-                save_frame(vm, "native-steam-client")
-            next_frame = time.monotonic() + 45
+        if (download or reuse) and b"X11 mapped window" in log:
+            captured = True
+        if b"X11 Steam sign-in title and painted window " in log:
+            break
         if not select.select([vm.process.stdout], [], [], .25)[0]:
             continue
         data = os.read(vm.process.stdout.fileno(), 8192)
@@ -333,11 +329,8 @@ def observe_steam(vm, download=False, reuse=False):
             # The latter can download a second update before starting CEF.
             client_started = True
             deadline = max(deadline, time.monotonic() + 1200)
-        if log.endswith(PROMPT) or (download and b"native exit /usr/bin/steam status=" in log):
+        if log.endswith(PROMPT) or ((download or reuse) and b"native exit /usr/bin/steam status=" in log):
             break
-    print(log[:5000].decode("ascii", "replace"), flush=True)
-    if len(log) > 5000:
-        print("End of updater output", log[max(5000, len(log)-3400):].decode("ascii", "replace"))
     if download:
         import re
         progress = re.findall(rb"Downloading update \(([0-9,]+) of ([0-9,]+) KB\)", log)
@@ -347,7 +340,7 @@ def observe_steam(vm, download=False, reuse=False):
         print("Steam updater observed install:", b"Installing update" in log)
         print("Steam updater reported completion:", b"Update complete" in log)
         print("Steam desktop wait status:", re.findall(rb"native exit /usr/bin/steam status=([0-9]+)", log))
-        print("Steam X11 surface captured:", captured)
+        print("Steam X11 surface observed:", captured)
         if not captured:
             raise AssertionError("No Steam updater window with nonuniform pixels")
         for code in re.findall(rb"native exit /usr/bin/steam status=([0-9]+)", log):
@@ -365,13 +358,14 @@ def observe_steam(vm, download=False, reuse=False):
         launches = steam_start_count(log)
         print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
-            if line.startswith((b"steam-probe:", b"steam:", b"FATAL:", b"Starting Valve ",
-                                b"X11 mapped window", b"Steam requested restart", b"User fault",
-                                b"ReexecSteamLinux", b"ReexecToLauncher", b"free():",
-                                b"pressure-vessel", b"environment: line", b"bwrap:")):
-                print("Steam stage", line[:220].decode("ascii", "replace"), flush=True)
-    suffix = "cached" if reuse else "download" if download else "probe"
-    save_frame(vm, "native-steam-" + suffix)
+            if re.fullmatch(rb"(?:X11 mapped window|X11 Steam sign-in title and painted window) [0-9]+x[0-9]+", line):
+                print("Steam stage", line.decode())
+            elif line.startswith((b"User fault vector", b"X11 local peer verified", b"X11 server and pixel readback OK")):
+                print("Steam stage", line[:120].decode("ascii", "replace"))
+            elif msg := steam_issue(line.decode("ascii", "replace")):
+                print("Steam stage", msg)
+        if b"X11 local peer verified" not in log or b"X11 server and pixel readback OK" not in log:
+            raise AssertionError("Steam requires an authenticated local X11 display on both boots")
     # Only the probe fetches the installer. The updater itself always checks
     # for updates, so 'Downloading manifest' is expected even with no NIC.
     if reuse:
@@ -412,7 +406,17 @@ def observe_steam(vm, download=False, reuse=False):
           struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]) if nr == 0x7ff8][-16:])
     if time.monotonic() >= deadline:
         scheduler_snapshot(vm)
-    print("Steam UI and login: UNCONFIRMED")
+    events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
+    stages = [(p, kind) for p, nr, status, kind in events if nr == 0x7ff7]
+    print("Steam exec classes (pid, class)", stages[-48:])
+    print("Runtime setup failures", [(p, nr, status, opt) for p, nr, status, opt in events
+          if nr in (157, 317, 272, 308, 155, 165, 442, 166) and -4096 < status < 0][-24:])
+    signin = (any(kind == 5 for _, kind in stages) and
+              b"X11 Steam sign-in title and painted window " in log)
+    print("Steam webhelper executed and painted sign-in window observed:", signin)
+    if download and not signin:
+        print("::warning::Steam sign-in window not confirmed by the live guest.")
+    print("Steam account login and library games: UNTESTED")
     if download or reuse:
         if b"FATAL: Steam cannot run." in log or b"Fatal Assertion Failed" in log:
             raise AssertionError("Steam reported a fatal initialization failure")
@@ -1000,6 +1004,8 @@ if __name__ == "__main__":
                        "--ro-bind /sys /sys --tmpfs /tmp --dir /run/pressure-vessel --symlink usr/bin /bin "
                        "-- /bin/test -d /run/pressure-vessel && echo BWRAP-BIND-PASSED",
                        "BWRAP-BIND-PASSED", timeout=70)
+                vm.run("desktopuser /usr/bin/mountns --steam-tmp /usr/bin/bwrap",
+                       "guest private X11 socket bind OK", timeout=95)
                 (MACHINE.parent / "bwrap-ok").touch()
         elif sys.argv[1:] in (["srt-current"], ["srt-bridge"]):
             # Exercise each pinned steam-runtime-tools helper with its
@@ -1019,6 +1025,9 @@ if __name__ == "__main__":
                        "VALVE-HOME-PASSED", timeout=80)
                 vm.run("desktopuser /usr/bin/mountns --steam-tmp /opt/audit/" + sys.argv[1],
                        "guest private Steam tmp OK", timeout=80)
+                helper = "/opt/audit/adverb-" + sys.argv[1].removeprefix("srt-")
+                vm.run("desktopuser " + helper + " -- /usr/bin/test -d /proc/self "
+                       "&& echo PV-ADVERB-OK", "PV-ADVERB-OK", timeout=90)
                 vm.run("desktopuser /opt/audit/" + sys.argv[1] + " " + args +
                        " --ro-bind /usr /usr --proc /proc --dev-bind /dev /dev --ro-bind /sys /sys"
                        " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)

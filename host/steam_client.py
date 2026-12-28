@@ -348,6 +348,10 @@ def collect(audit=None):
                         branch = "bridge" if "_ubuntu12." in pin[0] else "current"
                         audit["/opt/audit/srt-" + branch] = data
                     if (audit is not None and record and record[0] == "amd64" and
+                            name == LIBEXEC + "pv-adverb" and pin in LD_ARCHIVES):
+                        branch = "bridge" if "_ubuntu12." in pin[0] else "current"
+                        audit["/opt/audit/adverb-" + branch] = data
+                    if (audit is not None and record and record[0] == "amd64" and
                             name == LIBEXEC + "x86_64-linux-gnu-capsule-capture-libs" and
                             pin in LD_ARCHIVES and "_steamrt64." in pin[0]):
                         audit["/opt/audit/capture-amd64"] = data

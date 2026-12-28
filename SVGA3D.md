@@ -1,4 +1,4 @@
-# SVGA3D в Usherb Native 0.7.1
+# SVGA3D в Usherb Native 0.7.2
 
 Шаблон Native запрашивает 3D у VMware Workstation. Доступность зависит
 от версии VMware, драйвера и графического адаптера хоста. В выключенной
