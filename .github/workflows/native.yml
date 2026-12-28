@@ -131,6 +131,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  mount-tree:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install distribution binaries on the disposable image builder
+        run: bash host/native_deps.sh
+      - name: Build the diagnostic image without the installer
+        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Probe private filesystems and the distribution Bubblewrap binary
+        run: |
+          failed=0
+          for probe in mountns bwrap namespaces; do
+            python3 -u tests/native.py "$probe" || failed=1
+          done
+          exit "$failed"
+
   session-checks:
     # Exercise account installation and guest services independently of
     # large network downloads and long-running graphical applications.
@@ -158,7 +180,7 @@ jobs:
 
   valve-wine:
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 30
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -171,11 +193,17 @@ jobs:
       - name: Build the Wine server pinned by Valve Proton 11
         run: |
           sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config
-          timeout 8m bash host/valve_wineserver.sh
+          timeout 15m bash host/valve_wineserver.sh
       - name: Boot the disposable image and verify Wine server IPC as UID 1000
         run: |
           NATIVE_DIAGNOSTICS=1 USHERB_WINE_TEST=1 bash host/build_native.sh
           python3 -u tests/native.py valve-wine
+      - name: Diagnose Windows console PE startup in a separate guest
+        if: always() && !cancelled()
+        run: |
+          if [ -f build/native/Usherb-flat.vmdk ]; then
+            python3 -u tests/native.py wine-pe
+          fi
 
   steam-installer-audit:
     runs-on: ubuntu-24.04

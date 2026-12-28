@@ -73,7 +73,7 @@ static int status(int fs_result)
 struct file {
     unsigned refs, flags, lock;
 #ifdef NATIVE_DESKTOP
-    unsigned fifo_epoch;
+    unsigned fifo_epoch, mnt_id, mnt_serial;
     uint64_t userns_serial; /* namespace observed at proc open */
 #endif
     uint64_t proc_tag;
@@ -94,7 +94,7 @@ struct file {
     char path[PATH];
 };
 struct descriptor { struct file *file; int cloexec; };
-struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; };
+struct context { struct descriptor fd[NFD]; char cwd[PATH]; uint64_t cwd_tag; unsigned detached_cwd; };
 static uint64_t generation[VFS_SLOTS], next_generation;
 #ifdef NATIVE_DESKTOP
 /* Half-open byte ranges, keyed by home inode and owning process.
@@ -195,6 +195,7 @@ static int desktop_visible(const char *p)
 
 static int may_change(const char *p)
 {
+    if (process_mntns()) return 0; /* private writes use m_create/m_io */
     if (!process_uid()) return 1;
     return home_path(p) && desktop_tree(p) && !EQ(p, DESKTOP_HOME) && !EQ(p, DESKTOP_TMP);
 }
@@ -210,6 +211,12 @@ static int may_change(const char *p) { (void)p; return 1; }
 #include "pty.inc"
 #include "fifo.inc"
 #include "guest_links.inc"
+#endif
+#ifdef NATIVE_DESKTOP
+static long m_report(struct file *, char *, size_t, int);
+static int m_walk(int, const char *, char *, int);
+static int m_ram(const char *);
+static int m_inspect(const char *, size_t *);
 #endif
 #include "proc.inc"
 
@@ -671,6 +678,13 @@ static int package_file(const char *p, unsigned long *size)
 
 static int is_directory(const char *p)
 {
+#ifdef NATIVE_DESKTOP
+    if (m_ram(p)) {
+        size_t bytes;
+        int kind = m_inspect(p, &bytes);
+        return kind < 0 ? kind : kind == DIR_NODE ? 0 : -ENOTDIR;
+    }
+#endif
     const char *target = link_target(p);
     if (target) p = target;
     if (*p != '/' || bound_name(p)) return -ENOTDIR;
@@ -703,6 +717,9 @@ enum { RES_MKDIR = 1, RES_ENTRY = 2, RES_NOFOLLOW = 4 };
 
 static int resolve(int at, const char *p, char *out, int how)
 {
+#ifdef NATIVE_DESKTOP
+    if (process_mntns()) return m_walk(at, p, out, how);
+#endif
     const char *base = current.cwd;
     if (*p == '/') base = "/";
     else if (at != CWD) {
@@ -801,7 +818,7 @@ static int resolve(int at, const char *p, char *out, int how)
     return 0;
 }
 
-int vfs_resolve(const char *arg, char *out) { return resolve(CWD, arg, out, 0); }
+
 
 static int user_path(int at, unsigned long addr, int flags, char *path, int how)
 {
@@ -840,6 +857,9 @@ static unsigned ns_handle_inode(const char *p)
 static int inspect(const char *path, size_t *size)
 {
     *size = 0;
+#ifdef NATIVE_DESKTOP
+    if (m_ram(path)) return m_inspect(path, size);
+#endif
     /* Debian's runit looks for an executable transient marker. Keep it
        out of ext2 so a previous boot cannot force another reboot. */
     if (EQ(path, "/run/runit.reboot") || EQ(path, "/etc/runit/reboot"))
@@ -899,6 +919,19 @@ static int inspect(const char *path, size_t *size)
     return FILE_NODE;
 }
 
+#ifdef NATIVE_DESKTOP
+#include "mounts.inc"
+#endif
+
+int vfs_resolve(const char *arg, char *out)
+{
+    TRY(resolve(CWD, arg, out, 0));
+#ifdef NATIVE_DESKTOP
+    if (process_mntns() && (m_ram(out) || (m_last->flags & M_NOEXEC))) return -EACCES;
+#endif
+    return 0;
+}
+
 static int open_file(const char *p, unsigned flags, unsigned mode)
 {
 #ifndef NATIVE_DESKTOP
@@ -911,6 +944,12 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     if (fd < 0) return fd;
     struct file *f = free_file();
     if (!f) return -EMFILE;
+#ifdef NATIVE_DESKTOP
+    if (process_mntns()) {
+        if ((m_last->flags & M_RO) && (flags & (3 | TRUNC | CREATE))) return -EROFS;
+        if (m_ram(p)) return m_open(p, flags, mode, fd, f);
+    }
+#endif
     const char *target = link_target(p);
     if ((flags & NOFOLLOW) && (target || EQ(p, "/proc/self") || EQ(p, "/proc/thread-self")))
         return -ELOOP;
@@ -972,7 +1011,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
         unsigned ino = ns_handle_inode(p);
         if (!ino) return -ENOENT;
         *f = (struct file){ .kind = NS_NODE, .refs = 1, .userns_serial = ino };
-        proc_ns_name(f->path, ino);
+        proc_ns_name(f->path, ino, p);
         current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
         return fd;
     }
@@ -1020,6 +1059,10 @@ static int open_file(const char *p, unsigned flags, unsigned mode)
     f->flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC);
     f->kind = type;
     proc_open_name(f, p);
+#ifdef NATIVE_DESKTOP
+    f->mnt_serial = process_mnt_serial();
+    f->mnt_id = f->mnt_serial ? m_last->id : 0;
+#endif
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
 #ifdef NATIVE_DESKTOP
     if (type == FILE_NODE || type == DIR_NODE || type == PACKAGE_NODE)
@@ -1150,6 +1193,7 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     struct file *f = get(fd);
     if (!f || (f->flags & 3) == (writing ? 0u : 1u)) return -EBADF;
 #ifdef NATIVE_DESKTOP
+    if (m_ram(f->path)) return m_io(f, buf, count, writing);
     if (f->kind == DIR_NODE && (f->flags & PATH_ONLY)) return -EBADF;
     if (f->kind == INOTIFY_NODE) {
         struct vector v = {(unsigned long)buf, count};
@@ -1373,6 +1417,20 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     if (nofollow && !target) target = proc_self_link(p, self);
     if (target && !nofollow) p = target;
     struct linux_stat s = { .dev = 1, .ino = file_id(p), .links = 1, .blksize = 1024 };
+#ifdef NATIVE_DESKTOP
+    if (m_ram(p) && !(target && nofollow)) {
+        struct m_node *n = m_find(p);
+        if (!n) return -ENOENT;
+        s.mode = (n->dir ? 0040000 : 0100000) | n->mode;
+        s.dev = 10;
+        s.size = n->size;
+        s.blocks = (s.size + 511) / 512;
+        s.uid = process_map_id(process_uid(), 0);
+        s.gid = process_map_id(process_uid(), 1);
+        *out = s;
+        return 0;
+    }
+#endif
     int type;
     if (target && nofollow) {
         type = LINK_NODE;
@@ -1544,6 +1602,7 @@ static int stat_extended(const char *p, unsigned flags, unsigned mask, unsigned 
 int vfs_list(const char *p, void (*emit)(const char *, int))
 {
 #ifdef NATIVE_DESKTOP
+    if (m_ram(p)) return m_list(p, emit);
     if (!desktop_visible(p)) return -EACCES;
     if (process_uid() && (EQ(p, "/tmp") || EQ(p, "/home"))) {
         emit("guest", 1);
@@ -1682,7 +1741,7 @@ static void emit_entry(const char *name, int is_dir)
     p[18] = device ? 2 : (is_dir ? 4 : 8); /* DT_CHR, DT_DIR, DT_REG */
     if (listing.proc_dir && name[0] != '.' &&
         (fd_dir(listing.proc_dir) || EQ(name, "self") || EQ(name, "thread-self") ||
-         EQ(name, "exe") || EQ(name, "cwd") || EQ(name, "user") || EQ(name, "root")))
+         EQ(name, "exe") || EQ(name, "cwd") || EQ(name, "user") || EQ(name, "mnt") || EQ(name, "root")))
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
 #ifdef NATIVE_DESKTOP
@@ -1701,6 +1760,10 @@ static long entries(int fd, unsigned long buf, size_t count)
 #ifdef NATIVE_DESKTOP
     /* O_PATH directories work as dirfds without granting getdents64. */
     if (f->flags & PATH_ONLY) return -EBADF;
+    if (process_mntns()) {
+        char logical[PATH];
+        TRY(m_fd_name(f, logical));
+    }
 #endif
     if (proc_stale(f)) return -ENOENT;
     if (!user_writable(buf, count)) return -EFAULT;
@@ -1808,6 +1871,7 @@ static int fb_ioctl(struct file *f, unsigned request, unsigned long arg)
 {
     if (!display_active()) return -EIO;
     if (request == USHERB_FB_3D) return (f->flags & 3) ? svga_render_ioctl(arg) : -EBADF;
+    if (request == USHERB_FB_3D_TEX) return (f->flags & 3) ? svga_render_tex_ioctl(arg) : -EBADF;
     if (request == USHERB_FB_3D_SIZE) return (f->flags & 3) ? svga_render_size_ioctl(arg) : -EBADF;
     /* Never expose physical addresses or uninitialized ABI padding. */
     static struct fb_fix_screeninfo fixed = {
@@ -1853,13 +1917,16 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     struct file *f = get(fd);
     if (!f) return -EBADF;
     /* Linux include/uapi/linux/nsfs.h, NS_GET_NSTYPE. */
-    if (f->kind == NS_NODE) return request == 0xb703 ? 0x10000000 : -ENOTTY;
+    if (f->kind == NS_NODE) return request == 0xb703 ?
+        (!strncmp(f->path, "mnt:[", 5) ? 0x20000 : 0x10000000) : -ENOTTY;
     if (f->kind == RENDER_NODE) {
         /* No fbdev mode, drawing, memory mapping or raw command interface.
            Kernel execution is serialized with display_release and modesets. */
-        if (request != USHERB_FB_3D && request != USHERB_FB_3D_SIZE) return -ENOTTY;
+        if (request != USHERB_FB_3D && request != USHERB_FB_3D_SIZE &&
+            request != USHERB_FB_3D_TEX) return -ENOTTY;
         if ((f->flags & 3) != 2) return -EBADF;
         if (!display_active()) return -ENODEV;
+        if (request == USHERB_FB_3D_TEX) return svga_render_tex_ioctl(arg);
         return request == USHERB_FB_3D_SIZE ? svga_render_size_ioctl(arg) : svga_render_ioctl(arg);
     }
 #ifdef NATIVE_DESKTOP
@@ -2001,6 +2068,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
 #endif
         return control(fd, b, c);
 #ifdef NATIVE_DESKTOP
+    case 155: return m_pivot(a, b);
+    case 165: return m_mount(a, b, c, d, e);
+    case 166: return m_umount(a, b);
     case 29: return segment_get(a, b, c);
     case 30: case 31: return segment_op(nr, a, b, c);
     case 64: return sem_get(a, b, c);
@@ -2068,6 +2138,10 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 84: case 263: case 87: {
         char path[PATH];
         TRY(user_path(nr == 263 ? fd : CWD, nr == 263 ? b : a, 0, path, RES_ENTRY));
+        if (m_ram(path)) {
+            if (nr == 263 && (c & ~0x200UL)) return -EINVAL;
+            return m_remove(path, nr == 84 || (nr == 263 && c));
+        }
         if (!may_change(path)) return -EACCES;
         struct guest_link *link = guest_link_find(path);
         if (link) {
@@ -2134,7 +2208,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     case 319: return memfd_create(a, b);
     case 74: case 75: return file ? 0 : -EBADF; /* disk writes are synchronous */
     case 79: { /* getcwd */
-        if (current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
+        if (current.detached_cwd || current.cwd_tag != proc_tag(current.cwd)) return -ENOENT;
         size_t n = strlen(current.cwd) + 1;
         if (n > b) return -ERANGE;
         if (!user_writable(a, n)) return -EFAULT;
@@ -2145,6 +2219,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (!file) return -EBADF;
         if (file->kind != DIR_NODE) return -ENOTDIR;
         if (proc_stale(file)) return -ENOENT;
+#ifdef NATIVE_DESKTOP
+        if (process_mntns()) return m_chdir_fd(file);
+#endif
         strcpy(current.cwd, file->path);
         current.cwd_tag = file->proc_tag;
         return 0;
@@ -2199,7 +2276,9 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                           (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;
         if (process_uid() && !process_console_user() &&
             (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE)) return -EACCES;
-        if (process_uid() && (b & 2) && !desktop_tree(p) && kind != NULL_NODE &&
+        if (process_mntns() && *p && !(flags & EMPTY_PATH) &&
+            (b & 2) && (m_last->flags & M_RO)) return -EROFS;
+        if (process_uid() && (b & 2) && !m_ram(p) && !desktop_tree(p) && kind != NULL_NODE &&
             kind != PIPE_NODE && kind != SHM_NODE && kind != RENDER_NODE &&
             !(process_console_user() && (kind == TTY_NODE || kind == FB_NODE)) &&
             !proc_can_write(p)) return -EACCES;
@@ -2223,10 +2302,20 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     }
     case 80: /* chdir */
         TRY(is_directory(path));
+#ifdef NATIVE_DESKTOP
+        if (process_mntns()) {
+            strcpy(current.cwd, m_logical);
+            current.cwd_tag = current.detached_cwd = 0;
+            return 0;
+        }
+#endif
         proc_canonical(current.cwd, target ? target : path);
         current.cwd_tag = proc_tag(current.cwd);
         return 0;
     case 83: case 258: { /* mkdir / mkdirat */
+#ifdef NATIVE_DESKTOP
+        if (m_ram(path)) return (m_last->flags & M_RO) ? -EROFS : m_create(path, 1, b & ~runtime_umask());
+#endif
         if (!may_change(path)) return -EACCES;
         size_t unused;
         if (proc_tree(path)) return (target || inspect(path, &unused) >= 0) ? -EEXIST : -EROFS;
@@ -2276,6 +2365,12 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
     }
     case 89: case 267: { /* readlink / readlinkat, with no terminating NUL */
 #ifdef NATIVE_DESKTOP
+        char logical[PATH];
+        if (process_mntns() && fd_target(path) &&
+            (m_ram(fd_target(path)->path) || *fd_target(path)->path == '/')) {
+            TRY(m_fd_name(fd_target(path), logical));
+            target = logical;
+        }
         const struct guest_link *link = guest_link_find(path);
         if (link) target = link->target;
 #endif

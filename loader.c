@@ -439,6 +439,12 @@ static int launch(const char *path, const uint8_t *image, size_t size, int shm_i
                 env = adjusted;
             }
         }
+#ifdef NATIVE_DESKTOP
+        if (process_mntns()) {
+            char mapped[512];
+            if (vfs_resolve(interpreter, mapped) || strcmp(mapped, interpreter)) return -ENOENT;
+        }
+#endif
         const uint8_t *ld = pkg_lookup(interpreter, &bytes);
         if (!ld) return -ENOENT;
 #ifdef NATIVE_DESKTOP

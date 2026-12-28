@@ -30,6 +30,8 @@
     _exit(1); } } while (0)
 #define ADMIN (1u << CAP_SYS_ADMIN)
 #define SELF "/proc/self/"
+#define INITIAL_MNT 0xeffffffcU
+#define USER_MNT (CLONE_NEWUSER | CLONE_NEWNS)
 static struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
 
 static void wait_ok(pid_t pid)
@@ -90,7 +92,8 @@ static ino_t namespace_id(const char *path)
     CHECK(!lstat(path, &s) && S_ISLNK(s.st_mode));
     CHECK(!stat(path, &s) && S_ISREG(s.st_mode) && s.st_ino);
     char expected[32], actual[32];
-    int n = snprintf(expected, sizeof expected, "user:[%llu]", (unsigned long long)s.st_ino);
+    const char *type = strstr(path, "/ns/mnt") ? "mnt" : "user";
+    int n = snprintf(expected, sizeof expected, "%s:[%llu]", type, (unsigned long long)s.st_ino);
     CHECK(readlink(path, actual, sizeof actual) == n && !memcmp(actual, expected, n));
     return s.st_ino;
 }
@@ -156,15 +159,81 @@ static void root_view(void)
 static void *sibling(void *arg)
 {
     CHECK(unshare(CLONE_NEWUSER) == -1 && errno == EINVAL);
+    CHECK(unshare(USER_MNT) == -1 && errno == EINVAL);
     CHECK(!prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
     return arg;
+}
+
+static void *tree_worker(void *arg)
+{
+    CHECK(namespace_id("/proc/thread-self/ns/mnt") == *(ino_t *)arg);
+    CHECK(unshare(CLONE_NEWNS) == -1 && errno == EINVAL);
+    return NULL;
+}
+
+/* Occupy each private tree with a blocked child. A failed fork after
+   preparation must have returned its slot. Exhaustion must not partially
+   unshare credentials. A normal group exit must return the tree. */
+static void mount_slots(void)
+{
+    CHECK(namespace_id(SELF "ns/mnt") == INITIAL_MNT);
+    CHECK(syscall(SYS_clone, USER_MNT | SIGCHLD, 1, 0, 0, 0) == -1 && errno == EFAULT);
+    int gate[2];
+    CHECK(!pipe2(gate, O_CLOEXEC));
+    enum { PRIVATE_TREES = 7 };
+    pid_t pid[PRIVATE_TREES];
+    ino_t seen[PRIVATE_TREES];
+    for (int i = 0; i < PRIVATE_TREES; ++i) {
+        pid[i] = syscall(SYS_clone, USER_MNT | SIGCHLD, 0, 0, 0, 0);
+        CHECK(pid[i] >= 0);
+        if (!pid[i]) {
+            close(gate[1]);
+            char ch;
+            CHECK(read(gate[0], &ch, 1) == 0);
+            _exit(0);
+        }
+        char name[64];
+        snprintf(name, sizeof name, "/proc/%d/ns/mnt", pid[i]);
+        seen[i] = namespace_id(name);
+        CHECK(seen[i] != INITIAL_MNT);
+        for (int j = 0; j < i; ++j) CHECK(seen[i] != seen[j]);
+    }
+    CHECK(unshare(USER_MNT) == -1 && errno == ENOSPC);
+    CHECK(namespace_id(SELF "ns/mnt") == INITIAL_MNT);
+    identity(DESKTOP_UID, DESKTOP_UID, 0);
+    close(gate[0]);
+    close(gate[1]);
+    for (int i = 0; i < PRIVATE_TREES; ++i) wait_ok(pid[i]);
+
+    pid_t p = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    CHECK(p >= 0);
+    if (!p) {
+        CHECK(namespace_id(SELF "ns/mnt") == INITIAL_MNT);
+        CHECK(!unshare(CLONE_NEWNS));
+        ino_t mnt = namespace_id(SELF "ns/mnt");
+        CHECK(mnt != INITIAL_MNT);
+        for (int i = 0; i < PRIVATE_TREES; ++i) CHECK(mnt != seen[i]);
+        CHECK(unshare(CLONE_NEWNS) == -1 && errno == EOPNOTSUPP);
+        pthread_t worker;
+        CHECK(!pthread_create(&worker, NULL, tree_worker, &mnt) && !pthread_join(worker, NULL));
+        pid_t member = fork();
+        CHECK(member >= 0);
+        if (!member) {
+            CHECK(namespace_id(SELF "ns/mnt") == mnt);
+            _exit(0);
+        }
+        wait_ok(member);
+        CHECK(namespace_id(SELF "ns/mnt") == mnt);
+        _exit(0);
+    }
+    wait_ok(p);
 }
 
 static void mapped_child(const char *path)
 {
     int pair[2];
     CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
-    pid_t pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    pid_t pid = syscall(SYS_clone, USER_MNT | SIGCHLD, 0, 0, 0, 0);
     CHECK(pid >= 0);
     if (!pid) {
         close(pair[0]);
@@ -182,7 +251,11 @@ static void mapped_child(const char *path)
         CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_PEERCRED, &peer, &len));
         CHECK(peer.uid == 42 && peer.gid == 43 && peer.pid == getppid());
         CHECK(setuid(0) == -1);
-        execl(path, path, "--nonroot", (char *)NULL);
+        ino_t mnt = namespace_id(SELF "ns/mnt");
+        CHECK(mnt != INITIAL_MNT && mnt != namespace_id(SELF "ns/user"));
+        char saved[32];
+        snprintf(saved, sizeof saved, "%llu", (unsigned long long)mnt);
+        execl(path, path, "--nonroot", saved, (char *)NULL);
         CHECK(0);
     }
     close(pair[1]);
@@ -195,7 +268,15 @@ static void mapped_child(const char *path)
     CHECK(readlink(name, &ch, 1) == -1);
     snprintf(name, sizeof name, "/proc/%d/ns/user", pid);
     CHECK(open(name, O_RDONLY) == -1 && readlink(name, &ch, 1) == -1);
+    snprintf(name, sizeof name, "/proc/%d/ns/mnt", pid);
+    CHECK(open(name, O_RDONLY) == -1 && readlink(name, &ch, 1) == -1);
     CHECK(write(pair[0], "x", 1) == 1 && read(pair[0], &ch, 1) == 1 && ch == 'r');
+    ino_t tree_ino = namespace_id(name);
+    CHECK(tree_ino != namespace_id(SELF "ns/mnt"));
+    int tree_fd = file(name, O_RDONLY);
+    CHECK(ioctl(tree_fd, NS_GET_NSTYPE, 0) == CLONE_NEWNS);
+    CHECK(setns(tree_fd, CLONE_NEWNS) == -1);
+    snprintf(name, sizeof name, "/proc/%d/ns/user", pid);
     ino_t ino = namespace_id(name);
     CHECK(ino != namespace_id(SELF "ns/user"));
     int ns = file(name, O_RDONLY);
@@ -228,6 +309,8 @@ static void mapped_child(const char *path)
     close(stale);
     struct stat s;
     CHECK(!fstat(ns, &s) && s.st_ino == ino);
+    CHECK(!fstat(tree_fd, &s) && s.st_ino == tree_ino);
+    close(tree_fd);
     close(ns);
 }
 
@@ -272,9 +355,23 @@ static void mapped_self(const char *path)
 
     CHECK(prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0) == 1);
     CHECK(!prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0));
+    /* bwrap drops the bounding set before setup. Existing effective
+       authority is still local to this user namespace. */
+    pid_t isolated = syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0);
+    CHECK(isolated >= 0);
+    if (!isolated) {
+        CHECK(namespace_id(SELF "ns/mnt") != INITIAL_MNT);
+        CHECK(namespace_id(SELF "ns/user") == ino);
+        _exit(0);
+    }
+    wait_ok(isolated);
+    CHECK(namespace_id(SELF "ns/mnt") == INITIAL_MNT);
     struct __user_cap_data_struct caps[2];
     CHECK(!syscall(SYS_capget, &header, caps));
     caps[0].effective &= ~ADMIN;
+    CHECK(!syscall(SYS_capset, &header, caps));
+    CHECK(unshare(CLONE_NEWNS) == -1 && errno == EPERM);
+    CHECK(syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EPERM);
     caps[0].permitted &= ~ADMIN;
     CHECK(!syscall(SYS_capset, &header, caps));
     caps[0].effective |= ADMIN;
@@ -296,8 +393,10 @@ static void mapped_self(const char *path)
 int main(int argc, char **argv)
 {
     CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1);
-    if (argc == 2) {
+    if (argc == 2 || argc == 3) {
         int nonroot = !strcmp(argv[1], "--nonroot");
+        CHECK(argc == (nonroot ? 3 : 2));
+        if (nonroot) CHECK(namespace_id(SELF "ns/mnt") == strtoull(argv[2], NULL, 10));
         int mapped = !strcmp(argv[1], "--mapped");
         CHECK(nonroot || mapped || !strcmp(argv[1], "--dropped"));
         uid_t u = nonroot ? 42 : 0;
@@ -311,7 +410,10 @@ int main(int argc, char **argv)
     CHECK(argc == 1);
     identity(DESKTOP_UID, DESKTOP_UID, 0);
     root_view();
-    int mixed = CLONE_NEWUSER | CLONE_NEWNS;
+    CHECK(unshare(CLONE_NEWNS) == -1 && errno == EPERM);
+    CHECK(syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EPERM);
+    CHECK(syscall(SYS_clone, USER_MNT | CLONE_FS | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
+    int mixed = USER_MNT | CLONE_NEWNET;
     CHECK(unshare(mixed) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_clone, mixed | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
     pthread_t t;
@@ -320,6 +422,7 @@ int main(int argc, char **argv)
     CHECK(prctl(PR_SET_DUMPABLE, 2, 0, 0, 0) == -1 && errno == EINVAL);
     CHECK(!prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
     mapped_child(argv[0]);
+    mount_slots();
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {

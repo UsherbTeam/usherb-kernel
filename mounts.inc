@@ -1,0 +1,499 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by vfs.c. A private mount tree never alters the global path
+ * table. Only normalized, backing paths reach the legacy VFS operations.
+ * A non-slash prefix identifies private RAM nodes, never disk filenames. */
+enum { M_CAP = 96, M_NODES = 384, M_RO = 1, M_NOSUID = 2, M_NODEV = 4,
+       M_NOEXEC = 8, M_REMOUNT = 32, M_BIND = 4096, M_REC = 16384,
+       M_PRIVATE = 1 << 18, M_SLAVE = 1 << 19 };
+struct m_entry {
+    char dst[PATH], src[PATH];
+    unsigned flags, id;
+};
+struct m_node {
+    char name[PATH];
+    unsigned dir, mode, size;
+    unsigned char data[4096];
+};
+struct m_tree {
+    struct m_entry mounts[M_CAP];
+    struct m_node nodes[M_NODES];
+    unsigned next, detached;
+};
+_Static_assert(sizeof(struct m_tree) * VFS_MNT_LIMIT <= (MNT_POOL_SIZE_MIB << 20),
+               "mount namespace pool overflow");
+static struct m_tree *const m_pool = (void *)(MNT_POOL_MIB * (1UL << 20));
+static struct m_tree *m_current(void) { return &m_pool[process_mntns()]; }
+
+int vfs_mount_clone(unsigned dst, unsigned src)
+{
+    if (!dst || dst >= VFS_MNT_LIMIT || src) return -EOPNOTSUPP;
+    struct m_tree *t = &m_pool[dst];
+    memset(t, 0, sizeof *t);
+    strcpy(t->mounts[0].dst, "/");
+    strcpy(t->mounts[0].src, "/");
+    t->mounts[0].id = t->next = 1;
+    return 0;
+}
+
+void vfs_mount_destroy(unsigned slot)
+{
+    if (slot && slot < VFS_MNT_LIMIT) memset(&m_pool[slot], 0, sizeof *m_pool);
+}
+
+static int m_ram(const char *p) { return p[0] == '\001'; }
+
+static struct m_node *m_find(const char *p)
+{
+    if (!m_ram(p) || !process_mntns()) return NULL;
+    struct m_tree *t = m_current();
+    for (unsigned i = 0; i < M_NODES; ++i)
+        if (EQ(t->nodes[i].name, p)) return &t->nodes[i];
+    return NULL;
+}
+
+static int m_inspect(const char *p, size_t *size)
+{
+    struct m_node *n = m_find(p);
+    if (!n) return -ENOENT;
+    *size = n->size;
+    return n->dir ? DIR_NODE : FILE_NODE;
+}
+
+static int m_create(const char *p, int dir, unsigned mode)
+{
+    struct m_tree *t = m_current();
+    if (m_find(p)) return -EEXIST;
+    for (unsigned i = 0; i < M_NODES; ++i) {
+        struct m_node *n = &t->nodes[i];
+        if (n->name[0]) continue;
+        strcpy(n->name, p);
+        n->dir = dir;
+        n->mode = mode & 01777;
+        return 0;
+    }
+    return -ENOSPC;
+}
+
+static int m_inside(const char *p, const char *root)
+{
+    return EQ(root, "/") ? p[0] == '/' : beneath(p, root);
+}
+
+static int m_replace(char *out, const char *p, const char *from, const char *to)
+{
+    if (!m_inside(p, from)) return -ENOENT;
+    const char *s = p + (EQ(from, "/") ? 0 : strlen(from));
+    if (EQ(s, "/")) s++;
+    size_t n = *s && EQ(to, "/") ? 0 : strlen(to);
+    if (n + strlen(s) >= PATH) return -ENAMETOOLONG;
+    memmove(out + n, s, strlen(s) + 1);
+    memcpy(out, to, n);
+    return 0;
+}
+
+static struct m_entry *m_match(const char *path, int strict)
+{
+    struct m_tree *t = m_current();
+    struct m_entry *best = NULL;
+    for (unsigned i = 0; i < M_CAP; ++i) {
+        struct m_entry *e = &t->mounts[i];
+        if (!e->id || !m_inside(path, e->dst) || (strict && EQ(path, e->dst))) continue;
+        if (!best || strlen(e->dst) > strlen(best->dst)) best = e;
+    }
+    return best;
+}
+
+/* A dirfd names a particular mount. Do not silently attach an old fd to
+ * a newly mounted object after pivot, umount or namespace slot reuse. */
+static struct m_entry *m_from_fd(const struct file *f)
+{
+    struct m_tree *t = m_current();
+    if (f->mnt_serial && f->mnt_serial != process_mnt_serial()) return NULL;
+    for (unsigned i = 0; i < M_CAP; ++i) {
+        struct m_entry *e = &t->mounts[i];
+        if (e->id && e->id == (f->mnt_id ? f->mnt_id : 1)) return e;
+    }
+    return NULL;
+}
+
+static int m_fd_name(const struct file *f, char *out)
+{
+    struct m_entry *e = m_from_fd(f);
+    if (!e) {
+        /* Bubblewrap opens proc before cloning. An old directory handle
+         * can address only a proc explicitly re-exposed in the new root. */
+        if (!EQ(f->path, "/proc")) return -ENOENT;
+        e = m_match("/proc", 0);
+        if (!e || !EQ(e->src, "/proc") || !EQ(e->dst, "/proc")) return -ENOENT;
+    }
+    TRY(m_replace(out, f->path, e->src, e->dst));
+    return m_match(out, 0) == e ? 0 : -ENOENT;
+}
+
+/* Single CPU, non-preemptible syscall path. Copy the result before the
+ * next resolution (notably for the two operands of mount and pivot). */
+static char m_logical[PATH];
+static struct m_entry *m_last;
+
+static int m_walk(int at, const char *arg, char *out, int how)
+{
+    char *logical = m_logical;
+    if (*arg == '/') strcpy(logical, "/");
+    else if (at == CWD) {
+        if (current.detached_cwd) return -ENOENT;
+        strcpy(logical, current.cwd);
+    } else {
+        struct file *f = get(at);
+        if (!f) return -EBADF;
+        if (f->kind != DIR_NODE) return -ENOTDIR;
+        if (proc_stale(f)) return -ENOENT;
+        TRY(m_fd_name(f, logical));
+    }
+    const char *p = arg;
+    unsigned links = 0;
+    for (;;) {
+        while (*p == '/') ++p;
+        if (*p) {
+            const char *name = p;
+            while (*p && *p != '/') ++p;
+            size_t len = p - name, used = strlen(logical);
+            if (len == 2 && !memcmp(name, "..", 2)) {
+                while (used > 1 && logical[used - 1] != '/') --used;
+                if (used > 1) --used;
+            } else if (len != 1 || *name != '.') {
+                if (used > 1) ++used;
+                if (len > 255 || used + len >= PATH) return -ENAMETOOLONG;
+                logical[used - 1] = '/';
+                memcpy(logical + used, name, len);
+                used += len;
+            }
+            logical[used] = 0;
+        }
+        m_last = m_match(logical, 0);
+        if (!m_last) return -ENOENT;
+        TRY(m_replace(out, logical, m_last->dst, m_last->src));
+        if (!m_ram(out)) {
+            if (process_private_tmp() && beneath(out, "/tmp") && !beneath(out, DESKTOP_TMP))
+                TRY(m_replace(out, out, "/tmp", DESKTOP_TMP));
+            if (!desktop_visible(out)) return -EACCES;
+            if (guest_link_find(out) && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW))))
+                return -ELOOP;
+            struct proc_view v;
+            if (proc_lookup(out, &v) && proc_root_link(&v)) {
+                if (!*p && (how & (RES_ENTRY | RES_NOFOLLOW))) return 0;
+                if (++links > MAXSYMLINKS) return -ELOOP;
+                strcpy(logical, "/");
+                continue;
+            }
+            const char *target = link_target(out);
+            if (target && *target == '/' && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
+                struct file *f = fd_target(out);
+                if (!f || ++links > MAXSYMLINKS) return -EACCES;
+                TRY(m_fd_name(f, logical));
+                m_last = m_match(logical, 0);
+                if (!m_last) return -ENOENT;
+                strcpy(out, f->path);
+            }
+            /* No device access through nodev aliases. */
+            if ((m_last->flags & M_NODEV) && beneath(out, "/dev") && !virtual_dir(out))
+                return -EACCES;
+        }
+        if (!*p) break;
+        const char *q = p;
+        while (*q == '/') ++q;
+        int rc = is_directory(out);
+        if (rc < 0 && !((how & RES_MKDIR) && !*q && rc == -ENOENT)) return rc;
+        if (!*q) break;
+    }
+    return 0;
+}
+
+static int m_operand(unsigned long addr, char *logical, char *path)
+{
+    if (!user_str(addr, PATH)) return -EFAULT;
+    if (!*(const char *)addr) return -ENOENT;
+    TRY(m_walk(CWD, (const char *)addr, path, 0));
+    strcpy(logical, m_logical);
+    size_t unused;
+    return inspect(path, &unused);
+}
+
+static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
+                   unsigned flags, unsigned long options)
+{
+    if (!process_mnt_admin()) return -EPERM;
+    if ((flags & 0xffff0000u) == 0xc0ed0000u) flags &= 0xffffu;
+    flags &= ~32768u; /* MS_SILENT */
+    char where[PATH], dest[PATH], from[PATH], source[PATH];
+    int type = m_operand(dst, where, dest);
+    if (type < 0) return type;
+    struct m_tree *t = m_current();
+    struct m_entry *point = m_last;
+    if ((flags & ~M_REC) == M_PRIVATE || (flags & ~M_REC) == M_SLAVE)
+        return EQ(where, point->dst) ? 0 : -EINVAL; /* all trees are private */
+    if (flags & M_REMOUNT) {
+        if (!(flags & M_BIND) || !EQ(where, point->dst)) return -EINVAL;
+        if (flags & ~(15u | M_BIND | M_REMOUNT | 1024u | 2048u | (1u << 21))) return -EOPNOTSUPP;
+        /* Never clear restrictions carried by a bind source. */
+        point->flags |= flags & 15;
+        return 0;
+    }
+    if (flags & ~(15u | M_BIND | M_REC)) return -EOPNOTSUPP;
+    unsigned slot = M_CAP;
+    for (unsigned i = 0; i < M_CAP; ++i) {
+        struct m_entry *e = &t->mounts[i];
+        if (!e->id) slot = i;
+        else if (m_inside(e->dst, where)) return -EBUSY;
+    }
+    if (slot == M_CAP || t->next >= 0x7fffffffu) return -ENOSPC;
+    struct m_entry *e = &t->mounts[slot];
+    unsigned mode = flags & 15;
+    if (flags & M_BIND) {
+        int kind = m_operand(src, from, source);
+        if (kind < 0) return kind;
+        if ((type == DIR_NODE) != (kind == DIR_NODE)) return -ENOTDIR;
+        if (kind == LINK_NODE || kind == NS_NODE) return -EOPNOTSUPP;
+        for (unsigned i = 0; i < M_CAP; ++i) {
+            struct m_entry *other = &t->mounts[i];
+            if (other->id && !EQ(other->dst, from) && m_inside(other->dst, from))
+                return -EOPNOTSUPP; /* no flattening nested mount protections */
+        }
+        mode |= m_last->flags;
+    } else {
+        if (type != DIR_NODE) return -ENOTDIR;
+        if (!fs || !user_str(fs, 32)) return -EFAULT;
+        if (options && !user_str(options, PATH)) return -EFAULT;
+        if (!EQ((const char *)fs, "tmpfs") || (options && *(const char *)options))
+            return -EOPNOTSUPP;
+        source[0] = '\001';
+        char *end = proc_number(source + 1, process_mnt_serial());
+        *end++ = ':';
+        proc_number(end, t->next + 1);
+        TRY(m_create(source, 1, 01777));
+        mode |= M_NOSUID | M_NODEV;
+    }
+    e->id = ++t->next;
+    e->flags = mode;
+    strcpy(e->src, source);
+    strcpy(e->dst, where);
+    return 0;
+}
+
+/* Linux pivot_root(new, put_old), including the stacking idiom
+ * pivot_root(".", "."); fchdir(oldfd); umount2(".", MNT_DETACH).
+ * The covered root can only be used for that final detach operation. */
+static int m_pivot(unsigned long addr, unsigned long put)
+{
+    if (!process_mnt_admin()) return -EPERM;
+    char root[PATH], old[PATH], path[PATH], tmp[PATH], prefix[PATH];
+    int type = m_operand(addr, root, path);
+    if (type < 0) return type;
+    if (type != DIR_NODE) return -ENOTDIR;
+    struct m_entry *fresh = m_last;
+    if (!EQ(root, fresh->dst) || EQ(root, "/") || !m_ram(path)) return -EINVAL;
+    type = m_operand(put, old, path);
+    if (type < 0) return type;
+    if (type != DIR_NODE) return -ENOTDIR;
+    if (fresh != m_last || !m_inside(old, root)) return -EINVAL;
+    struct m_tree *t = m_current();
+    if (t->detached) return -EBUSY;
+    int stack = EQ(root, old);
+    TRY(m_replace(prefix, old, root, "/"));
+    for (int commit = 0; commit < 2; ++commit) {
+        for (unsigned i = 0; i < M_CAP; ++i) {
+            struct m_entry *e = &t->mounts[i];
+            if (!e->id) continue;
+            if (m_inside(e->dst, root)) {
+                if (!stack && m_inside(e->dst, old)) return -EBUSY;
+                TRY(m_replace(tmp, e->dst, root, "/"));
+            } else if (stack) {
+                if (commit) {
+                    if (EQ(e->dst, "/")) t->detached = e->id;
+                    e->id = 0;
+                }
+                continue;
+            } else TRY(m_replace(tmp, e->dst, "/", prefix));
+            if (commit) strcpy(e->dst, tmp);
+        }
+    }
+    strcpy(current.cwd, "/");
+    current.cwd_tag = current.detached_cwd = 0;
+    return 0;
+}
+
+static int m_umount(unsigned long addr, unsigned flags)
+{
+    if (!process_mnt_admin()) return -EPERM;
+    if (flags & ~10u) return -EINVAL;
+    if (!user_str(addr, PATH)) return -EFAULT;
+    struct m_tree *t = m_current();
+    if (current.detached_cwd && EQ((const char *)addr, ".") &&
+        t->detached == current.detached_cwd && (flags & 2)) {
+        t->detached = 0;
+        return 0;
+    }
+    char where[PATH], path[PATH];
+    TRY(m_operand(addr, where, path));
+    if (EQ(where, "/") || !EQ(where, m_last->dst)) return -EINVAL;
+    if (!(flags & 2)) {
+        for (unsigned i = 0; i < M_CAP; ++i) {
+            struct m_entry *e = &t->mounts[i];
+            if (e->id && e != m_last && m_inside(e->dst, where)) return -EBUSY;
+        }
+    }
+    for (unsigned i = 0; i < M_CAP; ++i) {
+        struct m_entry *e = &t->mounts[i];
+        if (e->id && m_inside(e->dst, where)) e->id = 0;
+    }
+    return 0;
+}
+
+/* Emit one bounded line at a time. Escape whitespace and backslashes as
+ * in /proc/PID/mountinfo, including when a read splits a line. */
+static char *m_escape(char *out, const char *s)
+{
+    for (; *s; ++s) {
+        unsigned c = (unsigned char)*s;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+            *out++ = '\\';
+            *out++ = '0' + (c >> 6);
+            *out++ = '0' + ((c >> 3) & 7);
+            *out++ = '0' + (c & 7);
+        } else *out++ = c;
+    }
+    return out;
+}
+
+static long m_report(struct file *f, char *buf, size_t count, int detailed)
+{
+    struct m_tree *t = m_current();
+    size_t off = 0, total = 0;
+    for (unsigned i = 0; i < M_CAP && total < count; ++i) {
+        struct m_entry *e = &t->mounts[i];
+        if (!e->id) continue;
+        char line[8 * PATH + 256], *p = line;
+        const char *fs = m_ram(e->src) ? "tmpfs" :
+            beneath(e->src, "/proc") ? "proc" : "usherb";
+        if (detailed) {
+            struct m_entry *parent = m_match(e->dst, 1);
+            p = proc_number(p, e->id);
+            *p++ = ' ';
+            p = proc_number(p, parent ? parent->id : 0);
+            p = proc_text(p, m_ram(e->src) ? " 0:10 " : " 0:1 ");
+            p = m_escape(p, m_ram(e->src) ? "/" : e->src);
+        } else p = proc_text(p, fs);
+        *p++ = ' ';
+        p = m_escape(p, e->dst);
+        *p++ = ' ';
+        if (!detailed) { p = proc_text(p, fs); *p++ = ' '; }
+        p = proc_text(p, e->flags & M_RO ? "ro" : "rw");
+        if (e->flags & M_NOSUID) p = proc_text(p, ",nosuid");
+        if (e->flags & M_NODEV) p = proc_text(p, ",nodev");
+        if (e->flags & M_NOEXEC) p = proc_text(p, ",noexec");
+        if (detailed) {
+            p = proc_text(p, " - ");
+            p = proc_text(p, fs);
+            p = proc_text(p, " none rw\n");
+        } else p = proc_text(p, " 0 0\n");
+        size_t bytes = p - line;
+        if (f->pos < off + bytes) {
+            size_t start = f->pos - off, n = bytes - start;
+            if (n > count - total) n = count - total;
+            memcpy(buf + total, line + start, n);
+            total += n;
+            f->pos += n;
+        }
+        off += bytes;
+    }
+    return total;
+}
+
+static int m_open(const char *p, unsigned flags, unsigned mode, int fd, struct file *f)
+{
+    struct m_node *n = m_find(p);
+    if (!n) {
+        if (!(flags & CREATE) || (flags & DIRECTORY)) return -ENOENT;
+        TRY(m_create(p, 0, mode & ~runtime_umask()));
+        n = m_find(p);
+        if (!n) return -EIO;
+    } else if ((flags & (CREATE | EXCL)) == (CREATE | EXCL)) return -EEXIST;
+    if (n->dir && (flags & (3 | TRUNC))) return -EISDIR;
+    if (!n->dir && (flags & DIRECTORY)) return -ENOTDIR;
+    if ((flags & TRUNC) && (flags & 3)) n->size = 0;
+    *f = (struct file){ .kind = n->dir ? DIR_NODE : FILE_NODE,
+        .refs = 1, .flags = flags & ~(CREATE | EXCL | TRUNC | CLOEXEC),
+        .mnt_serial = process_mnt_serial(), .mnt_id = m_last->id };
+    strcpy(f->path, p);
+    current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
+    return fd;
+}
+
+static long m_io(struct file *f, char *buf, size_t count, int writing)
+{
+    if (f->flags & PATH_ONLY) return -EBADF;
+    struct m_node *n = m_find(f->path);
+    if (!n) return -ENOENT;
+    if (n->dir) return -EISDIR;
+    if (writing) {
+        struct m_entry *e = m_from_fd(f);
+        if (!e || (e->flags & M_RO)) return -EROFS;
+        if (f->flags & APPEND) f->pos = n->size;
+        if (f->pos >= sizeof n->data) return -EFBIG;
+        if (count > sizeof n->data - f->pos) count = sizeof n->data - f->pos;
+        if (f->pos > n->size) memset(n->data + n->size, 0, f->pos - n->size);
+        memcpy(n->data + f->pos, buf, count);
+        if (f->pos + count > n->size) n->size = f->pos + count;
+    } else {
+        if (f->pos >= n->size) return 0;
+        if (count > n->size - f->pos) count = n->size - f->pos;
+        memcpy(buf, n->data + f->pos, count);
+    }
+    f->pos += count;
+    return count;
+}
+
+static int m_list(const char *path, void (*emit)(const char *, int))
+{
+    if (!m_find(path)) return -ENOENT;
+    struct m_tree *t = m_current();
+    size_t off = strlen(path);
+    for (unsigned i = 0; i < M_NODES; ++i) {
+        struct m_node *n = &t->nodes[i];
+        if (!beneath(n->name, path) || !n->name[off]) continue;
+        const char *leaf = n->name + off + 1;
+        if (!strchr(leaf, '/')) emit(leaf, n->dir);
+    }
+    return 0;
+}
+
+static int m_remove(const char *path, int dir)
+{
+    struct m_node *n = m_find(path);
+    if (!n) return -ENOENT;
+    if (m_last->flags & M_RO) return -EROFS;
+    if (dir != (int)n->dir) return dir ? -ENOTDIR : -EISDIR;
+    struct m_tree *t = m_current();
+    for (unsigned i = 0; i < M_CAP; ++i)
+        if (t->mounts[i].id && (EQ(t->mounts[i].src, path) || EQ(t->mounts[i].dst, m_logical)))
+            return -EBUSY;
+    for (unsigned i = 0; i < M_NODES; ++i)
+        if (&t->nodes[i] != n && beneath(t->nodes[i].name, path)) return -39;
+    for (unsigned i = 0; i < NOPEN; ++i)
+        if (files[i].refs && EQ(files[i].path, path)) return -EBUSY;
+    memset(n, 0, sizeof *n);
+    return 0;
+}
+
+static int m_chdir_fd(const struct file *f)
+{
+    if (f->mnt_id && f->mnt_id == m_current()->detached &&
+        f->mnt_serial == process_mnt_serial()) {
+        current.detached_cwd = f->mnt_id;
+        return 0;
+    }
+    char path[PATH];
+    TRY(m_fd_name(f, path));
+    strcpy(current.cwd, path);
+    current.cwd_tag = current.detached_cwd = 0;
+    return 0;
+}

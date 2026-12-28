@@ -85,7 +85,8 @@ static long clone32(struct regs *r, word flags, word stack, word parent_tid,
 {
     /* i386 passes a pointer to a descriptor, not an FS base. Install it
      * only in the new thread, inheriting the caller's selector number. */
-    if (flags & CLONE_NEWUSER) return clone_userns(r, flags, stack, parent_tid, child_tid);
+    if (flags & (CLONE_NEWUSER | CLONE_NEWNS))
+        return clone_userns(r, flags, stack, parent_tid, child_tid);
     if (flags & 0x10000) {
         struct user_desc32 desc = {0};
         unsigned slot = free_slot();
@@ -318,6 +319,9 @@ static long invoke32(struct regs *r)
         long pos = vfs_call(8, a, (int)b, c, 0, 0, 0);
         return pos > INT32_MAX ? -75 : pos;
     }
+    case 21: return vfs_call(165, a, b, c, d, e, 0);
+    case 52: return vfs_call(166, a, b, 0, 0, 0, 0);
+    case 217: return vfs_call(155, a, b, 0, 0, 0, 0);
     case 33: return vfs_call(21, a, b, 0, 0, 0, 0);
     case 38: return vfs_call(82, a, b, 0, 0, 0, 0);
     case 39: return vfs_call(83, a, b, 0, 0, 0, 0);

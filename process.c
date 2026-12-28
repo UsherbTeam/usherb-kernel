@@ -122,7 +122,8 @@ static long enter_desktop(int surface, int input, int console)
      * session may not keep privileged children, shared pages or open files. */
     /* A console session may drop its device rights through the same
        sanitized handoff. No non-root caller may acquire them. */
-    if (!active || (process_uid() && (console || !process_console_user()))) return -1;
+    if (!active || process_mntns() ||
+        (process_uid() && (console || !process_console_user()))) return -1;
     if (active != current.leader || has_siblings() || !runtime_private_vm()) return -16;
     for (unsigned i = 1; i < SLOTS; ++i)
         if (tasks[i].state != FREE && tasks[i].leader == i && tasks[i].parent == active)
@@ -266,20 +267,26 @@ static long clone_userns(struct regs *r, word flags, word stack,
                          word parent_tid, word child_tid)
 {
     const word parent_set = 0x100000, clear = 0x200000, set = 0x1000000;
-    /* Only a separate process with its own VM, files and fs context.
-       In particular, never accept a request for mount or PID isolation. */
-    if ((flags & ~(parent_set | set | clear)) != (CLONE_NEWUSER | 17)) return -22;
+    /* Only separate processes with their own VM, files and fs context.
+       Reject CLONE_FS, CLONE_THREAD and unsupported namespace requests. */
+    word requested = flags & (CLONE_NEWUSER | CLONE_NEWNS);
+    if (!requested || (flags & ~(parent_set | set | clear)) != (requested | 17)) return -22;
     if ((flags & parent_set) && !user_writable(parent_tid, sizeof(int))) return -14;
     if ((flags & (set | clear)) && !user_writable(child_tid, sizeof(int))) return -14;
-    int ns = unused_namespace();
-    if (ns < 0) return ns;
     unsigned slot = free_slot();
+    if (slot == SLOTS) return -11;
+    struct new_namespaces pending;
+    int rc = prepare_namespaces(requested, &pending);
+    if (rc < 0) return rc;
     /* fork_child uses the same free slot. Kernel execution cannot switch
        before the private child's identity and optional TID are committed. */
     long result = fork_child(r, (flags & set) ? child_tid : 0,
                             (flags & clear) ? child_tid : 0, 0, stack);
-    if (result < 0) return result;
-    install_namespace(slot, ns);
+    if (result < 0) {
+        if (pending.mnt) vfs_mount_destroy(pending.mnt);
+        return result;
+    }
+    install_namespaces(slot, &pending);
     int pid = result;
     if (flags & parent_set) memcpy((void *)parent_tid, &pid, sizeof pid);
     return result;
@@ -414,6 +421,7 @@ static void finish(int status)
     vfs_close_all();
     runtime_drop(owner.parent);
 #ifdef NATIVE_DESKTOP
+    release_mount_namespace(leader);
     /* Drop any held slot before SIG_IGN or a different waiting thread can
        reap this child. A recycled PID slot must never delay vfork. */
     for (unsigned i = 0; i < SLOTS; ++i)
@@ -1002,7 +1010,7 @@ static long invoke(struct regs *r)
         return desktop_prctl(a, b, c, d, e);
     case 272: return unshare_userns(a);
     case USHERB_PRIVATE_TMP:
-        if (process_uid() != DESKTOP_UID || process_console_user()) return -1;
+        if (process_uid() != DESKTOP_UID || process_console_user() || process_mntns()) return -1;
         if (has_siblings()) return -16;
         desktop_user[current.leader] = 2;
         return 0;
@@ -1037,7 +1045,7 @@ static long invoke(struct regs *r)
     case 435: return -38; /* clone3: libc falls back to the x86-64 clone ABI */
     case 56: {
 #ifdef NATIVE_DESKTOP
-        if (a & CLONE_NEWUSER) return clone_userns(r, a, b, c, d);
+        if (a & (CLONE_NEWUSER | CLONE_NEWNS)) return clone_userns(r, a, b, c, d);
 #endif
         if (a & 0x10000) return clone_thread(r, a, b, c, d, e);
 #ifdef NATIVE_DESKTOP

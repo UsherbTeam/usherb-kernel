@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as work:
         shutil.copyfile(ROOT / name, root / name)
     version = root / "VERSION"
     header = root / "build/usherb_version.h"
-    for old, new in (("0.6.1", "0.6.2"), ("0.6.9", "0.6.10"), ("0.6.10", "0.6.11"), ("0.6.11", "0.6.12"), ("0.7.0", "0.7.1")):
+    for old, new in (("0.6.1", "0.6.2"), ("0.6.9", "0.6.10"), ("0.6.10", "0.6.11"), ("0.6.11", "0.6.12"), ("0.7.0", "0.7.1"), ("0.7.1", "0.7.2")):
         version.write_text(old + "\n")
         subprocess.run(["make", "-s", "build/usherb_version.h"], cwd=root, check=True)
         assert version.read_text() == old + "\n"

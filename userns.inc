@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-level unprivileged user namespaces. Adapted from Linux v6.12
- * kernel/user_namespace.c (set_cred_user_ns, new_idmap_permitted and
- * proc_setgroups_write) and include/uapi/linux/{sched,capability}.h.
- * Device, signal, VFS and process authorization uses the immutable kernel
- * credential. Only the ID reported to a user is mapped. */
+/* Single-level unprivileged user and mount namespaces. Adapted from
+ * Linux v6.12 kernel/user_namespace.c (set_cred_user_ns, new_idmap_permitted
+ * and proc_setgroups_write), kernel/nsproxy.c (copy_namespaces), kernel/fork.c,
+ * fs/namespace.c (copy_mnt_ns) and include/uapi/linux/{sched,capability}.h.
+ * Local capabilities never override the immutable kernel credential used
+ * for device, signal, file and process authorization. */
 enum {
-    CLONE_NEWUSER = 0x10000000, CAP_SETPCAP = 8, CAP_SYS_ADMIN = 21,
+    CLONE_NEWNS = 0x00020000, CLONE_NEWUSER = 0x10000000,
+    CAP_SETPCAP = 8, CAP_SYS_ADMIN = 21,
     CAP_LAST_CAP = 40, OVERFLOW_ID = 65534
 };
 #define NS_FULL_CAPS ((1UL << (CAP_LAST_CAP + 1)) - 1)
@@ -17,20 +19,72 @@ struct user_namespace {
 };
 struct ns_cred {
     word group_serial;
-    unsigned ns;
+    unsigned ns, mnt;
     word effective, permitted, inheritable, bounding;
 };
+struct mount_namespace {
+    word serial, owner_serial;
+    unsigned refs; /* one per live thread group, independent of zombies */
+};
+static struct mount_namespace mount_spaces[VFS_MNT_LIMIT];
 static struct user_namespace user_spaces[SLOTS];
 static struct ns_cred credentials[SLOTS];
 static word identity_serial;
 /* Never recycle nsfs inodes while namespace handles may still exist.
    Linux v6.12 reserves 0xEFFFFFFD for the initial user namespace. */
-static unsigned next_userns_ino = 0xf0000000U;
+static unsigned next_ns_ino = 0xf0000000U;
+
+unsigned process_mntns(void)
+{
+    return credentials[current.leader].mnt;
+}
+
+word process_mnt_serial(void)
+{
+    return mount_spaces[process_mntns()].serial;
+}
+
+word process_mnt_serial_at(unsigned slot)
+{
+    if (slot >= task_end || tasks[slot].state == FREE) return 0;
+    return mount_spaces[credentials[tasks[slot].leader].mnt].serial;
+}
+
+static int local_admin(void)
+{
+    const struct ns_cred *cred = &credentials[active];
+    return process_uid() == DESKTOP_UID && cred->ns &&
+           (cred->effective & (1UL << CAP_SYS_ADMIN));
+}
+
+int process_mnt_admin(void)
+{
+    const struct mount_namespace *tree = &mount_spaces[process_mntns()];
+    return tree->refs && local_admin() &&
+           tree->owner_serial == user_spaces[credentials[active].ns].serial;
+}
 
 static void inherit_identity(unsigned slot, unsigned leader)
 {
     credentials[slot] = credentials[active];
-    if (slot == leader) credentials[slot].group_serial = ++identity_serial;
+    if (slot == leader) {
+        credentials[slot].group_serial = ++identity_serial;
+        unsigned mnt = credentials[slot].mnt;
+        if (mnt) ++mount_spaces[mnt].refs;
+    }
+}
+
+/* finish() runs exactly once per group. A leader exiting before its last
+   thread, a parked vfork parent and an exec all keep their reference. */
+static void release_mount_namespace(unsigned leader)
+{
+    unsigned mnt = credentials[leader].mnt;
+    if (!mnt) return;
+    if (!--mount_spaces[mnt].refs) {
+        vfs_mount_destroy(mnt);
+        mount_spaces[mnt] = (struct mount_namespace){0};
+    }
+    credentials[leader].mnt = 0;
 }
 
 /* A slot is pinned by every task referring to it, including an exited
@@ -39,7 +93,7 @@ static void inherit_identity(unsigned slot, unsigned leader)
 static int unused_namespace(void)
 {
     if (process_uid() != DESKTOP_UID) return -1;
-    if (credentials[active].ns || next_userns_ino == UINT32_MAX) return -28;
+    if (credentials[active].ns) return -28;
     unsigned char used[SLOTS] = {0};
     for (unsigned i = 0; i < task_end; ++i)
         if (tasks[i].state != FREE) used[credentials[i].ns] = 1;
@@ -51,26 +105,68 @@ static int unused_namespace(void)
 static void install_namespace(unsigned slot, unsigned ns)
 {
     user_spaces[ns] = (struct user_namespace){
-        .serial = next_userns_ino++, .creator = credentials[active].group_serial,
+        .serial = next_ns_ino++, .creator = credentials[active].group_serial,
         .inside = {UINT32_MAX, UINT32_MAX}
     };
     credentials[slot] = (struct ns_cred){
         .group_serial = credentials[slot].group_serial, .ns = ns,
+        .mnt = credentials[slot].mnt,
         .permitted = NS_FULL_CAPS, .effective = NS_FULL_CAPS, .bounding = NS_FULL_CAPS
     };
     protection[slot].signal = 0;
 }
 
+struct new_namespaces { unsigned user, mnt; };
+
+/* No task switch between preparation and installation. The parent stays
+   unchanged, including on failure to allocate a VM or copy a mount tree.
+   CLONE_NEWUSER confers CAP_SYS_ADMIN in the prospective user namespace
+   only. A tree copied in the same syscall belongs to that new namespace. */
+static int prepare_namespaces(word flags, struct new_namespaces *pending)
+{
+    *pending = (struct new_namespaces){0};
+    if (flags & ~(word)(CLONE_NEWUSER | CLONE_NEWNS)) return -22;
+    if ((flags & CLONE_NEWNS) && process_mntns()) return -95; /* no nested copy */
+    if (flags & CLONE_NEWUSER) {
+        int ns = unused_namespace();
+        if (ns < 0) return ns;
+        pending->user = ns;
+    }
+    unsigned needed = !!pending->user + !!(flags & CLONE_NEWNS);
+    if (next_ns_ino > UINT32_MAX - needed) return -28;
+    if (!(flags & CLONE_NEWNS)) return 0;
+    if (!pending->user && !local_admin()) return -1;
+    unsigned mnt;
+    for (mnt = 1; mnt < VFS_MNT_LIMIT && mount_spaces[mnt].refs; ++mnt) {}
+    if (mnt == VFS_MNT_LIMIT) return -28;
+    int rc = vfs_mount_clone(mnt, process_mntns());
+    if (rc < 0) return rc;
+    pending->mnt = mnt;
+    return 0;
+}
+
+static void install_namespaces(unsigned slot, const struct new_namespaces *pending)
+{
+    if (pending->user) install_namespace(slot, pending->user);
+    if (pending->mnt) {
+        mount_spaces[pending->mnt] = (struct mount_namespace){
+            .serial = next_ns_ino++, .refs = 1,
+            .owner_serial = user_spaces[credentials[slot].ns].serial
+        };
+        credentials[slot].mnt = pending->mnt;
+    }
+}
+
 static long unshare_userns(word flags)
 {
     if (!flags) return 0;
-    /* As in Linux v6.12 kernel/fork.c, CLONE_NEWUSER implies a private
-       thread group and fs_struct. Here the leader owns its private cwd. */
-    if (flags != CLONE_NEWUSER || active != current.leader ||
-        has_siblings() || !runtime_private_vm()) return -22;
-    int ns = unused_namespace();
-    if (ns < 0) return ns;
-    install_namespace(active, ns);
+    /* The leader owns its own fs context. No unsharing a live shared
+       cwd, thread group or vfork address space on this kernel. */
+    if (active != current.leader || has_siblings() || !runtime_private_vm()) return -22;
+    struct new_namespaces pending;
+    int rc = prepare_namespaces(flags, &pending);
+    if (rc < 0) return rc;
+    install_namespaces(active, &pending);
     return 0;
 }
 

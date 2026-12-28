@@ -99,7 +99,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("usherb-login", "desktopbus", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+    for binary in ("usherb-login", "desktopbus", "mountns", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "svga-gl", "svga-window", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32", "inotifytest", "inotify32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",
@@ -141,6 +141,8 @@ def collect():
         volume.add(wine / "l_intl.nls", "/usr/share/wine/nls/l_intl.nls")
         for name in ("LICENSE", "COPYING.LIB", "AUTHORS", "SOURCE"):
             volume.add(wine / name, "/usr/share/doc/valve-wine/" + name)
+        from valve_wine import add_runtime
+        add_runtime(volume, wine)
     manifest = volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
     digest = bytes.fromhex(manifest.decode("ascii").splitlines()[4])
     if len(digest) != 32:

@@ -99,6 +99,8 @@ static int has_lock(const char *path, pid_t pid)
 
 /* A Unix connect alone can succeed before Wine has initialized its native
  * object table. Require its first protocol message and actual request pipe. */
+int valve_test_event(int sock, int request_fd);
+
 static int receive_pipe(int sock)
 {
     uint32_t version = 0;
@@ -123,8 +125,9 @@ static int receive_pipe(int sock)
              !fstat(request, &st) && S_ISFIFO(st.st_mode) &&
              (fcntl(request, F_GETFL) & O_ACCMODE) == O_WRONLY &&
              fcntl(request, F_GETFD) == FD_CLOEXEC;
-    close(request);
     if (ok) fprintf(stderr, "Valve Wine protocol %u, SCM_RIGHTS request pipe\n", version);
+    if (ok) ok = valve_test_event(sock, request);
+    close(request);
     return ok;
 }
 
@@ -144,7 +147,7 @@ int main(void)
     char prefix[] = DESKTOP_TMP "/wine-test-XXXXXX";
     char directory[72], endpoint[96], lock[96];
     int made_prefix = 0, own_dir = 0, sock = -1, result = 1;
-    pid_t pid = -1;
+    pid_t pid = -1, client = -1;
     struct stat st;
     umask(0077);
     REQUIRE(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
@@ -173,9 +176,20 @@ int main(void)
     REQUIRE(peer_size == sizeof peer && peer.pid == pid &&
             peer.uid == DESKTOP_UID && peer.gid == DESKTOP_UID);
     REQUIRE(private_dir(BASE) && private_dir(directory) && has_lock(lock, pid));
-    REQUIRE(receive_pipe(sock));
+    /* A server thread belongs to a real Unix client. Do not register the
+     * supervisor's PID: Wine terminates a disconnected client still alive. */
+    pid_t parent = getpid();
+    client = fork();
+    if (!client) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent)
+            _exit(125);
+        _exit(receive_pipe(sock) ? 0 : 1);
+    }
+    REQUIRE(client > 1);
     close(sock);
     sock = -1;
+    REQUIRE(exited(&client, 800));
+    puts("Valve Wine event create/set/reset/close OK");
     /* The real server must observe disconnect, finish its own cleanup
      * and exit normally. Forced termination is always a failed check. */
     REQUIRE(exited(&pid, 600));
@@ -183,6 +197,10 @@ int main(void)
     result = 0;
 out:
     if (sock >= 0) close(sock);
+    if (client > 1) {
+        if (!kill(client, SIGKILL) || errno == ESRCH)
+            while (waitpid(client, NULL, 0) < 0 && errno == EINTR) {}
+    }
     if (pid > 1) {
         if (!kill(pid, SIGKILL) || errno == ESRCH)
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}

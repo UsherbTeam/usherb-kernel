@@ -51,4 +51,23 @@ struct fb3d_frame_size {
 
 _Static_assert(sizeof(struct fb3d_frame_size) == 48 &&
                sizeof(struct fb3d_clip_vertex) == 20, "Sized 3D request");
+
+/* _IOWR('U', 4, struct fb3d_texture). Same output and clip coordinates
+ * as USHERB_FB_3D_SIZE. The vertex buffer holds 3*count fb3d_tex_vertex.
+ * One opaque 64x64 atlas, nearest sampling with edge clamp, no mipmaps. */
+#define USHERB_FB_3D_TEX 0xc0405504u
+#define FB3D_TEX_EDGE 64u
+#define FB3D_TEX_BYTES (4u * FB3D_TEX_EDGE * FB3D_TEX_EDGE)
+#define FB3D_TEX_TRIANGLES 768u
+struct fb3d_tex_vertex {
+    struct fb3d_clip_vertex clip;
+    int32_t u, v; /* normalized 16.16 in [0,65536], (0,0) at first texel */
+};
+struct fb3d_texture {
+    struct fb3d_frame_size view;
+    uint64_t texels; /* user pointer to 4096 packed 0x00RRGGBB words */
+    uint32_t tex_width, tex_height; /* both FB3D_TEX_EDGE */
+};
+_Static_assert(sizeof(struct fb3d_texture) == 64 &&
+               sizeof(struct fb3d_tex_vertex) == 28, "Textured 3D request");
 #endif

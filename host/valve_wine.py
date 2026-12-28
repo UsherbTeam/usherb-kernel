@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Package the selected binaries built from the Proton Wine gitlink."""
+import hashlib
+import re
+
+
+def add_runtime(volume, root):
+    """Keep Unix binaries, PE files and NLS data in Wine's own layout."""
+    expected = {}
+    for line in (root / "SOURCE").read_text(encoding="ascii").splitlines():
+        pair = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9_.]+)", line)
+        if pair:
+            digest, name = pair.groups()
+            if name in expected:
+                raise ValueError(f"Duplicate Wine build record for {name}")
+            expected[name] = digest
+
+    def add(name, dest):
+        data = volume.add(root / name, dest)
+        if not data or hashlib.sha256(data).hexdigest() != expected.get(name):
+            raise ValueError(f"Inconsistent Wine build output for {name}")
+        return data
+
+    for name in ("wine", "ntdll.so", "winepetest", "wineservertest", "wineserver"):
+        unix = name in ("wine", "ntdll.so")
+        dest = "/usr/lib/wine/x86_64-unix/" if unix else "/usr/bin/"
+        data = add(name, dest + name)
+        if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b">\x00":
+            raise ValueError(f"Expected x86-64 Unix component {name}")
+        if name not in ("wineserver", "wineservertest"):
+            volume.dependencies(root / name)
+
+    for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "apisetschema.dll", "hello.exe"):
+        dest = "/usr/share/usherb/" if name == "hello.exe" else "/usr/lib/wine/x86_64-windows/"
+        data = add(name, dest + name)
+        pe = int.from_bytes(data[60:64], "little")
+        if (data[:2] != b"MZ" or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\x86"
+                or data[pe + 24:pe + 26] != b"\x0b\x02"):
+            raise ValueError(f"Expected x86-64 PE32+ component {name}")
+
+    for name in ("l_intl", "locale", "normnfc", "c_1252", "c_437", "sortdefault"):
+        add(name + ".nls", "/usr/share/wine/nls/" + name + ".nls")

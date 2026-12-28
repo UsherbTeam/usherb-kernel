@@ -43,6 +43,7 @@ static int isolated(void)
     CHECK(ERROR(ioctl(fd, USHERB_FB_3D, p + 4096), EFAULT));
     CHECK(ERROR(ioctl(fd, USHERB_FB_3D, p + 4096 - 8), EFAULT));
     CHECK(ERROR(ioctl(fd, USHERB_FB_3D_SIZE, p + 4096 - 40), EFAULT));
+    CHECK(ERROR(ioctl(fd, USHERB_FB_3D_TEX, p + 4096 - 48), EFAULT));
     CHECK(!munmap(p, 8192));
     struct fb3d_frame f = {0};
     int ret = ioctl(fd, USHERB_FB_3D, &f);
@@ -50,6 +51,10 @@ static int isolated(void)
     struct fb3d_frame_size sized = {0};
     int sized_result = ioctl(fd, USHERB_FB_3D_SIZE, &sized);
     CHECK(sized_result == ret && (!ret || errno == EOPNOTSUPP) && !sized.frame.fence);
+    struct fb3d_texture tex = {0};
+    int tex_result = ioctl(fd, USHERB_FB_3D_TEX, &tex);
+    CHECK((!tex_result || (tex_result == -1 && errno == EOPNOTSUPP)) &&
+          !tex.view.frame.fence && (!ret || tex_result));
     if (!ret) {
         static uint32_t tile[FB3D_BYTES / 4];
         static const struct fb3d_vertex tri[] = {
@@ -82,6 +87,40 @@ static int isolated(void)
               sized.frame.fence != f.fence);
         CHECK((image[300 * 800 + 400] & 0x00ffffff) == 0xa050d0);
         CHECK(image[0] == 0xff000000 && image[800 * 600 - 1] == 0xff000000);
+    }
+    if (!tex_result) {
+        static uint32_t pixels[256 * 256], atlas[64 * 64];
+        static const uint32_t colors[] = {0xc82310, 0x02f135, 0x0422df, 0xb9ed27};
+        static struct fb3d_tex_vertex quad[] = {
+            {{-65536, 65536,32768,65536,0xffffff},     0,    0},
+            {{ 65536, 65536,32768,65536,0xffffff}, 65536,    0},
+            {{ 65536,-65536,32768,65536,0xffffff}, 65536,65536},
+            {{-65536, 65536,32768,65536,0xffffff},     0,    0},
+            {{ 65536,-65536,32768,65536,0xffffff}, 65536,65536},
+            {{-65536,-65536,32768,65536,0xffffff},     0,65536}
+        };
+        for (unsigned y = 0; y < 64; ++y)
+            for (unsigned x = 0; x < 64; ++x)
+                atlas[64 * y + x] = colors[2 * (y / 32) + x / 32];
+        tex.view.frame.count = 2;
+        tex.view.width = tex.view.height = 256;
+        tex.view.frame.vertices = (uintptr_t)quad;
+        tex.view.frame.pixels = (uintptr_t)pixels;
+        tex.tex_width = tex.tex_height = 64;
+        tex.texels = UINT64_MAX - 100;
+        CHECK(ERROR(ioctl(fd, USHERB_FB_3D_TEX, &tex), EFAULT));
+        tex.texels = (uintptr_t)atlas;
+        quad[5].v++;
+        CHECK(ERROR(ioctl(fd, USHERB_FB_3D_TEX, &tex), EINVAL));
+        quad[5].v--;
+        CHECK(!ioctl(fd, USHERB_FB_3D_TEX, &tex) && tex.view.frame.fence);
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned x = 48 + 128 * (i & 1), y = 72 + 128 * (i >> 1);
+            CHECK(pixels[y * 256 + x] == (0xff000000u | colors[i]));
+        }
+        dprintf(1, "svga-guest textured quadrant readback OK fence=%u\n", tex.view.frame.fence);
+    } else {
+        dprintf(1, "svga-guest texture unsupported, device test skipped\n");
     }
     return 0;
 }

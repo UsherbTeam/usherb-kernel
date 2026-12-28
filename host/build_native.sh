@@ -17,6 +17,7 @@ python3 host/steam_audit.py --manifest build/steam.manifest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/mountns.c -o build/mountns
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/userns.c -o build/userns64
 gcc -O2 -Wall -Wextra -pthread -m32 -fPIE -pie tests/userns.c -o build/userns32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/capabilities.c -o build/caps64
@@ -71,7 +72,7 @@ g++ -std=c++17 -fPIC -no-pie -O2 tests/kpty.cpp -o build/kptytest \
 mkdir -p build/en_US.utf8
 localedef --no-archive -i en_US -f UTF-8 build/en_US.utf8
 if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
-    timeout 8m bash host/valve_wineserver.sh
+    timeout 15m bash host/valve_wineserver.sh
 fi
 python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img

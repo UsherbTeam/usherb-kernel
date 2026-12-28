@@ -5,7 +5,7 @@
  * Integrated by Andrew G. Morgan, cleanup by Robert M. Love.
  *
  * The desktop session permanently drops all global privileges. Namespace
- * capabilities apply only to that namespace's maps and local credential.
+ * capabilities apply only to local maps, credentials and owned mount trees.
  * The privileged system session does not implement Linux capability sets.
  * It must never be told that it has successfully dropped its privileges. */
 struct cap_header { uint32_t version; int32_t pid; };

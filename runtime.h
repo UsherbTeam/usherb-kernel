@@ -9,6 +9,10 @@ int process_private_tmp(void);
 int process_console_user(void);
 enum userns_field { NS_UID_MAP = 1, NS_GID_MAP, NS_SETGROUPS };
 unsigned long process_userns(unsigned slot);
+unsigned process_mntns(void);
+int process_mnt_admin(void);
+unsigned long process_mnt_serial(void);
+unsigned long process_mnt_serial_at(unsigned slot);
 int userns_can_write(unsigned slot);
 unsigned userns_read_field(unsigned slot, enum userns_field field);
 int userns_write_field(unsigned slot, enum userns_field field, unsigned inside,

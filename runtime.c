@@ -262,7 +262,7 @@ static void update(word i, word dirty)
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
 _Static_assert(SPACE_LIMIT <= NATIVE_NET_MIB * (1UL << 20), "network and page tables overlap");
-#define FRAME_FIRST ((NATIVE_NET_MIB + NATIVE_NET_SIZE_MIB) * (1UL << 20))
+#define FRAME_FIRST ((MNT_POOL_MIB + MNT_POOL_SIZE_MIB) * (1UL << 20))
 /* Keep the original one-GiB bank for both ABIs. Additional x86-64
    directories follow the private area without moving any existing mmap. */
 #define SHM_TOP (TOP + (word)(SHM_SLOTS - SHM_BANK) * WINDOW)

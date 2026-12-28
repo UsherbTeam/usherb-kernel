@@ -26,5 +26,6 @@ void svga_leave(void);
 /* USHERB_FB_3D on a writable framebuffer. User memory is checked inside. */
 int svga_render_ioctl(unsigned long arg);
 int svga_render_size_ioctl(unsigned long arg);
+int svga_render_tex_ioctl(unsigned long arg);
 
 #endif

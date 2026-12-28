@@ -1,4 +1,4 @@
-# Usherb Native 0.7.0 для VMware Workstation
+# Usherb Native 0.7.1 для VMware Workstation
 
 Это экспериментальная сборка собственного ядра Usherb для x86-64.
 Четыре диска уже подготовлены. Все программы и библиотеки находятся внутри
@@ -6,7 +6,7 @@
 
 ## Установка с ISO
 
-Для установки в VMware скачайте **usherb-native-installer-0.7.0** из раздела
+Для установки в VMware скачайте **usherb-native-installer-0.7.1** из раздела
 [Artifacts](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/native.yml?query=branch%3Acodex%2Fusherb-console).
 Этот вариант и готовая ВМ ниже содержат одну сборку. Выберите один архив.
 
@@ -31,7 +31,7 @@
 
 1. В [GitHub Actions](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/native.yml?query=branch%3Acodex%2Fusherb-console)
    откройте нужную сборку **Native desktop on Usherb**. В разделе **Artifacts**
-   скачайте **usherb-native-vmware-0.7.0**. Для доступа войдите в GitHub.
+   скачайте **usherb-native-vmware-0.7.1**. Для доступа войдите в GitHub.
 2. Полностью распакуйте ZIP в новую пустую папку на диске с правом записи.
    Для распаковки оставьте не менее 12 ГиБ. Оставьте дополнительное место для памяти
    VMware и снимков. Храните предыдущую ВМ отдельно.
@@ -297,7 +297,7 @@ Steam получает адрес своей шины автоматически
 Загрузчик и его лицензия находятся в `/usr/lib/usherb/proton11`.
 Проверка загрузчика не запускает игры.
 
-В обоих архивах 0.7.0 есть `wineserver` из версии Wine, указанной в исходниках
+В обоих архивах 0.7.1 есть `wineserver` из версии Wine, указанной в исходниках
 Valve Proton 11. Проверьте его из Bash командой
 `desktopuser /usr/bin/wineservertest`. Она создаёт временный каталог,
 открывает сокет, проверяет версию протокола и полученный от сервера

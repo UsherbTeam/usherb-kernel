@@ -10,6 +10,9 @@ static uint32_t pixels[FB3D_BYTES / 4];
 static struct fb3d_vertex vertices[3 * FB3D_TRIANGLES];
 static struct fb3d_frame frame;
 static struct fb3d_frame_size sized;
+static struct fb3d_texture tex;
+static struct fb3d_tex_vertex textured[3 * FB3D_TEX_TRIANGLES];
+static uint32_t atlas[FB3D_TEX_BYTES / 4];
 static struct fb3d_clip_vertex clip[3 * FB3D_MAX_TRIANGLES];
 static uint32_t image[800 * 600];
 static unsigned want_width = 256, want_height = 256;
@@ -18,13 +21,16 @@ static unsigned selected, batches, updates, kicks;
 static uint32_t devcaps[82];
 static unsigned want_depth = 9;
 static uint32_t last_update[4];
-enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE };
+enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE, BAD_UV, NO_SAMPLER };
 static enum behavior behavior;
 
 int user_ok(unsigned long addr, unsigned long bytes)
 {
     return (addr == (uintptr_t)&frame && bytes == sizeof frame) ||
            (addr == (uintptr_t)&sized && bytes == sizeof sized) ||
+           (addr == (uintptr_t)&tex && bytes == sizeof tex) ||
+           (addr == (uintptr_t)atlas && bytes == sizeof atlas) ||
+           (addr == (uintptr_t)textured && bytes <= sizeof textured) ||
            (addr == (uintptr_t)clip && bytes <= sizeof clip) ||
            (addr == (uintptr_t)vertices && bytes <= sizeof vertices);
 }
@@ -33,6 +39,7 @@ int user_writable(unsigned long addr, unsigned long bytes)
 {
     return (addr == (uintptr_t)&frame && bytes == sizeof frame) ||
            (addr == (uintptr_t)&sized && bytes == sizeof sized) ||
+           (addr == (uintptr_t)&tex && bytes == sizeof tex) ||
            (addr == (uintptr_t)image && bytes == 4 * want_width * want_height) ||
            (addr == (uintptr_t)pixels && bytes == sizeof pixels);
 }
@@ -53,6 +60,9 @@ static uint32_t pop_word(void)
 static void consume(void)
 {
     unsigned draws = 0, surfaces = 0, upload = 0, readback = 0;
+    unsigned sampling = active_frame == &tex.view.frame;
+    unsigned stride = sampling ? 28 : 20;
+    unsigned bound = 0, textures = 0;
     unsigned shaders = 0, destroyed = 0, views = 0;
     uint32_t background = 0;
     assert(!ring[14]);
@@ -64,8 +74,9 @@ static void consume(void)
             continue;
         }
         if (cmd == 30) {
-            assert(draws == 2 && views == 3 && surfaces == 3 && upload && readback &&
-                   destroyed == 3 && shaders == 2);
+            assert(draws == 2 && views == 3 && surfaces == 3 + 2 * sampling &&
+                   upload && readback && destroyed == surfaces && shaders == 2 &&
+                   textures == 2 * sampling && bound == (sampling ? UINT32_MAX : 0));
             uint32_t seq = pop_word();
             assert(seq && seq != ring[6] && ring[2] == ring[3]);
             if (behavior != NO_FENCE) ring[6] = seq;
@@ -73,7 +84,7 @@ static void consume(void)
             return;
         }
         unsigned bytes = pop_word();
-        uint32_t b[32] = {0};
+        uint32_t b[48] = {0};
         assert(bytes && !(bytes & 3) && bytes <= sizeof b);
         for (unsigned j = 0; j < bytes / 4; ++j) b[j] = pop_word();
         switch (cmd) {
@@ -83,7 +94,10 @@ static void consume(void)
             if (b[0] == 1) assert(b[1] == 64 && b[2] == 2);
             if (b[0] == 2) assert(b[1] == 128 && b[2] == want_depth);
             if (b[0] == 3) assert(b[1] == 16 && b[2] == 37 && b[10] == 1);
-            else assert(b[9] == want_width && b[10] == want_height + 8);
+            else if (b[0] > 3) {
+                unsigned edge = b[0] == 4 ? 64 : 2;
+                assert(sampling && b[1] == 32 && b[2] == 2 && b[9] == edge && b[10] == edge);
+            } else assert(b[9] == want_width && b[10] == want_height + 8);
             ++surfaces;
             break;
         case 1041:
@@ -93,9 +107,19 @@ static void consume(void)
         case 1044: /* guest, host, direction, box, suffix */
             assert(bytes == 76 && b[0] == 0xfffffffe && b[12] == 1);
             assert(b[16] == 12 && b[17] == b[2] * b[11] && b[18] == 0);
-            if (b[6] == 1) {
+            if (b[6] == 1 && b[3] >= 4) {
+                unsigned edge = textures ? 2 : 64;
+                assert(sampling && b[3] == 4 + textures && upload);
+                assert(b[2] == edge * 4 && b[10] == edge && b[11] == edge);
+                assert(b[1] == sizeof vram - (textures ? 20480 : 16384));
+                if (!textures) {
+                    for (unsigned j = 0; j < edge * edge; ++j)
+                        assert(vram[b[1] / 4 + j] == (atlas[j] | 0xff000000u));
+                }
+                ++textures;
+            } else if (b[6] == 1) {
                 assert(b[1] == 14745600 && b[3] == 3 && b[11] == 1);
-                assert(b[10] == (3 * active_frame->count + 6) * 20 && b[2] == b[10]);
+                assert(b[10] == (3 * active_frame->count + 6) * stride && b[2] == b[10]);
                 upload = b[2];
             } else {
                 assert(b[6] == 2 && draws == 2 && b[1] == 14745600 + 65536);
@@ -104,9 +128,19 @@ static void consume(void)
                 readback = 1;
                 if (behavior != NO_READBACK) {
                     uint32_t *target = vram + b[1] / 4;
-                    uint32_t *probe = vram + 14745600 / 4 + 15 * active_frame->count;
-                    assert(probe[2] == 0x3e800000 && probe[17] == 0x3f400000);
-                    assert(probe[4] != background && probe[4] != probe[19]);
+                    unsigned tri = 3 * stride / 4;
+                    uint32_t *probe = vram + 14745600 / 4 + tri * active_frame->count;
+                    assert(probe[2] == 0x3e800000 && probe[tri+2] == 0x3f400000);
+                    assert(probe[4] != probe[tri+4]);
+                    uint32_t marker = probe[behavior == BAD_DEPTH ? tri+4 : 4];
+                    if (sampling) {
+                        assert(probe[4] == 0xffffffffu && probe[tri+4] == 0xff000000u);
+                        for (unsigned j = 0; j < 6; ++j)
+                            assert(probe[j * 7 + 5] == 0x3f400000 && probe[j * 7 + 6] == 0x3f400000);
+                        const uint32_t *sample = vram + (sizeof vram - 20480) / 4;
+                        if (behavior != NO_SAMPLER)
+                            marker &= sample[behavior == BAD_UV ? 0 : 3];
+                    }
                     /* Leave a hole in the visible frame while writing both
                        check pixels and completing the device fence. */
                     for (unsigned k = 0; k < b[10] * b[11]; ++k) {
@@ -115,9 +149,18 @@ static void consume(void)
                     }
                     target[0] = 0xffabcdef;
                     target[(want_height + 4) * want_width + 2] = background;
-                    target[(want_height + 4) * want_width + want_width / 2] = probe[behavior == BAD_DEPTH ? 19 : 4];
+                    target[(want_height + 4) * want_width + want_width / 2] = marker;
                 }
             }
+            break;
+        case 1051:
+            assert(sampling && b[0] == 1 && !b[1] && b[2] == 1 && textures == 2);
+            bound = b[3];
+            if (!draws) {
+                assert(bytes == 76 && bound == 4);
+                const uint32_t states[] = {0,8,3, 0,9,3, 0,10,0, 0,11,1, 0,12,1};
+                for (unsigned j = 0; j < 15; ++j) assert(b[4 + j] == states[j]);
+            } else assert(bytes == 16 && bound == (draws == 1 ? 5 : UINT32_MAX));
             break;
         case 1057:
             assert(bytes == 36 && b[1] == 3 && b[7] == want_width && b[8] == want_height + 8);
@@ -127,16 +170,31 @@ static void consume(void)
             assert((b[2] == 1 && b[3] == 0xfffe0200) ||
                    (b[2] == 2 && b[3] == 0xffff0200));
             assert(b[bytes / 4 - 1] == 0xffff);
+            if (sampling && b[2] == 1) {
+                assert(bytes == 92 && b[11] == 0x80000005 && b[12] == 0x900f0002);
+                assert(b[20] == 0xe0030000 && b[21] == 0x90e40002);
+            }
+            if (sampling && b[2] == 2) {
+                assert(bytes == 100 && b[9] == 0xb0030000 && b[11] == 0x90000000);
+                assert(b[12] == 0xa00f0800 && b[13] == 0x03000042 && b[15] == 0xb0e40000);
+                assert(b[16] == 0xa0e40800 && b[17] == 0x03000005 && b[20] == 0x90e40000);
+            }
             ++shaders;
             break;
-        case 1063: /* two vertex declarations, one nonindexed range */
-            assert(bytes == 112 && b[1] == 2 && b[2] == 1 && b[21] == 1);
-            assert(b[8] == (draws ? 60 * active_frame->count : 0));
-            assert(b[17] == b[8] + 16 && b[9] == 20 && b[18] == 20);
-            assert(b[22] == (draws ? 2 : active_frame->count) && b[23] == UINT32_MAX);
-            assert(b[8] + 60 * b[22] <= upload);
+        case 1063: {
+            unsigned range = sampling ? 30 : 21;
+            assert(bytes == 4 * (range + 7) && b[1] == 2 + sampling && b[2] == 1 && b[range] == 1);
+            assert(b[8] == (draws ? 3 * stride * active_frame->count : 0));
+            assert(b[17] == b[8] + 16 && b[9] == stride && b[18] == stride);
+            if (sampling) {
+                assert(bound == 4 + draws && b[21] == 1 && b[23] == 5 && b[25] == 3);
+                assert(b[26] == b[8] + 20 && b[27] == stride);
+            }
+            assert(b[range+1] == (draws ? 2 : active_frame->count) && b[range+2] == UINT32_MAX);
+            assert(b[8] + 3 * stride * b[range+1] <= upload);
             ++draws;
             break;
+        }
         case 1045: case 1046: case 1048: case 1049: case 1050:
         case 1060: case 1061:
             break;
@@ -172,6 +230,11 @@ static void out32(uint16_t p, uint32_t value)
 static int sized_request(void)
 {
     return svga_render_size_ioctl((uintptr_t)&sized);
+}
+
+static int texture_request(void)
+{
+    return svga_render_tex_ioctl((uintptr_t)&tex);
 }
 
 static int request(void) { return svga_render_ioctl((uintptr_t)&frame); }
@@ -223,12 +286,14 @@ int main(void)
     assert(request() == -95);
     ring[39] = 11; /* PS 2.0, default legacy color/depth ops */
     assert(!request() && !frame.fence && !batches);
+    assert(!texture_request() && !tex.view.frame.fence); /* implicit legacy texture op */
     ring[32] = 10;
     ring[40] = 33;
     ring[41] = 1; /* A8R8G8B8 sampled only */
     assert(request() == -95);
     ring[41] = 8;
     assert(!request());
+    assert(texture_request() == -95); /* target only */
     ring[40] = 44;
     ring[41] = 0;
     assert(request() == -95 && !failed3d);
@@ -348,6 +413,50 @@ int main(void)
     assert(svga_update_many(clips, 2) && kicks == before + 1 && updates == 6);
     assert(empty() && last_update[0] == 1536 && last_update[1] == 1439 &&
            last_update[2] == 1024 && last_update[3] == 1);
+    /* Exercise the final byte of a 16 MiB aperture without touching QHD. */
+    active_frame = &tex.view.frame;
+    assert(texture_request() == -95 && !failed3d);
+    devcaps[33] = 9;
+    assert(!texture_request() && !active_frame->fence);
+    assert(svga_render_tex_ioctl((uintptr_t)&sized) == -14);
+    tex.view.width = want_width = 800;
+    tex.view.height = want_height = 600;
+    tex.tex_width = tex.tex_height = 64;
+    tex.texels = (uintptr_t)atlas;
+    active_frame->count = FB3D_TEX_TRIANGLES + 1;
+    active_frame->vertices = (uintptr_t)textured;
+    active_frame->pixels = (uintptr_t)image;
+    assert(texture_request() == -22);
+    --active_frame->count;
+    --tex.tex_width;
+    assert(texture_request() == -22);
+    ++tex.tex_width;
+    tex.texels = UINT64_MAX - 100;
+    assert(texture_request() == -14);
+    tex.texels = FB_USER;
+    assert(texture_request() == -14);
+    tex.texels = (uintptr_t)atlas;
+    active_frame->pixels = (uintptr_t)&tex + 63;
+    assert(texture_request() == -22);
+    active_frame->pixels = (uintptr_t)image;
+    for (unsigned i = 0; i < 3 * FB3D_TEX_TRIANGLES; ++i) textured[i].clip.w = 65536;
+    textured[0].u = -1;
+    assert(texture_request() == -22);
+    textured[0].u = 65536;
+    textured[1].v = 65537;
+    assert(texture_request() == -22 && batches == 8);
+    textured[1].v = 32768;
+    for (unsigned i = 0; i < 4096; ++i) atlas[i] = i * 0x015e45bu;
+    assert(!texture_request() && active_frame->fence && batches == 9);
+    assert(vram[14745600 / 4 + 5] == 0x3f800000 && vram[14745600 / 4 + 13] == 0x3f000000);
+    assert(vram[14745600 / 4 - 1] == 0xaaff00aa && image[0] == 0xffabcdef);
+    for (behavior = BAD_UV; behavior <= NO_SAMPLER; ++behavior) {
+        failed3d = 0;
+        image[0] = 0x1234;
+        assert(texture_request() == -5 && failed3d && !active_frame->fence);
+        assert(image[0] == 0x1234 && empty());
+    }
+    puts("SVGA3D mock texture DMA, sampling, depth and stale-data rejection passed");
     puts("SVGA3D mocked FIFO packet, fence, readback and 2D batch checks passed");
     return 0;
 }

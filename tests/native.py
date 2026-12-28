@@ -841,7 +841,24 @@ if __name__ == "__main__":
                              "Valve Wine server OK (UID 1000, socket, exit)", timeout=75)
                 if "Wine 11.0" not in out or "Valve Wine protocol " not in out:
                     raise AssertionError("Missing version or protocol report from the Valve Wine server")
+                if "Valve Wine event create/set/reset/close OK" not in out:
+                    raise AssertionError("Missing server event round trip")
+                vm.run("desktopuser /usr/lib/wine/x86_64-unix/wine --version", "wine-11.0", timeout=60)
                 (MACHINE.parent / "valve-wine-ok").touch()
+        elif sys.argv[1:] == ["wine-pe"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/winepetest", "Valve Wine PE console OK", timeout=120)
+                (MACHINE.parent / "valve-pe-ok").touch()
+        elif sys.argv[1:] == ["mountns"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
+                (MACHINE.parent / "mountns-ok").touch()
+        elif sys.argv[1:] == ["bwrap"]:
+            with session() as vm:
+                vm.run("desktopuser /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib "
+                       "--ro-bind /lib64 /lib64 --bind /proc /proc -- /usr/bin/true "
+                       "&& echo BWRAP-TRUE-PASSED", "BWRAP-TRUE-PASSED", timeout=70)
+                (MACHINE.parent / "bwrap-ok").touch()
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)

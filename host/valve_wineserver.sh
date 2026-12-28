@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# The Native installer and diagnostic VMs include Valve's unmodified Unix
-# wineserver component only. No Wine program is run on the image builder.
+# Build selected Valve Wine 11 components for the Usherb guest. The image
+# builder never runs the target loader, Windows program or Wine server.
 set -euo pipefail
 export LC_ALL=C
 export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_ALLOW_PROTOCOL=https
@@ -30,9 +30,13 @@ valve_fetch() {
     local project=$1 oid=$2
     valve_git init -q "$project"
     valve_git -C "$project" remote add origin "https://github.com/ValveSoftware/$project.git"
-    valve_git -C "$project" config remote.origin.promisor true
-    valve_git -C "$project" config remote.origin.partialclonefilter blob:none
-    valve_git -C "$project" fetch -q --depth=1 --filter=blob:none \
+    local -a partial=()
+    if [[ $project = Proton ]]; then
+        partial=(--filter=blob:none)
+        valve_git -C "$project" config remote.origin.promisor true
+        valve_git -C "$project" config remote.origin.partialclonefilter blob:none
+    fi
+    valve_git -C "$project" fetch -q --depth=1 "${partial[@]}" \
         --no-tags --no-recurse-submodules origin "$oid"
     test "$(valve_git -C "$project" rev-parse 'FETCH_HEAD^{commit}')" = "$oid"
 }
@@ -42,25 +46,8 @@ read -r mode type wine path < <(valve_git -C Proton ls-tree "$proton" -- wine)
 printf 'Pinned Valve Proton %s -> Wine %s\n' "$proton" "$wine"
 valve_fetch wine "$wine"
 
-# Restrict the checkout to the Unix server sources and configuration inputs.
-# No other submodules, Windows components or SDK container are involved.
-valve_git -C wine config core.sparseCheckout true
-valve_git -C wine config core.sparseCheckoutCone false
-cat >wine/.git/info/sparse-checkout <<'PATHS'
-/server/
-/include/
-/tools/config.guess
-/tools/config.sub
-/tools/make_requests
-/tools/install-sh
-/aclocal.m4
-/configure.ac
-/VERSION
-/COPYING.LIB
-/LICENSE
-/AUTHORS
-/nls/l_intl.nls
-PATHS
+# makedep scans the entire upstream tree even when building just the core
+# modules. Keep the corresponding sources with the installer distribution.
 valve_git -C wine checkout -q --detach "$wine"
 test "$(valve_git -C wine rev-parse HEAD)" = "$wine"
 valve_git -C wine diff-index --exit-code HEAD --
@@ -70,7 +57,10 @@ for file in LICENSE COPYING.LIB AUTHORS nls/l_intl.nls; do
     install -m 0644 "wine/$file" result/
 done
 cat >result/SOURCE <<EOF
-Component: unmodified Valve Wine 11.0 wineserver and l_intl.nls (diagnostic only)
+Components: Valve Wine 11.0 from the Proton 11 gitlink (partial build)
+Linux x86_64: wineserver, wine, ntdll.so
+Windows x86_64: ntdll, kernelbase, kernel32, apisetschema
+Wine NLS data and notices included. This is not a full Proton distribution.
 License: GNU LGPL 2.1 or later (see LICENSE, COPYING.LIB and AUTHORS)
 Proton: https://github.com/ValveSoftware/Proton/tree/$proton
 Wine: https://github.com/ValveSoftware/wine/tree/$wine
@@ -80,54 +70,77 @@ EOF
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir source/host source/tests
-cp "$here/host/valve_wineserver.sh" source/host/
-cp "$here/tests/valve_wineserver.c" source/tests/
+cp "$here/host/"{valve_wineserver.sh,valve_wine.py} source/host/
+cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c} source/tests/
 cp "$here/desktop.h" source/
 cp result/SOURCE source/
-tar --exclude=wine/.git -czf source.tar.gz wine source
+tar --exclude=wine/.git -cf - wine source | gzip -1 >source.tar.gz
 
 cd wine
-# The Proton fork keeps Autoconf inputs, omitting generated configure and
-# config.h.in. Generate its Unix feature definitions without attempting to
-# generate the complete Wine Makefile (which needs the Proton graphics SDK).
-autoheader
-autoconf
-./configure --no-create --prefix=/usr --enable-win64 --disable-tests \
-    --without-mingw --without-x --without-freetype --without-vulkan \
-    > ../configure.log 2>&1 || { tail -100 ../configure.log >&2; exit 1; }
-./config.status include/config.h
-# Valve's make/rules-wine-requests.mk regenerates all three headers from
-# server/protocol.def on top of the checked-in protocol version. The stored
-# headers alone predate Proton's CPU topology requests in this revision.
+# Follow Valve's Proton Makefile.in and make/rules-wine-requests.mk.
+# Both XML inputs are in the pinned Wine tree. Pass them explicitly to
+# prevent make_vulkan fetching a newer registry. makedep needs generated
+# source and syscall tables even for modules not selected below.
+test -s dlls/winevulkan/vk.xml
+test -s dlls/winevulkan/video.xml
+XDG_CACHE_HOME="$work/cache" python3 dlls/winevulkan/make_vulkan -x vk.xml -X video.xml
+perl tools/make_specfiles
 perl tools/make_requests
 grep -q '^struct cpu_topology_override' include/wine/server_protocol.h
-# Use Valve's source list and Unicode path definitions. The Unix compile
-# definitions match tools/makedep.c. This build never substitutes a host Wine.
-cat >../component.mk <<'RULES'
-bindir = /usr/bin
-datadir = /usr/share
-RT_LIBS = -lrt
-include server/Makefile.in
-objects := $(patsubst %.c,server/%.o,$(filter %.c,$(SOURCES)))
-server/wineserver: $(objects)
-	$(CC) -no-pie -Wl,--build-id=none -o $@ $^ $(UNIX_LIBS) -pthread
-server/%.o: server/%.c
-	$(CC) -std=gnu11 -O2 -fno-pie -fno-strict-aliasing -pthread -Iserver -Iinclude \
-	    -D__WINESRC__ -DWINE_UNIX_LIB $(UNIX_CFLAGS) $($*_EXTRADEFS) -c $< -o $@
-RULES
-make -s -j2 -f ../component.mk CC=gcc server/wineserver
-readelf -hW server/wineserver | grep -q 'Advanced Micro Devices X86-64'
-install -m 0755 server/wineserver ../result/
-# Compare the actual SCM_RIGHTS handshake to the pinned source's ABI.
+test -s dlls/ntdll/ntsyscalls.h
+autoheader
+autoconf
+# Use Wine's own build rules for the Wine/Unix and NT/PE halves, never the
+# runner's Wine installation. x86_64 PE cross compilation is mandatory.
+CC=gcc CFLAGS="-O2 -g0" x86_64_CC=x86_64-w64-mingw32-gcc \
+    ./configure --prefix=/usr --libdir=/usr/lib --enable-win64 \
+    --enable-archs=x86_64 --disable-tests --without-x --without-freetype \
+    --without-vulkan --without-hwloc --without-unwind \
+    > ../configure.log 2>&1 || { tail -100 ../configure.log >&2; exit 1; }
+dlls=(ntdll kernelbase kernel32 apisetschema)
+targets=(server/wineserver loader/wine dlls/ntdll/ntdll.so)
+for name in "${dlls[@]}"; do
+    targets+=("dlls/$name/x86_64-windows/$name.dll")
+done
+make -s -j3 "${targets[@]}" > ../make.log 2>&1 || {
+    tail -120 ../make.log >&2; exit 1;
+}
+for program in server/wineserver loader/wine dlls/ntdll/ntdll.so; do
+    readelf -hW "$program" | grep -q 'Advanced Micro Devices X86-64'
+    install -m 0755 "$program" ../result/
+done
+for name in "${dlls[@]}"; do
+    install -m 0644 "dlls/$name/x86_64-windows/$name.dll" ../result/
+done
+install -m 0644 nls/{locale,normnfc,c_1252,c_437,sortdefault}.nls ../result/
+
+# Build the original Usherb console program without any C runtime or
+# external artifacts. Its only Windows import is the system kernel32 DLL.
+x86_64-w64-mingw32-gcc -Os -Wall -Wextra -ffreestanding -nostdlib -mconsole \
+    -Wl,--no-insert-timestamp,--entry=hello_main,--nxcompat,--dynamicbase \
+    "$here/tests/wine_hello.c" -lkernel32 -o ../result/hello.exe
+for module in ../result/*.dll ../result/hello.exe; do
+    x86_64-w64-mingw32-objdump -f "$module" | grep -q 'file format pei-x86-64'
+done
+x86_64-w64-mingw32-objdump -p ../result/hello.exe >../hello.imports
+test "$(awk '/DLL Name:/ {print toupper($3)}' ../hello.imports)" = KERNEL32.DLL
+
+# Use the actual, regenerated protocol structs, with Wine headers isolated
+# from the Linux-only supervisor translation unit.
 protocol=$(awk '$1 == "#define" && $2 == "SERVER_PROTOCOL_VERSION" {print $3}' include/wine/server_protocol.h)
 [[ $protocol =~ ^[1-9][0-9]{0,8}$ ]]
 printf 'SERVER_PROTOCOL_VERSION=%s\n' "$protocol" >> ../result/SOURCE
+gcc -std=gnu11 -O2 -Wall -fno-pie -Iinclude -D__WINESRC__ -DWINE_UNIX_LIB \
+    -c "$here/tests/valve_wine_event.c" -o ../event.o
 gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
-    -DVALVE_WINE_PROTOCOL="$protocol" "$here/tests/valve_wineserver.c" -o ../result/wineservertest
+    -DVALVE_WINE_PROTOCOL="$protocol" "$here/tests/valve_wineserver.c" ../event.o \
+    -o ../result/wineservertest
+gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
+    "$here/tests/valve_wine_pe.c" -o ../result/winepetest
 cd ../result
-sha256sum wineserver l_intl.nls >> SOURCE
+sha256sum wine wineserver winepetest wineservertest ntdll.so *.dll *.nls hello.exe >> SOURCE
 cat SOURCE
 mkdir -p "$target"
-install -m 0644 LICENSE COPYING.LIB AUTHORS SOURCE l_intl.nls "$target/"
-install -m 0755 wineserver wineservertest "$target/"
+install -m 0644 LICENSE COPYING.LIB AUTHORS SOURCE *.nls *.dll hello.exe "$target/"
+install -m 0755 wine wineserver winepetest wineservertest ntdll.so "$target/"
 install -m 0644 ../source.tar.gz "$sources"

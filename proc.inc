@@ -167,7 +167,7 @@ static int proc_kind(const char *p)
     if (proc_root_link(&v)) return LINK_NODE;
     if (proc_own_process(&v) && (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")))
         return PROC_NODE;
-    if (EQ(v.leaf, "/ns/user") && v.state != 'Z') return NS_NODE;
+    if ((EQ(v.leaf, "/ns/user") || EQ(v.leaf, "/ns/mnt")) && v.state != 'Z') return NS_NODE;
     if (proc_ns_field(v.leaf) || (EQ(v.leaf, "/maps") && proc_own_maps(&v)))
         return PROC_NODE;
 #endif
@@ -218,14 +218,24 @@ static char *proc_number(char *out, unsigned n)
 static unsigned proc_ns_inode(const char *path)
 {
     struct proc_view v;
-    if (!proc_lookup(path, &v) || !EQ(v.leaf, "/ns/user") || v.state == 'Z')
-        return 0;
+    if (!proc_lookup(path, &v) || v.state == 'Z') return 0;
+    if (EQ(v.leaf, "/ns/mnt")) {
+        unsigned serial = process_mnt_serial_at(v.slot);
+        return serial ? serial : 0xeffffffcU;
+    }
+    if (!EQ(v.leaf, "/ns/user")) return 0;
     unsigned ino = process_userns(v.slot);
     return ino ? ino : 0xeffffffdU;
 }
 
-static void proc_ns_name(char *out, unsigned ino)
+static void proc_ns_name(char *out, unsigned ino, const char *path)
 {
+    struct proc_view v;
+    if (proc_lookup(path, &v) && EQ(v.leaf, "/ns/mnt")) {
+        strcpy(out, "mnt:[");
+        strcpy(proc_number(out + 5, ino), "]");
+        return;
+    }
     strcpy(out, "user:[");
     strcpy(proc_number(out + 6, ino), "]");
 }
@@ -246,7 +256,7 @@ static const char *proc_self_link(const char *path, char *out)
         if (EQ(path, "/proc/mounts")) return "self/mounts";
         unsigned ino = proc_ns_inode(path);
         if (!ino) return NULL;
-        proc_ns_name(out, ino);
+        proc_ns_name(out, ino, path);
 #else
         return NULL;
 #endif
@@ -336,6 +346,7 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
 #ifdef NATIVE_DESKTOP
     if (EQ(v.leaf, "/ns")) {
         emit("user", 0);
+        emit("mnt", 0);
         return 1;
     }
 #endif
@@ -606,6 +617,7 @@ static long proc_maps(struct file *f, char *buf, size_t count)
  * Package archive entries and virtual devices are synthetic VFS nodes. */
 static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
 {
+    if (process_mntns()) return m_report(f, buf, count, detailed);
     char text[512], *p = text;
     if (!archive_only) p = proc_text(p, detailed ?
         "1 0 0:1 / / rw - ext2 Usherb rw\n" : "Usherb / ext2 rw 0 0\n");
