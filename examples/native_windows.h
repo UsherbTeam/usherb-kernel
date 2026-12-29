@@ -38,9 +38,14 @@ static int inherit_channel(int fd, const char *name)
     return setenv(name, value, 1);
 }
 
+static int native_xwindow(int i)
+{
+    return i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SHIFT;
+}
+
 static size_t native_window_bytes(int i)
 {
-    return i == NATIVE_STEAM || i == NATIVE_X ?
+    return native_xwindow(i) ?
         sizeof(struct desktop_xwindow) : sizeof(struct desktop_surface);
 }
 
@@ -49,7 +54,7 @@ static int linux_open(int i)
     struct native_window *w = &native[i];
     /* MFD_NOEXEC_SEAL for all channels crossing the UID 1000 boundary. */
     int svga_client = i == NATIVE_SVGA || i == NATIVE_GAME;
-    int guest = i == NATIVE_STEAM || i == NATIVE_X || svga_client;
+    int guest = native_xwindow(i) || svga_client;
     int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING | (guest ? 8 : 0));
     size_t bytes = native_window_bytes(i);
     int input[2] = {-1, -1};
@@ -193,7 +198,7 @@ static void native_request_close(int i)
      * A client may still need its window to display a Save dialog. */
     struct native_window *w = &native[i];
     /* X11 has a close target in the supervisor before the client maps. */
-    w->pending_close = w->status != NULL && i != NATIVE_X && i != NATIVE_STEAM;
+    w->pending_close = w->status != NULL && !native_xwindow(i);
     if (!w->pending_close) linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
 }
 

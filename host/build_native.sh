@@ -12,6 +12,7 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/svga_guest.c -o build/svga-guest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -lm -o build/svga-gl
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-window.c examples/svga_egl.c -lm -o build/svga-window
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-game.c examples/svga_egl.c -lm -o build/svga-game
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/shift-lane.c -o build/shift-lane -lEGL -lGLESv2 -lX11 -lm
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/vkcheck.c -o build/vkcheck -lvulkan -lX11
 # Use the i386 runtime SONAME. Only headers from libvulkan-dev:amd64 are needed.
 gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie examples/vkcheck.c -o build/vkcheck32 \

@@ -614,7 +614,7 @@ static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long 
     if (src) XFree(src);
 }
 
-static int application(Display *d, struct desktop_surface *s, int fd, int steam)
+static int application(Display *d, struct desktop_surface *s, int fd, int steam, int game)
 {
     int event, error, maj, min;
     if (fd >= 0 && !XTestQueryExtension(d, &event, &error, &maj, &min)) {
@@ -640,6 +640,8 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
 #endif
         if (steam)
             execl("/usr/bin/steam-probe", "steam-probe", "--run", NULL);
+        else if (game)
+            execl("/usr/bin/shift-lane", "shift-lane", (char *)NULL);
         else
             execl("/usr/bin/xclock", "xclock", "-geometry", "800x600+0+0",
                   "-bg", "#102235", "-fg", "#abbbee", "-update", "1", NULL);
@@ -777,6 +779,7 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     int window = argc == 3 && !strcmp(argv[1], "--window");
+    int game = window && !strcmp(argv[2], "shift-lane");
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
@@ -794,7 +797,7 @@ int main(int argc, char **argv)
         steam = 1; /* Use the client's :0 display with GLX enabled. */
     }
 #endif
-    if (argc != 1 && !glinfo && !vkinfo && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
+    if (argc != 1 && !glinfo && !vkinfo && !game && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
     if (window) {
@@ -826,9 +829,10 @@ int main(int argc, char **argv)
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
-    const char *display = steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
-    if ((steam || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
+    const char *display = game ? ":4" : steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
+    if ((steam || game || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
+    if (game && setenv("EGL_PLATFORM", "x11", 1)) return 1;
     if (setenv("DISPLAY", display, 1) || setenv("XMODIFIERS", "@im=local", 0)) return 1;
     int ready[2];
     if (pipe2(ready, O_CLOEXEC)) return 1;
@@ -847,7 +851,7 @@ int main(int argc, char **argv)
 #endif
         execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", shm_option, "MIT-SHM",
-              (steam || glinfo || vkinfo) ? "+extension" : "-extension", "GLX", NULL);
+              (steam || game || glinfo || vkinfo) ? "+extension" : "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
@@ -906,7 +910,7 @@ int main(int argc, char **argv)
         } else
 #endif
         if (!result && (steam || window))
-            result = application(d, surface, fd, steam);
+            result = application(d, surface, fd, steam, game);
         XCloseDisplay(d);
         break;
     }

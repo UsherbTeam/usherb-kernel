@@ -89,9 +89,10 @@ def add_x11(volume):
     volume.tree("/usr/share/X11/locale")
     volume.add("/usr/share/X11/XErrorDB")
     volume.tree("/usr/share/X11/app-defaults", "XClock*")
-    session = Path("build/xsession").resolve()
-    volume.add(session, "/usr/bin/xsession")
-    volume.dependencies(session)
+    for name in ("xsession", "shift-lane"):
+        exe = (Path("build") / name).resolve()
+        volume.add(exe, "/usr/bin/" + name)
+        volume.dependencies(exe)
     # X clients must be able to load GLVND's vendor libraries with dlopen.
     # This is explicitly the software renderer for the isolated X server.
     # The VMware FIFO path is a separate device with separate tests.

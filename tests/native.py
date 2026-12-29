@@ -1618,9 +1618,11 @@ if __name__ == "__main__":
                 with session(video="std", vmport=True, as_user=True) as vm:
                     run_input(vm, 2560, 1440, absolute=True)
         elif sys.argv[1:] == ["xwindow"]:
-            from xdesktop import run_xclock
+            from xdesktop import run_xclock, run_shift_lane
             with session() as vm:
                 run_xclock(vm)
+            with session(as_user=True) as vm:
+                run_shift_lane(vm)
             (MACHINE.parent / "xwindow-ok").touch()
         elif sys.argv[1:] == ["glinfo"]:
             with session() as vm:

@@ -379,7 +379,8 @@ static int term_submit(void)
         if (u2) u2_desk = u2_home[TERM];
 #ifdef NATIVE_DESKTOP
     } else if (!busy && desktop_app >= 0 && (desktop_app < NATIVE_PLOT ||
-                desktop_app == NATIVE_SVGA || desktop_app == NATIVE_GAME)) {
+                desktop_app == NATIVE_SVGA || desktop_app == NATIVE_GAME ||
+                desktop_app == NATIVE_SHIFT)) {
         action = open_linux(desktop_app);
     } else if (!busy && single && qt_available(command)) {
         action = qt_request(command);
@@ -1141,6 +1142,7 @@ static void refresh_linux(void)
 #ifdef NATIVE_DESKTOP
     linux_count = NATIVE_PLOT;
     for (int i = 0; i < linux_count; ++i) linux_ids[i] = i;
+    linux_ids[linux_count++] = NATIVE_SHIFT;
     linux_ids[linux_count++] = NATIVE_SVGA;
     linux_ids[linux_count++] = NATIVE_GAME;
 #else
@@ -1752,7 +1754,7 @@ static int pointer_changed(void)
     pid_t pid = 0;
     uint32_t seq = 0;
     const struct desktop_xwindow *client = NULL;
-    if (!menu && drag < 0 && (id == LOCAL_APPS + NATIVE_X || id == LOCAL_APPS + NATIVE_STEAM) &&
+    if (!menu && drag < 0 && native_xwindow(id - LOCAL_APPS) &&
         in_client(&win[id])) {
         int i = id - LOCAL_APPS;
         const struct native_window *w = &native[i];

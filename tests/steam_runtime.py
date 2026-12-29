@@ -157,6 +157,8 @@ def test(session, runtime_abi):
                     "Vulkan 64-bit X11 swapchain and 1024 window pixels OK",
                     "Vulkan 32-bit X11 swapchain and 1024 window pixels OK",
                     "SteamRT Vulkan 64-bit spawn 0 wait 0", "SteamRT Vulkan 32-bit spawn 0 wait 0",
+                    "Shift Lane GLES2 X11 title, gate and pause pixels OK",
+                    "SteamRT Shift Lane spawn 0 wait 0",
                     "SteamRT 25 MiB dlopen, alias and private BSS OK",
                     "SteamRT private XDG runtime directory OK",
                     "SteamRT two independent 25 MiB IPC channels OK",

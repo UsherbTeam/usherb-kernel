@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Launch Ubuntu xclock through the YDE menu and observe the actual X surface."""
+"""Launch X11 programs through the YDE menu and verify their visible pixels."""
 import os
 import select
 import time
@@ -18,6 +18,7 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
     data = bytearray()
+    client = b"shift-lane" if slot == 6 else b"xclock"
 
     def wait(label, condition, seconds=25):
         limit = time.monotonic() + seconds
@@ -30,13 +31,13 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
                 if len(data) > 1024 * 1024:
                     raise AssertionError("Excessive X11 diagnostics")
             if b"CPU fault" in data or b"User fault" in data or (
-                    b"native exit /usr/bin/xclock" in data and label != "normal close"):
+                    b"native exit /usr/bin/" + client + b" " in data and label != "normal close"):
                 break
             w, h, frame = vm.screenshot()
             if (w, h) == (width, height) and condition(frame):
                 return frame
             time.sleep(.25)
-        save_frame(vm, "native-xclock-failed")
+        save_frame(vm, "native-" + client.decode() + "-failed")
         raise AssertionError(f"X11 {label}: {data[-2000:]!r}")
 
     base = wait("desktop", lambda frame: launcher_active(frame, width, height))
@@ -148,3 +149,32 @@ def run_xclock(vm):
     wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data
          and not controls(f, (240, 96), True), 40)
     print("X11 application window and close OK", flush=True)
+
+
+def run_shift_lane(vm):
+    data, base, wait = launch(vm, 6)
+    wall = crop(base, 4, 80, 16, 512)
+
+    def shown(f, *, overlay, lamp):
+        # HUD texture bands, overlay border and the moving car's left tail light.
+        return (b"X11 mapped window" in data and controls(f, (240, 96), True)
+                and crop(f, 4, 80, 16, 512) == wall
+                and pixel(f, 240 + 27, 96 + 22) == 0x2d2d2d
+                and pixel(f, 240 + 35, 96 + 22) == 0xffffff
+                and (pixel(f, 240 + 150, 96 + 146) == 0x49ffda) == overlay
+                and pixel(f, 240 + lamp, 96 + 450) == 0xff4c83)
+
+    wait("Shift Lane title", lambda f: shown(f, overlay=True, lamp=363), 115)
+    save_frame(vm, "native-shift-lane")
+    key(vm, "spc")
+    key(vm, "left")
+    wait("Shift Lane steering", lambda f: shown(f, overlay=False, lamp=146), 55)
+    key(vm, "spc")
+    paused = wait("Shift Lane pause", lambda f: shown(f, overlay=True, lamp=146), 40)
+    # A crash also brings up a panel, but its text is red.
+    title = crop(paused, 240 + 175, 96 + 168, 450, 30)
+    assert title.count(b"\xf3\xee\xff") > 100 and not title.count(b"\xff\x75\x75")
+    key(vm, "esc")
+    wait("normal close", lambda f: b"native exit /usr/bin/shift-lane status=0" in data
+         and not controls(f, (240, 96), True), 40)
+    print("Shift Lane X11 window, live steering, pause and exit OK", flush=True)

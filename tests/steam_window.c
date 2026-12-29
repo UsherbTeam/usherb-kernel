@@ -169,25 +169,74 @@ static void helpers(void)
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }
 
+/* Xlib caches locale and input methods the first time they are used.
+ * Compare clean starts before and after each piece of initialization,
+ * without touching the actual Steam client's focus or sending input. */
+static void input_methods(void)
+{
+    static const char *names[] = { "C", "en_US.UTF-8", "C.UTF-8" };
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            int lang = setlocale(LC_CTYPE, names[i]) != NULL;
+            int supported = XSupportsLocale() != 0;
+            Display *d = XOpenDisplay(NULL);
+            CHECK(d);
+            XIM method = XOpenIM(d, NULL, NULL, NULL);
+            int raw = method != NULL;
+            if (method) XCloseIM(method);
+            int local = XSetLocaleModifiers("@im=local") != NULL;
+            method = XOpenIM(d, NULL, NULL, NULL);
+            int configured = method != NULL;
+            if (method) XCloseIM(method);
+            XCloseDisplay(d);
+            char line[128];
+            int n = snprintf(line, sizeof line, "SteamRT XIM %s locale %d support %d raw %d modifiers %d open %d\n",
+                             names[i], lang, supported, raw, local, configured);
+            CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
+            _exit(0);
+        }
+        int status = -1;
+        pid_t done;
+        do done = waitpid(child, &status, 0); while (done < 0 && errno == EINTR);
+        CHECK(done == child && !status);
+    }
+    static const char *paths[] = { "compose.dir", "locale.dir", "locale.alias", "C/XLC_LOCALE",
+        "iso8859-1/Compose", "en_US.UTF-8/XLC_LOCALE", "en_US.UTF-8/Compose" };
+    for (unsigned i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+        char file[128], line[160];
+        int n = snprintf(file, sizeof file, "/run/host/usr/share/X11/locale/%s", paths[i]);
+        CHECK(n > 0 && (size_t)n < sizeof file);
+        n = snprintf(line, sizeof line, "SteamRT XIM %s runtime %d provider %d\n", paths[i],
+                     !access(file + strlen("/run/host"), R_OK), !access(file, R_OK));
+        CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
+    }
+}
+
 /* Test the actual ICD selection produced by pressure-vessel. Inherit
  * its library and manifest paths without forcing a provider driver. */
 static void graphics(void)
 {
-    char *program[] = {"/run/host/usr/bin/vkcheck", "/run/host/usr/bin/vkcheck32"};
+    static const struct { char *program, *option, *label; } checks[] = {
+        {"/run/host/usr/bin/vkcheck", "--x11", "Vulkan 64-bit"},
+        {"/run/host/usr/bin/vkcheck32", "--x11", "Vulkan 32-bit"},
+        {"/run/host/usr/bin/shift-lane", "--verify", "Shift Lane"},
+    };
     int complete = 1;
-    for (unsigned i = 0; i < 2; ++i) {
-        char *args[] = { program[i], "--x11", NULL };
+    for (unsigned i = 0; i < sizeof checks / sizeof checks[0]; ++i) {
+        char *args[] = { checks[i].program, checks[i].option, NULL };
         pid_t pid;
         int status = -1;
-        int error = posix_spawn(&pid, program[i], NULL, NULL, args, environ);
+        int error = posix_spawn(&pid, args[0], NULL, NULL, args, environ);
         if (!error) {
             pid_t done;
             do done = waitpid(pid, &status, 0); while (done < 0 && errno == EINTR);
             if (done != pid) error = errno;
         }
         char report[100];
-        int n = snprintf(report, sizeof report, "SteamRT Vulkan %u-bit spawn %d wait %d\n",
-                         i ? 32u : 64u, error, status);
+        int n = snprintf(report, sizeof report, "SteamRT %s spawn %d wait %d\n",
+                         checks[i].label, error, status);
         CHECK(n > 0 && (size_t)n < sizeof report && write(1, report, n) == n);
         if (error || status) complete = 0;
     }
@@ -232,6 +281,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
           write(1, kind, strlen(kind)) > 0 && write(1, " errno ", 7) > 0 &&
           write(1, digits, sizeof digits) == (long)sizeof digits);
     CHECK(write_test("/tmp/steam-window-write"));
+    input_methods();
     CHECK(setlocale(LC_CTYPE, "") && XSupportsLocale() && XSetLocaleModifiers(""));
     Display *d = XOpenDisplay(NULL);
     CHECK(d);
