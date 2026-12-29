@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "desktop_account.h"
+#include "steam_status.h"
 
 /* A bridged display owns one desktop. Describe its usable client area
  * in EWMH coordinates so clients can place transient windows even without
@@ -643,7 +644,21 @@ static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long 
     if (src) XFree(src);
 }
 
-static int application(Display *d, struct desktop_surface *s, int fd, int steam, int game)
+enum game_mode { NO_GAME, LOCAL_GAME, RUNTIME_GAME };
+
+/* Called only after the one-way handoff to the ordinary desktop account. */
+static void runtime_environment(void)
+{
+    const char *root = STEAM_USER_ROOT;
+    if (chdir(root) || setenv("TMPDIR", "/tmp", 1) ||
+        setenv("XDG_RUNTIME_DIR", DESKTOP_RUN, 1) ||
+        setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1) ||
+        setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
+        setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
+        setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);
+}
+
+static int application(Display *d, struct desktop_surface *s, int fd, int steam, enum game_mode game)
 {
     int event, error, maj, min;
     if (fd >= 0 && !XTestQueryExtension(d, &event, &error, &maj, &min)) {
@@ -669,7 +684,13 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
 #endif
         if (steam)
             execl("/usr/bin/steam-probe", "steam-probe", "--run", NULL);
-        else if (game)
+        else if (game == RUNTIME_GAME) {
+            runtime_environment();
+            /* The runtime exports this guest's Desktop disk at /run/host.
+               Never run a user-supplied path as the desktop or invoke a shell. */
+            execl("/usr/bin/desktopbus", "desktopbus", "--", STEAMRT_CLIENT_CONTAINER, "--",
+                  "/run/host/usr/bin/shift-lane", "--steamrt", (char *)NULL);
+        } else if (game == LOCAL_GAME)
             execl("/usr/bin/shift-lane", "shift-lane", (char *)NULL);
         else
             execl("/usr/bin/xclock", "xclock", "-geometry", "800x600+0+0",
@@ -699,7 +720,7 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
         pid_t rc;
         /* Collect any orphaned helpers while Steam is still running.
            Only the original launcher's status controls the window. */
-        do rc = waitpid(s && steam ? -1 : pid, &status, WNOHANG);
+        do rc = waitpid(s && (steam || game == RUNTIME_GAME) ? -1 : pid, &status, WNOHANG);
         while (rc > 0 && rc != pid);
         if (rc == pid) {
 #ifdef NATIVE_DIAGNOSTICS
@@ -757,13 +778,7 @@ static int runtime_window(int client)
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
-        const char *root = DESKTOP_HOME "/.local/share/Steam";
-        if (chdir(root) || setenv("TMPDIR", "/tmp", 1) ||
-            setenv("XDG_RUNTIME_DIR", DESKTOP_RUN, 1) ||
-            setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1) ||
-            setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
-            setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
-            setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);
+        runtime_environment();
         if (client) {
             struct stat st;
             if ((mkdir("/tmp/dumps", 0700) && errno != EEXIST) ||
@@ -775,8 +790,7 @@ static int runtime_window(int client)
                        DESKTOP_HOME "/.local/share/Steam/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32", 1))
                 _exit(125);
         }
-        execl(DESKTOP_HOME "/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/"
-              "pressure-vessel/libexec/steam-runtime-tools-0/srt-client-container",
+        execl(STEAMRT_CLIENT_CONTAINER,
               "srt-client-container", "--",
               client ? DESKTOP_HOME "/.local/share/Steam/steamrt64/steam" :
                        "/run/host/usr/bin/steam-window", (char *)NULL);
@@ -812,7 +826,9 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     int window = argc == 3 && !strcmp(argv[1], "--window");
-    int game = window && !strcmp(argv[2], "shift-lane");
+    enum game_mode game = NO_GAME;
+    if (window && !strcmp(argv[2], "shift-lane")) game = LOCAL_GAME;
+    if (window && !strcmp(argv[2], "shift-lane-rt")) game = RUNTIME_GAME;
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
@@ -862,10 +878,12 @@ int main(int argc, char **argv)
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
-    const char *display = game ? ":4" : steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
+    const char *display = game == RUNTIME_GAME ? ":5" : game == LOCAL_GAME ? ":4" :
+                          steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
+    int supervise = window && (steam || game == RUNTIME_GAME);
     if ((steam || game || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
-    if (window && steam && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
+    if (supervise && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("X11 child supervision");
         return 1;
     }
@@ -954,6 +972,6 @@ int main(int argc, char **argv)
     close(ready[0]);
     fputs("Stopping X11 display\n", stderr);
     stop(pid);
-    if (window && steam && finish_helpers() && !result) result = 1;
+    if (supervise && finish_helpers() && !result) result = 1;
     return result;
 }

@@ -4,13 +4,16 @@
 #ifndef USHERB_LINUXAPPS_H
 #define USHERB_LINUXAPPS_H
 #ifdef NATIVE_DESKTOP
+#include "steam_status.h"
 /* Keep the original application slots. The F3 catalog appends the SVGA
  * windows after X11, while the original plot still launches through wlrun. */
 enum { NATIVE_STEAM = 4, NATIVE_X = 5, NATIVE_PLOT = 6, NATIVE_SVGA = 7, NATIVE_GAME = 8,
-       NATIVE_SHIFT = 9, LINUX_BUILTINS = NATIVE_SHIFT + 1, LINUX_APPS = 32, LINUX_NAME = 24 };
+       NATIVE_SHIFT = 9, NATIVE_SHIFT_RT = 10, LINUX_BUILTINS = NATIVE_SHIFT_RT + 1,
+       LINUX_APPS = 32, LINUX_NAME = 24 };
 static int qt_available(const char *name);
 static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
-    "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot", "svga-window", "svga-game", "shift-lane"
+    "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot", "svga-window", "svga-game",
+    "shift-lane", "shift-lane-rt"
 };
 #else
 enum { LINUX_BUILTINS = 9, LINUX_APPS = LINUX_BUILTINS + 23, LINUX_NAME = 20 };
@@ -62,6 +65,11 @@ static int linux_installed(int i)
 #ifdef NATIVE_DESKTOP
     if (i < 0 || i >= LINUX_APPS) return 0;
     if (i >= LINUX_BUILTINS) return qt_available(linux_names[i]);
+    if (i == NATIVE_SHIFT_RT) {
+        /* Only the entry point is in Home. The game itself must always
+           come from the read-only Desktop disk. */
+        return !access(STEAMRT_CLIENT_CONTAINER, X_OK) && !access("/usr/bin/shift-lane", X_OK);
+    }
     char binary[80];
     snprintf(binary, sizeof binary, "/usr/bin/%.*s", LINUX_NAME, linux_names[i]);
     return access(binary, X_OK) == 0;

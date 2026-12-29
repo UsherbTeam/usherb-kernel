@@ -172,29 +172,69 @@ static void helpers(void)
 /* This child already lives in Valve's mount namespace. Verify session
  * bus discovery and EXTERNAL authentication from that side of Bubblewrap.
  * Never print the abstract address, GUID, environment or reply. */
-static void session_ping(void)
+static int bus_method(int ping)
 {
     const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
     static const char prefix[] = "unix:abstract=usherb-";
     CHECK(address && !strncmp(address, prefix, sizeof prefix - 1));
-    char *args[] = { "/run/host/usr/bin/dbus-send", "--session", "--print-reply=literal",
+    char *args[] = { "/run/host/usr/bin/dbus-send", "--session", "--print-reply",
         "--reply-timeout=5000", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus.Peer.Ping", NULL };
+        ping ? "org.freedesktop.DBus.Peer.Ping" : "org.freedesktop.DBus.ListNames", NULL };
+    int p[2];
+    CHECK(!pipe2(p, O_CLOEXEC));
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
-        int sink = open("/dev/null", O_WRONLY);
-        if (sink < 0 || dup2(sink, 1) < 0 || dup2(sink, 2) < 0) _exit(125);
-        if (sink > 2) close(sink);
+        close(p[0]);
+        if (dup2(p[1], 1) < 0 || dup2(p[1], 2) < 0) _exit(125);
+        close(p[1]);
         execv(args[0], args);
         _exit(126);
     }
+    close(p[1]);
+    char reply[4096] = {0}, more[256];
+    size_t used = 0;
+    for (;;) {
+        ssize_t n = read(p[0], more, sizeof more);
+        if (n < 0 && errno == EINTR) continue;
+        CHECK(n >= 0);
+        if (!n) break;
+        size_t size = (size_t)n;
+        if (size >= sizeof reply - used) size = sizeof reply - used - 1;
+        memcpy(reply + used, more, size);
+        used += size;
+    }
+    close(p[0]);
     pid_t done;
     int status = -1;
     do done = waitpid(pid, &status, 0); while (done < 0 && errno == EINTR);
-    CHECK(done == pid && !status);
-    static const char msg[] = "SteamRT private D-Bus Peer.Ping OK\n";
-    CHECK(write(1, msg, sizeof msg - 1) == (long)sizeof msg - 1);
+    CHECK(done == pid);
+    int ok = !status && strstr(reply, "method return") &&
+             (ping || (strstr(reply, "\"org.freedesktop.DBus\"") && strstr(reply, "\":1.")));
+    const char *method = ping ? "Peer.Ping" : "ListNames";
+    char line[160];
+    int n = snprintf(line, sizeof line, "SteamRT private D-Bus %s %s\n", method, ok ? "OK" : "failed");
+    CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
+    if (!ok) {
+        static const char *reasons[] = {
+            "Failed to open connection", "Failed to register", "Failed to connect", "No such file",
+            "No such device", "Invalid argument", "Unable to autolaunch", "No reply", "Disconnected",
+            "Permission denied", "Connection refused", "Connection reset", "Not supported", "NoReply",
+            "Connection timed out", "Did not receive a reply", "Cannot allocate memory", "Not connected",
+            "org.freedesktop.DBus.Error.AccessDenied", "UnknownMethod", "UnknownObject", "UnknownInterface",
+            "authentication", "credentials", "machine-id", "Failed to read", "Could not parse",
+            "Failed to parse", "Too many open files", "error while loading shared libraries",
+            "undefined symbol", "not found", "Usage:", "method return"
+        };
+        n = snprintf(line, sizeof line, "SteamRT D-Bus wait %d response length %zu\n", status, used);
+        CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
+        for (unsigned i = 0; i < sizeof reasons / sizeof reasons[0]; ++i) {
+            if (!strstr(reply, reasons[i])) continue;
+            n = snprintf(line, sizeof line, "SteamRT D-Bus category %s\n", reasons[i]);
+            CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
+        }
+    }
+    return ok;
 }
 
 /* Xlib caches locale and input methods the first time they are used.
@@ -309,7 +349,6 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
           write(1, kind, strlen(kind)) > 0 && write(1, " errno ", 7) > 0 &&
           write(1, digits, sizeof digits) == (long)sizeof digits);
     CHECK(write_test("/tmp/steam-window-write"));
-    session_ping();
     input_methods();
     CHECK(setlocale(LC_CTYPE, "") && XSupportsLocale() && XSetLocaleModifiers(""));
     Display *d = XOpenDisplay(NULL);
@@ -364,5 +403,8 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     static const char ok[] = "SteamRT private XDG runtime directory OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
     graphics();
+    int listed = bus_method(0);
+    int replied = bus_method(1);
+    CHECK(listed && replied);
     _exit(0);
 }

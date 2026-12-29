@@ -380,7 +380,7 @@ static int term_submit(void)
 #ifdef NATIVE_DESKTOP
     } else if (!busy && desktop_app >= 0 && (desktop_app < NATIVE_PLOT ||
                 desktop_app == NATIVE_SVGA || desktop_app == NATIVE_GAME ||
-                desktop_app == NATIVE_SHIFT)) {
+                desktop_app == NATIVE_SHIFT || desktop_app == NATIVE_SHIFT_RT)) {
         action = open_linux(desktop_app);
     } else if (!busy && single && qt_available(command)) {
         action = qt_request(command);
@@ -891,7 +891,9 @@ static int open_linux(int i)
     if (guest[i].state != YDE_CONNECTED) {
         if (!linux_installed(i)) {
 #ifdef NATIVE_DESKTOP
-            launch_error("Нет приложения на диске Desktop.");
+            if (i == NATIVE_SHIFT_RT)
+                launch_error("Сначала обновите Steam. Для игры без Steam выберите shift-lane.");
+            else launch_error("Нет приложения на диске Desktop.");
 #else
             char hint[128];
             snprintf(hint, sizeof hint, "Для установки введите: pacman -S %.*s", LINUX_NAME, linux_names[i]);
@@ -1143,6 +1145,7 @@ static void refresh_linux(void)
     linux_count = NATIVE_PLOT;
     for (int i = 0; i < linux_count; ++i) linux_ids[i] = i;
     linux_ids[linux_count++] = NATIVE_SHIFT;
+    if (guest[NATIVE_SHIFT_RT].installed) linux_ids[linux_count++] = NATIVE_SHIFT_RT;
     linux_ids[linux_count++] = NATIVE_SVGA;
     linux_ids[linux_count++] = NATIVE_GAME;
 #else

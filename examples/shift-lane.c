@@ -152,7 +152,21 @@ static Window open_window(Display *d, EGLDisplay display, EGLConfig *config,
 int main(int argc, char **argv)
 {
     int probe = argc == 2 && !strcmp(argv[1], "--verify");
-    if (argc != 1 && !probe) return 2;
+    int runtime = argc == 2 && !strcmp(argv[1], "--steamrt");
+    if (argc != 1 && !probe && !runtime) return 2;
+    if (runtime) {
+        char exe[256] = {0};
+        const char *run = getenv("XDG_RUNTIME_DIR");
+        if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
+            !run || strcmp(run, DESKTOP_RUN) ||
+            readlink("/proc/self/exe", exe, sizeof exe - 1) <= 0 ||
+            strcmp(exe, "/run/host/usr/bin/shift-lane") ||
+            access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK)) {
+            fputs("Shift Lane requires the mounted Valve runtime in this mode.\n", stderr);
+            return 1;
+        }
+        fputs("Shift Lane inside pressure-vessel as UID 1000\n", stderr);
+    }
     if (!XInitThreads()) return 1;
     Display *d = XOpenDisplay(NULL);
     if (!d) { fputs("Shift Lane requires an X11 display.\n", stderr); return 1; }

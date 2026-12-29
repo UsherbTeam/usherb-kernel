@@ -1729,10 +1729,20 @@ if __name__ == "__main__":
                                            for name, count in current.items()):
                     failures.append(AssertionError(f"No new amd64 startup record on {phase}"))
                 baseline = current
-            if not failures:
-                print("Steam offline executable reuse OK")
             if failures:
                 raise ExceptionGroup("Valve guest checks", failures)
+            print("Steam offline executable reuse OK")
+            # Boot the very same Home with the NIC removed. Only the installed
+            # Runtime is used here. Do not start the client or take Steam photos.
+            from xdesktop import run_shift_lane
+            print("Checking Shift Lane on the actual updater's Home", flush=True)
+            with session(disk, as_user=True, prefer_kvm=True) as vm:
+                run_shift_lane(vm, runtime=True)
+            if path := os.getenv("GITHUB_STEP_SUMMARY"):
+                with open(path, "a", encoding="utf-8") as output:
+                    print("\nShift Lane ran offline in the installed SteamRT 3c through"
+                          " the desktop launcher. Steering, pause and exit passed."
+                          " No Steam library title or account was used.", file=output)
         elif sys.argv[1:] == ["steam-fetch"]:
             with session() as vm:
                 out = vm.run("steam-probe --check; echo offline-rc=$?", "offline-rc=201", timeout=45)

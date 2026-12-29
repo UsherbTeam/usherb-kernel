@@ -151,7 +151,8 @@ def test(session, runtime_abi):
             if not all(s in result.splitlines() for s in (
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
                     "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
-                    "SteamRT X11 input context OK", "SteamRT private D-Bus Peer.Ping OK",
+                    "SteamRT X11 input context OK",
+                    "SteamRT private D-Bus ListNames OK", "SteamRT private D-Bus Peer.Ping OK",
                     "Vulkan 64-bit CPU render pass and 1024 pixels OK",
                     "Vulkan 32-bit CPU render pass and 1024 pixels OK",
                     "Vulkan 64-bit X11 swapchain and 1024 window pixels OK",
@@ -198,6 +199,12 @@ def test(session, runtime_abi):
         if not all(want in sequence for want in (10, 4, 2, 3)):
             raise AssertionError("Expected srt-client-container, wrap, bwrap and pv-adverb")
         print("Valve client container and X11 end-to-end OK")
+
+    # Reuse the installed runtime from Home with the normal launcher. This
+    # boot uses the ordinary desktop account and has no network interface.
+    from xdesktop import run_shift_lane
+    with session(disk, as_user=True) as vm:
+        run_shift_lane(vm, runtime=True)
 
 
 def offline_client(session, runtime_abi, issue, read_logs):

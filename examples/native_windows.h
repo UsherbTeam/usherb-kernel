@@ -40,7 +40,7 @@ static int inherit_channel(int fd, const char *name)
 
 static int native_xwindow(int i)
 {
-    return i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SHIFT;
+    return i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SHIFT || i == NATIVE_SHIFT_RT;
 }
 
 static size_t native_window_bytes(int i)
@@ -236,6 +236,10 @@ static int linux_tick(int i)
                 w->status = "Steam завершился с ошибкой. См. журнал bootstrap_log.txt.";
                 break;
             }
+            return -1;
+        }
+        if (i == NATIVE_SHIFT_RT) {
+            w->status = "Steam Runtime failed. Close Steam and check Home.";
             return -1;
         }
         w->status = (i == NATIVE_SVGA || i == NATIVE_GAME) &&

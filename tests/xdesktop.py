@@ -18,7 +18,7 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
     data = bytearray()
-    client = b"shift-lane" if slot == 6 else b"xclock"
+    client = {5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt"}.get(slot, b"xclock")
 
     def wait(label, condition, seconds=25):
         limit = time.monotonic() + seconds
@@ -151,8 +151,9 @@ def run_xclock(vm):
     print("X11 application window and close OK", flush=True)
 
 
-def run_shift_lane(vm):
-    data, base, wait = launch(vm, 6)
+def run_shift_lane(vm, *, runtime=False):
+    data, base, wait = launch(vm, 7 if runtime else 6)
+    client = b"shift-lane-rt" if runtime else b"shift-lane"
     wall = crop(base, 4, 80, 16, 512)
 
     def shown(f, *, overlay, lamp):
@@ -164,8 +165,11 @@ def run_shift_lane(vm):
                 and (pixel(f, 240 + 150, 96 + 146) == 0x49ffda) == overlay
                 and pixel(f, 240 + lamp, 96 + 450) == 0xff4c83)
 
-    wait("Shift Lane title", lambda f: shown(f, overlay=True, lamp=363), 115)
-    save_frame(vm, "native-shift-lane")
+    wait("Shift Lane title", lambda f: shown(f, overlay=True, lamp=363), 210 if runtime else 115)
+    if runtime:
+        assert b"Shift Lane inside pressure-vessel as UID 1000" in data
+        assert b"D-Bus session OK" in data
+    save_frame(vm, "native-" + client.decode())
     key(vm, "spc")
     key(vm, "left")
     wait("Shift Lane steering", lambda f: shown(f, overlay=False, lamp=146), 55)
@@ -175,6 +179,9 @@ def run_shift_lane(vm):
     title = crop(paused, 240 + 175, 96 + 168, 450, 30)
     assert title.count(b"\xf3\xee\xff") > 100 and not title.count(b"\xff\x75\x75")
     key(vm, "esc")
-    wait("normal close", lambda f: b"native exit /usr/bin/shift-lane status=0" in data
-         and not controls(f, (240, 96), True), 40)
-    print("Shift Lane X11 window, live steering, pause and exit OK", flush=True)
+    wait("normal close", lambda f: b"native exit /usr/bin/" + client + b" status=0" in data
+         and not controls(f, (240, 96), True), 65)
+    if runtime:
+        assert b"X11 application tree stopped" in data and b"D-Bus session stopped" in data
+    print("Shift Lane", "SteamRT" if runtime else "Mesa",
+          "X11 window, live steering, pause and exit OK", flush=True)
