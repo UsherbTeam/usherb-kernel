@@ -329,6 +329,10 @@ def runtime_abi(events):
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
           [(p, opt, -rc & 31, int(bool(-rc & 32))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])
+    stores = ("missing", "posix", "memfd", "mount-tmpfs", "home", "other")
+    print("SteamRT ftruncate limits (pid, storage, errno, MiB rounded)", Counter(
+        (p, stores[opt >> 12], -rc, opt & 4095) for p, nr, rc, opt in events
+        if nr == 0x7f1d).most_common(20))
     allocations = ("?", "shmget", "shmat", "semget", "truncate", "allocate",
                    "memfd", "remap", "shared")
     requests = [(p, allocations[opt >> 12], -rc, (opt >> 6) & 63, (opt & 63)*4)
@@ -408,6 +412,7 @@ def steam_issue(line):
                    "Writable and read-only inodes don't match", "X connection error received",
                    "Failed to create shared memory", "Failed to create a ProcessSingleton",
                    "SingletonCookie", "SingletonSocket", "SingletonLock",
+                   "GetIPCConnectionDetails: /usr/libexec/lsof",
                    "GetIPCConnectionDetails: /usr/bin/lsof", "GetIPCConnectionDetails: /usr/sbin/lsof",
                    "GetIPCConnectionDetails", "Connection rejected", "Connection accepted",
                    "lsof: WARNING: unsupported format", "lsof: no process ID specified",
@@ -475,6 +480,42 @@ def steam_issue(line):
                     r"/[\w./+-]+: |[\w.+-]+: error while loading shared libraries:)", line):
         return None
     return "".join(c for c in line if " " <= c <= "~")[:300]
+
+
+def steam_socket_counts(lines):
+    """Count complete lsof reports without printing any field values."""
+    import re
+    requests = matched = 0
+    peers = {}
+    selected = None
+    proc = parent = uid = None
+    addr = r"(?:localhost|127\.0\.0\.1):([0-9]{1,5})"
+    for line in lines:
+        if "GetIPCConnectionDetails: " not in line:
+            continue
+        entry = line.partition("GetIPCConnectionDetails: ")[2].strip()
+        if m := re.fullmatch(r"/usr/(?:s?bin|libexec)/lsof -P -F upnR -i TCP@127\.0\.0\.1:([0-9]{1,5})", entry):
+            requests += 1
+            peers.clear()
+            proc = parent = uid = None
+            selected = m[1]
+        elif not selected:
+            continue
+        elif m := re.fullmatch(r"p([0-9]{1,10})", entry):
+            proc, parent, uid = m[1], None, None
+        elif m := re.fullmatch(r"R([0-9]{1,10})", entry):
+            parent = m[1]
+        elif m := re.fullmatch(r"u([0-9]{1,10})", entry):
+            uid = m[1]
+        elif m := re.fullmatch(r"n" + addr + "->" + addr + r"(?: \(ESTABLISHED\))?", entry):
+            if selected not in m.groups() or not (proc and parent and uid):
+                continue
+            other = peers.get((m[2], m[1]))
+            if other and other[0] != proc and other[1] == uid and m[1] != m[2]:
+                matched += 1
+                selected = None
+            peers[m.groups()] = proc, uid
+    return requests, matched
 
 
 def steam_disk_logs(disk):
@@ -555,6 +596,9 @@ def steam_disk_logs(disk):
             sites = sorted(set(site.findall(out)))
             if sites:
                 print("Steam browser source locations", sites[:20])
+            requests, matches = steam_socket_counts(lines)
+            if requests:
+                print("Steam socket inspections in log tail and matched owner pairs", requests, matches)
             hits = [msg for line in lines if (msg := steam_issue(line))]
             # Keep first-seen startup milestones even if a repeated
             # browser warning would push them out of the last 24 lines.

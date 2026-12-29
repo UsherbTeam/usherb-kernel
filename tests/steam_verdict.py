@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Regression checks for the Steam observer. No accounts or user input."""
-from native import steam_outcome, steam_issue
+from native import steam_outcome, steam_issue, steam_socket_counts
 
 
 def check():
@@ -23,6 +23,18 @@ def check():
         assert steam_outcome(stages, {}, incomplete) == (True, True, False)
     assert steam_issue("steamwebhelper[5]: https://invalid.example/account") is None
     assert steam_issue("Timed out waiting for webhelper init, secret") == "Timed out waiting for webhelper init"
+    def inspection(*parts):
+        return ["GetIPCConnectionDetails: " + p for p in parts]
+
+    query = inspection("/usr/sbin/lsof -P -F upnR -i TCP@127.0.0.1:20123")
+    first = inspection("p12", "R11", "u1000", "nlocalhost:4321->localhost:20123")
+    second = inspection("p23", "R12", "u1000", "n127.0.0.1:20123->127.0.0.1:4321")
+    assert steam_socket_counts(query + first + second) == (1, 1)
+    assert steam_socket_counts(query + first + first) == (1, 0)
+    assert steam_socket_counts(query + first + query + second) == (2, 0)
+    assert steam_socket_counts(second + first) == (0, 0)
+    assert steam_socket_counts(query + first + second[1:]) == (1, 0)
+    assert steam_socket_counts(query + first + second[:2] + second[3:]) == (1, 0)
     print("Steam observer requires a live client and two matched desktop frames")
 
 

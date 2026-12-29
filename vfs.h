@@ -87,6 +87,7 @@ int vfs_is_segment(unsigned slot);
 int vfs_shm_anonymous(unsigned long length, unsigned long *physical);
 int vfs_shm_home(int fd, unsigned long needed, unsigned long *physical, unsigned long *bytes);
 int vfs_home_writer(int id, int fd);
+int vfs_home_remap(int id, unsigned long physical, unsigned long length, int writable);
 void vfs_home_writer_ref(int id);
 void vfs_home_writer_put(int id, int flushed);
 int vfs_home_flush(int id);

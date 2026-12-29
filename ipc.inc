@@ -762,6 +762,50 @@ void vfs_home_writer_put(int id, int flushed)
     release_file(f);
 }
 
+/* Extend the cache using the mapping's pinned inode, not an fd which
+   can have since been closed, reused, or hidden by a different mount.
+   A backing move updates all aliases before returning (runtime_move_shared). */
+static int home_cache_extend(unsigned id, size_t start, size_t span, size_t file_bytes)
+{
+    struct shared_file *m = &ipc->shared[id];
+    if (start >= span) return 0;
+    if (m->length < span) {
+        struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
+        TRY(shm_resize(&temp, span));
+    }
+    size_t end = file_bytes < span ? file_bytes : span;
+    if (end < start || home_pinned_read(m->home_node, start,
+        (void *)(shm_address(id) + start), end - start) != (long)(end - start)) {
+        m->length = start; /* do not publish a partially filled extension */
+        return -EIO;
+    }
+    m->home_valid = end;
+    return 0;
+}
+
+int vfs_home_remap(int id, unsigned long physical, unsigned long length, int writable)
+{
+    if ((unsigned)id >= SHM_COUNT) return -EFAULT;
+    struct shared_file *m = &ipc->shared[id];
+    if (!m->home_node) return 0;
+    size_t base = shm_address(id);
+    if (!m->maps || physical < base || physical - base >= m->length ||
+        length > SHM_MAX - (physical - base)) return -EFAULT;
+    size_t span = (physical - base + length + SHM_PAGE - 1) & ~(size_t)(SHM_PAGE - 1);
+    long size = home_pinned_size(m->home_node);
+    if (size < 0) return (int)size;
+    /* The final partial page is mapped; crossing into another page
+       beyond EOF would need SIGBUS support. Never extend the file here. */
+    if (!size || span > ((size_t)size + SHM_PAGE - 1) / SHM_PAGE * SHM_PAGE) return -EFAULT;
+    if (writable) {
+        if (!m->writer || home_ino(m->writer->path) != m->home_node) return -EACCES;
+        size_t reserve = span < (size_t)size ? span : (size_t)size;
+        TRY(home_allocate(m->writer->path, 0, reserve));
+    }
+    int rc = home_cache_extend(id, m->length, span, (size_t)size);
+    return rc == -ENOSPC ? -12 : rc; /* ENOMEM */
+}
+
 int vfs_shm_home(int fd, size_t needed, unsigned long *physical, unsigned long *bytes)
 {
     if (!vfs_is_home(fd)) return -EBADF;
@@ -780,21 +824,10 @@ int vfs_shm_home(int fd, size_t needed, unsigned long *physical, unsigned long *
         if (id < 0) return id;
         ipc->shared[id].home_node = ino;
         ipc->shared[id].seals = 8; /* F_SEAL_WRITE */
-    } else if (start < span) {
-        struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
-        TRY(shm_resize(&temp, span));
     }
+    TRY(home_cache_extend(id, start, span, length));
     *physical = shm_address(id);
     *bytes = ipc->shared[id].length;
-    if (start < span) {
-        size_t end = length < span ? length : span;
-        if (home_read(path, start, (void *)(*physical + start), end - start) != (long)(end - start)) {
-            /* No new map will see an incomplete extension. */
-            ipc->shared[id].length = start;
-            return -EIO;
-        }
-        ipc->shared[id].home_valid = end;
-    }
     return id;
 }
 

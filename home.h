@@ -42,6 +42,9 @@ int home_rename(const char *old, const char *to);
 int home_truncate(const char *p, unsigned long size);
 int home_allocate(const char *p, unsigned long offset, unsigned long length);
 long home_read(const char *p, unsigned long offset, void *data, unsigned long bytes);
+/* Kernel-only. The caller must own a live inode pin from a Home mapping. */
+long home_pinned_size(unsigned id);
+long home_pinned_read(unsigned id, unsigned long offset, void *data, unsigned long bytes);
 long home_write(const char *p, unsigned long offset, const void *data, unsigned long bytes);
 int home_list(const char *p, void (*emit)(const char *, int));
 unsigned long home_free(void);

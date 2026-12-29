@@ -124,6 +124,11 @@ class SteamPins(unittest.TestCase):
                 subprocess.run(["ld", "-m", emulation, "-pie", "--dynamic-linker", loader,
                                 "-o", exe, obj], check=True)
                 image = exe.read_bytes()
+                variant = "ubuntu12_" + bits[2:] + "/vulkandriverquery"
+                self.assertEqual(self.collect([(variant, image)]),
+                                 [(arch, variant, len(image), hashlib.sha256(image).hexdigest())])
+                opposite = "ubuntu12_" + ("32" if bits == "--64" else "64") + "/vulkandriverquery"
+                self.assertEqual(self.collect([(opposite, image), (variant + ".bak", image)]), [])
                 entries.append((name, image))
                 expected.append((arch, name, len(image), hashlib.sha256(image).hexdigest()))
                 self.assertIn(loader.encode(), image)
@@ -155,6 +160,25 @@ class SteamPins(unittest.TestCase):
         for key, original in existing.items():
             self.assertEqual(volume.files[key], original)
         self.assertEqual(volume.files[client.SHARE + "steam.clients"], b"")
+
+    def test_runtime_socket_utility(self):
+        image = Path("/usr/bin/true").read_bytes()
+        pin = next(p for p in client.LD_ROOTS if "_steamrt64." in p[0])
+        for path in ("bin/lsof", "libexec/lsof"):
+            member = zipfile.ZipInfo(client.LD_ROOTS[pin] + path)
+            member.external_attr = 0o100755 << 16
+            digest = hashlib.sha256(image).hexdigest()
+            self.assertEqual(self.collect([(member, image)], pin),
+                             [("rt-lsof", member.filename, len(image), digest)])
+            self.assertEqual(self.collect([(member, image)]), [])
+            alias = zipfile.ZipInfo(member.filename)
+            alias.external_attr = 0o120777 << 16
+            self.assertEqual(self.collect([(alias, image)], pin), [])
+
+        for variant, root in client.LD_ROOTS.items():
+            if variant != pin:
+                self.assertNotIn((variant, root + "libexec/lsof"), client.RT_MEMBERS)
+            self.assertNotIn((variant, root + "libexec/unlisted"), client.RT_MEMBERS)
 
     def test_interpreter_digests(self):
         # Build two non-runnable test DSOs with entry points and SONAMEs.

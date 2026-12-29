@@ -102,8 +102,18 @@ static void namespace_transport(void)
     CHECK(!inet_connect(c, loop, 30616));
     int peer = inet_accept(b, NULL, NULL);
     CHECK(peer >= 0 && client(peer)->netns == 123 && inet_accept(a, NULL, NULL) == -11);
+    struct inet_row row, other;
+    CHECK(!inet_row(a, 123, &row) && inet_row(a, 0, &row) && row.state == 10);
+    CHECK(row.port == 30616 && !row.remote && row.local_ip == 0x0100007F);
+    CHECK(!inet_row(c, 0, &row) && !inet_row(peer, 0, &row));
+    CHECK(inet_row(c, 123, &row) && inet_row(peer, 123, &other));
+    CHECK(row.state == 1 && other.state == 1 && row.port == other.remote &&
+          row.remote == other.port && row.local_ip == other.remote_ip &&
+          row.remote_ip == other.local_ip && row.port != other.port);
+    CHECK(inet_send(c, "req", 3, NULL, 0) == 3 && inet_row(peer, 123, &row) && row.rx == 3);
     int d = inet_open_namespace(DGRAM, 123);
     CHECK(d >= 0 && !inet_bind(d, wildcard, 30616));
+    CHECK(!inet_row(d, 123, &row));
     CHECK(!port_used(DGRAM, 30616) && !find_client(DGRAM, 30616, external, 53));
     CHECK(inet_connect(d, external, 53) == -101);
     CHECK(inet_send(d, "x", 1, external, 53) == -101);

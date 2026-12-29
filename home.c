@@ -1103,10 +1103,21 @@ long home_seek(const char *p, long pos, int whence)
 long home_read(const char *p, unsigned long offset, void *data, unsigned long bytes)
 {
     int id = home_ino(p);
-    if (id < 0) return id;
-    struct inode *n = node(id);
-    if (n->type != REG) return -21;
-    unsigned long size = file_size(id);
+    return id < 0 ? id : home_pinned_read(id, offset, data, bytes);
+}
+
+long home_pinned_size(unsigned id)
+{
+    if (mounted != 1 || !id || id > limit) return -5;
+    if (node(id)->type != REG) return -21;
+    return (long)file_size(id);
+}
+
+long home_pinned_read(unsigned id, unsigned long offset, void *data, unsigned long bytes)
+{
+    long length = home_pinned_size(id);
+    if (length < 0) return length;
+    unsigned long size = length;
     if (offset >= size) return 0;
     if (bytes > size - offset) bytes = size - offset;
     unsigned long done = 0;

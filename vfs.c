@@ -1285,12 +1285,12 @@ static const char *runtime_tool(const char *path)
     if (!process_mntns() || !m_home_root() || !m_last ||
         !(m_last->flags & M_RO) || (m_last->flags & M_NOEXEC) ||
         !EQ(m_last->dst, "/usr") ||
-        (strncmp(m_logical, "/usr/bin/", 9) && !EQ(m_logical, "/usr/sbin/lsof")) ||
+        (strncmp(m_logical, "/usr/bin/", 9) && !EQ(m_logical, "/usr/libexec/lsof")) ||
         m_match(m_logical, 0) != m_last) return NULL;
     char expected[PATH];
     if (m_replace(expected, m_logical, m_last->dst, m_last->src) ||
         !EQ(expected, path) || !beneath(path, DESKTOP_HOME)) return NULL;
-    if (EQ(m_logical, "/usr/sbin/lsof")) return "lsof";
+    if (EQ(m_logical, "/usr/libexec/lsof")) return "lsof";
     const char *tool = m_logical + 9;
     if (EQ(tool, "sh")) return "dash";
     if (EQ(tool, "dash") || EQ(tool, "bash") || EQ(tool, "env") ||
@@ -1547,6 +1547,16 @@ unsigned vfs_diag_listener_port(int fd)
     unsigned port = 0;
     if (!f || f->kind != INET_NODE || inet_name(f->inet.id, 0, ip, &port)) return 0;
     return (ip[0] == 127 || !(ip[0] | ip[1] | ip[2] | ip[3])) ? port : 0;
+}
+
+unsigned vfs_diag_backing(int fd)
+{
+    const struct file *f = get(fd);
+    if (!f) return 0;
+    if (f->kind == SHM_NODE) return !strncmp(f->path, "pshm:[", 6) ? 1 : 2;
+    if (vfs_is_tmpfs(fd)) return 3;
+    if (f->kind == FILE_NODE && home_path(f->path)) return 4;
+    return 5;
 }
 
 unsigned vfs_diag_ip_type(int fd)

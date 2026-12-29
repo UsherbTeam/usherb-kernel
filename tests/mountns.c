@@ -159,6 +159,51 @@ static void shared_writes(void)
     CHECK(!ftruncate(fd, 128) && !close(ro) && !close(fd));
 }
 
+/* SQLite's unix VFS grows a read-only shared view with MREMAP_MAYMOVE.
+   The original descriptor can be gone by then. Exercise a nonzero file
+   offset, relocation under competing allocations, COW-free aliasing and
+   the final partial page without exposing the next page. */
+static void remap_file(int writer)
+{
+    const size_t page = 4096, offset = 4096, end = (17UL << 20) + 77;
+    CHECK(!ftruncate(writer, offset + page));
+    CHECK(pwrite(writer, "M", 1, offset) == 1);
+    int ro = open("/freeze/sub/new", O_RDONLY);
+    CHECK(ro >= 0);
+    unsigned char *view = mmap(NULL, page, PROT_READ, MAP_SHARED, ro, offset);
+    CHECK(view != MAP_FAILED && view[0] == 'M' && !close(ro));
+    int other = open("/freeze/data", O_RDONLY);
+    CHECK(other == ro);
+    unsigned char *gap = mmap(NULL, page, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(gap != MAP_FAILED);
+    gap[19] = 90;
+    CHECK(mremap(view, page, page + 1, MREMAP_MAYMOVE) == MAP_FAILED && errno == EFAULT);
+    CHECK(view[0] == 'M');
+    CHECK(pwrite(writer, "N", 1, offset + end - 1) == 1);
+    unsigned char *more = mremap(view, page, end, MREMAP_MAYMOVE);
+    CHECK(more != MAP_FAILED && more[0] == 'M' && more[page] == 0 &&
+          more[end - 1] == 'N' && more[end] == 0 && gap[19] == 90);
+    CHECK(pwrite(writer, "R", 1, offset + end - 1) == 1 && more[end - 1] == 'R');
+    CHECK(mprotect(more, end, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    CHECK(mremap(more, end, end + page, MREMAP_MAYMOVE) == MAP_FAILED && errno == EFAULT);
+    CHECK(more[end - 1] == 'R');
+    CHECK(!munmap(more, end) && !munmap(gap, page) && !close(other));
+    CHECK(!ftruncate(writer, page));
+    unsigned char *rw = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0);
+    CHECK(rw != MAP_FAILED);
+    rw[40] = 33;
+    CHECK(!ftruncate(writer, 65 * page));
+    rw = mremap(rw, page, 65 * page, MREMAP_MAYMOVE);
+    CHECK(rw != MAP_FAILED && rw[40] == 33 && !rw[64 * page]);
+    rw[64 * page] = 42;
+    CHECK(!msync(rw, 65 * page, MS_SYNC) && !munmap(rw, 65 * page));
+    unsigned char byte;
+    CHECK(pread(writer, &byte, 1, 64 * page) == 1 && byte == 42);
+    CHECK(!ftruncate(writer, 128));
+    puts("guest file mremap, closed descriptor, offset and sparse growth OK");
+}
+
 /* Repeated loader mappings must not see an older inode revision, a
    modified private copy, or bytes retained from an unrelated page. */
 static void image_reuse(void)
@@ -533,6 +578,7 @@ static void private_tree(int proc, int syncfd)
     CHECK(handle >= 0 && !fallocate(handle, 0, 0, 4096));
     shared_reads(handle);
     shared_writes();
+    remap_file(handle);
     image_reuse();
     CHECK(!fchmod(handle, 0640) && !futimens(handle, NULL) && !close(handle));
     CHECK(!chmod("/state/sub/new", 0600) && !utimensat(AT_FDCWD, "/state/sub/new", NULL, 0));

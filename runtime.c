@@ -1300,6 +1300,13 @@ static long remap_shm(word addr, word old_length, word length, word flags)
     if (length > MAX_SHARED) return -ENOMEM;
     /* No SIGBUS handling past EOF. Check the original file offset as well
        as the requested size before changing either the metadata or PTEs. */
+#ifdef NATIVE_DESKTOP
+    if (length > m->length) {
+        int rc = vfs_home_remap(m->id, m->physical, length, !m->readonly);
+        if (rc < 0) return rc;
+        /* The shared object may have relocated; re-read m->physical. */
+    }
+#endif
     if (!vfs_shm_range(m->id, m->physical, length)) return -EFAULT;
     if ((m->prot & WRITE) && (m->readonly || !vfs_shm_writable(m->id))) return -EPERM;
 #ifdef NATIVE_DESKTOP

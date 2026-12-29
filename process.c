@@ -1822,12 +1822,15 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f1c;
+    int extra = nr >= 0x7c01 && nr <= 0x7f1d;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
     static unsigned reuse, large_views, allocations;
-    if (nr == 0x7f1c) {
+    if (nr == 0x7f1d) {
+        static unsigned limits;
+        if (limits++ >= 96) return;
+    } else if (nr == 0x7f1c) {
         if (allocations++ >= 512) return;
     } else if (nr == 0x7f1b) {
         if (large_views++ >= 256) return;
@@ -2096,6 +2099,15 @@ void syscall_dispatch(struct regs *r)
          nr == 319 || nr == 25 || (nr == 9 && (r->r10 & 1)))) {
         /* Batch sizes rather than offsets, identifiers, keys or contents.
            Capture failed small allocations as well as successful large ones. */
+        if (nr == 77 && rc < 0) {
+            /* Distinguish tmpfs quota from a regular-file size failure.
+               No path, inode, argument bytes or user data in this record. */
+            extern unsigned vfs_diag_backing(int);
+            unsigned cls = vfs_diag_backing((int)r->rdi);
+            unsigned mb = r->rsi > (4094UL << 20) ? 4095 :
+                (unsigned)((r->rsi + (1UL << 20) - 1) >> 20);
+            diagnostic(current.pid, 0x7f1d, rc, (cls << 12) | mb);
+        }
         unsigned kind = nr == 29 ? 1 : nr == 30 ? 2 : nr == 64 ? 3 :
                         nr == 77 ? 4 : nr == 285 ? 5 : nr == 319 ? 6 :
                         nr == 25 ? 7 : 8;

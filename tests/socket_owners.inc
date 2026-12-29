@@ -84,7 +84,8 @@ static void test_socket_owners(void)
     static const char ok[] = "TCP proc endpoints and peer metadata OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 
-    const char *tool = access("/usr/bin/lsof", X_OK) ? "/usr/sbin/lsof" : "/usr/bin/lsof";
+    const char *tool = "/usr/bin/lsof";
+    if (access(tool, X_OK)) tool = "/usr/libexec/lsof";
     CHECK(!access(tool, X_OK));
     int pipes[2];
     CHECK(!pipe2(pipes, O_CLOEXEC));

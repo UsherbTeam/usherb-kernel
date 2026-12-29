@@ -87,6 +87,8 @@ CAPTURE_ELFS = {
        for arch, abi in (("x86_64", (2, 62)), ("i386", (1, 3)))
        for token in ("lib", "platform")},
     "steamrt64/steamsysinfo": (2, 62),
+    "ubuntu12_32/vulkandriverquery": (1, 3),
+    "ubuntu12_64/vulkandriverquery": (2, 62),
     LIBEXEC + "pv-locale-gen": (2, 62),
 }
 PROGRAMS.update(CAPTURE_ELFS)
@@ -152,7 +154,10 @@ LD_MEMBERS = {
 RT_TOOLS = ("dash", "bash", "env", "dirname", "readlink", "steam-runtime-launch-client", "lsof")
 RT_MEMBERS = {(pin, root + "bin/" + name): name
               for pin, root in LD_ROOTS.items() for name in RT_TOOLS}
-RT_MEMBERS.update({(pin, root + "sbin/lsof"): "lsof" for pin, root in LD_ROOTS.items()})
+# steamrt3c 20261110 moved the actual ELF to libexec. Keep this
+# separate from the general /usr/bin tools and bound to that release.
+RT_MEMBERS.update({(pin, root + "libexec/lsof"): "lsof"
+                   for pin, root in LD_ROOTS.items() if "_steamrt64." in pin[0]})
 LD_LIMIT = 2 << 20
 SHARE = "/usr/share/usherb/"
 MAX_APPROVED = 48  # Per ABI, including local fixtures. Matches packages.c.

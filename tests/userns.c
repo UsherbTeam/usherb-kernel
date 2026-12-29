@@ -202,6 +202,17 @@ static void empty_root_test(void)
 }
 #endif
 
+static int listener_visible(const char *path)
+{
+    char buf[4096];
+    int fd = file(path, O_RDONLY);
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    CHECK(n > 0 && !close(fd));
+    buf[n] = 0;
+    CHECK(strstr(buf, "local_address rem_address") && strstr(buf, "inode\n"));
+    return strstr(buf, "0100007F:76DF 00000000:0000 0A") != NULL; /* 127.0.0.1:30431 */
+}
+
 static void net_tree(void)
 {
     ino_t initial = namespace_id(SELF "ns/net");
@@ -216,11 +227,20 @@ static void net_tree(void)
     CHECK(outer >= 0 && tcp >= 0 && retained >= 0);
     CHECK(!bind(outer, (struct sockaddr *)&u, sizeof u) && !listen(outer, 1));
     CHECK(!bind(tcp, (struct sockaddr *)&l, sizeof l) && !listen(tcp, 1));
+    CHECK(listener_visible("/proc/net/tcp") && listener_visible(SELF "net/tcp"));
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
-        close(outer); close(tcp);
+        close(outer);
+        char remote_fd[64], link[64];
+        snprintf(remote_fd, sizeof remote_fd, "/proc/%d/fd/%d", getppid(), tcp);
+        CHECK(readlink(remote_fd, link, sizeof link) > 0);
         CHECK(!unshare(CLONE_NEWUSER | CLONE_NEWNET));
+        CHECK(readlink(remote_fd, link, sizeof link) < 0);
+        /* The inherited fd remains valid, but the parent's network
+           must not appear in the new namespace's /proc/net/tcp. */
+        CHECK(!listener_visible("/proc/net/tcp") && !listener_visible(SELF "net/tcp"));
+        CHECK(!close(tcp));
         ino_t ns = namespace_id(SELF "ns/net");
         CHECK(ns != initial);
         int nfd = file(SELF "ns/net", O_RDONLY);
@@ -232,6 +252,7 @@ static void net_tree(void)
         CHECK(connect(b, (struct sockaddr *)&remote, sizeof remote) < 0 && errno == ENETUNREACH);
         CHECK(!bind(a, (struct sockaddr *)&u, sizeof u) && !listen(a, 1));
         CHECK(!bind(b, (struct sockaddr *)&l, sizeof l) && !listen(b, 1));
+        CHECK(listener_visible("/proc/net/tcp"));
         int c = socket(AF_INET, SOCK_STREAM, 0);
         CHECK(c >= 0 && !connect(c, (struct sockaddr *)&l, sizeof l));
         int server = accept(b, NULL, NULL);
@@ -242,6 +263,7 @@ static void net_tree(void)
         CHECK(!connect(retained, (struct sockaddr *)&u, sizeof u));
         CHECK(write(retained, "N", 1) == 1);
         CHECK(!unshare(CLONE_NEWNET) && namespace_id(SELF "ns/net") != ns);
+        CHECK(!listener_visible("/proc/net/tcp"));
         _exit(0);
     }
     close(retained);
