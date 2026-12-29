@@ -137,6 +137,28 @@ int main(void)
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(udp >= 0 && tcp >= 0);
     timeouts(udp);
+    int mtu = 0;
+    socklen_t size = sizeof mtu;
+    CHECK(getsockopt(udp, IPPROTO_IP, IP_MTU, &mtu, &size) == -1 && errno == ENOTCONN);
+    for (int mode = 0; mode <= 5; ++mode) {
+        scalar(udp, IPPROTO_IP, IP_MTU_DISCOVER, mode);
+        scalar(tcp, IPPROTO_IP, IP_MTU_DISCOVER, mode);
+    }
+    int invalid = 6;
+    CHECK(setsockopt(udp, IPPROTO_IP, IP_MTU_DISCOVER, &invalid, sizeof invalid) == -1 &&
+          errno == EINVAL);
+    unsigned char probe = IP_PMTUDISC_PROBE;
+    CHECK(!setsockopt(udp, IPPROTO_IP, IP_MTU_DISCOVER, &probe, 1));
+    probe = 0;
+    size = 1;
+    CHECK(!getsockopt(udp, IPPROTO_IP, IP_MTU_DISCOVER, &probe, &size));
+    CHECK(size == 1 && probe == IP_PMTUDISC_PROBE);
+    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = htons(27015),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(!connect(udp, (struct sockaddr *)&peer, sizeof peer));
+    size = sizeof mtu;
+    CHECK(!getsockopt(udp, IPPROTO_IP, IP_MTU, &mtu, &size) && mtu == 1500);
+    puts("IPv4 path MTU options OK");
     scalar(tcp, IPPROTO_TCP, TCP_NODELAY, 0);
     scalar(tcp, IPPROTO_TCP, TCP_NODELAY, 1);
     for (int name = SO_SNDBUF; name <= SO_RCVBUF; ++name) {

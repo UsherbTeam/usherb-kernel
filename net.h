@@ -45,6 +45,7 @@ struct inet_report {
     unsigned char destination[4], offender[4];
 };
 int inet_recverr(int id, int value);
+int inet_ip_mtu(int id, int name, int set, int value);
 int inet_report(int id, struct inet_report *report);
 /* Milliseconds for blocking I/O, -1 reads the current value. */
 long inet_timeout_ms(int id, int writing, long ms);

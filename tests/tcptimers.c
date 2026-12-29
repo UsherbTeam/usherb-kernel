@@ -12,7 +12,8 @@
 static unsigned long ms;
 static unsigned sends;
 static uint32_t last_seq;
-static unsigned last_flags;
+static unsigned last_flags, last_df;
+static byte last_udp[IP + 8];
 static struct client flow;
 
 unsigned long net_millis(void) { return ms; }
@@ -23,10 +24,16 @@ int nic_recv(void *buf, unsigned cap) { (void)buf; (void)cap; return 0; }
 int nic_send(const void *buf, unsigned n)
 {
     const byte *ip = (const byte *)buf + ETH;
-    CHECK(n >= ETH + IP + 20 && ip[9] == TCP);
+    CHECK(n >= ETH + IP + 8 && (ip[9] == TCP || ip[9] == UDP));
     unsigned total = read16(ip + 2);
-    CHECK(total >= IP + 20 && ETH + total <= n);
-    CHECK(!checksum(ip + IP, total - IP, pseudo(ip, total - IP)));
+    CHECK(total >= IP + (ip[9] == TCP ? 20u : 8u) && ETH + total <= n);
+    CHECK(!checksum(ip, IP, 0) && !checksum(ip + IP, total - IP, pseudo(ip, total - IP)));
+    last_df = read16(ip + 6) & 0x4000;
+    if (ip[9] == UDP) {
+        memcpy(last_udp, ip, sizeof last_udp);
+        ++sends;
+        return 0;
+    }
     last_seq = read32(ip + IP + 4);
     last_flags = ip[IP + 13];
     ++sends;
@@ -284,8 +291,70 @@ static void local_transport(void)
     puts("guest-only TCP loopback, lease isolation, backpressure and slot reuse OK");
 }
 
+/* This fixture uses only the simulated NIC above. Keep the DF setting
+   of a queued datagram and honour path feedback only for its own peer. */
+static void path_discovery(void)
+{
+    reset();
+    const byte peer[] = {192, 0, 2, 9}, gateway[] = {192, 0, 2, 1};
+    byte payload[1300] = {0}, feedback[8 + sizeof last_udp] = {3, 4};
+    put32(local, 0xc0000202);
+    mask = 0xffffff00;
+    online = 1;
+    struct neighbor *arp = &pool->arp[0];
+    *arp = (struct neighbor){.ip = read32(peer), .expires = 900000, .attempts = 1};
+    int id = inet_open(DGRAM);
+    CHECK(id >= 0 && !inet_connect(id, peer, 27015));
+    CHECK(inet_ip_mtu(id, 10, 0, 0) == MTU_WANT);
+    CHECK(inet_send(id, payload, 1300, NULL, 0) == 1300 && !sends);
+    CHECK(!inet_ip_mtu(id, 10, 1, MTU_DONT));
+    arp->attempts = 0;
+    drive_udp(client(id), ms);
+    CHECK(sends == 1 && last_df);
+    CHECK(inet_send(id, payload, 1300, NULL, 0) == 1300 && !last_df);
+    CHECK(!inet_ip_mtu(id, 10, 1, MTU_DO));
+    CHECK(inet_send(id, payload, 1300, NULL, 0) == 1300 && last_df);
+    memcpy(feedback + 8, last_udp, sizeof last_udp);
+    put16(feedback + 6, 1200);
+    put16(feedback + 2, checksum(feedback, sizeof feedback, 0));
+    unreachable(feedback, sizeof feedback, gateway);
+    CHECK(inet_error(id) == 90 && inet_ip_mtu(id, 14, 0, 0) == 1200);
+    CHECK(inet_send(id, payload, 1173, NULL, 0) == -90);
+    CHECK(inet_send(id, payload, 1172, NULL, 0) == 1172 && last_df);
+    CHECK(!inet_ip_mtu(id, 10, 1, MTU_WANT));
+    CHECK(inet_send(id, payload, 1300, NULL, 0) == 1300 && !last_df);
+    CHECK(!inet_ip_mtu(id, 10, 1, MTU_PROBE));
+    CHECK(inet_send(id, payload, 1300, NULL, 0) == 1300 && last_df);
+    CHECK(!inet_ip_mtu(id, 10, 1, MTU_INTERFACE));
+    unreachable(feedback, sizeof feedback, gateway);
+    CHECK(!inet_error(id) && inet_ip_mtu(id, 14, 0, 0) == LINK_MTU);
+    CHECK(inet_send(id, payload, 1300, NULL, 0) == 1300 && !last_df);
+    CHECK(!inet_ip_mtu(id, 10, 1, MTU_DO));
+    ms = 600001;
+    CHECK(inet_ip_mtu(id, 14, 0, 0) == LINK_MTU);
+    unreachable(feedback, sizeof feedback, gateway);
+    CHECK(inet_ip_mtu(id, 14, 0, 0) == 1200);
+    CHECK(!inet_connect(id, peer, 27016));
+    CHECK(inet_ip_mtu(id, 14, 0, 0) == LINK_MTU);
+    unreachable(feedback, sizeof feedback, gateway);
+    CHECK(!inet_error(id) && inet_ip_mtu(id, 14, 0, 0) == LINK_MTU);
+    inet_close(id);
+    *arp = (struct neighbor){0};
+    online = mask = 0;
+    put32(local, 0);
+    reset();
+    flow.mtu_mode = MTU_WANT;
+    acknowledge(&flow);
+    CHECK(sends == 1 && last_df);
+    flow.mtu_mode = MTU_DONT;
+    acknowledge(&flow);
+    CHECK(sends == 2 && !last_df);
+    puts("IPv4 DF, queued UDP, path MTU bounds, expiry and peer isolation OK");
+}
+
 int main(void)
 {
+    path_discovery();
     tcp_stats();
     namespace_transport();
     linger_transport();

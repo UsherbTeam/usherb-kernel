@@ -1469,6 +1469,8 @@ if __name__ == "__main__":
                 report = vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
                 if "guest file mremap, closed descriptor, offset and sparse growth OK" not in report:
                     raise AssertionError("Guest shared file growth probe did not complete")
+                if "guest nested mount views, shared tmpfs and inherited restrictions OK" not in report:
+                    raise AssertionError("Guest nested mount probe did not complete")
                 (MACHINE.parent / "mountns-ok").touch()
         elif sys.argv[1:] == ["capture"]:
             with session() as vm:

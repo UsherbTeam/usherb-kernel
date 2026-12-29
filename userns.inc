@@ -155,7 +155,7 @@ static int prepare_namespaces(word flags, struct new_namespaces *pending)
 {
     *pending = (struct new_namespaces){0};
     if (flags & ~(word)(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET)) return -22;
-    if ((flags & CLONE_NEWNS) && process_mntns()) return -95; /* no nested copy */
+    if ((flags & CLONE_NEWNS) && vfs_chrooted()) return -1;
     if (flags & CLONE_NEWUSER) {
         int ns = unused_namespace();
         if (ns < 0) return ns;
@@ -170,7 +170,10 @@ static int prepare_namespaces(word flags, struct new_namespaces *pending)
     unsigned mnt;
     for (mnt = 1; mnt < VFS_MNT_LIMIT && mount_spaces[mnt].refs; ++mnt) {}
     if (mnt == VFS_MNT_LIMIT) return -28;
-    int rc = vfs_mount_clone(mnt, process_mntns());
+    /* copy_mnt_ns locks inherited mounts when authority changes.
+       A nested user namespace may add mounts but may not unmask a
+       parent mount by detaching an inherited one. */
+    int rc = vfs_mount_clone(mnt, process_mntns(), pending->user || !process_mnt_admin());
     if (rc < 0) return rc;
     pending->mnt = mnt;
     return 0;
@@ -181,6 +184,9 @@ static void install_namespaces(unsigned slot, const struct new_namespaces *pendi
     if (pending->user) install_namespace(slot, pending->user);
     if (pending->net) credentials[slot].net_serial = next_ns_ino++;
     if (pending->mnt) {
+        /* fork copied a group reference. unshare replaces the caller's
+           own reference. The prepared view already owns its tmpfs refs. */
+        release_mount_namespace(slot);
         mount_spaces[pending->mnt] = (struct mount_namespace){
             .serial = next_ns_ino++, .refs = 1,
             .owner_serial = user_spaces[credentials[slot].ns].serial

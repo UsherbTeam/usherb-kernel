@@ -275,6 +275,13 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
     unsigned cap;
     int result = 0;
     if (set) {
+        if (!level && opt == 10) { /* IP_MTU_DISCOVER accepts a byte or an int. */
+            if (!len) return -EINVAL;
+            unsigned n = len < sizeof result ? 1 : sizeof result;
+            if (!user_ok(value, n)) return -EFAULT;
+            memcpy(&result, (const void *)value, n);
+            return inet_ip_mtu(f->inet.id, opt, 1, result);
+        }
         if (len < sizeof result) return -EINVAL;
         if (!user_ok(value, sizeof result)) return -EFAULT;
         memcpy(&result, (const void *)value, sizeof result);
@@ -301,9 +308,13 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
         memcpy((void *)len, &cap, sizeof cap);
         return 0;
     }
+    if (!level && opt == 10 && cap && cap < sizeof result) cap = 1;
     if (cap > sizeof result) cap = sizeof result;
     if (cap && !user_writable(value, cap)) return -EFAULT;
-    if (!level && opt == 11) {
+    if (!level && (opt == 10 || opt == 14)) {
+        result = inet_ip_mtu(f->inet.id, opt, 0, 0);
+        if (result < 0) return result;
+    } else if (!level && opt == 11) {
         result = inet_recverr(f->inet.id, -1);
         if (result < 0) return result;
     } else if (level == 6 || (level == 1 && (opt == 2 || opt == 7 || opt == 8 || opt == 9 || opt == 30) &&

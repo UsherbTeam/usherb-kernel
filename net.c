@@ -162,20 +162,26 @@ static int route(struct peer *to)
                 "No ARP response on QEMU user network");
 }
 
-static byte *ip_packet(const struct peer *to, unsigned protocol, unsigned n)
+static byte *ip_frame(const struct peer *to, unsigned protocol, unsigned n, int df)
 {
     ethernet(to->mac, 0x0800);
     byte *ip = tx + ETH;
     ip[0] = 0x45; ip[1] = 0;
     put16(ip + 2, IP + n);
     put16(ip + 4, ++ip_id);
-    put16(ip + 6, 0x4000);
+    put16(ip + 6, df ? 0x4000 : 0);
     ip[8] = 64; ip[9] = protocol;
     put16(ip + 10, 0);
     memcpy(ip + 12, local, 4);
     memcpy(ip + 16, to->ip, 4);
     put16(ip + 10, checksum(ip, IP, 0));
     return ip + IP;
+}
+
+/* Kernel DHCP, DNS and HTTP use the original fixed-link policy. */
+static byte *ip_packet(const struct peer *to, unsigned protocol, unsigned n)
+{
+    return ip_frame(to, protocol, n, 1);
 }
 
 /* Return only complete, unfragmented datagrams for the active flow.

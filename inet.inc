@@ -13,6 +13,13 @@ enum {
     IN = 1, OUT = 4, ERR = 8, HUP = 16, RDHUP = 8192
 };
 
+/* Linux v6.12 include/uapi/linux/in.h. One physical link, no IP
+   fragmentation in the guest. Route feedback is local to a UDP peer. */
+enum {
+    MTU_DONT, MTU_WANT, MTU_DO, MTU_PROBE, MTU_INTERFACE, MTU_OMIT,
+    LINK_MTU = DATAGRAM + IP + 8
+};
+
 struct ring {
     unsigned head, size;
     byte data[BUFSIZE];
@@ -21,7 +28,7 @@ struct ring {
 struct datagram {
     byte ip[4];
     unsigned port, length;
-    byte data[DATAGRAM];
+    byte data[DATAGRAM], df;
 };
 struct packets {
     unsigned head, size;
@@ -29,7 +36,7 @@ struct packets {
 };
 
 struct client {
-    unsigned type, phase, port, remote, netns;
+    unsigned type, phase, port, remote, netns, mtu_mode;
     struct peer peer;
     int error, bound_ip, detached, rd, wr;
     unsigned long until;
@@ -40,7 +47,8 @@ struct client {
         struct {
             struct packets in, out;
             struct inet_report errors[QUEUE];
-            unsigned recverr, first_error, nerrors;
+            unsigned recverr, first_error, nerrors, path_mtu;
+            unsigned long mtu_until;
             byte loop_ip[4]; /* only an explicit 127/8 source bind */
             unsigned long readable;
         } udp;
@@ -79,7 +87,7 @@ struct neighbor {
    direction needs its payload buffers after both FINs have been ACKed. */
 struct finished {
     struct peer peer;
-    unsigned remote, port;
+    unsigned remote, port, df;
     uint32_t seq, ack;
     unsigned long until;
 };
@@ -275,20 +283,25 @@ static uint32_t next_seq(const struct client *s)
     return s->tcp.una + s->tcp.flight + (s->tcp.sent_fin && !s->tcp.ack_fin);
 }
 
+static int tcp_df(const struct client *s)
+{
+    return s->mtu_mode == MTU_DO || s->mtu_mode == MTU_WANT;
+}
+
 static void retire(struct client *s, unsigned long now)
 {
     struct finished *t = &pool->closed[retired++ % FINISHED];
-    *t = (struct finished){ .peer = s->peer, .remote = s->remote, .port = s->port,
+    *t = (struct finished){ .peer = s->peer, .remote = s->remote, .port = s->port, .df = tcp_df(s),
                             .seq = s->tcp.una, .ack = s->tcp.next, .until = now + 2000 };
     release_client(s);
 }
 
 static byte *tcp_header(const struct peer *peer, unsigned port, unsigned remote,
                         uint32_t seq, uint32_t ack, unsigned flags,
-                        unsigned window, unsigned length)
+                        unsigned window, unsigned length, int df)
 {
     unsigned h = flags & SYN ? 24 : 20;
-    byte *p = ip_packet(peer, TCP, h + length);
+    byte *p = ip_frame(peer, TCP, h + length, df);
     put16(p, port); put16(p + 2, remote);
     put32(p + 4, seq); put32(p + 8, ack);
     p[12] = (h / 4) << 4; p[13] = flags;
@@ -314,7 +327,7 @@ static void repeated_fin(const byte *ip, const byte *p, unsigned length)
         if (!t->port || t->port != read16(p + 2) || t->remote != read16(p) ||
             memcmp(t->peer.ip, ip, 4) || t->ack != read32(p + 4) + length - h + 1 ||
             net_millis() >= t->until) continue;
-        byte *reply = tcp_header(&t->peer, t->port, t->remote, t->seq, t->ack, ACK, 0, 0);
+        byte *reply = tcp_header(&t->peer, t->port, t->remote, t->seq, t->ack, ACK, 0, 0, t->df);
         transmit_tcp(reply, 20);
         return;
     }
@@ -328,7 +341,7 @@ static int emit_tcp(struct client *s, uint32_t seq, unsigned flags,
         length > s->tcp.output.size - offset) return -1;
     s->tcp.advertised = receive_window(s);
     byte *p = tcp_header(&s->peer, s->port, s->remote, seq, s->tcp.next,
-                         flags, s->tcp.advertised, length);
+                         flags, s->tcp.advertised, length, tcp_df(s));
     ring_copy(&s->tcp.output, offset, p + h, length, 0);
     if (transmit_tcp(p, h + length)) { broken(s, 101); return -1; }
     return 0;
@@ -662,7 +675,7 @@ static void drive_udp(struct client *s, unsigned long now)
         if (result == -11) return;
         if (result < 0) { broken(s, -result); return; }
         unsigned length = 8 + d->length;
-        byte *p = ip_packet(&to, UDP, length);
+        byte *p = ip_frame(&to, UDP, length, d->df);
         put16(p, s->port); put16(p + 2, d->port);
         put16(p + 4, length); put16(p + 6, 0);
         memcpy(p + 8, d->data, d->length);
@@ -690,6 +703,25 @@ static struct client *find_client(unsigned type, unsigned port,
     return NULL;
 }
 
+static unsigned path_mtu(const struct client *s)
+{
+    if (s->type == DGRAM && s->mtu_mode < MTU_PROBE && s->udp.path_mtu &&
+        net_millis() < s->udp.mtu_until) return s->udp.path_mtu;
+    return LINK_MTU;
+}
+
+int inet_ip_mtu(int id, int name, int set, int value)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (name == 14 && !set) return s->remote ? (int)path_mtu(s) : -107; /* IP_MTU */
+    if (name != 10) return -92;
+    if (!set) return (int)s->mtu_mode;
+    if ((unsigned)value > MTU_OMIT) return -22;
+    s->mtu_mode = value;
+    return 0;
+}
+
 /* ICMP destination unreachable: only act on a matching connected flow.
    For TCP, only reject a pending SYN with its exact quoted sequence. */
 static void unreachable(const byte *p, unsigned len, const byte *offender)
@@ -706,6 +738,19 @@ static void unreachable(const byte *p, unsigned len, const byte *offender)
     if (s->type == STREAM && (s->phase != SYN_SENT || read32(q + 4) != s->tcp.una)) return;
     int err = p[1] == 3 ? 111 : p[1] == 0 ? 101 : p[1] == 1 ? 113 : p[1] == 4 ? 90 : 0;
     if (!err) return;
+    if (p[1] == 4) {
+        if (s->mtu_mode == MTU_INTERFACE || s->mtu_mode == MTU_OMIT) return;
+        /* A connected peer can lower only its own cached MTU. Never
+           increase the link limit or update unrelated or loopback flows. */
+        if (s->type == DGRAM && s->remote && (read16(ip + 6) & 0x4000)) {
+            unsigned mtu = read16(p + 6), original = read16(ip + 2);
+            if (mtu >= 68 && mtu < original && original <= LINK_MTU &&
+                (!s->udp.path_mtu || net_millis() >= s->udp.mtu_until || mtu < s->udp.path_mtu)) {
+                s->udp.path_mtu = mtu;
+                s->udp.mtu_until = net_millis() + 600000;
+            }
+        }
+    }
     if (s->type == DGRAM && s->udp.recverr) {
         if (s->udp.nerrors < QUEUE) {
             unsigned k = (s->udp.first_error + s->udp.nerrors++) % QUEUE;
@@ -835,6 +880,7 @@ int inet_open_namespace(int type, unsigned netns)
         if (s->type) continue;
         memset(s, 0, sizeof *s);
         s->type = type;
+        s->mtu_mode = MTU_WANT;
         s->netns = netns;
         s->phase = IDLE;
         if (type == STREAM) {
@@ -1076,8 +1122,10 @@ int inet_connect(int id, const byte ip[4], unsigned port)
         return -101;
     if (!s->port) s->port = ephemeral(s->type, s->netns);
     if (!s->port) return -99;
-    if (s->type == DGRAM && (s->remote != port || memcmp(ip, s->peer.ip, 4)))
+    if (s->type == DGRAM && (s->remote != port || memcmp(ip, s->peer.ip, 4))) {
         s->udp.in.size = 0;
+        s->udp.path_mtu = 0;
+    }
     s->remote = port;
     memcpy(s->peer.ip, ip, 4);
     s->error = 0;
@@ -1128,10 +1176,15 @@ int inet_send(int id, const void *data, unsigned len, const byte *ip, unsigned p
         if (s->netns || udp_local(s) || !reachable(ip)) return -101;
         if (!s->port) s->port = ephemeral(DGRAM, s->netns);
         if (!s->port) return -11;
+        unsigned mtu = s->remote == port && !memcmp(s->peer.ip, ip, 4) ? path_mtu(s) : LINK_MTU;
+        if (s->mtu_mode == MTU_DO && len + IP + 8 > mtu) return -90;
         struct datagram *d = enqueue(&s->udp.out);
         if (!d) return -11;
         memcpy(d->ip, ip, 4);
         d->port = port;
+        /* Keep the send-time decision even while waiting for ARP. */
+        d->df = s->mtu_mode == MTU_DO || s->mtu_mode == MTU_PROBE ||
+                (s->mtu_mode == MTU_WANT && len + IP + 8 <= mtu);
         d->length = len;
         if (len) memcpy(d->data, data, len);
         drive_udp(s, net_millis());

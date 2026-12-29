@@ -9,44 +9,115 @@ struct m_entry {
     char dst[PATH], src[PATH];
     unsigned flags, id, home_dir;
 };
-/* Keep one page per file plus two bounded buffers for atomic linker
-   cache replacement (old and new). No allocation outside the existing
-   per-namespace pool and no shared frames between namespaces. */
+/* A mount namespace copies the topology, not the contents of a tmpfs.
+   A backing pool holds the tmpfs instances created by one view. Their
+   internal paths start with the creating namespace's immutable serial.
+   Each child keeps a reference to every pool still visible in its tree.
+   Unlike a namespace slot, the serial cannot be recycled. */
 enum { M_WIDE_COUNT = 2, M_WIDE_SIZE = 96 * 1024 };
 struct m_node {
     char name[PATH];
-    unsigned dir, mode, size, symlink, wide;
+    unsigned dir, mode, size, symlink, wide, store;
     unsigned char data[4096];
 };
 struct m_tree {
     struct m_entry mounts[M_CAP];
+    unsigned next, detached, locked_through, stores;
+};
+struct m_store {
+    char prefix[16];
     struct m_node nodes[M_NODES];
-    unsigned next, detached, wide_used;
+    unsigned wide_used;
     unsigned char wide[M_WIDE_COUNT][M_WIDE_SIZE];
 };
-_Static_assert(sizeof(struct m_tree) * VFS_MNT_LIMIT <= (MNT_POOL_SIZE_MIB << 20),
+struct m_arena {
+    struct m_tree views[VFS_MNT_LIMIT];
+    struct m_store stores[VFS_MNT_LIMIT];
+};
+_Static_assert(sizeof(struct m_arena) <= (MNT_POOL_SIZE_MIB << 20) && VFS_MNT_LIMIT < 32,
                "mount namespace pool overflow");
-static struct m_tree *const m_pool = (void *)(MNT_POOL_MIB * (1UL << 20));
-static unsigned m_active;
-static struct m_tree *m_current(void) { return &m_pool[process_mntns()]; }
+static struct m_arena *const m_arena = (void *)(MNT_POOL_MIB * (1UL << 20));
+static unsigned m_active, m_refs[VFS_MNT_LIMIT];
+static struct m_tree *m_current(void) { return &m_arena->views[process_mntns()]; }
 
-int vfs_mount_clone(unsigned dst, unsigned src)
+static void m_put_stores(struct m_tree *t, unsigned keep)
 {
-    if (!dst || dst >= VFS_MNT_LIMIT || src) return -EOPNOTSUPP;
-    struct m_tree *t = &m_pool[dst];
-    memset(t, 0, sizeof *t);
-    strcpy(t->mounts[0].dst, "/");
-    strcpy(t->mounts[0].src, "/");
-    t->mounts[0].id = t->next = 1;
+    for (unsigned i = 0; i < VFS_MNT_LIMIT; ++i)
+        if ((t->stores & ~keep & (1u << i)) && !--m_refs[i])
+            memset(&m_arena->stores[i], 0, sizeof m_arena->stores[i]);
+    t->stores &= keep;
+}
+
+static struct m_store *m_backing(const char *p)
+{
+    unsigned mask = m_current()->stores;
+    for (unsigned i = 0; i < VFS_MNT_LIMIT; ++i) {
+        if (!(mask & (1u << i))) continue;
+        struct m_store *store = &m_arena->stores[i];
+        if (!strncmp(p, store->prefix, strlen(store->prefix))) return store;
+    }
+    return NULL;
+}
+
+static int m_register_store(const char *prefix)
+{
+    if (m_backing(prefix)) return 0;
+    for (unsigned i = 0; i < VFS_MNT_LIMIT; ++i) {
+        if (m_refs[i]) continue;
+        struct m_store *store = &m_arena->stores[i];
+        if (strlen(prefix) >= sizeof store->prefix) return -ENOSPC;
+        memset(store, 0, sizeof *store);
+        strcpy(store->prefix, prefix);
+        m_refs[i] = 1;
+        m_current()->stores |= 1u << i;
+        return 0;
+    }
+    return -ENOSPC;
+}
+
+/* Once the last local bind is detached, this view cannot reach the
+   backing via old fds either. Other views keep their own references. */
+static void m_prune_stores(struct m_tree *t)
+{
+    unsigned keep = 0;
+    for (unsigned i = 0; i < M_CAP; ++i) {
+        const struct m_entry *e = &t->mounts[i];
+        if (!e->id || e->src[0] != '\001') continue;
+        struct m_store *store = m_backing(e->src);
+        if (store) keep |= 1u << (store - m_arena->stores);
+    }
+    m_put_stores(t, keep);
+}
+
+int vfs_mount_clone(unsigned dst, unsigned src, int lock_inherited)
+{
+    if (!dst || dst >= VFS_MNT_LIMIT || (m_active & (1u << dst)) ||
+        src >= VFS_MNT_LIMIT || (src && !(m_active & (1u << src)))) return -EINVAL;
+    struct m_tree *t = &m_arena->views[dst];
+    if (src) {
+        const struct m_tree *parent = &m_arena->views[src];
+        if (parent->detached || current.detached_cwd) return -EBUSY;
+        memcpy(t, parent, sizeof *t);
+        if (lock_inherited) t->locked_through = t->next;
+        for (unsigned i = 0; i < VFS_MNT_LIMIT; ++i)
+            if (t->stores & (1u << i)) ++m_refs[i];
+    } else {
+        memset(t, 0, sizeof *t);
+        strcpy(t->mounts[0].dst, "/");
+        strcpy(t->mounts[0].src, "/");
+        t->mounts[0].id = t->next = 1;
+    }
     m_active |= 1u << dst;
     return 0;
 }
 
 void vfs_mount_destroy(unsigned slot)
 {
-    if (slot && slot < VFS_MNT_LIMIT) {
+    if (slot && slot < VFS_MNT_LIMIT && (m_active & (1u << slot))) {
+        struct m_tree *t = &m_arena->views[slot];
         m_active &= ~(1u << slot);
-        memset(&m_pool[slot], 0, sizeof *m_pool);
+        m_put_stores(t, 0);
+        memset(t, 0, sizeof *t);
     }
 }
 
@@ -58,7 +129,7 @@ static int m_busy(const char *path)
     for (unsigned i = 1; i < VFS_MNT_LIMIT; ++i) {
         if (!(m_active & (1u << i))) continue;
         for (unsigned j = 0; j < M_CAP; ++j) {
-            const struct m_entry *e = &m_pool[i].mounts[j];
+            const struct m_entry *e = &m_arena->views[i].mounts[j];
             if (e->id && beneath(e->src, path)) return 1;
         }
     }
@@ -70,7 +141,8 @@ static int m_ram(const char *p) { return p[0] == '\001'; }
 static struct m_node *m_find(const char *p)
 {
     if (!m_ram(p) || !process_mntns()) return NULL;
-    struct m_tree *t = m_current();
+    struct m_store *t = m_backing(p);
+    if (!t) return NULL;
     for (unsigned i = 0; i < M_NODES; ++i)
         if (EQ(t->nodes[i].name, p)) return &t->nodes[i];
     return NULL;
@@ -86,12 +158,14 @@ static int m_inspect(const char *p, size_t *size)
 
 static int m_create(const char *p, int dir, unsigned mode)
 {
-    struct m_tree *t = m_current();
+    struct m_store *t = m_backing(p);
+    if (!t) return -ENOENT;
     if (m_find(p)) return -EEXIST;
     for (unsigned i = 0; i < M_NODES; ++i) {
         struct m_node *n = &t->nodes[i];
         if (n->name[0]) continue;
         strcpy(n->name, p);
+        n->store = (unsigned)(t - m_arena->stores);
         n->dir = dir;
         n->mode = mode & 01777;
         return 0;
@@ -581,6 +655,8 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
         source[0] = '\001';
         char *end = proc_number(source + 1, process_mnt_serial());
         *end++ = ':';
+        *end = 0;
+        TRY(m_register_store(source));
         proc_number(end, t->next + 1);
         TRY(m_create(source, 1, perms));
         mode |= M_NOSUID | M_NODEV;
@@ -611,6 +687,7 @@ static int m_pivot(unsigned long addr, unsigned long put)
     if (fresh != m_last || !m_inside(old, root)) return -EINVAL;
     struct m_tree *t = m_current();
     if (t->detached) return -EBUSY;
+    if (fresh->id <= t->locked_through) return -EINVAL;
     int stack = EQ(root, old);
     TRY(m_replace(prefix, old, root, "/"));
     for (int commit = 0; commit < 2; ++commit) {
@@ -630,6 +707,7 @@ static int m_pivot(unsigned long addr, unsigned long put)
             if (commit) strcpy(e->dst, tmp);
         }
     }
+    m_prune_stores(t);
     strcpy(current.cwd, "/");
     current.cwd_alias[0] = 0;
     current.cwd_tag = current.detached_cwd = 0;
@@ -654,6 +732,7 @@ static int m_umount(unsigned long addr, unsigned flags)
     for (unsigned i = 0; i < M_CAP; ++i) {
         struct m_entry *e = &t->mounts[i];
         if (!e->id || !m_inside(e->dst, where)) continue;
+        if (e->id <= t->locked_through) return -EINVAL;
         if ((!(flags & 2) && e != m_last) || home_writer_on(process_mnt_serial(), e->id))
             return -EBUSY;
     }
@@ -661,6 +740,7 @@ static int m_umount(unsigned long addr, unsigned flags)
         struct m_entry *e = &t->mounts[i];
         if (e->id && m_inside(e->dst, where)) e->id = 0;
     }
+    m_prune_stores(t);
     return 0;
 }
 
@@ -728,7 +808,7 @@ static long m_report(struct file *f, char *buf, size_t count, int detailed)
 
 static unsigned char *m_bytes(struct m_node *n)
 {
-    return n->wide ? m_current()->wide[n->wide - 1] : n->data;
+    return n->wide ? m_arena->stores[n->store].wide[n->wide - 1] : n->data;
 }
 
 static int m_resize(struct m_node *n, unsigned long size)
@@ -737,7 +817,7 @@ static int m_resize(struct m_node *n, unsigned long size)
     if (n->dir) return -EISDIR;
     if (n->symlink) return -EINVAL;
     if (size > M_WIDE_SIZE) return -EFBIG;
-    struct m_tree *t = m_current();
+    struct m_store *t = &m_arena->stores[n->store];
     if (size > sizeof n->data && !n->wide) {
         unsigned i;
         for (i = 0; i < M_WIDE_COUNT; ++i)
@@ -806,8 +886,8 @@ static long m_io(struct file *f, char *buf, size_t count, int writing)
 
 static int m_list(const char *path, void (*emit)(const char *, int))
 {
-    if (!m_find(path)) return -ENOENT;
-    struct m_tree *t = m_current();
+    struct m_store *t = m_backing(path);
+    if (!t || !m_find(path)) return -ENOENT;
     size_t off = strlen(path);
     for (unsigned i = 0; i < M_NODES; ++i) {
         struct m_node *n = &t->nodes[i];
@@ -824,10 +904,8 @@ static int m_remove(const char *path, int dir)
     if (!n) return -ENOENT;
     if (m_last->flags & M_RO) return -EROFS;
     if (dir != (int)n->dir) return dir ? -ENOTDIR : -EISDIR;
-    struct m_tree *t = m_current();
-    for (unsigned i = 0; i < M_CAP; ++i)
-        if (t->mounts[i].id && (EQ(t->mounts[i].src, path) || EQ(t->mounts[i].dst, m_logical)))
-            return -EBUSY;
+    struct m_store *t = &m_arena->stores[n->store];
+    if (m_busy(path) || EQ(m_last->dst, m_logical)) return -EBUSY;
     for (unsigned i = 0; i < M_NODES; ++i)
         if (&t->nodes[i] != n && beneath(t->nodes[i].name, path)) return -39;
     for (unsigned i = 0; i < NOPEN; ++i)
@@ -854,8 +932,7 @@ static int m_rename(const char *old, const struct m_entry *from, const char *dst
     if (target) TRY(m_remove(dst, 0));
     strcpy(n->name, dst);
     for (unsigned i = 0; i < NOPEN; ++i)
-        if (files[i].refs && files[i].mnt_serial == process_mnt_serial() &&
-            EQ(files[i].path, old)) strcpy(files[i].path, dst);
+        if (files[i].refs && EQ(files[i].path, old)) strcpy(files[i].path, dst);
     return 0;
 }
 

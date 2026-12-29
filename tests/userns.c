@@ -549,7 +549,14 @@ static void mount_slots(void)
         ino_t mnt = namespace_id(SELF "ns/mnt");
         CHECK(mnt != INITIAL_MNT);
         for (int i = 0; i < PRIVATE_TREES; ++i) CHECK(mnt != seen[i]);
-        CHECK(unshare(CLONE_NEWNS) == -1 && errno == EOPNOTSUPP);
+        /* More replacements than available slots, with a different
+           serial each time. The old view must be dropped on unshare. */
+        for (int i = 0; i < PRIVATE_TREES * 2; ++i) {
+            ino_t before = mnt;
+            CHECK(!unshare(CLONE_NEWNS));
+            mnt = namespace_id(SELF "ns/mnt");
+            CHECK(mnt != before && mnt != INITIAL_MNT);
+        }
         pthread_t worker;
         CHECK(!pthread_create(&worker, NULL, tree_worker, &mnt) && !pthread_join(worker, NULL));
         pid_t member = fork();

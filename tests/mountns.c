@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,6 +357,62 @@ static void tmp_cache(void)
     puts("guest tmpfs cache replacement OK");
 }
 
+/* A container can start a second sandbox. Copy the topology, keep
+   the live backing of inherited tmpfs mounts and hold protections when
+   ownership changes. No change to a mount point may reach the parent. */
+static void nested_tree(void)
+{
+    CHECK(!mkdir("/tmp/base", 0700));
+    write_all("/tmp/base/original", "parent", O_CREAT | O_EXCL);
+    int inherited = open("/tmp/files/shared", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(inherited >= 0);
+    CHECK(lseek(inherited, 8192, SEEK_SET) == 8192 && write(inherited, "A", 1) == 1);
+    pid_t pid = syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0);
+    CHECK(pid >= 0);
+    if (!pid) {
+        char c;
+        /* Use a newly resolved path in this view. The old handle
+           keeps its original namespace serial. */
+        CHECK(close(inherited) == 0);
+        int fd = open("/tmp/files/shared", O_RDWR);
+        CHECK(fd >= 0 && pread(fd, &c, 1, 8192) == 1 && c == 'A');
+        CHECK(lseek(fd, 8192, SEEK_SET) == 8192 && write(fd, "B", 1) == 1);
+        CHECK(!close(fd));
+        CHECK(!rename("/tmp/files/shared", "/tmp/files/renamed"));
+        starts_with("/tmp/alias/private", "isolated");
+        CHECK(!mount("tmpfs", "/tmp/base", "tmpfs", RESTRICTED, NULL));
+        CHECK(access("/tmp/base/original", F_OK) == -1 && errno == ENOENT);
+        write_all("/tmp/base/data", "nested", O_CREAT | O_EXCL);
+        CHECK(!unshare(CLONE_NEWUSER | CLONE_NEWNS));
+        write_all("/proc/self/uid_map", "0 0 1\n", 0);
+        write_all("/proc/self/gid_map", "0 0 1\n", 0);
+        CHECK(!getuid() && !getgid());
+        starts_with("/tmp/base/data", "nested");
+        CHECK(umount2("/tmp/base", MNT_DETACH) == -1 && errno == EINVAL);
+        CHECK(umount2("/tmp/alias", MNT_DETACH) == -1 && errno == EINVAL);
+        CHECK(!mount(NULL, "/tmp/alias", NULL, MS_REMOUNT | MS_BIND, NULL));
+        CHECK(open("/tmp/alias/private", O_WRONLY | O_TRUNC) == -1 && errno == EROFS);
+        CHECK(!mkdir("/tmp/base/scratch", 0700));
+        CHECK(!mount("tmpfs", "/tmp/base/scratch", "tmpfs", RESTRICTED, NULL));
+        write_all("/tmp/base/scratch/data", "inner", O_CREAT | O_EXCL);
+        CHECK(!umount2("/tmp/base/scratch", MNT_DETACH));
+        CHECK(access("/tmp/base/scratch/data", F_OK) == -1 && errno == ENOENT);
+        starts_with("/tmp/alias/link", "isolated");
+        write_all("/tmp/files/new", "published", O_CREAT | O_EXCL);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    char c;
+    CHECK(pread(inherited, &c, 1, 8192) == 1 && c == 'B' && !close(inherited));
+    CHECK(!unlink("/tmp/files/renamed"));
+    starts_with("/tmp/files/new", "published");
+    starts_with("/tmp/base/original", "parent");
+    CHECK(access("/tmp/base/data", F_OK) == -1 && errno == ENOENT);
+    CHECK(!unlink("/tmp/files/new") && !unlink("/tmp/base/original") && !rmdir("/tmp/base"));
+    puts("guest nested mount views, shared tmpfs and inherited restrictions OK");
+}
+
 static void private_tree(int proc, int syncfd)
 {
     int stale = dir("/etc");
@@ -391,6 +448,7 @@ static void private_tree(int proc, int syncfd)
     CHECK(open("/tmp/alias/private", O_WRONLY | O_TRUNC) == -1 && errno == EROFS);
     starts_with("/tmp/alias/link", "isolated");
     tmp_cache();
+    nested_tree();
     CHECK(!close(alias));
     CHECK(!umount2("/tmp/alias", MNT_DETACH));
     starts_with("/tmp/files/private", "isolated");

@@ -10,7 +10,7 @@
    tree before publication, leaving dst unused on error. Destroy also
    handles a prepared tree when a later step in fork fails. */
 #define VFS_MNT_LIMIT 8
-int vfs_mount_clone(unsigned dst, unsigned src);
+int vfs_mount_clone(unsigned dst, unsigned src, int lock_inherited);
 void vfs_mount_destroy(unsigned slot);
 /* Supervisor identity map after the E820 and high RAM alias tables.
    IPC queues occupy [512,544), file tables [544,551), the expanded
