@@ -729,6 +729,7 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
         print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
             if re.fullmatch(rb"(?:X11 Steam candidate [0-9]+x[0-9]+ title [01] geometry [01]|"
+                            rb"X11 Steam bands(?: [1-5]@[0-9]{1,3}-[0-9]{1,3}){0,14}|"
                             rb"X11 Steam window [0-9]{1,2} [0-9]+x[0-9]+ class [0-3]|"
                             rb"X11 Steam metadata [0-9]+x[0-9]+ type [0-6] flags [0-9]{1,3} owner [0-9]{1,5}|"
                             rb"X11 mapped window [0-9]+x[0-9]+|"
@@ -1580,11 +1581,11 @@ if __name__ == "__main__":
                 except AssertionError as error:
                     print("Steam", phase, "assertion", error)
                     failures.append(error)
-                # Compare fresh handoff with one clean online restart even
-                # if X11 failed before the helper opened its first window.
+                # Also recheck the installed client online after a successful
+                # first handoff. Login must survive a cold boot of Home.
                 # Any failures remain in the final exception group.
                 if phase == "install":
-                    retry = result[0] and not result[2]
+                    retry = result[0]
                 steam_table(phase, result)
                 home_summary(disk)
                 current = steam_disk_logs(disk)

@@ -163,7 +163,7 @@ static void pressure(void)
    two different relocations. Slot 64 follows a 44 GiB virtual gap. */
 static void grow_across_banks(void)
 {
-    unsigned char *held[61];
+    unsigned char *held[64];
     int small = create(PAGE, 0), fd = create(8 * WINDOW, F_SEAL_SHRINK);
     for (unsigned i = 0; i < 61; ++i) held[i] = map(small, PAGE);
     unsigned char *p = map(fd, 3 * WINDOW);
@@ -173,6 +173,13 @@ static void grow_across_banks(void)
     CHECK(p[3 * WINDOW - 1] == 77);
     p = mremap(p, 3 * WINDOW, 4 * WINDOW, MREMAP_MAYMOVE);
     CHECK((uintptr_t)p == (48UL << 30) && p[3 * WINDOW - 1] == 77);
+    /* The three low slots vacated by mremap are first in allocation
+       order. Check that they are reusable and now occupy them, so the
+       next allocation really does obstruct growth of the high view. */
+    for (unsigned i = 61; i < 64; ++i) {
+        held[i] = map(small, PAGE);
+        CHECK((uintptr_t)held[i] == (3UL << 30) + (size_t)i * WINDOW);
+    }
     unsigned char *neighbor = map(small, PAGE);
     CHECK((uintptr_t)neighbor == (48UL << 30) + 4 * WINDOW);
     neighbor[11] = 91;
@@ -184,7 +191,7 @@ static void grow_across_banks(void)
     CHECK(!mprotect(p, 8 * WINDOW, PROT_READ));
     CHECK(pread(fd, p + 7 * WINDOW, 1, 0) == -1 && errno == EFAULT);
     CHECK(!munmap(p, 8 * WINDOW) && !munmap(neighbor, PAGE));
-    for (unsigned i = 0; i < 61; ++i) CHECK(!munmap(held[i], PAGE));
+    for (unsigned i = 0; i < 64; ++i) CHECK(!munmap(held[i], PAGE));
     CHECK(!close(fd) && !close(small));
     puts("shared memory growth across 4 GiB gap and occupied slots OK");
 }

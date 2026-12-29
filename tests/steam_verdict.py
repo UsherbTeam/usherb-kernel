@@ -1,9 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Regression checks for the Steam observer. No accounts or user input."""
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
 from native import steam_outcome, steam_issue, steam_socket_counts
 
 
 def check():
+    with TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "steam-bands"
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2",
+                        Path(__file__).with_name("steam_bands.c"), "-o", binary], check=True)
+        subprocess.run([binary], check=True)
     stages = list(enumerate((10, 4, 2, 3, 1, 5), 1))
 
     def marker(n, shown=None):

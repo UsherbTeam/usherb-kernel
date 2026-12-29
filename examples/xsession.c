@@ -424,8 +424,12 @@ static void observe_steam_windows(Display *d, struct desktop_surface *surface,
                     a.y < b.y + b.height + 2 * b.border_width) break;
             }
             if (j != count) continue;
+            int helper = named && steam_class(d, w) == 1 && owner_kind(d, w) == 2;
+            static unsigned samples[25];
+            unsigned sample = helper ? ++samples[ordinal] : 0;
             int layout = login_layout(surface, a.x + a.border_width, a.y + a.border_width,
-                                      a.width, a.height);
+                                      a.width, a.height, sample == 1 || sample == 4 ||
+                                      sample == 12 || sample == 45);
             /* A title alone may be an error dialog. An unidentified
                form is diagnostic evidence only. Neither counts as login. */
             static unsigned outcomes[25];
@@ -435,7 +439,7 @@ static void observe_steam_windows(Display *d, struct desktop_surface *surface,
                 fprintf(stderr, "X11 Steam candidate %dx%d title %d geometry %d\n",
                         a.width, a.height, named, layout);
             }
-            if (named && layout) {
+            if (helper && layout) {
                 found = w;
                 if (previous != w) seen = 0;
                 /* A stationary login window may have no further X damage.
