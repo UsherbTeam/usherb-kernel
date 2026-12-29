@@ -58,6 +58,7 @@
  * and kernel-constructed packets. The optional SVGA 3 transport submits
  * the same restricted packets through a separate command page. */
 #include "fb3d.h"
+#include "arch.h"
 #include "runtime.h"
 #include "rtl8139.h"  /* monotonic net_millis() while interrupts are masked */
 #include "string.h"
@@ -566,13 +567,41 @@ static int render_memory(unsigned long addr, unsigned long bytes, int writing)
 typedef uint64_t pixel_pair3d __attribute__((__may_alias__));
 _Static_assert(!(PIXEL_OFFSET & 7), "aligned SVGA readback");
 
-static int complete_pixels_3d(const volatile uint32_t *pixels, unsigned count)
+/* Rendering and copy-out are synchronous on the single CPU. Native uses
+   the same snapshot for validation and delivery, avoiding a second read
+   of uncached VRAM. The small console build keeps its original path. */
+#ifdef USHERB_SVGA_TEST
+static _Alignas(8) uint32_t readback3d[FB3D_MAX_WIDTH * FB3D_MAX_HEIGHT];
+#elif defined(NATIVE_DESKTOP)
+_Static_assert(FB3D_MAX_WIDTH * FB3D_MAX_HEIGHT * 4 <= NATIVE_SVGA_SIZE_MIB * (1UL << 20),
+               "SVGA readback before frame metadata");
+static uint32_t *const readback3d = (void *)(NATIVE_SVGA_MIB * (1UL << 20));
+#endif
+
+static const void *snapshot_3d(const volatile uint32_t *pixels, unsigned count)
 {
     const volatile pixel_pair3d *pairs = (const volatile pixel_pair3d *)pixels;
     const uint64_t alpha = 0xff000000ff000000ULL;
-    for (unsigned i = 0; i < count / 2; ++i)
-        if ((pairs[i] & alpha) != alpha) return 0;
-    return !(count & 1) || (pixels[count - 1] >> 24) == 255;
+    if (!count || count > FB3D_MAX_WIDTH * FB3D_MAX_HEIGHT) return NULL;
+    for (unsigned i = 0; i < count / 2; ++i) {
+        uint64_t value = pairs[i];
+        if ((value & alpha) != alpha) return NULL;
+#if defined(USHERB_SVGA_TEST) || defined(NATIVE_DESKTOP)
+        ((pixel_pair3d *)readback3d)[i] = value;
+#endif
+    }
+    if (count & 1) {
+        uint32_t value = pixels[count - 1];
+        if ((value >> 24) != 255) return NULL;
+#if defined(USHERB_SVGA_TEST) || defined(NATIVE_DESKTOP)
+        readback3d[count - 1] = value;
+#endif
+    }
+#if defined(USHERB_SVGA_TEST) || defined(NATIVE_DESKTOP)
+    return readback3d;
+#else
+    return (const void *)pixels;
+#endif
 }
 
 static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned height,
@@ -676,7 +705,8 @@ static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned heigh
        it through and blending is disabled. A zero left by the pre-DMA wipe
        proves an incomplete copy, even if the hidden depth probe passed.
        Validate the whole visible image before touching caller memory. */
-    if (!rc && !complete_pixels_3d(output, pixels)) rc = -5;
+    const void *verified = rc ? NULL : snapshot_3d(output, pixels);
+    if (!rc && !verified) rc = -5;
     if (rc) {
         /* A bad readback with a completed fence permits orderly teardown.
            On timeout release_3d submits nothing. Never retry failed work. */
@@ -687,7 +717,7 @@ static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned heigh
     /* The completed fence and mfence above precede this packed copy.
        string.c uses rep movsq and handles unaligned destinations and tails.
        Never expose the hidden probe rows or the unused part of the window. */
-    memcpy((void *)frame->pixels, (const void *)output, pixels * 4);
+    memcpy((void *)frame->pixels, verified, pixels * 4);
     frame->fence = sequence;
     return 0;
 }

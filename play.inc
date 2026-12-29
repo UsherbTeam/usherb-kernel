@@ -4,11 +4,11 @@
    The owner and viewer slots are cleared before either can be reused. */
 #include "sha256.h"
 
-struct play_approval { unsigned app, folder; SHA256_HASH digest; };
+struct play_approval { unsigned app, folder, network; SHA256_HASH digest; };
 static struct play_approval play_allow[16];
 static unsigned play_generation;
 static struct {
-    unsigned sender, viewer, app, result;
+    unsigned sender, viewer, app, result, network;
 } play_request;
 
 static int play_seat(void)
@@ -47,11 +47,12 @@ static long play_is_folder(word app)
     return allowed && allowed->folder;
 }
 
-static long play_approve(word app, word digest, unsigned folder)
+static long play_approve(word app, word digest, word folder, unsigned network)
 {
     /* Approval is local, volatile, and tied to both AppID and exact bytes.
        Zero belongs solely to the bundled offline desktop check. */
     if (!play_seat() || !app || app >= 0xffffffffUL) return -1;
+    if (folder > 1 || (network && !digest)) return -22;
     struct play_approval *slot = NULL;
     for (unsigned i = 0; i < sizeof play_allow / sizeof *play_allow; ++i) {
         if (play_allow[i].app == app) { slot = &play_allow[i]; break; }
@@ -68,6 +69,7 @@ static long play_approve(word app, word digest, unsigned folder)
     if (digest) {
         slot->app = (unsigned)app;
         slot->folder = folder;
+        slot->network = network;
         memcpy(slot->digest.bytes, (const void *)digest, SHA256_HASH_SIZE);
     }
     return 0;
@@ -116,6 +118,7 @@ static long play_offer(word app, word fd)
     ++play_generation;
     play_request.sender = active;
     play_request.app = app;
+    play_request.network = allowed && allowed->network;
     return 0;
 }
 
@@ -130,14 +133,29 @@ static long play_preview(void)
     return play_ready() ? (long)(((word)play_generation << 32) | play_request.app) : 0;
 }
 
+static long play_network(word ticket)
+{
+    long shown = play_preview();
+    if (shown < 0) return shown;
+    if (!shown || (word)shown != ticket) return -2;
+    return play_request.network;
+}
+
 static long play_claim(word surface, word events, word ticket)
 {
     long shown = play_preview();
     if (shown < 0) return shown;
     if (!shown || (word)shown != ticket) return -2;
     if (surface < 3 || surface >= VFS_FD_LIMIT || events < 3 || events >= VFS_FD_LIMIT) return -9;
+    if (!play_request.network && next_ns_ino == UINT32_MAX) return -28;
     int rc = enter_desktop((int)surface, (int)events, 0, DOMAIN_GAME, play_request.app);
     if (rc < 0) return rc;
+    /* All inherited sockets were closed by the transition. A distinct
+       netns retains loopback and abstract Unix sockets for Wine/X11.
+       Steam stays on its original network. Changing a later grant must
+       never reconfigure the running process or one of its descendants. */
+    if (!play_request.network)
+        install_namespaces(active, &(struct new_namespaces){ .net = 1 });
     vfs_play_claim();
     play_request.viewer = active;
     return play_request.app;

@@ -199,13 +199,8 @@ static int child_test(int fb, int report, int x11)
     return got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
-int main(int argc, char **argv)
+static int check_device(int report)
 {
-    int report = argc == 2 && !strcmp(argv[1], "--report");
-    if (argc != 1 && !report) {
-        fputs("usage: svga-guest [--report]\n", stderr);
-        return 2;
-    }
     int fb = open("/dev/fb0", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     if (fb < 0) {
         int error = errno;
@@ -260,5 +255,48 @@ int main(int argc, char **argv)
         puts("svga-guest es2tri X11 two frames, fresh fences and pixel-pack readback OK");
     }
     puts("svga-guest isolation OK");
+    return 0;
+}
+
+static int check_mesa(void)
+{
+    /* Workstation users can check both stacks before starting the desktop.
+       Reopen the display in a new process after all X11 children exited. */
+    fflush(NULL);
+    pid_t pid = fork();
+    if (!pid) {
+        char *const args[] = {"mesa-svga-report", NULL};
+        char *const env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/", NULL};
+        execve("/usr/bin/mesa-svga-report", args, env);
+        _exit(errno == ENOENT ? 77 : 1);
+    }
+    if (pid < 0) return 1;
+    int status;
+    pid_t got;
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    return got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 1) return check_device(0);
+    if (argc == 2 && !strcmp(argv[1], "--report")) return check_device(1);
+    if (argc != 2 || strcmp(argv[1], "--all")) {
+        fputs("usage: svga-guest [--report | --all]\n", stderr);
+        return 2;
+    }
+    int device = check_device(1);
+    if (device != 0 && device != 77) {
+        puts("Usherb 3D failed during device or X11 checks. Mesa skipped.");
+        return 1;
+    }
+    int mesa = check_mesa();
+    printf("Usherb 3D results  SVGA/X11=%d  Mesa=%d\n", device, mesa);
+    if ((mesa != 0 && mesa != 77) || (device == 77 && mesa == 0)) return 1;
+    if (device || mesa) {
+        puts("Usherb 3D incomplete. Use the Native VM and enable Accelerate 3D graphics in VMware Display settings.");
+        return 77;
+    }
+    puts("Usherb 3D guest checks passed. Check the host renderer in vmware.log.");
     return 0;
 }

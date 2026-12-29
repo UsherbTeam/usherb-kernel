@@ -304,7 +304,7 @@ def populate(archive, stream):
     reference = metadata.reference(records, roles, OS_RELEASE)
     stream.write(bytes(12))
     stream.write(bytes.fromhex(reference["tree_sha256"]))
-    return approvals, release_hash, reference
+    return approvals, release_hash, reference, metadata.tree_hash(records, layout=True)
 
 
 def disk_path():
@@ -377,12 +377,14 @@ def add_runtime(volume):
                     writer.append("--after-srt")
                 with sp.Popen(writer, stdin=sp.PIPE, pass_fds=(fd,)) as proc:
                     with proc.stdin:
-                        approvals, release_hash, reference = populate(archive, proc.stdin)
+                        approvals, release_hash, reference, layout = populate(archive, proc.stdin)
                     if proc.wait():
                         raise RuntimeError("Could not write SLR4 test volume")
         metadata.verify(reference)
         append_policy(volume.files, approvals)
         volume.files[steam.SHARE + "slr4-release.sha256"] = release_hash
+        volume.files[steam.SHARE + "slr4-layout.sha256"] = layout
+        print("SLR4 local layout SHA256", layout.hex(), flush=True)
         metadata.report(reference)
     except BaseException:
         disk.unlink(missing_ok=True)

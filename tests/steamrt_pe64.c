@@ -106,6 +106,7 @@ static int game_report(char *output, size_t length)
         "Steam Linux Runtime 4 amd64 ABI OK",
         "SLR4 approved PE64 after pivot SHA256 OK",
         "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 private C drive only OK",
         "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
     };
     unsigned seen = 0, count = sizeof stages / sizeof *stages;

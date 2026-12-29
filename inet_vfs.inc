@@ -22,7 +22,7 @@ static const unsigned char *resolver_text(size_t *size)
     static char buf[96];
     unsigned char ip[4];
     char *end = buf;
-    if (!inet_dns_server(ip)) {
+    if (!process_netns() && !inet_dns_server(ip)) {
         strcpy(buf, "nameserver ");
         end += 11;
         for (int i = 0; i < 4; ++i) {

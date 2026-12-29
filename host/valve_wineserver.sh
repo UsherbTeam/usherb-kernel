@@ -195,15 +195,17 @@ autoheader
 autoconf
 # Use Wine's own build rules for the Wine/Unix and NT/PE halves, never the
 # runner's Wine installation. x86_64 PE cross compilation is mandatory.
-graphics=(--without-x)
+graphics=(--without-x --without-freetype --without-fontconfig)
 if [[ $gdi == 1 ]]; then
     # This Valve tree's win32u always uses its GL framebuffer helpers.
     # Compile them even for the GDI-only image.
-    graphics=(--with-x --with-opengl)
+    # X11 and Wine need system metrics even for an undecorated PE.
+    # The guest's fontconfig points at its existing DejaVu fonts.
+    graphics=(--with-x --with-opengl --with-freetype --with-fontconfig)
 fi
 CC=gcc CFLAGS="-O2 -g1 -ffile-prefix-map=$PWD=/usr/src/valve-wine" x86_64_CC=x86_64-w64-mingw32-gcc \
     ./configure --prefix=/usr --libdir=/usr/lib --enable-win64 \
-    --enable-archs=x86_64 --disable-tests "${graphics[@]}" --without-freetype \
+    --enable-archs=x86_64 --disable-tests "${graphics[@]}" \
     --without-vulkan --without-hwloc --without-unwind \
     > ../configure.log 2>&1 || { tail -100 ../configure.log >&2; exit 1; }
 dlls=(ntdll kernelbase kernel32 apisetschema msvcrt)
@@ -211,6 +213,8 @@ targets=(server/wineserver loader/wine dlls/ntdll/ntdll.so)
 extra=()
 if [[ $gdi == 1 ]]; then
     grep -q '^#define SONAME_LIBEGL ' include/config.h || { echo "Wine needs EGL for win32u" >&2; exit 1; }
+    grep -q '^#define SONAME_LIBFREETYPE ' include/config.h
+    grep -q '^#define SONAME_LIBFONTCONFIG ' include/config.h
     dlls+=(ucrtbase sechost advapi32 win32u user32 gdi32 imm32 rpcrt4 combase coml2 ole32)
     targets+=(dlls/win32u/win32u.so dlls/winex11.drv/winex11.so
               dlls/winex11.drv/x86_64-windows/winex11.drv)

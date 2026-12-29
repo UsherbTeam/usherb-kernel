@@ -2,6 +2,7 @@
 /* Included by desktopuser. Test grants on a private VM with the bundled
    signed-off PE fixture. No account, title, library database or network. */
 #include <stdlib.h>
+#include <netinet/in.h>
 #include "../sha256.h"
 #include "game_ipc.inc"
 
@@ -24,6 +25,8 @@ static int test_offer(int expected, unsigned long app)
     CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
     CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, app, NULL)));
     CHECK(DENIED(syscall(USHERB_PLAY_APPROVE_FOLDER, app, NULL)));
+    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE_NET, app, NULL, 0UL)));
+    CHECK(DENIED(syscall(USHERB_PLAY_NETWORK, 0UL)));
     CHECK(syscall(USHERB_PLAY_IS_FOLDER, app) == 0);
     CHECK(DENIED(syscall(USHERB_PLAY_PENDING)));
     CHECK(DENIED(syscall(USHERB_PLAY_PREVIEW)));
@@ -57,6 +60,35 @@ static int test_offer(int expected, unsigned long app)
         usleep(10000);
     }
     return failed(__LINE__);
+}
+
+static int check_play_network(ino_t seat, int online)
+{
+    struct stat s;
+    CHECK(!stat("/proc/self/ns/net", &s) && s.st_ino && (s.st_ino == seat) == online);
+    /* Unshared profiles must retain local IPC even with the VM online.
+       No external packets or DNS queries are needed for this test. */
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(server >= 0 && !bind(server, (const void *)&local, sizeof local) &&
+          !listen(server, 1) && !close(server));
+    if (online) return 0;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        struct stat child;
+        CHECK(!stat("/proc/self/ns/net", &child) && child.st_ino == s.st_ino);
+        struct sockaddr_in dest = {.sin_family = AF_INET, .sin_port = htons(443),
+                                   .sin_addr.s_addr = htonl(0xc0000201)}; /* TEST-NET-1 */
+        for (int udp = 0; udp <= 1; ++udp) {
+            int fd = socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+            CHECK(fd >= 0);
+            CHECK(connect(fd, (const void *)&dest, sizeof dest) < 0 && errno == ENETUNREACH);
+            CHECK(!close(fd));
+        }
+        _exit(0);
+    }
+    return profile_wait(pid);
 }
 
 static int check_game_view(unsigned round)
@@ -158,6 +190,8 @@ static int play_sender_exit(pid_t source, long ticket, unsigned char *data, unsi
 static int play_test(void)
 {
     CHECK(!game_ipc_test());
+    struct stat seat_network;
+    CHECK(!stat("/proc/self/ns/net", &seat_network) && seat_network.st_ino);
     CHECK(syscall(USHERB_PLAY_PENDING) == 0);
     unsigned char *data;
     unsigned size;
@@ -182,7 +216,9 @@ static int play_test(void)
     CHECK(!profile_wait(check) && !syscall(USHERB_PLAY_PENDING));
     CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, digest.bytes));
     CHECK(DENIED(syscall(USHERB_PLAY_OFFER, TEST_APP, 5)));
-    CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP - 1, digest.bytes));
+    CHECK(syscall(USHERB_PLAY_APPROVE_NET, TEST_APP, NULL, 0UL) == -1 && errno == EINVAL);
+    CHECK(syscall(USHERB_PLAY_APPROVE_NET, TEST_APP, digest.bytes, 2UL) == -1 && errno == EINVAL);
+    CHECK(!syscall(USHERB_PLAY_APPROVE_NET, TEST_APP - 1, digest.bytes, 0UL));
     long previous = 0;
     CHECK(syscall(USHERB_PLAY_PREVIEW) == 0);
     for (unsigned round = 0; round < 7; ++round) {
@@ -199,6 +235,8 @@ static int play_test(void)
         CHECK(syscall(USHERB_PLAY_PENDING) == 1);
         long shown = syscall(USHERB_PLAY_PREVIEW);
         CHECK(shown > 0 && (unsigned)shown == app && shown != previous);
+        CHECK(syscall(USHERB_PLAY_NETWORK, shown) == (round == 2));
+        CHECK(syscall(USHERB_PLAY_NETWORK, previous) < 0 && errno == ENOENT);
         if (!round) {
             int status;
             CHECK(!kill(source, SIGKILL) && waitpid(source, &status, 0) == source &&
@@ -226,6 +264,9 @@ static int play_test(void)
                 SHA256_HASH actual;
                 Sha256Calculate(data, size, &actual);
                 CHECK(!memcmp(&actual, &digest, sizeof actual));
+                CHECK(DENIED(syscall(USHERB_PLAY_APPROVE_NET, app, digest.bytes, 0UL)));
+                CHECK(DENIED(syscall(USHERB_PLAY_NETWORK, shown)));
+                CHECK(!check_play_network(seat_network.st_ino, round == 2));
                 CHECK(!check_game_view(round));
                 CHECK(!game_ipc_view(round));
                 _exit(PLAY_OK);
@@ -244,6 +285,7 @@ static int play_test(void)
     }
     CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP - 1, NULL));
     free(data);
+    puts("AppID network consent, loopback and offline child TCP UDP OK");
     puts("Distinct AppID Home and temporary storage OK");
     puts("Play approval, transfer, sender exit and revoke OK");
     return 0;

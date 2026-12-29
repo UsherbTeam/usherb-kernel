@@ -38,6 +38,10 @@
    file in one canonical snapshot. Single-PE approvals stay distinct. */
 #define USHERB_PLAY_APPROVE_FOLDER 0x55534467
 #define USHERB_PLAY_IS_FOLDER      0x55534468
+/* Offline is the default even for legacy launchers. Only the local seat
+   can grant the requested application and digest external connectivity. */
+#define USHERB_PLAY_APPROVE_NET    0x55534469
+#define USHERB_PLAY_NETWORK        0x5553446a
 #define USHERB_PLAY_EXE_MAX        (16u * 1024u * 1024u)
 #define USHERB_PLAY_MAX            (64u * 1024u * 1024u)
 #define USHERB_PLAY_PAYLOAD       5

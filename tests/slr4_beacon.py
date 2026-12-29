@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import stat
 import subprocess
 import sys
 import time
@@ -57,9 +58,19 @@ def verify_program():
     print("SLR4 approved PE64 after pivot SHA256 OK", flush=True)
 
 
+def check_drives(prefix):
+    devices = prefix / "dosdevices"
+    info = devices.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077 and os.listdir(devices) == ["c:"]
+            and os.readlink(devices / "c:") == "../drive_c",
+            "Unexpected SLR4 diagnostic DOS drive")
+
+
 def child():
     # The runner pre-created this disposable prefix. Execute Valve's real
     # __main__ with its own filelock module and no implicit user imports.
+    check_drives(Path(os.environ["WINEPREFIX"]))
     sys.path.insert(0, str(DIST))
     sys.argv = [str(DIST / "proton"), "runinprefix", PROGRAM]
     runpy.run_path(sys.argv[0], run_name="__main__")
@@ -105,6 +116,12 @@ def probe():
     cwd = prefix / "drive_c"
     for path in (compat, prefix, cwd, cwd / "windows", cwd / "windows/system32"):
         path.mkdir(mode=0o700)
+    # A missing dosdevices directory can trigger Wine's default Z: -> /.
+    # This fresh prefix needs only its private C: path, even before -w.
+    devices = prefix / "dosdevices"
+    devices.mkdir(mode=0o700)
+    (devices / "c:").symlink_to("../drive_c")
+    check_drives(prefix)
     env = dict(HOME=str(GAMES), TMPDIR="/tmp", PATH="/usr/bin:/bin",
                LD_LIBRARY_PATH=str(DIST / "python-libs"),
                STEAM_COMPAT_DATA_PATH=str(compat), WINEPREFIX=str(prefix),
@@ -128,6 +145,8 @@ def probe():
     while os.path.lexists(socket):
         require(time.monotonic() < deadline, "Wine server busy")
         time.sleep(0.02)
+    check_drives(prefix)
+    print("SLR4 private C drive only OK", flush=True)
     print("SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK", flush=True)
     return code
 

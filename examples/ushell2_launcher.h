@@ -265,7 +265,12 @@ static void u2_draw_menu(void)
             if (!u2_windows) play_presented = play_preview;
         }
 #endif
-        u2_label(start, cy, item->label, (end-start)/cell, cell, i == sel ? 0xdce1f1 : U2_INK);
+        const wchar_t *title = item->label;
+#ifdef NATIVE_DESKTOP
+        if (!u2_windows && item->scope == MENU_LINUX && item->icon == LOCAL_APPS + NATIVE_PLAY)
+            title = play_online ? L"steam-play NET" : L"steam-play";
+#endif
+        u2_label(start, cy, title, (end-start)/cell, cell, i == sel ? 0xdce1f1 : U2_INK);
     }
     int pages = (u2_count+U2_PAGE-1)/U2_PAGE;
     if (pages > 1) {

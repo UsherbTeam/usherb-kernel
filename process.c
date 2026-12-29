@@ -1375,8 +1375,10 @@ static long invoke(struct regs *r)
         return 0;
     case USHERB_IS_STEAM: return process_steam();
     case USHERB_IS_GAME: return process_game();
-    case USHERB_PLAY_APPROVE: return play_approve(a, b, 0);
-    case USHERB_PLAY_APPROVE_FOLDER: return play_approve(a, b, 1);
+    case USHERB_PLAY_APPROVE: return play_approve(a, b, 0, 0);
+    case USHERB_PLAY_APPROVE_FOLDER: return play_approve(a, b, 1, 0);
+    case USHERB_PLAY_APPROVE_NET: return play_approve(a, b, c, 1);
+    case USHERB_PLAY_NETWORK: return play_network(a);
     case USHERB_PLAY_IS_FOLDER: return play_is_folder(a);
     case USHERB_PLAY_OFFER: return play_offer(a, b);
     case USHERB_PLAY_PENDING: return play_seat() ? play_ready() : -1;

@@ -59,10 +59,41 @@ static void import_one(const uint32_t header[3])
     }
 }
 
+/* This operation is restricted to the disposable test fixture while the
+ * VM is OFF. It uses the public Home API and never rewrites payload blocks.
+ * Subsequent snapshots inspect the fixed client library path only. */
+static void prepare_inventory(void)
+{
+    static const char apps[] = STEAM_PROFILE_ROOT "/steamapps";
+    static const char common[] = STEAM_PROFILE_ROOT "/steamapps/common";
+    static const char target[] = STEAM_PROFILE_ROOT "/steamapps/common/SteamLinuxRuntime_4";
+    SHA256_HASH reference;
+    assert(fread(reference.bytes, 1, sizeof reference.bytes, stdin) == sizeof reference.bytes);
+    assert(fgetc(stdin) == EOF && !ferror(stdin));
+    assert(!home_session_dir(STEAM_HOME, 0) && !home_session_dir(GAME_HOME, 0));
+    assert(!home_stat(STEAM_PROFILE_TOOL, NULL));
+    assert(home_stat(STEAM_PROFILE_ROOT "/steamrt64/steam", NULL) == -2);
+    assert(home_stat(apps, NULL) == -2 && home_stat(ROOT, NULL) == 1);
+    int id = home_ino(ROOT);
+    unsigned long bytes = home_free();
+    unsigned inodes = home_free_inodes();
+    assert(id > 0 && inodes >= 2 && !mprotect(image, 8UL << 30, PROT_READ));
+    slr4_verify(&reference);
+    assert(!mprotect(image, 8UL << 30, PROT_READ | PROT_WRITE));
+    assert(!home_create(apps, 1, 0700) && !home_create(common, 1, 0700));
+    assert(!home_rename(ROOT, target));
+    assert(!msync(image, 8UL << 30, MS_SYNC) && !mprotect(image, 8UL << 30, PROT_READ));
+    assert(home_mount() == 1 && format == 4 && home_stat(ROOT, NULL) == -2);
+    assert(home_ino(target) == id && bytes == home_free());
+    assert(inodes == home_free_inodes() + 2 && !data_sectors);
+    puts("SLR4 offline fixture moved to local library with zero payload writes");
+}
+
 int main(int argc, char **argv)
 {
     int paired = argc == 3 && !strcmp(argv[2], "--after-srt");
-    assert(argc == 2 || paired);
+    int inventory = argc == 3 && !strcmp(argv[2], "--inventory");
+    assert(argc == 2 || paired || inventory);
     int fd = atoi(argv[1]);
     struct stat s;
     assert(fd > 2 && !fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_size == (8L << 30));
@@ -73,6 +104,12 @@ int main(int argc, char **argv)
     scratch(extended, (EXTRA + TAIL) * sizeof *extended);
     scratch(indices, sizeof *indices);
     assert(home_mount() == 1 && format == 4);
+    if (inventory) {
+        assert(s.st_uid == getuid() && s.st_nlink == 1 && (s.st_mode & 07777) == 0600);
+        prepare_inventory();
+        assert(!munmap(image, s.st_size) && !fsync(fd));
+        return 0;
+    }
     if (paired) {
         /* Only the disposable client runtime was written by steam-home.
          * Keep its directory and all hard links outside the GAME tree. */

@@ -49,7 +49,7 @@ static void slr4_full_path(char path[512], const char *name)
 
 static void slr4_record(Sha256Context *tree, const struct slr4_member *item)
 {
-    unsigned long size;
+    unsigned long size = 0;
     char path[512];
     slr4_full_path(path, item->name);
     assert(home_stat(path, &size) == item->directory && size <= (1u << 30));

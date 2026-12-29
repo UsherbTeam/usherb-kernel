@@ -59,6 +59,14 @@ static void draw(void)
         (bits[15 * WIDTH + 15] & 0x00ffffff) != 0x49dcca) ExitProcess(94);
 }
 
+static void repaint(HWND window)
+{
+    /* A mapped window may have no update region until the X11 expose
+     * arrives. Request a real WM_PAINT for the whole board now. */
+    if (!RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN))
+        ExitProcess(95);
+}
+
 static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
 {
     switch (message) {
@@ -82,7 +90,15 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
             : BitBlt(dc, 0, 0, WIDTH, HEIGHT, canvas, 0, 0, SRCCOPY);
         if (!copied || !EndPaint(window, &ps)) ExitProcess(95);
         GdiFlush();
-        if (device_frames && painted != turn) beacon_event((unsigned)turn * 2 + 1);
+        if (painted != turn) {
+            /* Valve Wine 11 may defer EndPaint output until a message
+             * wait. Poll once without consuming input, especially before
+             * waiting for the optional SVGA supervisor to verify X11. */
+            if (MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_ALLINPUT,
+                                            MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+                ExitProcess(95);
+            if (device_frames) beacon_event((unsigned)turn * 2 + 1);
+        }
         painted = turn;
         return 0;
     }
@@ -94,8 +110,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
         if (++turn == 3) DestroyWindow(window);
         else {
             draw();
-            InvalidateRect(window, NULL, FALSE);
-            UpdateWindow(window);
+            repaint(window);
         }
         return 0;
     }
@@ -143,7 +158,7 @@ static int play(void)
     stage("Wine window ready\r\n");
     ShowWindow(window, interactive ? SW_SHOW : SW_SHOWNOACTIVATE);
     if (interactive) SetFocus(window);
-    UpdateWindow(window);
+    repaint(window);
     stage(painted == 0 ? "Wine painted first board\r\n" : "Wine waiting for first paint\r\n");
     MSG msg;
     int result;

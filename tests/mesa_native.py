@@ -33,6 +33,11 @@ def test(video, as_user):
             if (lines.count("Mesa SVGA unavailable for OpenGL and GLES2, no device result") != 1
                     or any("readback OK" in line or "model" in line for line in lines)):
                 raise AssertionError(f"Unexpected Mesa report with {video}: {lines!r}")
+        lines = run("svga-guest --all; echo all-rc=$?", "all-rc=77")
+        if ("Usherb 3D results  SVGA/X11=77  Mesa=77" not in lines or
+                "Mesa SVGA unavailable for OpenGL and GLES2, no device result" not in lines or
+                any("guest checks passed" in line for line in lines)):
+            raise AssertionError(f"Incorrect combined Workstation check with {video}: {lines!r}")
         run("fbtest info", "800x600 32bpp BGRX stride=3200")
         print(f"Native {video} guest private Mesa OpenGL/GLES2 unavailable verified", flush=True)
 

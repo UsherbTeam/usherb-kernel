@@ -20,6 +20,10 @@ import slr4_source as source
 import steam_game_runtime as runtime
 import steam_client as steam
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+import slr4_inventory as inventory
+sys.path.pop(0)
+
 BASE = source.ROOT + "/"
 FILES = "steamrt4_platform_" + source.RELEASE + "/files/"
 
@@ -186,6 +190,155 @@ class Reference(unittest.TestCase):
                              ("é", self.target), ("absent", self.payload)):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 metadata.reference(self.records, {path: ("shell", digest)}, "r")
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.home = Path(work.name) / "steam"
+        self.home.mkdir(mode=0o700)
+        self.root = self.home
+        for part in inventory.ROOT:
+            self.root /= part
+            self.root.mkdir(mode=0o700)
+        (self.root / "d").mkdir(mode=0o700)
+        self.data = self.root / "d" / "data"
+        self.data.write_bytes(b"payload")
+        self.data.chmod(0o600)
+        os.link(self.data, self.root / "hard")
+        self.leaf = self.root / "r"
+        self.leaf.write_bytes(b"inert")
+        self.leaf.chmod(0o700)
+        self.link = self.root / "d" / "alias"
+        self.link.symlink_to("../r")
+        file = (3, 7, hashlib.sha256(b"payload").digest())
+        self.entries = {"d": metadata.DIRECTORY, "d/data": file, "hard": file,
+                        "d/alias": (2, 4, hashlib.sha256(b"../r").digest()),
+                        "r": (4, 5, hashlib.sha256(b"inert").digest())}
+        self.expected = (5, 23, metadata.tree_hash(self.entries))
+
+    def capture(self, output=None):
+        layout = metadata.tree_hash(self.entries, layout=True)
+        return inventory.inspect(str(self.home), inventory.ROOT, os.getuid(), self.expected,
+                                 layout, staging=output)
+
+    def test_guest_constants(self):
+        ref = json.loads(metadata.REFERENCE.read_bytes())
+        self.assertEqual(inventory.RELEASE, ref["release"])
+        self.assertEqual(inventory.EXPECTED,
+                         (sum(ref["counts"].values()), ref["logical_bytes"],
+                          bytes.fromhex(ref["tree_sha256"])))
+        self.assertEqual(Path(inventory.HOME, *inventory.ROOT),
+                         Path("/home/steam/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4"))
+
+    def test_captured_bytes_are_exact(self):
+        output = io.BytesIO()
+        self.assertEqual(self.capture(output), self.expected[2])
+        output.seek(0)
+        observed = {}
+        while True:
+            kind, size, length = struct.unpack("<III", output.read(12))
+            if not kind:
+                self.assertEqual((size, length), (0, 0))
+                break
+            name = output.read(size).decode("utf-8")
+            self.assertNotIn(name, observed)
+            observed[name] = (kind, length, hashlib.sha256(output.read(length)).digest())
+        self.assertEqual(observed, self.entries)
+        self.assertEqual(output.read(), self.expected[2])
+        # Mutation after the inventory cannot alter the captured bytes.
+        self.data.write_bytes(b"changed")
+        self.assertIn(b"payload", output.getvalue())
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
+
+    def test_replaced_entry_during_read(self):
+        read = os.read
+        inode = self.leaf.stat().st_ino
+        changed = False
+
+        def replace(fd, count):
+            nonlocal changed
+            data = read(fd, count)
+            if not changed and os.fstat(fd).st_ino == inode:
+                changed = True
+                self.leaf.unlink()
+                self.leaf.write_bytes(b"inert")
+                self.leaf.chmod(0o700)
+            return data
+
+        output = io.BytesIO()
+        with patch.object(inventory.os, "read", side_effect=replace), \
+                self.assertRaises(inventory.InvalidTree):
+            self.capture(output)
+        self.assertTrue(changed)
+        self.assertFalse(output.getvalue().endswith(bytes(12) + self.expected[2]))
+
+    def test_previous_file_changed_before_second_pass(self):
+        read = os.read
+        last = self.leaf.stat().st_ino
+
+        def update(fd, count):
+            data = read(fd, count)
+            if data and os.fstat(fd).st_ino == last:
+                self.data.write_bytes(b"updated after capture")
+            return data
+
+        output = io.BytesIO()
+        with patch.object(inventory.os, "read", side_effect=update), \
+                self.assertRaises(inventory.InvalidTree):
+            self.capture(output)
+        self.assertIn(b"payload", output.getvalue())
+        self.assertFalse(output.getvalue().endswith(bytes(12) + self.expected[2]))
+
+    def test_short_staging_write(self):
+        class Partial:
+            @staticmethod
+            def write(data):
+                return len(data) - 1
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture(Partial())
+
+    def test_unknown_layout_reads_no_file_contents(self):
+        # Even a same-length unexpected name invalidates the index.
+        self.leaf.rename(self.root / "x")
+        with patch.object(inventory.os, "read", side_effect=AssertionError("unexpected read")), \
+                patch.object(inventory.os, "readlink", side_effect=AssertionError("unexpected link")), \
+                self.assertRaises(inventory.InvalidTree):
+            self.capture()
+
+    def test_reject_outside_alias(self):
+        os.link(self.data, self.home / "outside")
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
+
+    def test_literal_links_and_special_files(self):
+        self.link.unlink()
+        self.link.symlink_to("../x")
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
+        self.link.unlink()
+        os.mkfifo(self.link)
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
+
+    def test_reject_redirected_library(self):
+        actual = self.home / "elsewhere"
+        self.root.rename(actual)
+        self.root.symlink_to(actual)
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
+
+    def test_reject_extra_or_changed_mode(self):
+        extra = self.root / "extra"
+        extra.mkdir()
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
+        extra.rmdir()
+        self.leaf.chmod(0o600)
+        with self.assertRaises(inventory.InvalidTree):
+            self.capture()
 
 
 class Pinning(unittest.TestCase):

@@ -96,6 +96,14 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
                     print("Faulting thread tail", [e[1:] for e in events if e[0] == vm.fault_pid][-60:])
                 print("mmap ENOMEM (pid, requested MiB, low 16 bits)",
                       [(p, opt) for p, nr, status, opt in events if nr == 0x7ff9][-20:])
+                if len(sys.argv) == 2 and sys.argv[1].startswith("wine-"):
+                    # Numeric statuses of our disposable offline fixtures.
+                    # Never copy process output or game paths from Steam Play.
+                    print("Wine processes (pid, exit, signal)",
+                          [(pid, opt >> 8, opt & 127) for pid, nr, _, opt in events if nr == 0x7ff6][-32:])
+                    print("Wine signal faults (pid, vector, errno, category)",
+                          [(pid, -rc-1, opt & 31, opt >> 5 & 7) for pid, nr, rc, opt in events
+                           if nr == 0x7f04][-16:])
                 if sys.argv[1:] in (["wine-pe"], ["wine-game"]):
                     # Only the diagnostic guest records syscalls. The release
                     # still exercises real console output, exit and controls.
@@ -1757,6 +1765,7 @@ if __name__ == "__main__":
                 if not {"Steam volatile IPC reset after exit and SIGKILL, Home preserved OK",
                         "Approved payload survives sender exit, Steam restarts after last close OK",
                         "Game IPC reset, live profile and retained rights OK",
+                        "AppID network consent, loopback and offline child TCP UDP OK",
                         "Distinct AppID Home and temporary storage OK",
                         "Play approval, transfer, sender exit and revoke OK", "approval-rc=0"}.issubset(out):
                     raise AssertionError("Play approval check failed")

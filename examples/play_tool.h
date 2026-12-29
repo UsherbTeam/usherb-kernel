@@ -108,12 +108,14 @@ static int seat_command(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "inspect")) play_client("--inspect", argv[2]);
     if (argc == 3 && !strcmp(argv[1], "inspect-folder")) play_client("--inspect-folder", argv[2]);
     unsigned id;
-    int folder = argc == 4 && !strcmp(argv[1], "allow-folder");
-    if (folder || (argc == 4 && !strcmp(argv[1], "allow")) ||
+    int network = argc == 5 && !strcmp(argv[4], "--network");
+    int granting = argc == 4 || network;
+    int folder = granting && !strcmp(argv[1], "allow-folder");
+    if (folder || (granting && !strcmp(argv[1], "allow")) ||
         (argc == 3 && !strcmp(argv[1], "revoke"))) {
         if (play_id(argv[2], &id) || !id) return 2;
         unsigned char digest[32];
-        if (argc == 4) {
+        if (granting) {
             if (strlen(argv[3]) != 64) return 2;
             static const char digits[] = "0123456789abcdef";
             for (int i = 0; i < 32; ++i) {
@@ -128,16 +130,18 @@ static int seat_command(int argc, char **argv)
                 digest[i] = byte;
             }
         }
-        if (syscall(folder ? USHERB_PLAY_APPROVE_FOLDER : USHERB_PLAY_APPROVE,
-                    (unsigned long)id, argc == 4 ? digest : NULL)) {
+        long op = network ? USHERB_PLAY_APPROVE_NET :
+                  folder ? USHERB_PLAY_APPROVE_FOLDER : USHERB_PLAY_APPROVE;
+        if (syscall(op, (unsigned long)id, granting ? digest : NULL, (unsigned long)folder)) {
             perror("steam-game: approval");
             return 126;
         }
-        printf("Steam AppID %u %s%s.\n", id, folder ? "folder " : "", argc == 4 ?
-               "approved until reboot for this exact digest" : "approval removed for future launches");
+        printf("Steam AppID %u %s%s%s.\n", id, folder ? "folder " : "",
+               granting ? "approved until reboot for this exact digest" : "approval removed for future launches",
+               !granting ? "" : network ? " (network enabled)" : " (offline, local only)");
         return 0;
     }
-    fputs("usage: steam-game list | demo | inspect[-folder] APPID-or-path | allow[-folder] APPID SHA256 | run APPID ['directory/file.exe'] | revoke APPID\n", stderr);
+    fputs("usage: steam-game list | demo | inspect[-folder] APPID-or-path | allow[-folder] APPID SHA256 [--network] | run APPID ['directory/file.exe'] | revoke APPID\n", stderr);
     return 2;
 }
 

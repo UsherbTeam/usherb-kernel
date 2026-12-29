@@ -307,7 +307,7 @@ static void update(word i, word dirty)
    identity map supervisor-only outside explicitly mapped user windows. */
 #define PHYSICAL 0x000ffffffffff000UL
 _Static_assert(SPACE_LIMIT <= NATIVE_NET_MIB * (1UL << 20), "network and page tables overlap");
-#define FORK_REFS ((MNT_POOL_MIB + MNT_POOL_SIZE_MIB) * (1UL << 20))
+#define FORK_REFS ((NATIVE_SVGA_MIB + NATIVE_SVGA_SIZE_MIB) * (1UL << 20))
 #define EXT_END   (20UL << 30)
 /* One byte per physical page, including holes, in supervisor-only RAM.
    A zero means unique ownership. Saturated entries fall back to copying. */

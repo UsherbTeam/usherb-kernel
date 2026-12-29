@@ -19,6 +19,10 @@
 #define NATIVE_NET_SIZE_MIB 32
 #define MNT_POOL_MIB (NATIVE_NET_MIB + NATIVE_NET_SIZE_MIB)
 #define MNT_POOL_SIZE_MIB 16
+/* The SVGA readback is never mapped into userspace. A frame is at most
+   800*600*4 bytes. Keep it separate from DMA and the frame allocator. */
+#define NATIVE_SVGA_MIB (MNT_POOL_MIB + MNT_POOL_SIZE_MIB)
+#define NATIVE_SVGA_SIZE_MIB 2
 #endif
 
 #ifndef __ASSEMBLER__

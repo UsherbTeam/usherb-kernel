@@ -52,7 +52,8 @@ static int xauth_owner_test(int sock)
     CHECK(write(sock, "R", 1) == 1);
     /* A failed supervisor closes its socket and also releases the owner. */
     char c;
-    (void)read(sock, &c, 1);
+    ssize_t received;
+    do received = read(sock, &c, 1); while (received < 0 && errno == EINTR);
     return 1;
 }
 

@@ -392,12 +392,14 @@ def run_game(verb, program, args, directory, game_root=None):
             require((template / name).is_dir(), "Incomplete PE64 template")
             (prefix / name).mkdir(mode=0o700)
         program_nt = nt_path(program)
+        # With no dosdevices folder Wine also creates a Z: drive pointing
+        # at the whole visible root. Select only our private drives, even
+        # for the offline command-line programs.
+        devices = prefix / "dosdevices"
+        devices.mkdir(mode=0o700)
+        (devices / "c:").symlink_to("../drive_c")
         if display:
-            # Give Windows a case-insensitive drive for adjacent assets and
-            # DLLs. Never link any DOS drive to / or to the client's Home.
-            devices = prefix / "dosdevices"
-            devices.mkdir(mode=0o700)
-            (devices / "c:").symlink_to("../drive_c")
+            # A separate drive lets the PE find adjacent assets and DLLs.
             (devices / "g:").symlink_to(game_root)
             if os.environ.get("SteamAppId") not in (None, "0"):
                 profile = save_drive(directory, devices)

@@ -147,7 +147,9 @@ jobs:
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
       - name: Build a fresh standalone system with service diagnostics
-        run: USHERB_WINE_BOOT=preloader NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+        # The native release independently builds and checks both GL clients.
+        # This second installer needs only the account and service paths.
+        run: USHERB_MESA_SVGA=0 USHERB_WINE_BOOT=preloader NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       - name: Check first boot, session bus and namespace isolation
@@ -203,16 +205,18 @@ jobs:
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
       - name: Build the Wine server pinned by Valve Proton 11
+        id: wine
         run: |
           sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config xauth xvfb
           timeout 24m bash host/valve_wineserver.sh
+      - name: Compare both Win32 launch paths on Linux in a private Xvfb session
+        run: python3 -I -B -u tests/wine_reference.py
       - name: Boot the disposable image and verify Wine server IPC as UID 1000
+        if: ${{ !cancelled() && steps.wine.outcome == 'success' }}
         run: |
           NATIVE_DIAGNOSTICS=1 USHERB_WINE_TEST=1 bash host/build_native.sh
           python3 -u tests/native.py prepare-seed
           python3 -u tests/native.py valve-wine
-      - name: Compare both Win32 launch paths on Linux in a private Xvfb session
-        run: python3 -I -B -u tests/wine_reference.py
       - name: Diagnose Windows console PE startup in a separate guest
         if: always() && !cancelled()
         run: |

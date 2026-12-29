@@ -175,8 +175,11 @@ int wmain(int argc, wchar_t **argv)
     cls.lpfnWndProc = procedure;
     cls.lpszClassName = L"UsherbRender";
     if (!RegisterClassW(&cls)) return 124;
+    /* Wine's GL child can inherit the top-level screen coordinates
+     * as its offset inside this popup. Use the private screen origin
+     * so the whole 320x192 surface is visible without a desktop WM. */
     HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls.lpszClassName,
-                                  L"Usherb Beacon Render", WS_POPUP, 240, 204, WIDTH, HEIGHT,
+                                  L"Usherb Beacon Render", WS_POPUP, 0, 0, WIDTH, HEIGHT,
                                   NULL, NULL, cls.hInstance, NULL);
     if (!window) return 127;
     ShowWindow(window, SW_SHOWNOACTIVATE);

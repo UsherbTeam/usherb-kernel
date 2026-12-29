@@ -126,7 +126,10 @@ static int launch(enum mode mode, Display *display, const char *scratch)
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(125);
         close(output[1]);
         if (chdir(scratch) || mkdir("pfx", 0700) || chdir("pfx") ||
-            mkdir("drive_c", 0700) || chdir("drive_c") ||
+            /* An explicit DOS device table keeps Wine from creating Z:.
+             * The board needs only the new prefix and the packaged PE. */
+            mkdir("drive_c", 0700) || mkdir("dosdevices", 0700) ||
+            symlink("../drive_c", "dosdevices/c:") || chdir("drive_c") ||
             mkdir("windows", 0700) || mkdir("windows/system32", 0700) ||
             setenv("STEAM_COMPAT_DATA_PATH", scratch, 1) ||
             setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", GAME_HOME, 1) ||

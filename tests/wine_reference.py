@@ -109,7 +109,7 @@ def probe(root, mode):
     # Report only fixed stages, numeric diagnostics and DLL basenames.
     for line in lines:
         if re.fullmatch(rb"Wine (?:class ready|window ready|painted first board|waiting for first paint|"
-                        rb"window last error 0x[0-9a-f]{8}|X11 (?:root child count |sample |board colors )"
+                        rb"window last error 0x[0-9a-f]{8}|X11 (?:root child count |sample |surface |board colors )"
                         rb"[A-Za-z0-9 =-]{1,80})", line):
             print(line.decode("ascii"))
         missing = re.search(rb":err:module:import_dll Library ([A-Za-z0-9_.-]{1,80}) ", line)

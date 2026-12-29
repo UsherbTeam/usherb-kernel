@@ -51,6 +51,7 @@ static struct {
 } guest[LINUX_APPS];
 #ifdef NATIVE_DESKTOP
 static long play_presented;
+static int play_online;
 static int steam_on_canvas;
 #endif
 
@@ -1163,7 +1164,9 @@ static void refresh_linux(void)
     /* Capture the offer once for both the label and the eventual claim.
      * A redraw or keypress must not retarget an already visible card. */
     long ticket = syscall(USHERB_PLAY_PREVIEW);
-    play_preview = play_valid_ticket(ticket) ? ticket : 0;
+    long net = play_valid_ticket(ticket) ? syscall(USHERB_PLAY_NETWORK, ticket) : -1;
+    play_preview = net == 0 || net == 1 ? ticket : 0;
+    play_online = net == 1;
     play_presented = 0;
 #endif
     for (int i = 0; i < LINUX_APPS; ++i) {
@@ -1254,7 +1257,8 @@ static void draw_linux_menu(void)
     }
     char hint[64];
 #ifdef NATIVE_DESKTOP
-    if (selected == NATIVE_PLAY) snprintf(hint, sizeof hint, "Enter — запустить игру");
+    if (selected == NATIVE_PLAY)
+        snprintf(hint, sizeof hint, "Enter — игра %s", play_online ? "с сетью" : "без сети");
     else
 #endif
     snprintf(hint, sizeof hint, "%s %.*s",

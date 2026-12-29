@@ -6,17 +6,21 @@ Use --both to boot both modes from independent QEMU snapshots of the same
 read-only M4 fixture. With USHERB_SLR4_PE=1 this also tests the installed
 compatibility tool in a third snapshot. --launcher selects only this check.
 Add USHERB_SRT_AUDIT=1 for a fourth snapshot using the real client-side
-launch service. --client selects that check alone. The VM has no network
-device. The input disk is removed after the final run.
+launch service. --client selects that check alone. After all runtime
+snapshots, a separate read-only boot inspects the actual local library
+path. --inventory selects just the latter. The VM has no network device.
+The input disk is removed after the final run.
 """
 import argparse
 from contextlib import chdir
+import json
 import os
 from pathlib import Path
 import re
 import resource
 import stat
 import struct
+import subprocess as sp
 import sys
 import tempfile
 import time
@@ -24,6 +28,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "host")]
 import native
+import slr4_metadata as metadata
 import steam_game_runtime as runtime
 
 
@@ -37,6 +42,7 @@ def check_handoff(output):
         "Steam Linux Runtime 4 amd64 ABI OK",
         "SLR4 approved PE64 after pivot SHA256 OK",
         "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 private C drive only OK",
         "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
         "SLR4-RC=74",
     )
@@ -65,6 +71,7 @@ def check_client(output):
         "Steam Linux Runtime 4 amd64 ABI OK",
         "SLR4 approved PE64 after pivot SHA256 OK",
         "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 private C drive only OK",
         "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
         "SteamRT PE64 launch service returned Beacon Run status 74 OK",
         "D-Bus session stopped",
@@ -134,6 +141,7 @@ def run_one(disk, mode):
         if os.getenv("USHERB_SLR4_PE") == "1":
             expected.update(("SLR4 approved PE64 after pivot SHA256 OK",
                              "SLR4 isolated Proton 11 runinprefix starting",
+                             "SLR4 private C drive only OK",
                              "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
                              "SLR4 wine spawn 0 wait 0"))
         if expected - lines:
@@ -161,7 +169,44 @@ def identity(path):
             info.st_blocks, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def test(modes):
+def inspect_library(disk, original):
+    """Use the verified, unchanged fixture after every runtime VM has exited."""
+    reference = json.loads(metadata.REFERENCE.read_bytes())
+    metadata.verify(reference)
+    digest = reference["tree_sha256"]
+    if identity(disk) != original:
+        raise AssertionError("Changed SLR4 input before offline inventory setup")
+    # This one-way move uses two directory entries and no new payload
+    # sectors. Only the test writer has access to this temporary CI disk.
+    disk.chmod(0o600)
+    fd = os.open(disk, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if ((info.st_dev, info.st_ino) != original[:2] or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_size != 8 << 30 or not stat.S_ISREG(info.st_mode)):
+            raise ValueError("Invalid SLR4 inventory fixture")
+        sp.run([ROOT / "build/slr4-home", str(fd), "--inventory"], pass_fds=(fd,),
+               input=bytes.fromhex(digest), timeout=120, check=True)
+        os.fchmod(fd, 0o400)
+    finally:
+        os.close(fd)
+    prepared = identity(disk)
+    command = ("desktopuser --steam /usr/bin/python3.12 -I -B -S "
+               "/usr/share/usherb/slr4_inventory.py; echo SLR4-INVENTORY=$?")
+    print("SLR4 fresh read-only snapshot inventory", flush=True)
+    with tempfile.TemporaryDirectory() as work, chdir(work):
+        with native.session(disk, nat=False, prefer_kvm=True, home_snapshot=True) as vm:
+            output = vm.run(command, "SLR4-INVENTORY=0", timeout=540)
+    if identity(disk) != prepared:
+        raise AssertionError("The inventory VM changed its input disk")
+    expected = f"Steam Linux Runtime 4 inventory matches {reference['release']} {digest}"
+    if (output.splitlines().count(expected) != 1 or
+            "Inventory checked without granting execution permission." not in output.splitlines()):
+        raise AssertionError("Incomplete SLR4 library inventory")
+    print("SLR4 guest verified the exact local Steam library tree without execution")
+
+
+def test(modes, inventory=False):
     disk = runtime.disk_path()
     folder = disk.parent.lstat()
     if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid()
@@ -197,7 +242,10 @@ def test(modes):
                 raise AssertionError("QEMU altered the shared SLR4 input volume")
         if failures:
             raise ExceptionGroup("Isolated SLR4 probe failures", failures)
-        print("SLR4 private snapshots left the input disk unchanged")
+        if modes:
+            print("SLR4 private snapshots left the input disk unchanged")
+        if inventory:
+            inspect_library(disk, original)
     finally:
         disk.unlink()
         disk.parent.rmdir()
@@ -210,19 +258,22 @@ if __name__ == "__main__":
     mode.add_argument("--both", action="store_true")
     mode.add_argument("--launcher", action="store_true")
     mode.add_argument("--client", action="store_true")
+    mode.add_argument("--inventory", action="store_true")
     args = parser.parse_args()
     pe = os.getenv("USHERB_SLR4_PE") == "1"
     if args.launcher and not pe:
         parser.error("--launcher requires USHERB_SLR4_PE=1")
-    if args.client and not runtime.paired():
-        parser.error("--client requires USHERB_SLR4_PE=1 and USHERB_SRT_AUDIT=1")
+    if (args.client or args.inventory) and not runtime.paired():
+        parser.error("Client fixtures require USHERB_SLR4_PE=1 and USHERB_SRT_AUDIT=1")
     if args.both:
         modes = ["graphics", "headless"]
         if pe:
             modes.append("launcher")
         if runtime.paired():
             modes.append("client")
-        test(modes)
+        test(modes, inventory=runtime.paired())
+    elif args.inventory:
+        test([], inventory=True)
     elif args.client:
         test(["client"])
     else:

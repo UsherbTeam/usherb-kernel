@@ -407,8 +407,28 @@ static int texture_request(void)
 
 static int request(void) { return svga_render_ioctl((uintptr_t)&frame); }
 
+static void snapshot_test(void)
+{
+    volatile uint32_t *src = vram + PIXEL_OFFSET / 4;
+    unsigned n = FB3D_MAX_WIDTH * FB3D_MAX_HEIGHT;
+    for (unsigned i = 0; i < n; ++i) src[i] = 0xff000000u | i;
+    assert(!snapshot_3d(src, n + 1) && !snapshot_3d(src, 0));
+    const uint32_t *frozen = snapshot_3d(src, n);
+    assert(frozen && frozen != src);
+    for (unsigned i = 0; i < n; ++i) src[i] = 0;
+    for (unsigned i = 0; i < n; ++i) assert(frozen[i] == (0xff000000u | i));
+    for (unsigned i = 0; i < 7; ++i) src[i] = 0xff327bc4u;
+    assert(!snapshot_3d(src, 8));
+    frozen = snapshot_3d(src, 7);
+    src[6] = 0;
+    assert(frozen && frozen[6] == 0xff327bc4u);
+    assert(!snapshot_3d(src, 7));
+    puts("SVGA3D single-read snapshot, odd tail and capacity checks passed");
+}
+
 int main(void)
 {
+    snapshot_test();
     check_pci(0x04061234u, 0); /* another vendor */
     check_pci(0x040615adu, 3); /* unsupported MMIO adapter */
     check_pci(0x040515adu, 2); /* SVGA II, deliberately wrong PCI class */

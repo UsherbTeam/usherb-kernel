@@ -22,11 +22,11 @@ DIRECTORY = (1, 0, EMPTY)
 KINDS = {1: "directories", 2: "symlinks", 3: "data", 4: "programs"}
 
 
-def tree_hash(records):
+def tree_hash(records, *, layout=False):
     """Match the independent read-only M4 walk in tests/slr4_tree.h."""
     if not 0 < len(records) <= source.MAX_ENTRIES:
         raise ValueError("Invalid SLR4 tree count")
-    tree = hashlib.sha256(MAGIC)
+    tree = hashlib.sha256(b"Usherb SLR4 layout v1\0" if layout else MAGIC)
     tree.update(struct.pack("<I", len(records)))
     for path in sorted(records, key=lambda s: s.encode("utf-8")):
         name = path.encode("utf-8")
@@ -41,7 +41,8 @@ def tree_hash(records):
             raise ValueError("Invalid SLR4 tree record")
         tree.update(struct.pack("<III", kind, len(name), length))
         tree.update(name)
-        tree.update(digest)
+        if not layout:
+            tree.update(digest)
     return tree.digest()
 
 

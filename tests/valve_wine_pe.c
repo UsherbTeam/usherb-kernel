@@ -193,9 +193,10 @@ int main(int argc, char **args)
         }
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(125);
         close(output[1]);
-        /* Wine creates dosdevices/c: pointing at ../drive_c. Start with
-         * a valid C: working directory even before wineboot is available. */
-        if (chdir(prefix) || mkdir("drive_c", 0700) || chdir("drive_c") ||
+        /* Set up just C: before the server chooses its default drives. */
+        if (chdir(prefix) || mkdir("dosdevices", 0700) ||
+            symlink("../drive_c", "dosdevices/c:") ||
+            mkdir("drive_c", 0700) || chdir("drive_c") ||
             mkdir("windows", 0700) || mkdir("windows/system32", 0700)) {
             perror("Wine PE prefix");
             _exit(125);
