@@ -147,6 +147,7 @@ static int has_siblings(void)
 #include "userns.inc"
 #include "pidns.inc"
 #include "priority.inc"
+#include "seccomp.inc"
 
 /* There can be only one live game domain, including disowned children.
    Set its storage key only on successful entry. In particular, killing a
@@ -302,6 +303,7 @@ static struct task *start_child(unsigned slot, unsigned leader, int id, const st
        clear, clone threads use the leader, and exec leaves it intact. */
     protection[slot].subreaper = 0;
     protection[slot].no_new_privs = protection[active].no_new_privs;
+    sc_head[slot] = sc_head[active];
 #endif
     save_fx(t);
     return t;
@@ -1361,6 +1363,7 @@ static long invoke(struct regs *r)
     case 125: case 126: return cap_sets(nr == 126, a, b);
     case 157:
         return desktop_prctl(a, b, c, d, e);
+    case 317: return sc_call(a, b, c, 0);
     case 272: return unshare_userns(a);
     case USHERB_PRIVATE_TMP:
         if (process_uid() != DESKTOP_UID || process_console_user() || process_mntns()) return -1;
@@ -2158,6 +2161,35 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 #endif
 
 #ifdef NATIVE_DESKTOP
+/* Evaluate once on entry, before every syscall including rt_sigreturn.
+ * Sleeping tasks retry their already-admitted kernel operation in schedule. */
+static int filtered(struct regs *r)
+{
+    if (!sc_head[active]) return 0;
+    uint32_t v = sc_result(r);
+    switch (v & SC_ACTION) {
+    case SC_ALLOW: return 0;
+    case SC_ERRNO: {
+        long error = v & 0xffff;
+        if (error > 4095) error = 4095;
+        r->rax = r->cs == USER32_CS ? (uint32_t)-error : (word)-error;
+        if (owner.stopped || owner.fatal) schedule(r);
+        else if (r->cs != USER32_CS) {
+            int delivered = runtime_deliver_signal(r);
+            if (delivered < 0) {
+                finish(-delivered);
+                schedule(r);
+            }
+        }
+        return 1;
+    }
+    case SC_THREAD: exit_thread(31); break;  /* SIGSYS */
+    default: finish(31); break;
+    }
+    schedule(r);
+    return 1;
+}
+
 void int80_dispatch(struct regs *r)
 {
     if (r->cs != USER32_CS) {
@@ -2166,6 +2198,7 @@ void int80_dispatch(struct regs *r)
     }
     current.timed = 0;
     current.wait_file = 0;
+    if (filtered(r)) return;
     unsigned nr = (unsigned)r->rax;
     long rc = invoke32(r);
 #ifdef NATIVE_DIAGNOSTICS
@@ -2211,6 +2244,7 @@ void syscall_dispatch(struct regs *r)
     current.timed = 0;
     current.wait_file = 0;
 #ifdef NATIVE_DESKTOP
+    if (filtered(r)) return;
     /* rt_sigreturn restores RAX itself. Its original value might even equal
        the internal BLOCKED sentinel, so bypass the normal syscall epilogue. */
     if (nr == 15) {

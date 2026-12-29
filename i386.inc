@@ -308,6 +308,7 @@ static long invoke32(struct regs *r)
     case 318: return runtime_call(309, a, b, 0, 0, 0, 0);
     case 76: case 191: return runtime_getrlimit32(a, b, nr == 76);
     case 340: return runtime_call(302, a, b, c, d, 0, 0); /* prlimit64 */
+    case 354: return sc_call(a, b, c, 1);
     case 355: return runtime_call(318, a, b, c, 0, 0, 0);
     case 13: case 78: case 162: /* time, gettimeofday, nanosleep */
     case 265: case 266: case 267: /* time32 clock_gettime/getres/nanosleep */

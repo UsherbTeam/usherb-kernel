@@ -539,10 +539,11 @@ def main(argv):
         return 0
     if argv == ["--sample"]:
         return offer("0", read_regular(WINDOWS / "gdi.exe", 16 << 20))
-    if len(argv) == 3 and argv[0] == "--local":
-        app, relative = argv[1:]
+    if len(argv) in (2, 3) and argv[0] == "--local":
+        app = argv[1]
         require(re.fullmatch(r"[1-9][0-9]{0,9}", app) and int(app) < 0xffffffff,
                 "Invalid local application identifier")
+        relative = argv[2] if len(argv) == 3 else steam_library.unique_path(HOME, UID, app)
         require(not Path(relative).is_absolute() and ".." not in Path(relative).parts,
                 "Expected a relative Steam library path")
         # No client process or Steam login is required for a standalone
@@ -552,9 +553,12 @@ def main(argv):
                   dict(SteamAppId=app, STEAM_COMPAT_APP_ID=app, STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
                        STEAM_COMPAT_DATA_PATH=str(COMPAT / app)))
     if len(argv) == 2 and argv[0] in ("--inspect", "--inspect-folder"):
-        require(not Path(argv[1]).is_absolute(), "Expected a relative Steam library path")
+        relative = argv[1]
+        if re.fullmatch(r"[0-9]+", relative):
+            relative = steam_library.unique_path(HOME, UID, relative)
+        require(not Path(relative).is_absolute(), "Expected a relative Steam library path")
         folder = argv[0] == "--inspect-folder"
-        data = (read_library_folder if folder else read_library_program)(COMMON / argv[1])
+        data = (read_library_folder if folder else read_library_program)(COMMON / relative)
         print("Folder PE64, bytes" if folder else "Single-file PE64, bytes", len(data))
         print("SHA-256", hashlib.sha256(data).hexdigest())
         return 0

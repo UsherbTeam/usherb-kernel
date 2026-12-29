@@ -42,12 +42,12 @@ static void play_client(const char *verb, const char *path)
     _exit(126);
 }
 
-/* A local launch uses no Steam SDK, appmanifest or login.
+/* A local launch by explicit path uses no Steam SDK, appmanifest or login.
  * Only the exact immutable Beacon Lights binary is accepted with ID zero. */
 static int play_local(const char *app, const char *path)
 {
     unsigned expected = 0;
-    if (app && (play_id(app, &expected) || !expected || !path || !*path || *path == '/'))
+    if (app && (play_id(app, &expected) || !expected || (path && (!*path || *path == '/'))))
         return 2;
     if (!app && access("/usr/lib/wine/x86_64-windows/gdi.exe", R_OK)) {
         fputs("steam-game demo requires the Wine graphics components.\n", stderr);
@@ -103,8 +103,8 @@ static int seat_command(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "list")) play_client("--list", NULL);
     if (argc == 2 && !strcmp(argv[1], "demo")) return pending ? 126 : play_local(NULL, NULL);
-    if (argc == 4 && !strcmp(argv[1], "run"))
-        return pending ? 126 : play_local(argv[2], argv[3]);
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "run"))
+        return pending ? 126 : play_local(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 3 && !strcmp(argv[1], "inspect")) play_client("--inspect", argv[2]);
     if (argc == 3 && !strcmp(argv[1], "inspect-folder")) play_client("--inspect-folder", argv[2]);
     unsigned id;
@@ -137,7 +137,7 @@ static int seat_command(int argc, char **argv)
                "approved until reboot for this exact digest" : "approval removed for future launches");
         return 0;
     }
-    fputs("usage: steam-game list | demo | inspect[-folder] 'directory/file.exe' | allow[-folder] APPID SHA256 | run APPID 'directory/file.exe' | revoke APPID\n", stderr);
+    fputs("usage: steam-game list | demo | inspect[-folder] APPID-or-path | allow[-folder] APPID SHA256 | run APPID ['directory/file.exe'] | revoke APPID\n", stderr);
     return 2;
 }
 

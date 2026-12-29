@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -62,17 +63,83 @@ class SteamLibrary(unittest.TestCase):
         self.exe("Missing/no.exe")
         self.manifest(7, "Sea of Stars")
         self.exe("Sea of Stars/bin/SeaOfStars.EXE")
-        name = "Sea of Stars/A 'Маяк' $(example); !.exe"
+        name = "Sea of Stars/A 'Light' $(example); !.exe"
         self.exe(name)
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
             lines = self.catalog()
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(lines, ["7 'Sea of Stars/bin/SeaOfStars.EXE'",
-                                 "7 'Sea of Stars/A '\\''Маяк'\\'' $(example); !.exe'",
+                                 "7 'Sea of Stars/A '\\''Light'\\'' $(example); !.exe'",
                                  "101 'Outer/jump.exe'"])
         self.assertEqual(shlex.split(lines[1]), ["7", name])
         self.assertNotIn("PRIVATE-FIXTURE", "".join(lines))
+
+    def test_ascii_bash_words_round_trip(self):
+        # The production scanner never executes a shell. Exercise Bash's
+        # quoting on fixed, local, synthetic data only.
+        for folder, name in (("Игра", "bin/Маяк09Af 'A'; $TAG!.exe"),
+                             ("Demo's Dir", "It's a test; $TAG !.exe")):
+            path = folder + "/" + name
+            self.manifest(31, folder)
+            self.exe(path)
+            line, = self.catalog()
+            self.assertTrue(line.isascii() and line.isprintable())
+            app, word = line.split(" ", 1)
+            self.assertEqual(app, "31")
+            self.assertEqual(library.unique_path(self.home, self.uid, app), path)
+            out = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
+                                  "set -- " + word + '; [[ $# == 1 ]] && printf "%s" "$1"'],
+                                 env={"LC_ALL": "C", "PATH": "", "TAG": "forbidden"},
+                                 capture_output=True, check=True, timeout=5)
+            self.assertEqual(out.stdout, path.encode("utf-8"))
+            self.assertEqual(out.stderr, b"")
+
+    def test_no_invisible_or_ambiguous_names(self):
+        self.manifest(23, "Demo")
+        for name in ("Game.exe", "game.EXE", "Bait.exe", "Ｂait.exe", "a\u0301.exe",
+                     "a\ufe0f.exe", "a\u200d.exe", "\u115f.exe", "hidden\u2066.exe",
+                     "a\x7f.exe", "a\x85.exe", "a\u2028.exe", "x\u00a0y.exe", "a\tb.exe"):
+            self.exe("Demo/" + name)
+        self.assertEqual(self.catalog(), [])
+        self.exe("Demo/ok.exe")
+        self.assertEqual(self.catalog(), ["23 'Demo/ok.exe'"])
+        with self.assertRaises(ValueError):
+            library.unique_path(self.home, self.uid, "23")
+        self.exe("DEMO/other.exe")
+        self.assertEqual(self.catalog(), [])
+        with self.assertRaises(ValueError):
+            library.unique_path(self.home, self.uid, "23")
+
+    def test_unique_requires_one_complete_match_before_display_limits(self):
+        def choose(app):
+            return library.unique_path(self.home, self.uid, app)
+
+        self.manifest(50, "Demo")
+        self.exe("Demo/bin/test.exe")
+        for app in ("", "0", "050", "50 ", "５0", "4294967295", "51", 50, None):
+            with self.assertRaises(ValueError):
+                choose(app)
+        self.assertEqual(choose("50"), "Demo/bin/test.exe")
+        self.manifest(9, "Other")
+        self.exe("Other/main.exe")
+        with patch.object(library, "_MAX_LINES", 1):
+            self.assertEqual(self.catalog(), ["9 'Other/main.exe'"])
+            self.assertEqual(choose("50"), "Demo/bin/test.exe")
+        for limit in ("_MAX_MANIFESTS", "_MAX_VISITS", "_MAX_HEADERS"):
+            with patch.object(library, limit, 0), self.assertRaises(ValueError):
+                choose("50")
+        # A second valid PE still counts when it cannot fit on a TTY line.
+        long_path = "Demo/" + "Ж" * 90 + "/" + "Я" * 50 + ".exe"
+        self.exe(long_path)
+        self.assertEqual(self.catalog(), ["9 'Other/main.exe'", "50 'Demo/bin/test.exe'"])
+        with self.assertRaises(ValueError):
+            choose("50")
+        (self.common / "Demo/bin/test.exe").unlink()
+        self.assertEqual(choose("50"), long_path)
+        self.exe("Demo/" + "bin/" * 10 + "another.exe")
+        with self.assertRaises(ValueError):
+            choose("50")
 
     def test_malformed_and_ambiguous_records(self):
         self.exe("Demo/sample.exe")

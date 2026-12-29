@@ -124,12 +124,21 @@ static int click_if_ready(Display *d, int step, const char *title)
     Window root = DefaultRootWindow(d), r, parent, *children = NULL;
     unsigned int count;
     if (!XQueryTree(d, root, &r, &parent, &children, &count)) return -1;
+    static unsigned seen, tries;
+    ++tries;
+    if (count > seen && seen < 32) {
+        seen = count;
+        fprintf(stderr, "Wine X11 root child count %u\n", count);
+    }
     int sent = 0;
     for (unsigned i = 0; i < count; ++i) {
         Window w = children[i], target;
         XWindowAttributes attr;
-        if (!XGetWindowAttributes(d, w, &attr) || attr.map_state != IsViewable ||
-            attr.class != InputOutput || attr.width != 320 || attr.height != 192 ||
+        if (!XGetWindowAttributes(d, w, &attr) || attr.class != InputOutput) continue;
+        if (tries % 100 == 10 && i < 10)
+            fprintf(stderr, "Wine X11 sample %u view %d size %dx%d title match %d\n",
+                    i, attr.map_state, attr.width, attr.height, named_window(d, w, title));
+        if (attr.map_state != IsViewable || attr.width != 320 || attr.height != 192 ||
             !named_window(d, w, title)) continue;
         int x, y;
         if (!XTranslateCoordinates(d, w, root, 64, 96, &x, &y, &target) ||
@@ -141,6 +150,10 @@ static int click_if_ready(Display *d, int step, const char *title)
             unsigned long expected = lamp == step ? 0x49dcca : lamp < step ? 0xffb938 : 0x243756;
             valid &= (XGetPixel(image, 96 * lamp, 0) & 0xffffff) == expected;
         }
+        if (tries % 100 == 10)
+            fprintf(stderr, "Wine X11 board colors %06lx %06lx %06lx\n",
+                    XGetPixel(image, 0, 0) & 0xffffffL, XGetPixel(image, 96, 0) & 0xffffffL,
+                    XGetPixel(image, 192, 0) & 0xffffffL);
         XDestroyImage(image);
         int px, py;
         if (!valid || !XTranslateCoordinates(d, root, root, x + 96 * step, y, &px, &py, &target)
@@ -196,7 +209,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
             setenv("LD_LIBRARY_PATH", WINE_DIR, 1) ||
             setenv("WINEPATH", "\\\\?\\unix\\usr\\lib\\wine\\x86_64-windows", 1) ||
             setenv("WINEBOOTSTRAPMODE", "1", 1) ||
-            setenv("WINEDEBUG", mode == PLAY ? "-all" : "-all,err+all,trace+loaddll,warn+winstation,warn+win,warn+class", 1)) _exit(125);
+            setenv("WINEDEBUG", mode == PLAY ? "-all" : "-all,err+all,trace+loaddll,warn+winstation,trace+win,warn+class,trace+x11drv,warn+gdi", 1)) _exit(125);
         /* The absolute script directory contains the pinned filelock.py.
          * Ignore Python environment overrides and all site packages. */
         execl("/usr/bin/python3.12", "python3.12", "-E", "-s", "-B", "-S",
@@ -225,7 +238,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
             goto stop_child;
         }
     }
-    const unsigned limit = graphics ? 9600 : 4800;
+    const unsigned limit = graphics ? 5200 : 2800;
     for (unsigned tick = 0; child > 0 && (mode == PLAY || tick < limit); ++tick) {
         int status = 0;
         pid_t rc = waitpid(child, &status, mode == PLAY ? 0 : WNOHANG);

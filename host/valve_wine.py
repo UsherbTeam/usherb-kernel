@@ -103,6 +103,12 @@ def add_runtime(volume, root):
             for name in ("wine", "ntdll.so"):
                 files[private + "x86_64-unix/" + name] = files["/usr/lib/wine/x86_64-unix/" + name]
             files[private + "x86_64-unix/wine-preloader"] = files[probe + "wine-preloader"]
+            # Valve's ntdll preloader_exec redirects AMD64 subprocesses
+            # to i386-unix/wine64{,-preloader}. loader/main.c maps those
+            # names back to x86_64-unix for ntdll.so. Both are 64-bit ELF.
+            # Only the private diagnostic system has a full child loader.
+            for suffix in ("", "-preloader"):
+                files[private + "i386-unix/wine64" + suffix] = files[private + "x86_64-unix/wine" + suffix]
             # load_ntdll and load_apiset_dll open these two files directly,
             # before normal DLL search and WINEDLLPATH take effect.
             for name in ("ntdll.dll", "apisetschema.dll"):

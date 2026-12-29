@@ -808,7 +808,7 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
     /* Includes four decimal UIDs and GIDs of up to ten digits each. */
 #ifdef NATIVE_DESKTOP
     /* Two columns of tab + up to ten decimal digits per PID level. */
-    char text[256 + 24 + 2 * 11 * (PID_MAX_DEPTH + 1)];
+    char text[256 + 64 + 24 + 2 * 11 * (PID_MAX_DEPTH + 1)];
 #else
     char text[256];
 #endif
@@ -880,6 +880,14 @@ static long proc_io(struct file *f, char *buf, size_t count, int writing)
         p = proc_text(p, "\nThreads:\t");
         p = proc_number(p, threads);
 #ifdef NATIVE_DESKTOP
+        unsigned nnp, depth;
+        process_filter_status(v.slot, &nnp, &depth);
+        p = proc_text(p, "\nNoNewPrivs:\t");
+        p = proc_number(p, nnp);
+        p = proc_text(p, "\nSeccomp:\t");
+        p = proc_number(p, depth ? 2 : 0);
+        p = proc_text(p, "\nSeccomp_filters:\t");
+        p = proc_number(p, depth);
         for (int tid = 0; tid < 2; ++tid) {
             unsigned ids[PID_MAX_DEPTH + 1];
             unsigned count_ids = process_ns_pids(tid ? v.slot : v.leader, ids);

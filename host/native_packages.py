@@ -133,7 +133,7 @@ def collect():
         volume.dependencies(path)
         if name == "firefox":
             sp.run(["readelf", "-Wl", path], check=True)
-    for binary in ("usherb-login", "desktopbus", "mountns", "guest_hardlinks", "guest_interp", "lowvm", "traps", "devshm", "userns64", "userns32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "vkcheck", "vkcheck32", "svga-gl", "svga-window", "svga-game", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
+    for binary in ("usherb-login", "desktopbus", "mountns", "guest_hardlinks", "guest_interp", "lowvm", "traps", "devshm", "userns64", "userns32", "filter64", "filter32", "caps64", "caps32", "epollet", "epollet32", "svga-guest", "vkcheck", "vkcheck32", "svga-gl", "svga-window", "svga-game", "guest_scripttest", "ptytest", "hometest", "resourcestest", "locktest", "memfdtest",
                    "pairtest", "waketest", "urandomtest", "fdcookietest", "sigchldtest", "signalfdtest", "signalfd32", "inotifytest", "inotify32",
                    "spawntest", "memopstest", "kptytest", "wlsession", "elf32test",
                    "elf32pie", "elf32exec", "stackattrstest", "stackattrs32", "sigstack",

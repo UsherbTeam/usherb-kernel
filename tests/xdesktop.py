@@ -55,7 +55,7 @@ def launch(vm, slot, width=1280, height=720, input_test=False, *, folder=False):
     if slot == "play":
         if (width, height) != (1280, 720):
             raise ValueError("The offline Steam Play sample uses a 1280x720 desktop")
-        action = f"run {FOLDER_ID} {FOLDER_TARGET}" if folder else "demo"
+        action = f"run {FOLDER_ID}" if folder else "demo"
         vm.process.stdin.write(f"steam-game {action}; echo play-window-rc=$?\n".encode())
     else:
         vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
@@ -82,6 +82,14 @@ def launch(vm, slot, width=1280, height=720, input_test=False, *, folder=False):
             if (w, h) == (width, height) and condition(frame):
                 return frame
             time.sleep(.25)
+        if slot in ("play", "beacon"):
+            status = re.search(rb"native exit /usr/bin/" + re.escape(client) +
+                               rb" status=([0-9]{1,5})\b", data)
+            if status:
+                print("Win32 launcher wait status", int(status[1]), flush=True)
+            steps = (b"X11 isolated game handoff OK", b"X11 anonymous setup refused",
+                     b"X11 display", b"X11 mapped window", b"X11 private authority removed")
+            print("Win32 handoff, auth, display, mapped, cleanup", [s in data for s in steps], flush=True)
         if slot not in (4, "play"):
             save_frame(vm, "native-" + client.decode() + "-failed")
         raise AssertionError(f"X11 {client.decode()} {label} failed, {len(data)} console bytes")
@@ -317,6 +325,8 @@ def _play_board(vm, sample, *, folder=False):
     client = b"steam-play" if sample else b"beacon-lights"
     wait("normal close", lambda f: b"native exit /usr/bin/" + client + b" status=0" in data
          and not controls(f, (left, top), True), 90)
+    if sample and (b"Wine GDI DIB PatBlt" in data or b"Beacon Lights Win32 three clicks OK" in data):
+        raise AssertionError("Steam Play game output reached the console")
     for marker in (b"X11 application tree stopped", b"X11 private authority removed"):
         if marker not in data:
             raise AssertionError(f"Missing game completion check {marker.decode()}")
@@ -381,6 +391,9 @@ def run_folder(vm):
         digests = [s.split()[-1] for s in lines if re.fullmatch("SHA-256 [0-9a-f]{64}", s)]
         if len(digests) != 1:
             raise AssertionError("Missing canonical folder approval digest")
+        by_id = command(f"steam-game inspect-folder {FOLDER_ID}")
+        if f"SHA-256 {digests[0]}" not in by_id:
+            raise AssertionError("AppID lookup and explicit path must identify the same game")
         command(f"steam-game allow-folder {FOLDER_ID} {digests[0]}")
         return digests[0]
 

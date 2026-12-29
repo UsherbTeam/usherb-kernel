@@ -717,7 +717,7 @@ static void isolated_game(enum game_mode game, int input_fd, int x_fd, long appi
         else fputs("X11 Steam Play approved descriptor ready\n", stderr);
         /* The only exec to inherit the descriptor. No game path or
          * arguments from the requesting application cross this boundary. */
-        if (fcntl(USHERB_PLAY_PAYLOAD, F_SETFD, 0)) _exit(125);
+        if (play_private_output() || fcntl(USHERB_PLAY_PAYLOAD, F_SETFD, 0)) _exit(125);
         execl(PLAY_LAUNCHER, "proton", "--play-window", number, (char *)NULL);
     } else if (game == WIN32_GAME && game_launcher_installed(BEACON_LAUNCHER))
         execl(BEACON_LAUNCHER, "winegditest", "--play", (char *)NULL);

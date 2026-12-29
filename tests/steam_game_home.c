@@ -10,6 +10,7 @@
 
 #define ROOT "/home/games/SteamLinuxRuntime_4"
 static unsigned char chunk[128 * 1024];
+#include "slr4_tree.h"
 
 static void read_name(char path[512], unsigned size)
 {
@@ -83,8 +84,13 @@ int main(int argc, char **argv)
         assert(count < expected);
         import_one(header);
     }
-    assert(!header[1] && !header[2] && fgetc(stdin) == EOF && !ferror(stdin));
+    SHA256_HASH reference;
+    assert(!header[1] && !header[2]);
+    assert(fread(reference.bytes, 1, sizeof reference.bytes, stdin) == sizeof reference.bytes);
+    assert(fgetc(stdin) == EOF && !ferror(stdin));
+    assert(!msync(image, s.st_size, MS_SYNC) && !mprotect(image, s.st_size, PROT_READ));
     assert(home_mount() == 1 && format == 4);
+    slr4_verify(&reference);
     printf("SLR4 guest M4 remounted, %u free inodes and %lu free bytes\n",
            home_free_inodes(), home_free());
     assert(!munmap(image, s.st_size) && !fsync(fd));

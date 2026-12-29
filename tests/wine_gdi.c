@@ -107,6 +107,13 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
     }
 }
 
+static void stage(const char *label)
+{
+    DWORD n;
+    if (!interactive)
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), label, (DWORD)lstrlenA(label), &n, NULL);
+}
+
 /* Keep diagnostics numeric. No desktop text, environment or paths. */
 static int win32_failure(int status)
 {
@@ -125,6 +132,7 @@ static int play(void)
     cls.lpfnWndProc = procedure;
     cls.lpszClassName = L"UsherbBeaconLights";
     if (!RegisterClassW(&cls)) return win32_failure(96);
+    stage("Wine class ready\r\n");
     int scale = interactive ? 2 : 1;
     int width = WIDTH * scale, height = HEIGHT * scale;
     DWORD style = WS_EX_TOOLWINDOW | (interactive ? 0 : WS_EX_NOACTIVATE);
@@ -132,9 +140,11 @@ static int play(void)
                                   WS_POPUP, (800 - width) / 2, (600 - height) / 2, width, height,
                                   NULL, NULL, cls.hInstance, NULL);
     if (!window) return win32_failure(97);
+    stage("Wine window ready\r\n");
     ShowWindow(window, interactive ? SW_SHOW : SW_SHOWNOACTIVATE);
     if (interactive) SetFocus(window);
     UpdateWindow(window);
+    stage(painted == 0 ? "Wine painted first board\r\n" : "Wine waiting for first paint\r\n");
     MSG msg;
     int result;
     while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {

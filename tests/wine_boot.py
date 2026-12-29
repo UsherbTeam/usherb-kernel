@@ -58,7 +58,7 @@ def environment(scratch, boot):
                WINEDLLPATH=":".join(str(root) for root in roots),
                LD_LIBRARY_PATH=":".join(str(root / UNIX) for root in roots),
                WINEPATH=";".join(nt(root / WINDOWS) for root in roots),
-               WINEDEBUG="-all,err+all,trace+loaddll,trace+wineboot")
+               WINEDEBUG="-all,err+all,trace+loaddll,trace+wineboot,trace+process")
     return proton
 
 
@@ -124,6 +124,9 @@ def check(scratch, boot):
     system32.mkdir(mode=0o700, parents=True)
     identity = prefix.lstat()
     if boot:
+        devices = prefix / "dosdevices"
+        devices.mkdir(mode=0o700)
+        (devices / "c:").symlink_to("../drive_c")
         # Only this private loader has a wineboot.exe and a data tree
         # with our minimal directory-only wine.inf. Wine's own ntdll
         # starts wineboot --init during initial process creation.

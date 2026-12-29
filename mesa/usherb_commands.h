@@ -19,7 +19,7 @@ static bool us_dma(struct us_context *c, const uint32_t *p, unsigned bytes)
    if (!host || !guest || (!upload && dma.transfer != SVGA3D_READ_HOST_VRAM) ||
        dma.guest.ptr.offset > guest->size || (!upload && !host->ready))
       return false;
-   unsigned bpp = host->format == SVGA3D_BUFFER ? 1 : 4;
+   unsigned bpp = us_bpp(host->format);
    if (upload && bpp != 1)
       return false;
    unsigned available = guest->size - dma.guest.ptr.offset;

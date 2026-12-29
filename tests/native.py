@@ -1886,6 +1886,8 @@ if __name__ == "__main__":
                     raise AssertionError("Steam bootstrap recovery was not exercised")
                 vm.run("desktopuser /usr/bin/ptytest", "PTY guest ABI passed", timeout=40)
                 vm.run("desktopuser /usr/bin/kptytest --no-utmp", "kptytest OK", timeout=75)
+                vm.run("desktopuser /usr/bin/filter64", "guest seccomp 64 fork exec args TSYNC SIGSYS OK", timeout=60)
+                vm.run("desktopuser --lib32 /usr/bin/filter32", "guest seccomp 32 fork exec args TSYNC SIGSYS OK", timeout=60)
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)
                 vm.run("desktopuser --lib32 /usr/bin/userns32", "guest userns 32 OK", timeout=70)
                 vm.run("desktopuser /usr/bin/unshare --user --map-root-user /usr/bin/userns64 --mapped",

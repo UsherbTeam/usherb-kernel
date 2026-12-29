@@ -163,6 +163,38 @@ static void check_repeat(void)
     assert(!native_key_current(KEY_A, 2, MENU));
 }
 
+static void check_play_output(void)
+{
+    /* A synthetic console receives no bytes. Both redirected descriptors
+     * remain usable after exec and the sealed image slot is unchanged. */
+    int console[2];
+    assert(!pipe2(console, O_CLOEXEC));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(console[0]);
+        if (dup2(console[1], STDOUT_FILENO) != STDOUT_FILENO ||
+            dup2(console[1], STDERR_FILENO) != STDERR_FILENO || close(console[1])) _exit(1);
+        int image = memfd_create("play-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (image < 0 || write(image, "X", 1) != 1 ||
+            fcntl(image, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL))
+            _exit(2);
+        if (image != USHERB_PLAY_PAYLOAD &&
+            (dup3(image, USHERB_PLAY_PAYLOAD, O_CLOEXEC) < 0 || close(image))) _exit(3);
+        if (play_private_output()) _exit(4);
+        if (fcntl(USHERB_PLAY_PAYLOAD, F_GETFD) != FD_CLOEXEC ||
+            fcntl(USHERB_PLAY_PAYLOAD, F_SETFD, 0)) _exit(5);
+        execl("/proc/self/exe", "x-focus-test", "--play-output-test", (char *)NULL);
+        _exit(6);
+    }
+    close(console[1]);
+    int status;
+    char byte;
+    assert(waitpid(pid, &status, 0) == pid && status == 0);
+    assert(read(console[0], &byte, 1) == 0);
+    close(console[0]);
+}
+
 static void check_ticket(void)
 {
     long sample = 1L << 32;
@@ -179,8 +211,17 @@ static void check_ticket(void)
     assert(!unsetenv(PLAY_TICKET_ENV) && !play_read_ticket());
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--play-output-test")) {
+        for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO; ++fd) {
+            struct stat st;
+            if (fcntl(fd, F_GETFD) || fstat(fd, &st) || !S_ISCHR(st.st_mode) ||
+                st.st_rdev != makedev(1, 3) || write(fd, "test", 4) != 4) return 7;
+        }
+        char byte;
+        return pread(USHERB_PLAY_PAYLOAD, &byte, 1, 0) == 1 && byte == 'X' ? 0 : 8;
+    }
     /* No application discovery or graphical client is needed. */
     (void)linux_open;
     (void)linux_status;
@@ -188,6 +229,7 @@ int main(void)
     (void)linux_find;
     check_repeat();
     check_ticket();
+    check_play_output();
     check_retirement(-1);
     check_retirement(0);
     check_retirement(7);

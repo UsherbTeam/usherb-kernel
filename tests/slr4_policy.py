@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Host-only checks of SLR4 input handling. No network, VM or program launches."""
+from contextlib import redirect_stdout
 import gzip
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import struct
@@ -12,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
+import slr4_metadata as metadata
 import slr4_source as source
 import steam_game_runtime as runtime
 import steam_client as steam
@@ -104,6 +108,71 @@ class Depot(unittest.TestCase):
         data = b"#mtree\n/set uid=0\n./bin type=dir\n./bin/sh type=link link=dash\n"
         self.assertEqual(runtime.mtree_estimate("usr-mtree.txt", data), (2, 1))
         self.assertEqual(runtime.mtree_estimate("usr-mtree.txt.gz", gzip.compress(data)), (2, 1))
+
+
+class Reference(unittest.TestCase):
+    def setUp(self):
+        self.payload = hashlib.sha256(b"hi").digest()
+        self.target = hashlib.sha256(b"../d/x").digest()
+        self.records = {
+            "d/x": (4, 2, self.payload), "d": metadata.DIRECTORY,
+            "r": (3, 0, metadata.EMPTY), "é": (2, 6, self.target),
+        }
+
+    def test_exact_record_format(self):
+        def word(n):
+            return n.to_bytes(4, "little")
+
+        # Count, type, path and payload lengths are little-endian uint32s.
+        # The path is bytewise UTF-8. Link targets remain literal bytes.
+        raw = (b"Usherb SLR4 tree v1\0" + word(4)
+               + word(1) + word(1) + word(0) + b"d" + hashlib.sha256(b"").digest()
+               + word(4) + word(3) + word(2) + b"d/x" + self.payload
+               + word(3) + word(1) + word(0) + b"r" + hashlib.sha256(b"").digest()
+               + word(2) + word(2) + word(6) + b"\xc3\xa9" + self.target)
+        for items in (self.records, dict(reversed(list(self.records.items())))):
+            self.assertEqual(metadata.tree_hash(items), hashlib.sha256(raw).digest())
+
+    def test_changed_records(self):
+        root = metadata.tree_hash(self.records)
+        for patch in ({"d/x": (4, 2, hashlib.sha256(b"ok").digest())},
+                      {"d/x": (3, 2, self.payload)}, {"d/x": (4, 1, self.payload)},
+                      {"é": (2, 6, hashlib.sha256(b"../d/y").digest())},
+                      {"extra": metadata.DIRECTORY}):
+            self.assertNotEqual(root, metadata.tree_hash(self.records | patch))
+        saved = self.records.pop("d/x")
+        self.assertNotEqual(root, metadata.tree_hash(self.records))
+        self.records["d/y"] = saved
+        self.assertNotEqual(root, metadata.tree_hash(self.records))
+
+    def test_reject_ambiguous_names_and_types(self):
+        for patch in ({"é/y": self.records["r"]}, {"../r": metadata.DIRECTORY},
+                      {"d/": metadata.DIRECTORY}, {"d/x": (5, 2, self.payload)},
+                      {"d/x": (4, 2, b"")}, {"d/x": (4, 0, self.payload)},
+                      {"d": (2, 6, self.target)}, {"é": (2, 512, self.target)}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                metadata.tree_hash(self.records | patch)
+
+    def test_typed_roles_and_report(self):
+        roles = {"d/x": ("shell", self.payload)}
+        ref = metadata.reference(self.records, roles, "r")
+        self.assertEqual(ref["logical_bytes"], 8)
+        self.assertEqual(ref["roles"], {"d/x": ["shell", self.payload.hex()]})
+        self.assertEqual(ref["counts"], dict(directories=1, data=1, programs=1, symlinks=1))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            metadata.report(ref)
+        header, *lines = output.getvalue().splitlines()
+        for i, line in enumerate(lines, 1):
+            self.assertTrue(line.startswith(f"SLR4-METADATA {i}/{len(lines)} "))
+        raw = "".join(line.split(" ", 2)[2] for line in lines)
+        self.assertEqual(json.loads(raw), ref)
+        digest = hashlib.sha256(raw.encode("ascii")).hexdigest()
+        self.assertEqual(header, f"SLR4-METADATA SHA256 {digest} bytes {len(raw)}")
+        for path, digest in (("r", metadata.EMPTY), ("d/x", self.target),
+                             ("é", self.target), ("absent", self.payload)):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                metadata.reference(self.records, {path: ("shell", digest)}, "r")
 
 
 class Pinning(unittest.TestCase):

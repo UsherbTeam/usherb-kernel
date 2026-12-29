@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 #include "../desktop.h"
@@ -60,6 +61,21 @@ static inline int game_launcher_installed(const char *path)
     return !lstat(path, &st) && S_ISREG(st.st_mode) &&
            !statfs(path, &fs) && fs.f_type == 0x55534850 /* Desktop packages */ &&
            (fs.f_flags & ST_RDONLY) && !access(path, X_OK);
+}
+
+/* The window client has no console protocol. Keep both standard output
+ * descriptors writable across exec without publishing the game's text
+ * to the login console or the serial log. Only the child calls this. */
+static inline int play_private_output(void)
+{
+    int fd = open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    int ok = fd > STDERR_FILENO && !fstat(fd, &st) &&
+             S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 3) &&
+             dup2(fd, STDOUT_FILENO) == STDOUT_FILENO &&
+             dup2(fd, STDERR_FILENO) == STDERR_FILENO;
+    return close(fd) || !ok ? -1 : 0;
 }
 
 /* Kernel handoff ABI. The content is opaque to X11. The launcher gets

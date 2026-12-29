@@ -16,6 +16,7 @@ import struct
 import subprocess as sp
 
 import home_disk
+import slr4_metadata as metadata
 import slr4_source as source
 import steam_client as steam
 
@@ -182,6 +183,7 @@ def emit(stream, kind, name, size=0):
 
 def populate(archive, stream):
     entries, pending, approvals = {}, {}, {}
+    records, roles = {}, {}
     release_hash = None
     implicit, platforms, approved = set(), set(), set()
     blocks = platform_entries = platform_links = manifest_entries = manifest_links = 0
@@ -191,6 +193,7 @@ def populate(archive, stream):
             directory = "/".join(parts[:i])
             if directory not in entries:
                 entries[directory] = 1
+                records[directory] = metadata.DIRECTORY
                 implicit.add(directory)
                 emit(stream, 1, directory)
             elif entries[directory] != 1:
@@ -210,12 +213,14 @@ def populate(archive, stream):
                 platform_links += item.issym()
         if item.isdir():
             entries[name] = 1
+            records[name] = metadata.DIRECTORY
             emit(stream, 1, name)
         elif item.issym():
             target = item.linkname.encode("utf-8")
             if not 0 < len(target) < 512 or b"\0" in target:
                 raise ValueError("Invalid SLR4 symbolic link")
             entries[name] = 2
+            records[name] = (2, len(target), hashlib.sha256(target).digest())
             emit(stream, 2, name, len(target))
             stream.write(target)
             blocks += 1
@@ -230,6 +235,7 @@ def populate(archive, stream):
             entries[name] = kind
             emit(stream, kind, name, item.size)
             blocks += (item.size + source.BLOCK - 1) // source.BLOCK
+            payload = hashlib.sha256()
             with package.extractfile(item) as src:
                 if spec or manifest or name == OS_RELEASE:
                     if item.size > PIN_LIMIT:
@@ -237,15 +243,17 @@ def populate(archive, stream):
                     data = src.read()
                     if len(data) != item.size:
                         raise ValueError("Incomplete SLR4 member")
+                    payload.update(data)
                     stream.write(data)
                     if name == OS_RELEASE:
                         if not 0 < len(data) < 8191 or b"steamrt" not in data:
                             raise ValueError("Invalid SLR4 os-release")
-                        release_hash = hashlib.sha256(data).digest()
+                        release_hash = payload.digest()
                         print("SLR4 platform os-release SHA-256", release_hash.hex())
                     if spec and (record := verify_role(name, spec, data)):
                         role, digest = record
                         approvals.setdefault(role, set()).add(digest)
+                        roles[name] = record
                         approved.add(name)
                     if manifest:
                         manifest_entries, manifest_links = mtree_estimate(name, data)
@@ -255,8 +263,10 @@ def populate(archive, stream):
                         chunk = src.read(min(remaining, source.BLOCK))
                         if not chunk:
                             raise ValueError("Incomplete SLR4 file")
+                        payload.update(chunk)
                         stream.write(chunk)
                         remaining -= len(chunk)
+            records[name] = (kind, item.size, payload.digest())
         if len(entries) + 512 > source.MAX_ENTRIES or blocks + 1024 > 64512:
             raise ValueError("SLR4 source tree exceeds M4 capacity")
     for name, target in pending.items():
@@ -269,6 +279,7 @@ def populate(archive, stream):
         if entries.get(target) not in (3, 4):
             raise ValueError("Invalid SLR4 hard-link target")
         raw = target.encode("utf-8")
+        records[name] = records[target]
         emit(stream, 5, name, len(raw))
         stream.write(raw)
     if (len(platforms) != 1 or not release_hash or "run" not in entries
@@ -285,8 +296,12 @@ def populate(archive, stream):
           "inodes,", storage, "blocks,", storage * source.BLOCK, "bytes", flush=True)
     if inodes + 512 > source.MAX_ENTRIES or storage + 1024 > 64512:
         raise ValueError("SLR4 source and private runtime tree exceed the M4 budget")
+    if records.keys() != entries.keys():
+        raise ValueError("Incomplete SLR4 reference tree")
+    reference = metadata.reference(records, roles, OS_RELEASE)
     stream.write(bytes(12))
-    return approvals, release_hash
+    stream.write(bytes.fromhex(reference["tree_sha256"]))
+    return approvals, release_hash, reference
 
 
 def disk_path():
@@ -313,11 +328,12 @@ def add_runtime(volume):
                 with sp.Popen([BUILD / "slr4-home", str(fd)], stdin=sp.PIPE,
                               pass_fds=(fd,)) as proc:
                     with proc.stdin:
-                        approvals, release_hash = populate(archive, proc.stdin)
+                        approvals, release_hash, reference = populate(archive, proc.stdin)
                     if proc.wait():
                         raise RuntimeError("Could not write SLR4 test volume")
         append_policy(volume.files, approvals)
         volume.files[steam.SHARE + "slr4-release.sha256"] = release_hash
+        metadata.report(reference)
     except BaseException:
         disk.unlink(missing_ok=True)
         disk.parent.rmdir()

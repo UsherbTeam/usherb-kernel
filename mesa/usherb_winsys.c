@@ -148,6 +148,11 @@ static void us_free_buf(struct svga_winsys_screen *ws, struct svga_winsys_buffer
    us_drop((void *)b);
 }
 
+static unsigned us_bpp(SVGA3dSurfaceFormat fmt)
+{
+   return fmt == SVGA3D_BUFFER || fmt == SVGA3D_ALPHA8 ? 1 : 4;
+}
+
 static bool us_possible(struct svga_winsys_screen *ws, SVGA3dSurfaceFormat fmt,
                         SVGA3dSize dim, uint32 layers, uint32 levels, uint32 samples)
 {
@@ -156,6 +161,10 @@ static bool us_possible(struct svga_winsys_screen *ws, SVGA3dSurfaceFormat fmt,
       return false;
    if (fmt == SVGA3D_BUFFER)
       return dim.height == 1 && dim.width <= 8u * 1024 * 1024;
+   /* Gallium provisions its fallback stipple mask even for solid draws.
+    * It is CPU storage only. The draw path still refuses bound textures. */
+   if (fmt == SVGA3D_ALPHA8)
+      return dim.width == 32 && dim.height == 32;
    if (fmt != SVGA3D_A8R8G8B8 && fmt != SVGA3D_X8R8G8B8 &&
        fmt != SVGA3D_Z_D24S8 && fmt != SVGA3D_Z_D24X8)
       return false;
@@ -174,7 +183,7 @@ us_surface(struct svga_winsys_screen *ws, SVGA3dSurfaceAllFlags flags,
 #endif
    if (!us_possible(ws, fmt, dim, layers, levels, samples))
       return NULL;
-   unsigned bytes = dim.width * dim.height * (fmt == SVGA3D_BUFFER ? 1 : 4);
+   unsigned bytes = dim.width * dim.height * us_bpp(fmt);
    struct us_storage *s = us_alloc(bytes, 64);
    if (!s)
       return NULL;
