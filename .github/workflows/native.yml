@@ -150,7 +150,9 @@ jobs:
 
   valve-wine:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    env:
+      USHERB_WINE_GDI: 1
+    timeout-minutes: 45
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -184,6 +186,15 @@ jobs:
         run: |
           if [ -f build/native/Usherb-flat.vmdk ]; then
             python3 -u tests/native.py wine-game
+          fi
+      - name: Exercise Win32 memory DC and GDI on an isolated X11 server
+        if: always() && !cancelled()
+        run: |
+          if [ -f build/native/Usherb-flat.vmdk ]; then
+            failed=0
+            python3 -u tests/native.py wine-memory || failed=1
+            python3 -u tests/native.py wine-window || failed=1
+            exit "$failed"
           fi
 
   steam-installer-audit:
@@ -267,7 +278,9 @@ jobs:
     # Let the updater run independently. Its clean VM never gets the audit
     # executables, so both OTA runs must use the guest's own installation.
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
+    env:
+      USHERB_WINE_TEST: 1
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -278,8 +291,11 @@ jobs:
       - name: Install distribution binaries on the disposable image builder
         id: deps
         run: bash host/native_deps.sh
-      - name: Assemble a clean diagnostic machine without preinstalled Valve files
-        run: NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+      - name: Assemble a clean diagnostic machine with Wine, without a Steam installation
+        run: |
+          sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config
+          timeout 15m bash host/valve_wineserver.sh
+          NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       # The sign-in window can contain a live QR code. Classify it inside

@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include "../fb3d.h"
 
 /* wait status is only eight bits. A failing check on line 256 must
  * never look like success. Report only the compiled-in file and line. */
@@ -325,6 +326,37 @@ static void input_methods(void)
     }
 }
 
+/* Query the same render path the game sees after pivot_root. No primitive,
+ * display open or extra bind mount. This can only establish accessibility. */
+static void render_path(void)
+{
+    int fd = open(USHERB_3D_DEVICE, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        int why = errno;
+        CHECK(why == ENODEV || why == ENXIO || why == ENOENT || why == EACCES ||
+              why == EPERM || why == EROFS);
+        const char *msg = why == ENODEV ? "SteamRT render node unavailable or inactive\n" :
+                                          "SteamRT render node absent or restricted\n";
+        CHECK(write(1, msg, strlen(msg)) > 0);
+        return;
+    }
+    struct stat st;
+    CHECK(!syscall(SYS_fstat, fd, &st) && S_ISCHR(st.st_mode) &&
+          st.st_rdev == ((240u << 8) | 1));
+    CHECK(open(USHERB_3D_DEVICE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) == -1 && errno == EACCES);
+    CHECK(syscall(SYS_ioctl, fd, 0x4600u, NULL) == -1 && errno == ENOTTY); /* FBIOGET_VSCREENINFO */
+    CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED);
+    struct fb3d_texture q = {0};
+    long rc = syscall(SYS_ioctl, fd, USHERB_FB_3D_TEX, &q);
+    CHECK(!q.view.frame.fence);
+    CHECK((!rc && q.diagnostics.reason == FB3D_ELIGIBLE) ||
+          (rc == -1 && errno == EOPNOTSUPP && q.diagnostics.reason > FB3D_ELIGIBLE));
+    CHECK(!close(fd));
+    const char *msg = rc ? "SteamRT render node visible, texture unsupported\n" :
+                           "SteamRT render node visible, texture query eligible, no draw\n";
+    CHECK(write(1, msg, strlen(msg)) > 0);
+}
+
 /* Test the actual ICD selection produced by pressure-vessel. Inherit
  * its library and manifest paths without forcing a provider driver. */
 static void graphics(void)
@@ -445,6 +477,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(access("/run/user/0", F_OK) == -1);
     static const char ok[] = "SteamRT private XDG runtime directory OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
+    render_path();
     graphics();
     bus_client();
     int listed = bus_method(0);

@@ -17,6 +17,9 @@
 #define USHERB_ENTER_STEAM_WINDOW 0x5553445b
 #define USHERB_IS_STEAM           0x5553445c
 #define USHERB_STEAMRT_INSTALLED  0x5553445d
+/* Further irrevocable drop for a game launched by an isolated Steam tool. */
+#define USHERB_ENTER_GAME         0x5553445e
+#define USHERB_IS_GAME            0x5553445f
 #define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)
 /* The X bridge adds one fixed-size cursor sprite after the normal frame.
    The original handoff stays byte-identical for Wayland and SVGA. */
@@ -25,6 +28,10 @@
 #define DESKTOP_HOME "/home/guest"
 #define DESKTOP_TMP "/tmp/guest"
 #define STEAM_IPC_OWNER 65536 /* Not a Linux ID. Internal object key. */
+#define GAME_IPC_OWNER 65537
+#define GAME_HOME "/home/games"
+#define GAME_TMP "/tmp/games"
+#define GAME_RUN_STORE GAME_TMP "/.xdg-runtime"
 #define STEAM_HOME "/home/steam"
 #define STEAM_TMP "/tmp/steam"
 #define STEAM_RUN_STORE STEAM_TMP "/.xdg-runtime"

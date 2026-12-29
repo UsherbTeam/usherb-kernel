@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include "../desktop.h"
 
-#define ROOT DESKTOP_HOME "/.local/share/Steam"
+#define ROOT STEAM_HOME "/.local/share/Steam"
 #define CLIENT ROOT "/steamrt64/steam"
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "steam64 prep: line %d failed (%s), errno %d\n", \
@@ -69,11 +69,12 @@ int main(int argc, char **argv)
     struct stat st;
     CHECK(argc == 3 && (!strcmp(argv[1], "1792618285") || !strcmp(argv[1], "1797911173")));
     CHECK(!strcmp(argv[2], "xwin") || !strcmp(argv[2], "sdl"));
+    CHECK(syscall(USHERB_IS_STEAM) == 1);
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
           getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
     umask(0077);
     /* Require a new Steam installation, never touch an existing one. */
-    const char *dirs[] = {DESKTOP_HOME "/.local", DESKTOP_HOME "/.local/share"};
+    const char *dirs[] = {STEAM_HOME "/.local", STEAM_HOME "/.local/share"};
     for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
         CHECK(!mkdir(dirs[i], 0700) || errno == EEXIST);
         CHECK(!lstat(dirs[i], &st) && S_ISDIR(st.st_mode) && st.st_uid == DESKTOP_UID);
@@ -81,9 +82,9 @@ int main(int argc, char **argv)
     CHECK(!mkdir(ROOT, 0700) && !mkdir(ROOT "/steamrt64", 0700));
     /* Model a previously updated installation, including the two
        spellings used for the links on opposite sides of its restart. */
-    CHECK(!mkdir(DESKTOP_HOME "/.steam", 0700) || errno == EEXIST);
-    CHECK(!symlink(ROOT "/", DESKTOP_HOME "/.steam/root"));
-    CHECK(!symlink(ROOT, DESKTOP_HOME "/.steam/steam"));
+    CHECK(!mkdir(STEAM_HOME "/.steam", 0700) || errno == EEXIST);
+    CHECK(!symlink(ROOT "/", STEAM_HOME "/.steam/root"));
+    CHECK(!symlink(ROOT, STEAM_HOME "/.steam/steam"));
     CHECK(!mkdir(ROOT "/public", 0700) && !mkdir(ROOT "/clientui", 0700) &&
           !mkdir(ROOT "/clientui/fonts", 0700));
     CHECK(!stage(argv[1], "steamrt64/steam"));
@@ -108,7 +109,7 @@ int main(int argc, char **argv)
     printf("Steam amd64 %s staged on empty Home, UID %u\n", argv[1], (unsigned)getuid());
     fflush(stdout);
     char *args[] = {CLIENT, NULL};
-    char *env[] = {"HOME=" DESKTOP_HOME, "LANG=C", "TMPDIR=" DESKTOP_TMP,
+    char *env[] = {"HOME=" STEAM_HOME, "LANG=C", "TMPDIR=" STEAM_TMP,
                    "LD_LIBRARY_PATH=" ROOT "/steamrt64:" ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32",
                    "LD_TRACE_LOADED_OBJECTS=1", NULL};
     execve(CLIENT, args, env);

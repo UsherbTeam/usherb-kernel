@@ -147,9 +147,12 @@ def build(memory=DEFAULT_RAM):
     for file in ("LICENSE", "VERSION", "NATIVE.md", "SVGA3D.md", "fb3d.h", "examples/YDE-FONTS.txt", "SHA256-LICENSE.txt"):
         if Path(file).is_file():
             shutil.copyfile(file, DEST / Path(file).name)
+    (DEST / "docs").mkdir(exist_ok=True)
+    shutil.copyfile("docs/proton-pe64.md", DEST / "docs/proton-pe64.md")
     shutil.copyfile(BUILD / "native-versions", DEST / "native-versions.txt")
     if installer.exists():
         build_setup()
+        shutil.copytree(DEST / "docs", SETUP / "docs")
 
 
 if __name__ == "__main__":

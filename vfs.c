@@ -114,6 +114,7 @@ struct context {
     unsigned detached_cwd;
 #ifdef NATIVE_DESKTOP
     unsigned home_cwd, home_root;
+    uint64_t xauth; /* X11 authority inode inherited by fork */
     uint64_t empty_root; /* generation of the proc fdinfo owner */
     /* A proc exe link names a mount, not just its backing string. */
     unsigned exe_serial, exe_mount, next_exe_mount;
@@ -152,6 +153,8 @@ struct in_group {
     struct in_record queue[IN_QUEUE + 1];
 };
 static void notify_created(const char *path, int directory);
+static int xauth_path(char *path);
+static void xauth_exit(void);
 struct posix_key { char name[256]; int uid; unsigned mode; uint64_t ino; };
 struct desktop_files {
     struct posix_key names[512];
@@ -513,6 +516,7 @@ void vfs_close_all(void)
 {
 #ifdef NATIVE_DESKTOP
     sem_exit();
+    xauth_exit();
     current.cwd[0] = current.cwd_alias[0] = 0;
     current.exe_serial = current.exe_mount = current.next_exe_mount = 0;
 #endif
@@ -534,7 +538,7 @@ static struct file *free_file(void)
 }
 
 #ifdef NATIVE_DESKTOP
-int vfs_enter_desktop(int surface, int input, int console, int steam)
+int vfs_enter_desktop(int surface, int input, int console, int domain)
 {
     /* Only the launcher may opt into the YDE handoff. No device, named
        FIFO, regular file or inherited stdio crosses this uid transition.
@@ -551,8 +555,10 @@ int vfs_enter_desktop(int surface, int input, int console, int steam)
         if ((object->length != USHERB_WINDOW_BYTES && object->length != USHERB_XWINDOW_BYTES) ||
             (object->seals & 7) != 7 || !memfd_noexec(frame)) return -EACCES;
     }
-    const char *home = steam ? STEAM_HOME : DESKTOP_HOME;
-    const char *tmp = steam ? STEAM_TMP : DESKTOP_TMP;
+    const char *home = domain == DOMAIN_GAME ? GAME_HOME :
+                       domain == DOMAIN_STEAM ? STEAM_HOME : DESKTOP_HOME;
+    const char *tmp = domain == DOMAIN_GAME ? GAME_TMP :
+                      domain == DOMAIN_STEAM ? STEAM_TMP : DESKTOP_TMP;
     if (!home_path(home)) return -ENODEV;
     /* Check both before creating either. A pre-existing unmarked path
        belongs to the administrator, including on an older volume. */
@@ -564,6 +570,37 @@ int vfs_enter_desktop(int surface, int input, int console, int steam)
     }
     for (unsigned i = 0; i < COUNT(roots); ++i)
         TRY(home_session_dir(roots[i], 1));
+    if (domain == DOMAIN_GAME) {
+        /* Start the Wine tool in a separate filesystem and IPC domain.
+           Do not carry cookies, D-Bus, the client's cwd, devices or a
+           redirected Home file. Preserve only directional anonymous pipes
+           for console games. Unknown stdio becomes /dev/null. */
+        TRY(home_session_dir(GAME_RUN_STORE, 1));
+        struct file *stdio[3] = {0}, *sink = NULL;
+        for (int i = 0; i < 3; ++i) {
+            struct file *f = get(i);
+            int pipe = f && f->kind == PIPE_NODE && !fifo_meta(f->pipe)->ino &&
+                       (f->flags & 3) == (unsigned)(i != 0);
+            int log = f && i && f->kind == TTY_NODE && !pt_fd(f) && (f->flags & 3) == 1;
+            if (f && !current.fd[i].cloexec && (pipe || log || f->kind == NULL_NODE))
+                stdio[i] = f;
+            else if (!sink && !(sink = free_file())) return -EMFILE;
+        }
+        if (sink) {
+            *sink = (struct file){ .kind = NULL_NODE, .flags = 2 };
+            strcpy(sink->path, "/dev/null");
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (!stdio[i]) stdio[i] = sink;
+            ++stdio[i]->refs;
+        }
+        vfs_close_all();
+        for (int i = 0; i < 3; ++i)
+            current.fd[i] = (struct descriptor){ stdio[i], 0 };
+        strcpy(current.cwd, home);
+        current.cwd_tag = 0;
+        return 0;
+    }
     /* Reserve both descriptions before changing inherited descriptors.
        An inherited tty, pipe or redirected file must never be reused. */
     struct file *in = free_file();
@@ -1113,9 +1150,14 @@ static int user_path_view(int at, unsigned long addr, int flags, char *path, int
     const char *p = addr ? (const char *)addr : "";
     if (flags & 0x100) how |= RES_NOFOLLOW; /* AT_SYMLINK_NOFOLLOW */
 #ifdef NATIVE_DESKTOP
-    if (*p && direct && process_mntns()) return m_walk_view(at, p, path, how, direct);
-#endif
+    if (*p) {
+        if (direct && process_mntns()) TRY(m_walk_view(at, p, path, how, direct));
+        else TRY(resolve(at, p, path, how));
+        return xauth_path(path);
+    }
+#else
     if (*p) return resolve(at, p, path, how);
+#endif
     if (!(flags & EMPTY_PATH)) return -ENOENT;
 #ifdef NATIVE_DESKTOP
     /* Private cwd stores a logical name. Resolve it through the mount tree
@@ -1381,7 +1423,8 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
         flags &= PATH_ONLY | NOFOLLOW | CLOEXEC;
     }
     if (process_uid() || process_mntns()) {
-        if (!process_console_user() && (type == FB_NODE || type == INPUT_NODE || type == TTY_NODE))
+        if (!process_console_user() && (type == FB_NODE || type == INPUT_NODE ||
+            (type == TTY_NODE && !pt_access(p))))
             return -EACCES;
         if (type == FILE_NODE && !desktop_tree(p) && !EQ(p, "/etc/os-release") &&
             !EQ(p, "/etc/passwd") && !EQ(p, "/etc/group") && !EQ(p, "/etc/hosts") &&
@@ -1800,12 +1843,14 @@ static long transfer(int fd, char *buf, size_t count, int writing)
        The fixed-width substitution also preserves offset reads and stat. */
     _Static_assert(sizeof STEAM_HOME == sizeof DESKTOP_HOME &&
                    sizeof STEAM_TMP == sizeof DESKTOP_TMP, "profile path widths");
-    if (process_steam() && EQ(f->path, "/etc/passwd")) {
+    _Static_assert(sizeof GAME_HOME == sizeof DESKTOP_HOME &&
+                   sizeof GAME_TMP == sizeof DESKTOP_TMP, "game path widths");
+    if (process_domain() && EQ(f->path, "/etc/passwd")) {
         const char prefix[] = ":x:1000:1000:Desktop:";
         const char field[] = ":x:1000:1000:Desktop:" DESKTOP_HOME ":";
         for (size_t i = 0; i + sizeof(field) - 1 <= len; ++i) {
             if (data[i] == ':' && !memcmp(data + i, field, sizeof(field) - 1)) {
-                memcpy(data + i + sizeof(prefix) - 1, STEAM_HOME, sizeof(STEAM_HOME) - 1);
+                memcpy(data + i + sizeof(prefix) - 1, profile_home(), sizeof(DESKTOP_HOME) - 1);
                 break;
             }
         }
@@ -2031,8 +2076,10 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         s.mode = 0020666;
         s.rdev = tty_device(p);
 #ifdef NATIVE_DESKTOP
-        if (s.rdev >= 0x8800u && s.rdev < 0x8800u + PT_COUNT)
+        if (s.rdev >= 0x8800u && s.rdev < 0x8800u + PT_COUNT) {
             s.mode = 0020000 | pts->pairs[s.rdev - 0x8800u].mode;
+            s.uid = s.gid = pts->pairs[s.rdev - 0x8800u].owner;
+        }
 #endif
         break;
     case NULL_NODE: s.mode = 0020666; s.rdev = 0x103; break;
@@ -2114,7 +2161,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         if (key) {
             s.mode = 0100000 | key->mode;
             s.ino = key->ino;
-            s.uid = s.gid = key->uid == STEAM_IPC_OWNER ? DESKTOP_UID : key->uid;
+            s.uid = s.gid = ipc_linux_uid(key->uid);
             s.links = !!key->name[0];
         }
     }
@@ -2197,7 +2244,8 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (sysfs_tree(p)) return sysfs_list(p, emit);
     if (EQ(p, PSHM)) {
         for (unsigned i = 0; i < SHM_COUNT; ++i)
-            if (table->names[i].name[0] && table->names[i].uid == process_ipc_owner())
+            if (table->names[i].name[0] && !ipc->shared[i].xauth_owner &&
+                table->names[i].uid == process_ipc_owner())
                 emit(table->names[i].name, 0);
         return 0;
     }
@@ -2207,7 +2255,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         return 0;
     }
     if (process_uid() && (EQ(p, "/tmp") || EQ(p, "/home"))) {
-        emit(process_steam() ? "steam" : "guest", 1);
+        emit(profile_home() + 6, 1);
         return 0;
     }
 
@@ -2215,7 +2263,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         emit("ptmx", 0);
         for (int i = 0; i < PT_COUNT; ++i) {
             char name[] = { '0' + i, 0 };
-            if (pt_active(i)) emit(name, 0);
+            if (pt_holds(i)) emit(name, 0);
         }
         return 0;
     }
@@ -2556,7 +2604,8 @@ static long terminal(int fd, unsigned request, unsigned long arg)
     }
 #ifdef NATIVE_DESKTOP
     if (process_uid() && !process_console_user() &&
-        (f->kind == FB_NODE || f->kind == INPUT_NODE || f->kind == TTY_NODE))
+        (f->kind == FB_NODE || f->kind == INPUT_NODE ||
+         (f->kind == TTY_NODE && !pt_fd(f))))
         return -ENOTTY;
 #endif
     if (request == 0x5421) { /* FIONBIO */
@@ -2767,11 +2816,12 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
                 TRY(m_home_fd_write(file));
                 return notify_change(file->path, IN_ATTRIB, home_chmod(file->path, b));
             }
-            if (foreign_home_fd(file) || !may_change(file->path)) return -EACCES;
             if (pt_fd(file) && file->device < 0) {
-                pt_get(file)->mode = b & 07777;
+                if (!pt_holds(-file->device - 1)) return -EACCES;
+                pt_get(file)->mode = b & 0777;
                 return 0;
             }
+            if (foreign_home_fd(file) || !may_change(file->path)) return -EACCES;
             if (file->kind != FILE_NODE && file->kind != DIR_NODE) return -EOPNOTSUPP;
             return -EROFS;
         }
@@ -2788,16 +2838,16 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             return 0;
         }
         if (guest_link_find(path)) return -EOPNOTSUPP;
+        unsigned device = pt_device(path);
+        if (device >= 0x8800u && device < 0x8800u + PT_COUNT) {
+            pts->pairs[device - 0x8800u].mode = (nr == 90 ? b : c) & 0777;
+            return 0;
+        }
         struct channel *q = fifo_find(path);
         if (q) TRY(m_bind_access(direct, path, 0));
         else TRY(m_home_change(direct, path, 0));
         if (q) {
             fifo_meta(q)->mode = (nr == 90 ? b : c) & 0777;
-            return 0;
-        }
-        unsigned device = pt_device(path);
-        if (device >= 0x8800u && device < 0x8800u + PT_COUNT) {
-            pts->pairs[device - 0x8800u].mode = (nr == 90 ? b : c) & 07777;
             return 0;
         }
         if (home_path(path)) return notify_change(path, IN_ATTRIB, home_chmod(path, nr == 90 ? b : c));
@@ -3075,11 +3125,13 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         if (fifo && b && (process_uid() != DESKTOP_UID ||
                           (b & ~(fifo_meta(fifo)->mode >> 6)))) return -EACCES;
         if (process_uid() && !process_console_user() &&
-            (kind == FB_NODE || kind == INPUT_NODE || kind == TTY_NODE)) return -EACCES;
+            (kind == FB_NODE || kind == INPUT_NODE ||
+             (kind == TTY_NODE && !pt_access(p)))) return -EACCES;
         if (process_mntns() && *p && !(flags & EMPTY_PATH) &&
             (b & 2) && (m_last->flags & M_RO)) return -EROFS;
         if (process_uid() && (b & 2) && !m_ram(p) && !EQ(p, PSHM) && !desktop_tree(p) && kind != NULL_NODE &&
             kind != PIPE_NODE && kind != SHM_NODE && kind != RENDER_NODE &&
+            !(kind == TTY_NODE && pt_access(p)) &&
             !(process_console_user() && (kind == TTY_NODE || kind == FB_NODE)) &&
             !proc_can_write(p)) return -EACCES;
 #endif

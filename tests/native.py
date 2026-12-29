@@ -931,6 +931,10 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
                 print("Steam stage X11 failed request opcode", int(m[1]))
             elif msg := steam_issue(line.decode("ascii", "replace")):
                 print("Steam stage", msg)
+        if os.environ.get("USHERB_WINE_TEST") == "1":
+            if b"Steam PE64 descriptor verified" not in log:
+                raise AssertionError("Steam did not verify the installed compatibility tool")
+            print("Steam system compatibility tool descriptor verified")
         if (b"X11 anonymous setup refused" not in log or
                 b"X11 local peer verified" not in log or b"X11 pathname peer verified" not in log or
                 b"X11 server and pixel readback OK" not in log):
@@ -1691,6 +1695,14 @@ if __name__ == "__main__":
                 if "pe-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE console teardown")
                 (MACHINE.parent / "valve-pe-ok").touch()
+        elif sys.argv[1:] in (["wine-memory"], ["wine-window"]):
+            mode = "memory" if sys.argv[1] == "wine-memory" else "window"
+            marker = "Valve Wine GDI " + ("memory" if mode == "memory" else "X11 window") + " OK"
+            with session() as vm:
+                out = vm.run(f"desktopuser --steam /usr/bin/winegditest --{mode}; echo gdi-rc=$?",
+                             marker, timeout=260)
+                if "gdi-rc=0" not in out.splitlines():
+                    raise AssertionError("Windows GDI process did not finish cleanly")
         elif sys.argv[1:] == ["wine-game"]:
             with session() as vm:
                 out = vm.run("desktopuser /usr/bin/winepetest --game-test; echo game-rc=$?",
@@ -1811,6 +1823,8 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
                 vm.run("desktopuser --profile-test", "Steam profile isolation OK", timeout=60)
+                vm.run("desktopuser /usr/bin/ptytest", "PTY guest ABI passed", timeout=40)
+                vm.run("desktopuser /usr/bin/kptytest --no-utmp", "kptytest OK", timeout=75)
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)
                 vm.run("desktopuser --lib32 /usr/bin/userns32", "guest userns 32 OK", timeout=70)
                 vm.run("desktopuser /usr/bin/unshare --user --map-root-user /usr/bin/userns64 --mapped",

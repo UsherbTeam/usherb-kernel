@@ -50,6 +50,33 @@ static int profile_read(const char *path, char c)
     return 0;
 }
 
+static int profile_game(int output)
+{
+    pid_t parent = getppid();
+    int fd = open(PROFILE_MARK, O_RDONLY);
+    CHECK(fd > 4 && dup2(fd, 0) == 0 && dup2(output, 1) == 1);
+    CHECK(!syscall(USHERB_ENTER_GAME) && syscall(USHERB_IS_GAME) == 1);
+    CHECK(identity() && !syscall(USHERB_IS_STEAM) && !syscall(USHERB_PRIVATE_TMP));
+    CHECK(DENIED(syscall(USHERB_ENTER_STEAM)) && DENIED(syscall(USHERB_ENTER_GAME)));
+    CHECK(DENIED(syscall(USHERB_ENTER_CONSOLE)) && DENIED(kill(parent, 0)));
+    CHECK(open("/dev/ptmx", O_RDWR) < 0 && open("/dev/tty", O_RDWR) < 0);
+    CHECK(open(PROFILE_MARK, O_RDONLY) < 0 && open(PROFILE_RT, O_RDONLY) < 0 &&
+          open(PROFILE_SHM, O_RDONLY) < 0 && open("/proc/self/root" PROFILE_MARK, O_RDONLY) < 0);
+    char c, cwd[64];
+    CHECK(read(0, &c, 1) == 0); /* client file on stdin became /dev/null */
+    CHECK(fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+    CHECK(fcntl(3, F_GETFD) < 0 && errno == EBADF); /* no X11 frame or input */
+    CHECK(fcntl(4, F_GETFD) < 0 && errno == EBADF);
+    CHECK(getcwd(cwd, sizeof cwd) && !strcmp(cwd, GAME_HOME));
+    struct desktop_account account;
+    CHECK(!desktop_account_read(&account));
+    CHECK(profile_socket(0) >= 0);
+    CHECK(!profile_mark(PROFILE_RT, 'G') && !profile_read(GAME_RUN_STORE "/.profile-check", 'G'));
+    CHECK(!unlink(PROFILE_RT));
+    CHECK(write(1, "G", 1) == 1); /* explicitly retained one-way stdout */
+    return 0;
+}
+
 static int profile_owner(int frame, int input)
 {
     CHECK(!syscall(USHERB_ENTER_STEAM_WINDOW, frame, input));
@@ -81,9 +108,18 @@ static int profile_owner(int frame, int input)
     CHECK(pid >= 0);
     if (!pid) _exit(syscall(USHERB_IS_STEAM) != 1 || profile_read(PROFILE_MARK, 'S'));
     CHECK(!profile_wait(pid));
+    int channel[2];
+    CHECK(!pipe2(channel, O_CLOEXEC));
+    pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) _exit(profile_game(channel[1]));
+    char proof;
+    CHECK(!close(channel[1]) && !profile_wait(pid));
+    CHECK(read(channel[0], &proof, 1) == 1 && proof == 'G' && !close(channel[0]));
+    CHECK(open(GAME_HOME, O_RDONLY) < 0);
     __atomic_store_n(&p->ready, 1, __ATOMIC_RELEASE);
     char c = 0;
-    for (int i = 0; i < 1200 && read(4, &c, 1) < 0 && errno == EAGAIN; ++i) usleep(10000);
+    for (int i = 0; i < 3000 && read(4, &c, 1) < 0 && errno == EAGAIN; ++i) usleep(10000);
     CHECK(c == 'Q');
     CHECK(!profile_read(PROFILE_SHM, 'M') && !profile_read(PROFILE_RT, 'T') &&
           !profile_read(PROFILE_MARK, 'S'));
@@ -92,10 +128,14 @@ static int profile_owner(int frame, int input)
     return 0;
 }
 
+#include "x_authority.inc"
+
 static int profile_sibling(pid_t owner, struct profile_sync copy)
 {
     CHECK(!syscall(USHERB_ENTER_DESKTOP) && !syscall(USHERB_PRIVATE_TMP));
     CHECK(identity() && !syscall(USHERB_IS_STEAM));
+    CHECK(!xauth_test());
+    CHECK(DENIED(syscall(USHERB_ENTER_GAME)));
     CHECK(DENIED(syscall(USHERB_ENTER_STEAM)) && DENIED(syscall(USHERB_ENTER_CONSOLE)));
     char path[80];
     snprintf(path, sizeof path, "/proc/%d/status", (int)owner);

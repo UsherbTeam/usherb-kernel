@@ -57,7 +57,7 @@ static int ip_open(unsigned type, int protocol)
     int fd = free_fd(0);
     struct file *f = free_file();
     if (fd < 0 || !f) return -EMFILE;
-    int id = inet_open_profile(kind, process_netns(), process_steam());
+    int id = inet_open_profile(kind, process_netns(), process_domain());
     if (id < 0) return id;
     return ip_install(fd, f, id, kind, type);
 }

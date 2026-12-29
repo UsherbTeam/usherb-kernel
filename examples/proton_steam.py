@@ -14,8 +14,11 @@ import tempfile
 import time
 
 UID = 1000
-HOME = Path("/home/steam")
-TMP = Path("/tmp/steam")
+# This is selected only by the static, uid-checked guest entry point.
+# Security comes from the kernel handoff, never from an environment name.
+GAME = sys.argv[1:2] == ["--isolated-game"]
+HOME = Path("/home/games" if GAME else "/home/steam")
+TMP = Path("/tmp/games" if GAME else "/tmp/steam")
 CLIENT = HOME / ".local/share/Steam"
 COMMON = CLIENT / "steamapps/common"
 COMPAT = CLIENT / "steamapps/compatdata"
@@ -60,12 +63,15 @@ def steam_path(raw):
     return path
 
 
-def read_regular(path, limit):
+def read_regular(path, limit, *, private=False):
     # A FIFO substituted after a directory check must not block open().
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, "Invalid input file")
+        if private:
+            require(info.st_uid == UID and info.st_nlink == 1 and not info.st_mode & 0o077,
+                    "Expected a private descriptor with one link")
         data = stream.read(limit + 1)
         require(len(data) == info.st_size, "Input changed during read")
         return data
@@ -75,14 +81,22 @@ def install():
     root = owned_dir(CLIENT / "compatibilitytools.d", create=True)
     descriptor = root / "usherb-pe64.vdf"
     expected = (TOOL / "compatibilitytool.vdf").read_bytes()
-    try:
-        fd = os.open(descriptor, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        pass  # An existing install must be identical. Never overwrite another descriptor.
-    else:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(expected)
-    actual = read_regular(descriptor, len(expected))
+    if not os.path.lexists(descriptor):
+        # Publish exactly once. A competing writer cannot leave a partial
+        # descriptor under its final name, or make us overwrite their copy.
+        fd, tmp = tempfile.mkstemp(prefix=".pe64-", dir=root)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(expected)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(tmp, descriptor)
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(tmp)
+    actual = read_regular(descriptor, len(expected), private=True)
     require(actual == expected, "Existing Steam tool descriptor differs from the system copy")
     directory = re.search(rb'"install_path"\s+"([^"]+)"', actual)
     require(directory and directory[1] == bytes(TOOL), "Unexpected compatibility tool directory")
@@ -208,7 +222,16 @@ def retire(prefix):
 
 def launch(verb, path, args):
     program = verified_program(path)
-    directory = owned_dir(compat_path(), create=True)
+    data = compat_path()
+    # A caller cannot turn a path next to an executable into a DLL source.
+    # After exec, recheck the selected immutable system program and never
+    # hand the original library directory to Wine.
+    if not GAME:
+        command = str(TOOL / "proton")
+        os.execv(command, [command, "--isolated-game", data.parent.name,
+                           verb, str(program), *args])
+        raise AssertionError("execv returned")
+    directory = owned_dir(data, create=True)
     require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
     wait = verb == "waitforexitandrun"
     with session_lock(directory, wait):
@@ -229,6 +252,8 @@ def launch(verb, path, args):
                           LC_ALL="en_US.UTF-8", HOST_LC_ALL="en_US.UTF-8",
                           STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
                           STEAM_COMPAT_DATA_PATH=str(directory), WINEPREFIX=str(prefix))
+        if program == WINDOWS / "argv.exe" and not app:
+            os.environ["WINEDEBUG"] = "-all,err+all,trace+loaddll,trace+seh"
         if app:
             os.environ["SteamAppId"] = app
         if wait:
@@ -249,6 +274,7 @@ def launch(verb, path, args):
             os.chdir(directory)
             wait_server(prefix)
             retire(prefix)
+            require(not os.path.lexists(prefix), "Wine prefix still active")
         require(isinstance(code, int), "Invalid Valve launcher status")
         return code if code >= 0 else 128 - code
 
@@ -298,7 +324,7 @@ def check():
             f"Beacon Run did not complete, status {result.returncode}")
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.flush()
-    require(not os.path.lexists(COMPAT / "0/usherb-pe64/pfx"), "Test prefix still present")
+    require(not os.path.lexists("/home/games"), "Steam can see the game profile")
     print("Usherb Steam tool PE64 OK")
 
 
@@ -307,6 +333,18 @@ def main(argv):
             os.environ.get("HOME") == str(HOME) and os.environ.get("TMPDIR") == str(TMP)
             and TMP.samefile("/tmp"), "Use the private Steam desktop session")
     os.umask(0o077)
+    if GAME:
+        require(len(argv) >= 4 and argv[0] == "--isolated-game" and
+                re.fullmatch(r"[0-9]{1,20}", argv[1]) and
+                argv[2] in ("run", "waitforexitandrun") and
+                Path(argv[3]).parent == WINDOWS, "Invalid isolated game handoff")
+        app, verb, program = argv[1:4]
+        require(not os.path.lexists("/home/steam"), "Game can see the client profile")
+        os.environ.update(STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
+                          STEAM_COMPAT_DATA_PATH=str(COMPAT / app))
+        if app != "0":
+            os.environ["SteamAppId"] = app
+        return launch(verb, Path(program), argv[4:])
     if argv == ["--install"]:
         install()
         print("Usherb PE64 descriptor installed. Restart Steam to rescan custom tools.")

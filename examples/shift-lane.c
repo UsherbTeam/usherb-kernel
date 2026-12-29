@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Native Linux build of Shift Lane for an ordinary X11 display. No
-   VMware ioctl, framebuffer mapping or private input fd in this path.
-   The same binary also runs as a client inside pressure-vessel. */
+/* X11 Shift Lane. Try Usherb's render-only SVGA3D path in the guest,
+   otherwise use system EGL. The same binary runs in pressure-vessel. */
 #define _GNU_SOURCE
 #include "shift_lane.h"
 #include <X11/Xlib.h>
@@ -9,6 +8,15 @@
 #include <X11/keysym.h>
 #include <string.h>
 #include <sys/mman.h>
+#include "shift_lane_svga.h"
+
+static int paint(Display *d, Window w, EGLDisplay display, EGLSurface surface, int check)
+{
+    if (lane_device.fd < 0) return game_paint(display, surface, check);
+    if (lane_device_paint(d, w)) return 1;
+    fputs("Shift Lane SVGA3D frame or readback failed\n", stderr);
+    return 0;
+}
 
 static int press(int key)
 {
@@ -66,7 +74,7 @@ static int play(Display *d, Window w, EGLDisplay display, EGLSurface surface, At
             while (now - last >= 10) { game_step(); last += 10; }
             redraw = 1;
         }
-        if (redraw && !game_paint(display, surface, 0)) return 1;
+        if (redraw && !paint(d, w, display, surface, 0)) return 1;
         if (XPending(d)) continue;
         long remaining = last + 40 - game_ms();
         int delay = race.mode != GAME_RUN ? -1 : remaining > 0 ? (int)remaining : 0;
@@ -76,7 +84,7 @@ static int play(Display *d, Window w, EGLDisplay display, EGLSurface surface, At
     }
 }
 
-/* Verify the actual X window, not just the GL back buffer. Check the
+/* Verify the actual X window after presentation. Check the
    texture stripes and whether the title/pause overlay is on the road. */
 static int shown(Display *d, Window w, int overlay)
 {
@@ -100,11 +108,12 @@ static int verify(Display *d, Window w, EGLDisplay display, EGLSurface surface)
     press(KEY_LEFT);
     for (int i = 0; i < 180; ++i) game_step();
     if (race.mode != GAME_RUN || race.score != 1 || race.lane != -1 ||
-        !game_paint(display, surface, 1) || !shown(d, w, 0)) return 1;
+        !paint(d, w, display, surface, 1) || !shown(d, w, 0)) return 1;
     press(KEY_SPACE);
-    if (race.mode != GAME_PAUSE || !game_paint(display, surface, 1) || !shown(d, w, 1))
+    if (race.mode != GAME_PAUSE || !paint(d, w, display, surface, 1) || !shown(d, w, 1))
         return 1;
-    puts("Shift Lane GLES2 X11 title, gate and pause pixels OK");
+    puts(lane_device.fd >= 0 ? "Shift Lane SVGA3D X11 title, gate and pause pixels OK" :
+                                "Shift Lane GLES2 X11 title, gate and pause pixels OK");
     return 0;
 }
 
@@ -114,14 +123,19 @@ static Window open_window(Display *d, EGLDisplay display, EGLConfig *config,
     const EGLint request[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE};
-    EGLConfig choices[128];
-    EGLint count;
-    if (!eglChooseConfig(display, request, choices, 128, &count)) return None;
+    EGLConfig choices[128] = {0};
+    EGLint count = 1;
+    if (display != EGL_NO_DISPLAY &&
+        !eglChooseConfig(display, request, choices, 128, &count)) return None;
     Window root = DefaultRootWindow(d);
     for (int i = 0; i < count; ++i) {
-        EGLint id;
-        if (!eglGetConfigAttrib(display, choices[i], EGL_NATIVE_VISUAL_ID, &id) || !id) continue;
-        XVisualInfo match = {.screen = DefaultScreen(d), .visualid = (VisualID)id};
+        VisualID visual = XVisualIDFromVisual(DefaultVisual(d, DefaultScreen(d)));
+        if (display != EGL_NO_DISPLAY) {
+            EGLint id;
+            if (!eglGetConfigAttrib(display, choices[i], EGL_NATIVE_VISUAL_ID, &id) || !id) continue;
+            visual = (VisualID)id;
+        }
+        XVisualInfo match = {.screen = DefaultScreen(d), .visualid = visual};
         int n;
         XVisualInfo *v = XGetVisualInfo(d, VisualScreenMask | VisualIDMask, &match, &n);
         if (!v) continue;
@@ -151,7 +165,8 @@ static Window open_window(Display *d, EGLDisplay display, EGLConfig *config,
 
 int main(int argc, char **argv)
 {
-    int probe = argc == 2 && !strcmp(argv[1], "--verify");
+    int require_svga = argc == 2 && !strcmp(argv[1], "--verify-svga");
+    int probe = require_svga || (argc == 2 && !strcmp(argv[1], "--verify"));
     int runtime = argc == 2 && !strcmp(argv[1], "--steamrt");
     if (argc != 1 && !probe && !runtime) return 2;
     if (runtime) {
@@ -182,7 +197,7 @@ int main(int argc, char **argv)
         }
         puts("Shift Lane X11 display page resident");
     }
-    EGLDisplay display = eglGetDisplay((EGLNativeDisplayType)d);
+    EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
     EGLConfig config = NULL;
@@ -191,35 +206,63 @@ int main(int argc, char **argv)
     Colormap palette = None;
     const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     int result = 1;
-    const char *stage = "EGL display detection";
-    if (display == EGL_NO_DISPLAY) goto out;
-    stage = "EGL initialization";
-    if (!eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) goto out;
+    const char *stage = "SVGA3D render node";
+    int direct = lane_device_probe();
+    if (direct < 0) goto out;
+    if (!direct) {
+        if (require_svga) {
+            puts("Shift Lane SVGA3D unavailable");
+            result = 77;
+            goto out;
+        }
+        stage = "EGL display detection";
+        display = eglGetDisplay((EGLNativeDisplayType)d);
+        if (display == EGL_NO_DISPLAY) goto out;
+        stage = "EGL initialization";
+        if (!eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) goto out;
+    }
     stage = "visual selection";
     w = open_window(d, display, &config, &palette, &close);
     if (!w) goto out;
     XWindowAttributes attr;
     if (!XGetWindowAttributes(d, w, &attr) || attr.map_state != IsViewable) goto out;
     XSetInputFocus(d, w, RevertToParent, CurrentTime);
-    stage = "window surface";
-    surface = eglCreateWindowSurface(display, config, (EGLNativeWindowType)w, NULL);
-    if (surface == EGL_NO_SURFACE) goto out;
-    stage = "GLES2 context";
-    context = eglCreateContext(display, config, EGL_NO_CONTEXT, version);
-    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) goto out;
-    const GLubyte *renderer = glGetString(GL_RENDERER);
-    if (!renderer) goto out;
-    printf("Shift Lane GLES2 renderer %.128s\n", (const char *)renderer);
-    glDisable(GL_DITHER);
     game_reset(GAME_TITLE);
-    stage = "GLES2 initialization";
-    if (!game_init()) goto out;
-    stage = "first frame";
-    if (!game_paint(display, surface, 1)) goto out;
+    if (direct) {
+        stage = "SVGA3D XImage";
+        if (!lane_device_window(d, w, &attr)) goto out;
+        stage = "SVGA3D texture and X11 readback";
+        if (!paint(d, w, display, surface, 1) || !shown(d, w, 1)) goto out;
+        printf("Shift Lane SVGA3D X11 readback OK fence=%u\n", lane_device.fence);
+    } else {
+        stage = "window surface";
+        surface = eglCreateWindowSurface(display, config, (EGLNativeWindowType)w, NULL);
+        if (surface == EGL_NO_SURFACE) goto out;
+        stage = "GLES2 context";
+        context = eglCreateContext(display, config, EGL_NO_CONTEXT, version);
+        if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) goto out;
+        const GLubyte *renderer = glGetString(GL_RENDERER);
+        if (!renderer) goto out;
+        glDisable(GL_DITHER);
+        stage = "GLES2 initialization";
+        if (!game_init()) goto out;
+        stage = "first frame";
+        if (!paint(d, w, display, surface, 1)) goto out;
+        const char *name = (const char *)renderer;
+        printf("Shift Lane GLES2 renderer %.128s\n", name);
+        if (strstr(name, "softpipe") || strstr(name, "llvmpipe"))
+            puts("Shift Lane X11 Mesa software fallback");
+        else puts("Shift Lane X11 system EGL fallback");
+    }
+    fflush(stdout);
     stage = probe ? "X11 verification" : "game loop";
     result = probe ? verify(d, w, display, surface) : play(d, w, display, surface, close);
 out:
-    if (result) fprintf(stderr, "Shift Lane failed at %s (EGL %#x)\n", stage, eglGetError());
+    if (result == 1) {
+        if (direct) fprintf(stderr, "Shift Lane failed at %s\n", stage);
+        else fprintf(stderr, "Shift Lane failed at %s (EGL %#x)\n", stage, eglGetError());
+    }
+    lane_device_close(d);
     if (display != EGL_NO_DISPLAY) {
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);

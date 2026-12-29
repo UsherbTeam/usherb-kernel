@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Shared game simulation, geometry, controls and texture checks. The
-   VMware adapter and Mesa X11 executable own separate event loops. */
+/* Shared simulation, geometry, controls and texture checks. The desktop
+   and X11 front ends own separate event loops. */
 #ifndef USHERB_SHIFT_LANE_H
 #define USHERB_SHIFT_LANE_H
 #include <EGL/egl.h>
@@ -49,9 +49,8 @@ static const uint8_t game_font[][5] = {
     {3,4,120,4,3},{97,81,73,69,67}
 };
 
-static void game_atlas(void)
+static void game_atlas_pixels(GLubyte data[64][64][4])
 {
-    GLubyte data[64][64][4];
     for (unsigned y = 0; y < 64; ++y) {
         for (unsigned x = 0; x < 64; ++x) {
             unsigned c = 255, u = x % 16;
@@ -71,6 +70,12 @@ static void game_atlas(void)
             data[y][x][3] = 255;
         }
     }
+}
+
+static void game_atlas(void)
+{
+    GLubyte data[64][64][4];
+    game_atlas_pixels(data);
     glGenTextures(1, &game_texture);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, game_texture);
@@ -91,6 +96,8 @@ static GLuint game_shader(GLenum type, const char *src)
     glGetShaderiv(id, GL_COMPILE_STATUS, &ok);
     return ok ? id : 0;
 }
+
+static const float game_background[] = {.055f, .039f, .145f};
 
 static int game_init(void)
 {
@@ -122,7 +129,7 @@ static int game_init(void)
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glViewport(0, 0, DESKTOP_W, DESKTOP_H);
-    glClearColor(.055f, .039f, .145f, 1);
+    glClearColor(game_background[0], game_background[1], game_background[2], 1);
     return !glGetError();
 }
 
@@ -180,13 +187,14 @@ static void game_box(float x, float y, float z, float w, float h, float length,
     }
 }
 
-static void game_scene(void)
+/* Camera faces +Z. Clip w = z, near = 1, far = 80. Depth is shared
+   by road, vehicles and barriers, independent of submission order. */
+static const float game_lens[] = {.96f,0,0,0, 0,1.28f,0,0, 0,.20f,81.f/79,1,
+                                  0,-2.944f,-160.f/79,0};
+static const float game_ortho[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-1,1};
+
+static void game_scene_mesh(void)
 {
-    /* Camera faces +Z. Clip w = z, near = 1, far = 80. Depth is shared
-       by road, vehicles and barriers, independent of submission order. */
-    const float lens[] = {.96f,0,0,0, 0,1.28f,0,0, 0,.20f,81.f/79,1,
-                          0,-2.944f,-160.f/79,0};
-    glUniformMatrix4fv(game_matrix, 1, GL_FALSE, lens);
     game_quad(POINT(-68,40,64), POINT(68,40,64), POINT(68,-6,64), POINT(-68,-6,64),
               SOLID_TILE, 0x130f3d, 0xd74581);
     for (int i = 0; i < 18; ++i) {
@@ -220,13 +228,17 @@ static void game_scene(void)
     game_box(x,.53f,3.92f,.84f,.30f,.84f,SOLID_TILE,0x2d1f6b);
     game_rect(x-.51f,.41f,.34f,-.09f,3.54f,SOLID_TILE,0xff4c83);
     game_rect(x+.17f,.41f,.34f,-.09f,3.54f,SOLID_TILE,0xff4c83);
+}
+
+static void game_scene(void)
+{
+    glUniformMatrix4fv(game_matrix, 1, GL_FALSE, game_lens);
+    game_scene_mesh();
     glDrawArrays(GL_TRIANGLES, 0, game_count);
 }
 
-static void game_hud(void)
+static void game_hud_mesh(void)
 {
-    const float ortho[] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-1,1};
-    glUniformMatrix4fv(game_matrix, 1, GL_FALSE, ortho);
     unsigned start = game_count;
     game_rect(16,12,262,48,0,SOLID_TILE,0x0d102c);
     game_rect(24,20,32,32,0,STRIPE_TILE,0xffffff);
@@ -249,6 +261,13 @@ static void game_hud(void)
         game_mesh[i].p.x = game_mesh[i].p.x / 400 - 1;
         game_mesh[i].p.y = 1 - game_mesh[i].p.y / 300;
     }
+}
+
+static void game_hud(void)
+{
+    unsigned start = game_count;
+    glUniformMatrix4fv(game_matrix, 1, GL_FALSE, game_ortho);
+    game_hud_mesh();
     glDrawArrays(GL_TRIANGLES, start, game_count - start);
 }
 #undef POINT

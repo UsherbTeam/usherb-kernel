@@ -77,6 +77,8 @@ def check(session, home, presented, close_client):
                 log.extend(data)
         if Path("trace.bin").stat().st_size:
             raise AssertionError("Unexpected kernel diagnostics on release boot")
+        if os.environ.get("USHERB_WINE_TEST") == "1" and b"Steam PE64 descriptor verified" not in log:
+            raise AssertionError("Compatibility tool registration missing on the release kernel")
         if not (b"Steam updated client reused from Home, SHA256 OK" in log and
                 b"Starting Valve client on Usherb" in log and b"Valve package SHA256 OK" not in log and
                 b"X11 anonymous setup refused" in log and

@@ -94,13 +94,17 @@ int process_uid_at(unsigned slot)
     return desktop_user[tasks[slot].leader] ? DESKTOP_UID : 0;
 }
 int process_uid(void) { return process_uid_at(active); }
-enum { DESKTOP_APP = 1, PRIVATE_APP, LOCAL_CONSOLE, STEAM_APP, PRIVATE_STEAM };
-static int steam_at(unsigned i) { return desktop_user[tasks[i].leader] >= STEAM_APP; }
-int process_steam(void) { return steam_at(active); }
+enum { DESKTOP_APP = 1, PRIVATE_APP, LOCAL_CONSOLE, STEAM_APP, PRIVATE_STEAM, PRIVATE_GAME };
+static int domain_at(unsigned i)
+{
+    unsigned kind = desktop_user[tasks[i].leader];
+    return kind == PRIVATE_GAME ? DOMAIN_GAME : kind >= STEAM_APP ? DOMAIN_STEAM : DOMAIN_USER;
+}
+int process_domain(void) { return domain_at(active); }
 int process_private_tmp(void)
 {
     unsigned kind = desktop_user[current.leader];
-    return kind == PRIVATE_APP || kind == PRIVATE_STEAM;
+    return kind == PRIVATE_APP || kind == PRIVATE_STEAM || kind == PRIVATE_GAME;
 }
 int process_console_user(void) { return desktop_user[current.leader] == LOCAL_CONSOLE; }
 
@@ -108,7 +112,7 @@ int process_console_user(void) { return desktop_user[current.leader] == LOCAL_CO
    nor an ordinary app can control the seat or an unrelated Steam client. */
 int process_peer(unsigned slot)
 {
-    return process_uid_at(slot) == process_uid() && steam_at(slot) == process_steam() &&
+    return process_uid_at(slot) == process_uid() && domain_at(slot) == process_domain() &&
            (desktop_user[tasks[slot].leader] == LOCAL_CONSOLE) == process_console_user();
 }
 int process_permits(unsigned slot)
@@ -144,30 +148,34 @@ static int has_siblings(void)
 #include "pidns.inc"
 #include "priority.inc"
 
-static long enter_desktop(int surface, int input, int console, int steam)
+static long enter_desktop(int surface, int input, int console, int domain)
 {
     /* A vfork child still sees its parent's VM until the first exec. A
      * session may not keep privileged children, shared pages or open files. */
     /* A console session may drop its device rights through the same
        sanitized handoff. No non-root caller may acquire them. */
-    if (!active || process_mntns() ||
-        (process_uid() && (console || !process_console_user()))) return -1;
+    if (!active || process_mntns()) return -1;
+    if (domain == DOMAIN_GAME) {
+        if (!process_steam() || !process_private_tmp()) return -1;
+    } else if (process_uid() && (console || !process_console_user())) return -1;
     if (active != current.leader || has_siblings() || !runtime_private_vm()) return -16;
     for (unsigned i = 1; i < SLOTS; ++i)
         if (tasks[i].state != FREE && tasks[i].leader == i && tasks[i].parent == active)
             return -16;
-    if (steam) {
+    if (domain) {
         /* Do not transfer a namespace owner's authority or race a second
            updater against the same persistent profile. Live orphans count. */
         if (credentials[active].ns || pid_ns[active] || process_netns()) return -1;
         for (unsigned i = 1; i < task_end; ++i)
-            if (group_live(i) && steam_at(i)) return -16;
+            if (group_live(i) && (domain_at(i) == DOMAIN_GAME ||
+                (domain == DOMAIN_STEAM && domain_at(i) == DOMAIN_STEAM))) return -16;
     }
-    int rc = vfs_enter_desktop(surface, input, console, steam);
+    int rc = vfs_enter_desktop(surface, input, console, domain);
     if (rc < 0) return rc;
     runtime_unmap_shared();
-    if (!process_uid() || steam) runtime_set_dumpable(0);
-    desktop_user[active] = console ? LOCAL_CONSOLE : steam ? STEAM_APP : DESKTOP_APP;
+    if (!process_uid() || domain) runtime_set_dumpable(0);
+    desktop_user[active] = domain == DOMAIN_GAME ? PRIVATE_GAME : domain == DOMAIN_STEAM ?
+                           STEAM_APP : console ? LOCAL_CONSOLE : DESKTOP_APP;
     protection[active].signal = 0;
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
     return 0;
@@ -1347,9 +1355,11 @@ static long invoke(struct regs *r)
         /* A pre-existing unmarked path cannot become a session root. */
         rc = home_session_dir(profile_run(), 1);
         if (rc) return rc;
-        desktop_user[current.leader] = process_steam() ? PRIVATE_STEAM : PRIVATE_APP;
+        if (!process_game()) desktop_user[current.leader] = process_steam() ? PRIVATE_STEAM : PRIVATE_APP;
         return 0;
     case USHERB_IS_STEAM: return process_steam();
+    case USHERB_IS_GAME: return process_game();
+    case USHERB_ENTER_GAME: return enter_desktop(-1, -1, 0, DOMAIN_GAME);
     case USHERB_STEAMRT_INSTALLED: {
         /* One bit for the F3 menu. No dirfd, arbitrary path or contents. */
         if (process_uid() && !process_console_user()) return -1;
@@ -1360,11 +1370,12 @@ static long invoke(struct regs *r)
     }
     case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0, 0);
     case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1, 0);
-    case USHERB_ENTER_STEAM: return enter_desktop(-1, -1, 0, 1);
+    case USHERB_ENTER_STEAM: return enter_desktop(-1, -1, 0, DOMAIN_STEAM);
     case USHERB_ENTER_STEAM_WINDOW:
     case USHERB_ENTER_WINDOW:
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
-        return enter_desktop((int)a, (int)b, 0, nr == USHERB_ENTER_STEAM_WINDOW);
+        return enter_desktop((int)a, (int)b, 0, nr == USHERB_ENTER_STEAM_WINDOW ?
+                             DOMAIN_STEAM : DOMAIN_USER);
 #endif
     case SYS_ONLINE:
 #ifdef NATIVE_DESKTOP
@@ -1811,7 +1822,7 @@ void task_tick(struct regs *r)
 static unsigned name_scope(word addr)
 {
     static const char *const roots[] = {
-        "/home/guest/.local/share/Steam", "/home/guest", "/tmp", "/run/user/1000",
+        STEAM_PROFILE_ROOT, STEAM_HOME, "/tmp", DESKTOP_RUN,
         "/dev/shm", "/dev", "/var/tmp", "/run/host", "/run", "/usr", "/proc", "/sys",
         "/etc", "/var", "/opt"
     };

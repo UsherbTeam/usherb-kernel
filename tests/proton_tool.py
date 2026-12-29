@@ -70,6 +70,17 @@ class CompatibilityTool(unittest.TestCase):
         self.assertEqual(tool.install(), entry)
         self.assertEqual(tool.install(), entry)
         descriptor = tool.CLIENT / "compatibilitytools.d/usherb-pe64.vdf"
+        copy = descriptor.with_suffix(".hardlink")
+        os.link(descriptor, copy)
+        with self.assertRaises(ValueError):
+            tool.install()
+        copy.unlink()
+        descriptor.chmod(0o644)
+        with self.assertRaises(ValueError):
+            tool.install()
+        descriptor.chmod(0o600)
+        self.assertEqual(tool.install(), entry)
+        self.assertFalse(list(descriptor.parent.glob(".pe64-*")))
         descriptor.write_bytes(b"other tool")
         with self.assertRaises(ValueError):
             tool.install()

@@ -425,7 +425,7 @@ static int create_authority(const char *display)
         auth_path[pos++] = X_AUTH_HEX[nonce[i] & 15];
     }
     auth_path[pos] = 0;
-    int fd = open(auth_path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int fd = open(auth_path, X_AUTH_CREATE, 0600);
     if (fd < 0) return -1;
     auth_owner = getpid();
 
@@ -446,9 +446,10 @@ static int create_authority(const char *display)
     n += sizeof name - 1;
     record[n++] = 0;
     record[n++] = COOKIE_BYTES;
-    int ok = !fstat(fd, &st) && x_authority_private(&st) && !st.st_size &&
+    int ok = x_authority_file(fd, 0) &&
              getrandom(record + n, COOKIE_BYTES, 0) == COOKIE_BYTES &&
-             write(fd, record, n + COOKIE_BYTES) == (ssize_t)(n + COOKIE_BYTES);
+             write(fd, record, n + COOKIE_BYTES) == (ssize_t)(n + COOKIE_BYTES) &&
+             x_authority_file(fd, 1);
     explicit_bzero(record, sizeof record);
     if (close(fd) || !ok || unsetenv("XAUTHLOCALHOSTNAME") ||
         setenv("XAUTHORITY", auth_path, 1)) return -1;

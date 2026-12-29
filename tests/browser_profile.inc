@@ -3,14 +3,14 @@
    container. These are isolated test names, never a user's browser data. */
 static void probe_browser_profile(void)
 {
-#define PROFILE "/home/guest/.local/share/Steam/.profile-probe"
+#define PROFILE "/home/steam/.local/share/Steam/.profile-probe"
 #define SHORT_DIR "/tmp/.socket-probe"
 #define SOCK "/SingletonSocket"
 #define COOKIE "/SingletonCookie"
     CHECK(!mkdir(PROFILE, 0700) && !mkdir(SHORT_DIR, 0700));
     CHECK(!symlink("guest-77", PROFILE "/SingletonLock"));
     const char *bad[] = {
-        "/etc/passwd", "/tmp/../home/guest", "/tmp/guest/probe",
+        "/etc/passwd", "/tmp/../home/steam", "/tmp/steam/probe",
         "/tmp/.xdg-runtime/probe", "/tmp/.X11-unix/X0", "/tmp//probe",
         "/tmp/./probe", "/tmp/.socket-probe/../probe", "/run/user/0/probe"
     };

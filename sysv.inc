@@ -48,7 +48,7 @@ _Static_assert(sizeof(struct ipc_perm64) == 48 && sizeof(struct ipc_perm32) == 3
 
 static struct ipc_perm64 ipc_metadata(int id, int key, int uid, int mode)
 {
-    if (uid == STEAM_IPC_OWNER) uid = DESKTOP_UID;
+    uid = ipc_linux_uid(uid);
     unsigned owner = process_map_id(uid, 0), group = process_map_id(uid, 1);
     return (struct ipc_perm64){ .key = key, .uid = owner, .gid = group,
         .cuid = owner, .cgid = group, .mode = mode, .sequence = (unsigned)id >> 10 };

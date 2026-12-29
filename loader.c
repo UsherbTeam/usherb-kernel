@@ -619,11 +619,16 @@ _Noreturn void arch_fault(const uintptr_t *frame, uintptr_t cr2) {
         extern const char *process_path(void);
         console_write("\nUser fault vector="); hex(frame[0]);
         console_write(" pid="); hex(process_id());
-        console_write(" program="); console_write(process_path());
-        console_write(" error="); hex(frame[1]);
-        console_write(" rip="); hex(frame[2]);
-        if (frame[0] == 14) {
-            console_write(" cr2="); hex(cr2);
+#ifndef NATIVE_DIAGNOSTICS
+        if (!process_domain())
+#endif
+        {
+            console_write(" program="); console_write(process_path());
+            console_write(" error="); hex(frame[1]);
+            console_write(" rip="); hex(frame[2]);
+            if (frame[0] == 14) {
+                console_write(" cr2="); hex(cr2);
+            }
         }
 #ifdef NATIVE_DIAGNOSTICS
         extern void runtime_moz_fault(uintptr_t, void (*)(uintptr_t));

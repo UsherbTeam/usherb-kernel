@@ -282,6 +282,29 @@ static size_t hash_program(const char *path, char digest[65])
     return data.n;
 }
 
+/* Run the static system tool before the client can start helpers. Its
+ * profile is the local Steam account, never the installing administrator.
+ * Minimal audit images may omit Wine altogether. */
+static void register_tool(void)
+{
+    char path[] = "/usr/lib/usherb/steam-pe64/proton";
+    if (!exists(path)) return;
+    pid_t parent = getpid(), child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char *args[] = {path, "--install", NULL};
+        char *env[] = {"PATH=/usr/bin:/bin", NULL};
+        bus_guard(parent);
+        execve(path, args, env);
+        _exit(126);
+    }
+    int status;
+    pid_t rc;
+    do rc = waitpid(child, &status, 0); while (rc < 0 && errno == EINTR);
+    CHECK(rc == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("Steam PE64 descriptor verified");
+}
+
 static int launch(char *program, int amd64, int bootstrap, char *bus_env)
 {
     struct desktop_account account;
@@ -318,6 +341,15 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
     CHECK(pid >= 0);
     if (!pid) {
         bus_guard(parent);
+#ifndef NATIVE_DIAGNOSTICS
+        /* A live client may log account details or a sign-in URL. Keep
+         * its text streams out of the system console and VM serial log. */
+        int sink = open("/dev/null", O_RDWR);
+        if (sink < 0) _exit(126);
+        for (int fd = 0; fd <= 2; ++fd)
+            if (dup2(sink, fd) < 0) _exit(126);
+        if (sink > 2) close(sink);
+#endif
         execve(program, args, env);
         perror("steam: execve");
         _exit(126);
@@ -422,6 +454,7 @@ int main(int argc, char **argv)
         CHECK(!lstat("/tmp/dumps", &st) && S_ISDIR(st.st_mode) &&
               st.st_uid == getuid() && !(st.st_mode & 0077));
         layout();
+        register_tool();
         if (exists(EXECUTABLE64) || exists(EXECUTABLE))
             return start(elf_size, elf_digest, 1);
     }

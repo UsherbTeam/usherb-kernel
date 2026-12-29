@@ -15,6 +15,7 @@
 #include "../fb3d.h"
 #include "desktop_surface.h"
 #include "svga_texture.h"
+#include "svga_clip.h"
 
 enum { POSITION = 0, COLOR = 1, UV = 2, BUFFER_LIMIT = 16 };
 static EGLint width, height;
@@ -694,11 +695,6 @@ static int read_vec(unsigned attr, unsigned index, float out[3])
     return 1;
 }
 
-static int clip_fixed(float value)
-{
-    return (int)(value * 65536 + (value < 0 ? -0.5f : 0.5f));
-}
-
 static void draw(GLenum mode, GLint first, GLsizei count, GLenum type, const void *indices)
 {
     if (mode != GL_TRIANGLES) { gl_fail(GL_INVALID_ENUM); return; }
@@ -736,25 +732,12 @@ static void draw(GLenum mode, GLint first, GLsizei count, GLenum type, const voi
             gl_fail(GL_INVALID_OPERATION);
             return;
         }
-        float v[] = {p[0], p[1], p[2], 1};
-        if (g.matrix) {
-            for (unsigned k = 0; k < 4; ++k)
-                v[k] = g.mvp[k] * p[0] + g.mvp[k+4] * p[1] +
-                       g.mvp[k+8] * p[2] + g.mvp[k+12];
-        }
-        /* Convert GLES clip depth [-w,w] to SVGA [0,w]. The device
-           performs the homogeneous divide and interpolates vertex color. */
-        v[2] = g.depth ? (v[2] + v[3]) * 0.5f : 0;
-        for (unsigned k = 0; k < 4; ++k) {
-            if (!(v[k] >= -128 && v[k] <= 128)) { gl_fail(GL_INVALID_VALUE); return; }
-        }
-        if (v[3] < 1.0f/65536) { gl_fail(GL_INVALID_VALUE); return; }
-        uint32_t rgb = 0;
-        for (unsigned k = 0; k < 3; ++k) rgb = (rgb << 8) | (unsigned)(c[k] * 255 + 0.5f);
         unsigned slot = 3 * g.frame.count + i;
-        struct fb3d_clip_vertex vertex = {
-            clip_fixed(v[0]), clip_fixed(v[1]), clip_fixed(v[2]), clip_fixed(v[3]), rgb
-        };
+        struct fb3d_clip_vertex vertex;
+        if (!svga_clip_vertex(&vertex, p, c, g.matrix ? g.mvp : NULL, g.depth)) {
+            gl_fail(GL_INVALID_VALUE);
+            return;
+        }
         if (g.textured) {
             float uv[3];
             if (!read_vec(UV, j, uv)) { gl_fail(GL_INVALID_OPERATION); return; }

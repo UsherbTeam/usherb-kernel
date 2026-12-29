@@ -29,7 +29,7 @@ struct pt_queue {
 };
 struct pt_pair {
     int master, locked, slaves, ever_opened, sid, group, stopped, quoted;
-    unsigned mode; /* permissions of the live devpts slave */
+    unsigned mode, owner; /* permissions and Linux UID of the live slave */
     struct pt_termios term;
     uint16_t winsize[4];
     struct pt_queue input, output;
@@ -58,13 +58,29 @@ static int pt_child(const char *p)
     return !strncmp(p, PTS_DIR "/", sizeof PTS_DIR);
 }
 
+/* Access follows a live endpoint, including dup and fork. A numeric
+   devpts path, the same Unix UID or an unrelated session ID is not a
+   capability. Closing the last fd also drops access on slot reuse. */
+static int pt_holds(int n)
+{
+    if ((unsigned)n >= PT_COUNT || !pt_active(n)) return 0;
+    if (!process_uid()) return 1;
+    if (process_domain() || process_mntns()) return 0;
+    for (int i = 0; i < NFD; ++i) {
+        const struct file *f = current.fd[i].file;
+        if (f && f->kind == TTY_NODE && (f->device == n+1 || f->device == -n-1))
+            return 1;
+    }
+    return 0;
+}
+
 static unsigned pt_device(const char *p)
 {
     if (EQ(p, "/dev/ptmx") || EQ(p, PTS_DIR "/ptmx")) return 0x502;
     if (!pt_child(p)) return 0;
     p += sizeof PTS_DIR;
     unsigned n = (unsigned)(*p - '0');
-    return n < PT_COUNT && !p[1] && pt_active(n) ? 0x8800u + n : 0;
+    return n < PT_COUNT && !p[1] && pt_holds(n) ? 0x8800u + n : 0;
 }
 
 static int pt_fd(const struct file *f)
@@ -86,6 +102,14 @@ static int pt_session(int sid)
     return -1;
 }
 
+/* No physical tty fallback for a graphical application. */
+static int pt_access(const char *path)
+{
+    if (process_mntns() || process_domain()) return 0;
+    if (EQ(path, "/dev/tty")) return pt_holds(pt_session(runtime_sid()));
+    return !!pt_device(path);
+}
+
 static int pt_attach(struct pt_pair *p)
 {
     int sid = runtime_sid();
@@ -101,6 +125,7 @@ static int pt_attach(struct pt_pair *p)
 static int pt_open(int master, int n, unsigned flags)
 {
     if ((flags & 3) == 3 || (flags & DIRECTORY)) return -EINVAL;
+    if (process_mntns() || process_domain() || (!master && !pt_holds(n))) return -EACCES;
     int fd = free_fd(0);
     if (fd < 0) return fd;
     struct file *f = free_file();
@@ -116,6 +141,7 @@ static int pt_open(int master, int n, unsigned flags)
         memset(p, 0, sizeof *p);
         p->master = p->locked = 1;
         p->mode = 0620;
+        p->owner = process_uid();
         p->term = (struct pt_termios){
             0x500, 5, 0xbf, 0x8a3b, 0,
             {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22},

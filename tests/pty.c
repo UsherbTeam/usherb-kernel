@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include "../desktop.h"
 
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "ptytest line %d: %s (errno %d)\n", __LINE__, #test, errno); \
@@ -62,15 +63,37 @@ int main(void)
     const int flags = O_RDWR | O_NOCTTY | O_CLOEXEC;
     int m = posix_openpt(flags | O_NONBLOCK);
     CHECK(m >= 0 && grantpt(m) == 0);
+    if (getuid()) {
+        CHECK(open("/dev/tty", O_RDWR) == -1 && errno == EACCES);
+        CHECK(open("/dev/console", O_RDWR) == -1 && errno == EACCES);
+        CHECK(open("/dev/tty0", O_RDWR) == -1 && errno == EACCES);
+        CHECK(open("/dev/input/event0", O_RDONLY) == -1);
+        CHECK(open("/dev/fb0", O_RDWR) == -1);
+        CHECK(syscall(USHERB_ENTER_STEAM) == -1 && errno == EPERM);
+    }
     char path[64], buf[64];
     CHECK(ptsname_r(m, path, sizeof path) == 0 && !strncmp(path, "/dev/pts/", 9));
     CHECK(open(path, flags) < 0 && errno == EIO);
     CHECK(unlockpt(m) == 0);
+    if (getuid()) {
+        /* Same Linux user, but no remaining evidence of authority over
+           this pair. Do not allow guessing another window's /dev/pts/N. */
+        pid_t sibling = fork();
+        CHECK(sibling >= 0);
+        if (!sibling) {
+            CHECK(!close(m));
+            CHECK(access(path, F_OK) < 0 && open(path, flags) < 0 && chmod(path, 0600) < 0);
+            _exit(0);
+        }
+        int rc;
+        CHECK(waitpid(sibling, &rc, 0) == sibling && WIFEXITED(rc) && !WEXITSTATUS(rc));
+        CHECK(!access(path, R_OK | W_OK));
+    }
     int s = open(path, flags | O_NONBLOCK);
     CHECK(s >= 0 && isatty(s) && isatty(m));
     struct stat st;
     CHECK(stat(path, &st) == 0 && S_ISCHR(st.st_mode));
-    CHECK((st.st_mode & 0777) == 0620);
+    CHECK(st.st_uid == getuid() && (st.st_mode & 0777) == 0620);
     CHECK(chmod(path, st.st_mode & ~(S_IWGRP | S_IWOTH)) == 0);
     CHECK(fstat(s, &st) == 0 && (st.st_mode & 0777) == 0600);
     CHECK(fchmod(s, 0640) == 0 && stat(path, &st) == 0 && (st.st_mode & 0777) == 0640);

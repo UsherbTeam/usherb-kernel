@@ -15,7 +15,7 @@ VALVE_START = re.compile(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(
 
 
 def launch(vm, version, backend):
-    cmd = f"desktopuser /opt/audit/prepare-steam64 {version} {backend}; echo loader-rc=$?"
+    cmd = f"desktopuser --steam /opt/audit/prepare-steam64 {version} {backend}; echo loader-rc=$?"
     out = vm.run(cmd, f"Steam amd64 {version} staged on empty Home, UID 1000", timeout=90)
     if "loader-rc=0" not in out.splitlines() or "not found" in out or "User fault" in out:
         raise AssertionError("Steam amd64 dependency trace failed")

@@ -1,0 +1,144 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Beacon Lights. A MinGW program that paints its own frames with Win32
+ * GDI. A separate Unix observer reads X server pixels and clicks each
+ * illuminated tile. No observer has access to this program's bitmap. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wchar.h>
+
+enum { WIDTH = 320, HEIGHT = 192 };
+static HDC canvas;
+static DWORD *bits;
+static int turn, painted = -1;
+static const COLORREF background = RGB(13, 27, 50);
+static const COLORREF light = RGB(73, 220, 202);
+static const COLORREF caught = RGB(255, 185, 56);
+static const COLORREF waiting = RGB(36, 55, 86);
+
+static void mark(const char *text, DWORD length)
+{
+    DWORD n = 0;
+    if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, length, &n, NULL) || n != length)
+        ExitProcess(90);
+}
+#define MARK(s) mark((s), (DWORD)(sizeof(s) - 1))
+
+static void box(int x, int y, int w, int h, COLORREF color)
+{
+    HBRUSH brush = CreateSolidBrush(color);
+    HGDIOBJ old;
+    if (!brush || !(old = SelectObject(canvas, brush)) ||
+        !PatBlt(canvas, x, y, w, h, PATCOPY) ||
+        !SelectObject(canvas, old) || !DeleteObject(brush)) ExitProcess(91);
+}
+
+static void draw(void)
+{
+    box(0, 0, WIDTH, HEIGHT, background);
+    box(45, 95, 230, 2, waiting);
+    for (int i = 0; i < 3; ++i) {
+        int x = 64 + 96 * i;
+        COLORREF color = i == turn ? light : i < turn ? caught : waiting;
+        box(x - 31, 65, 62, 62, color);
+        box(x - 28, 68, 56, 56, background);
+        for (int k = 0; k < 5; ++k)
+            box(x - 4 - 4*k, 76 + 4*k, 8 + 8*k, 40 - 8*k, color);
+        box(x - 22, 151, 44, 4, i < turn ? caught : waiting);
+        if (GetPixel(canvas, x, 96) != color) ExitProcess(92);
+    }
+    int x = 64 + 96 * turn;
+    if (!BitBlt(canvas, 14, 14, 4, 4, canvas, x - 2, 94, SRCCOPY)) ExitProcess(93);
+    GdiFlush();
+    if (GetPixel(canvas, 15, 15) != light ||
+        (bits[15 * WIDTH + 15] & 0x00ffffff) != 0x49dcca) ExitProcess(94);
+}
+
+static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
+{
+    switch (message) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(window, &ps);
+        if (!dc || !BitBlt(dc, 0, 0, WIDTH, HEIGHT, canvas, 0, 0, SRCCOPY) ||
+            !EndPaint(window, &ps)) ExitProcess(95);
+        GdiFlush();
+        painted = turn;
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        int dx = (int)(short)LOWORD(l) - 64 - turn * 96;
+        int dy = (int)(short)HIWORD(l) - 96;
+        if (painted != turn || dx < -30 || dx > 30 || dy < -30 || dy > 30) return 0;
+        if (++turn == 3) DestroyWindow(window);
+        else {
+            draw();
+            InvalidateRect(window, NULL, FALSE);
+            UpdateWindow(window);
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(window, message, w, l);
+    }
+}
+
+static int play(void)
+{
+    WNDCLASSW cls = {0};
+    cls.hInstance = GetModuleHandleW(NULL);
+    cls.lpfnWndProc = procedure;
+    cls.lpszClassName = L"UsherbBeaconLights";
+    if (!RegisterClassW(&cls)) return 96;
+    HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls.lpszClassName,
+                                  L"Usherb Beacon Lights", WS_POPUP, 80, 60, WIDTH, HEIGHT,
+                                  NULL, NULL, cls.hInstance, NULL);
+    if (!window) return 97;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    UpdateWindow(window);
+    MSG msg;
+    int result;
+    while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (result < 0 || turn != 3 || painted != 2) return 98;
+    MARK("Beacon Lights Win32 three clicks OK\r\n");
+    return 89;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    if (argc != 2) return 99;
+    int window = !wcscmp(argv[1], L"--window");
+    if (!window && wcscmp(argv[1], L"--memory")) return 99;
+    /* This diagnostic prefix has no Explorer. Ask Wine to load its own
+     * display driver explicitly before the first DC selects a driver. */
+    if (window && !LoadLibraryW(L"winex11.drv")) return 100;
+    canvas = CreateCompatibleDC(NULL);
+    if (!canvas) return 101;
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = WIDTH;
+    bmi.bmiHeader.biHeight = -HEIGHT;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *data;
+    HBITMAP image = CreateDIBSection(canvas, &bmi, DIB_RGB_COLORS, &data, NULL, 0);
+    if (!image || !data) return 102;
+    bits = data;
+    HGDIOBJ old = SelectObject(canvas, image);
+    if (!old) return 103;
+    draw();
+    MARK("Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n");
+    int status = window ? play() : 88;
+    if (!SelectObject(canvas, old) || !DeleteObject(image) || !DeleteDC(canvas)) return 104;
+    return status;
+}

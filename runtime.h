@@ -16,14 +16,33 @@ int process_local_pid(int pid);
 int process_global_pid(int pid);
 int process_private_tmp(void);
 int process_console_user(void);
-int process_steam(void);
+enum desktop_domain { DOMAIN_USER, DOMAIN_STEAM, DOMAIN_GAME };
+int process_domain(void);
+static inline int process_steam(void) { return process_domain() == DOMAIN_STEAM; }
+static inline int process_game(void) { return process_domain() == DOMAIN_GAME; }
 int process_permits(unsigned slot);
 int process_peer(unsigned slot);
 /* Internal keys only. Never return one as a Unix UID. */
-static inline int process_ipc_owner(void) { return process_steam() ? STEAM_IPC_OWNER : process_uid(); }
-static inline const char *profile_home(void) { return process_steam() ? STEAM_HOME : DESKTOP_HOME; }
-static inline const char *profile_tmp(void) { return process_steam() ? STEAM_TMP : DESKTOP_TMP; }
-static inline const char *profile_run(void) { return process_steam() ? STEAM_RUN_STORE : DESKTOP_RUN_STORE; }
+static inline int process_ipc_owner(void)
+{
+    return process_game() ? GAME_IPC_OWNER : process_steam() ? STEAM_IPC_OWNER : process_uid();
+}
+static inline int ipc_linux_uid(int owner)
+{
+    return owner == STEAM_IPC_OWNER || owner == GAME_IPC_OWNER ? DESKTOP_UID : owner;
+}
+static inline const char *profile_home(void)
+{
+    return process_game() ? GAME_HOME : process_steam() ? STEAM_HOME : DESKTOP_HOME;
+}
+static inline const char *profile_tmp(void)
+{
+    return process_game() ? GAME_TMP : process_steam() ? STEAM_TMP : DESKTOP_TMP;
+}
+static inline const char *profile_run(void)
+{
+    return process_game() ? GAME_RUN_STORE : process_steam() ? STEAM_RUN_STORE : DESKTOP_RUN_STORE;
+}
 enum userns_field { NS_UID_MAP = 1, NS_GID_MAP, NS_SETGROUPS };
 unsigned long process_userns(unsigned slot);
 unsigned process_mntns(void);
@@ -76,7 +95,7 @@ int runtime_move_shared(int id, unsigned aliases, unsigned long from,
 int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
 long task_linger(unsigned long key, unsigned long ms);
-int vfs_enter_desktop(int surface, int input, int console, int steam);
+int vfs_enter_desktop(int surface, int input, int console, int domain);
 /* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {
     int signo, error, code, padding;

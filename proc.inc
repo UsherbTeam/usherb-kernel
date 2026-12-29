@@ -709,6 +709,7 @@ static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
             "Home /home usherb rw,nosuid,nodev 0 0\n");
         if (detailed) {
             p = proc_text(p, !process_private_tmp() ? "4 1 0:8 /tmp" :
+                               process_game() ? "4 1 0:8 " GAME_TMP :
                                process_steam() ? "4 1 0:8 " STEAM_TMP : "4 1 0:8 " DESKTOP_TMP);
             p = proc_text(p, " /tmp rw,nosuid,nodev - usherb Home rw\n");
         } else p = proc_text(p, "Home /tmp usherb rw,nosuid,nodev 0 0\n");

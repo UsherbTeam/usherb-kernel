@@ -16,6 +16,8 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -l
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-window.c examples/svga_egl.c -lm -o build/svga-window
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-game.c examples/svga_egl.c -lm -o build/svga-game
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/shift-lane.c -o build/shift-lane -lEGL -lGLESv2 -lX11 -lm
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/shift_lane_svga.c -o build/shift-lane-svga-test -lEGL -lGLESv2 -lX11 -lm
+python3 tests/shift_lane_x11.py
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/vkcheck.c -o build/vkcheck -lvulkan -lX11
 # Use the i386 runtime SONAME. Only headers from libvulkan-dev:amd64 are needed.
 gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie examples/vkcheck.c -o build/vkcheck32 \
@@ -23,10 +25,10 @@ gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie examples/vkcheck.c -o build/vkchec
 gcc -O2 -Wall -Wextra tests/svga_gl.c -lm -o build/svga-gl-test
 ./build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest --icon build/steam.png
-gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
-gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 xflags=()
 if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 ]]; then xflags+=(-DNATIVE_DIAGNOSTICS); fi
+gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
+gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then
   xflags+=(-DUSHERB_SRT_AUDIT)
   gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_home.c -o build/steam-home

@@ -108,6 +108,7 @@ struct shared_file {
     size_t length;
 #ifdef NATIVE_DESKTOP
     unsigned long sequence;
+    uint64_t xauth_owner; /* generation of the X server supervisor, or zero */
     int home_node; /* shared Home extent, zero for anonymous */
     unsigned home_writers;
     size_t home_valid; /* bytes in this extent before the real EOF */
@@ -288,6 +289,10 @@ int vfs_shm_get(int fd, unsigned long *physical, unsigned long *length)
 {
     struct file *f = get(fd);
     if (!f || f->kind != SHM_NODE || (f->flags & PATH_ONLY) || (f->flags & 3) == 1) return -1;
+#ifdef NATIVE_DESKTOP
+    /* Revocation must be able to scrub and free even a still-open record. */
+    if (ipc->shared[f->shm].xauth_owner) return -1;
+#endif
     if (physical) *physical = shm_address(f->shm);
     if (length) *length = ipc->shared[f->shm].length;
     return f->shm;
@@ -530,6 +535,9 @@ static int shm_resize_bounded(struct file *f, size_t length, size_t limit)
     if (f->kind != SHM_NODE || !(f->flags & 3) || (long)length < 0) return -EINVAL;
     if (length > limit || length > SHM_BYTES) return -EFBIG;
     struct shared_file *m = &ipc->shared[f->shm];
+#ifdef NATIVE_DESKTOP
+    if (m->xauth_owner && length > SHM_PAGE) return -EFBIG;
+#endif
     if (m->length == length) return 0;
     if (m->seals & (length < m->length ? 2 : 4)) return -EPERM;
     if (length < m->length) {
@@ -954,6 +962,10 @@ static long shm_io(struct file *f, char *buf, size_t count, int writing)
         if (pos + count > m->length) TRY(shm_resize(f, pos + count));
         /* Growth may have moved the extent into a different gap. */
         memmove((char *)shm_address(f->shm) + pos, buf, count);
+#ifdef NATIVE_DESKTOP
+        /* Xauthority is one small record, published with a single write. */
+        if (m->xauth_owner && count) m->seals |= 2 | 4 | 8; /* shrink, grow, write */
+#endif
     } else {
         if (pos >= m->length) return 0;
         if (count > m->length - pos) count = m->length - pos;
@@ -1209,6 +1221,11 @@ static int socket_path(unsigned long addr, unsigned len, struct unix_key *key,
     while (n < sizeof un.sun_path && un.sun_path[n]) ++n;
     if (n == sizeof un.sun_path) return -ENAMETOOLONG;
     TRY(resolve_socket(un.sun_path, backing, binding));
+#ifdef NATIVE_DESKTOP
+    /* A reserved Xauthority name cannot double as an AF_UNIX endpoint. */
+    TRY(xauth_path(backing));
+    if (*backing != '/') return -EACCES;
+#endif
     key->len = n + 1;
     memcpy(key->path, un.sun_path, n + 1);
     return 0;
@@ -1484,6 +1501,9 @@ static int collect_rights(const struct message_io *io, struct rights *r)
                 memcpy(&fd, p + header + i, sizeof fd);
                 struct file *f = get(fd);
                 if (!f) return -EBADF;
+#ifdef NATIVE_DESKTOP
+                if (f->kind == SHM_NODE && ipc->shared[f->shm].xauth_owner) return -EACCES;
+#endif
                 if (f->kind == EPOLL_NODE ||
                     (f->kind == SOCKET_NODE && f->socket->state != CONNECTED))
                     return -EOPNOTSUPP;

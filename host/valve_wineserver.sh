@@ -8,6 +8,8 @@ export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_ALLOW_PROTOCOL=https
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 readonly proton=e78e12322b45bb31e95420a98d41e9aa13c2c07f
+readonly gdi=${USHERB_WINE_GDI:-0}
+[[ $gdi == 0 || $gdi == 1 ]]
 readonly here="$PWD"
 readonly target="$here/build/valve-wine"
 readonly sources="$here/build/valve-wine-source.tar.gz"
@@ -98,11 +100,15 @@ Usherb change (2026-12-29): dlls/ntdll/unix/virtual.c, Win64 low reservation bou
 Build script: host/valve_wineserver.sh
 EOF
 
+if [[ $gdi == 1 ]]; then
+    echo 'Diagnostic build: USHERB_WINE_GDI=1, Wine GDI and X11 components for Beacon Lights.' >>result/SOURCE
+fi
+
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
 cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py} source/host/
-cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,proton_tool.py} source/tests/
+cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,valve_wine_gdi.c,proton_tool.py} source/tests/
 cp "$here/examples/"{proton_entry.c,proton_steam.py,proton_check.py} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 cp "$here/desktop.h" source/
@@ -125,13 +131,24 @@ autoheader
 autoconf
 # Use Wine's own build rules for the Wine/Unix and NT/PE halves, never the
 # runner's Wine installation. x86_64 PE cross compilation is mandatory.
+graphics=(--without-x)
+if [[ $gdi == 1 ]]; then
+    graphics=(--with-x --without-opengl)
+fi
 CC=gcc CFLAGS="-O2 -g1 -ffile-prefix-map=$PWD=/usr/src/valve-wine" x86_64_CC=x86_64-w64-mingw32-gcc \
     ./configure --prefix=/usr --libdir=/usr/lib --enable-win64 \
-    --enable-archs=x86_64 --disable-tests --without-x --without-freetype \
+    --enable-archs=x86_64 --disable-tests "${graphics[@]}" --without-freetype \
     --without-vulkan --without-hwloc --without-unwind \
     > ../configure.log 2>&1 || { tail -100 ../configure.log >&2; exit 1; }
 dlls=(ntdll kernelbase kernel32 apisetschema msvcrt)
 targets=(server/wineserver loader/wine dlls/ntdll/ntdll.so)
+extra=()
+if [[ $gdi == 1 ]]; then
+    dlls+=(ucrtbase sechost advapi32 win32u user32 gdi32 imm32 rpcrt4 combase coml2 ole32)
+    targets+=(dlls/win32u/win32u.so dlls/winex11.drv/winex11.so
+              dlls/winex11.drv/x86_64-windows/winex11.drv)
+    extra=(win32u.so winex11.so winex11.drv winegditest)
+fi
 for name in "${dlls[@]}"; do
     targets+=("dlls/$name/x86_64-windows/$name.dll")
 done
@@ -145,7 +162,7 @@ done
 for name in "${dlls[@]}"; do
     install -m 0644 "dlls/$name/x86_64-windows/$name.dll" ../result/
 done
-install -m 0644 nls/{locale,normnfc,c_1252,c_437,sortdefault}.nls ../result/
+install -m 0644 nls/{locale,normnfc,c_1252,c_437,c_20127,sortdefault}.nls ../result/
 
 # The two freestanding console programs import only kernel32.
 for sample in hello beacon; do
@@ -162,6 +179,18 @@ x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
     "$here/tests/wine_argv.c" -o ../result/argv.exe
 x86_64-w64-mingw32-objdump -p ../result/argv.exe > ../argv.imports
 test "$(awk '/DLL Name:/ {print toupper($3)}' ../argv.imports | sort -u)" = $'KERNEL32.DLL\nMSVCRT.DLL'
+if [[ $gdi == 1 ]]; then
+    install -m 0755 dlls/win32u/win32u.so dlls/winex11.drv/winex11.so ../result/
+    install -m 0644 dlls/winex11.drv/x86_64-windows/winex11.drv ../result/
+    x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
+        -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
+        "$here/tests/wine_gdi.c" -lgdi32 -luser32 -o ../result/gdi.exe
+    x86_64-w64-mingw32-objdump -p ../result/gdi.exe > ../gdi.imports
+    test "$(awk '/DLL Name:/ {print toupper($3)}' ../gdi.imports | sort -u)" = \
+        $'GDI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL\nUSER32.DLL'
+    gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--build-id=none \
+        "$here/tests/valve_wine_gdi.c" -o ../result/winegditest -lX11 -lXtst
+fi
 for module in ../result/*.dll ../result/*.exe; do
     x86_64-w64-mingw32-objdump -f "$module" | grep -q 'file format pei-x86-64'
 done
@@ -178,14 +207,19 @@ gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
     -o ../result/wineservertest
 gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
     "$here/tests/valve_wine_pe.c" -o ../result/winepetest
-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--build-id=none \
+# Enter the game profile before processing a client-supplied loader environment.
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -fno-pie -no-pie -Wl,--build-id=none \
     "$here/examples/proton_entry.c" -o ../result/steamproton
 cd ../result
-sha256sum wine wineserver winepetest wineservertest steamproton ntdll.so *.dll *.nls *.exe >> SOURCE
+sha256sum wine wineserver winepetest wineservertest steamproton ntdll.so *.dll *.nls *.exe "${extra[@]}" >> SOURCE
 cat SOURCE
 mkdir -p "$target"
 install -m 0644 LICENSE COPYING.LIB AUTHORS SOURCE *.nls *.dll *.exe "$target/"
 install -m 0755 wine wineserver winepetest wineservertest steamproton ntdll.so "$target/"
+if [[ $gdi == 1 ]]; then
+    install -m 0755 win32u.so winex11.so winegditest "$target/"
+    install -m 0644 winex11.drv "$target/"
+fi
 install -m 0644 ../source.tar.gz "$sources"
 cd "$here"
 python3 -B tests/proton_tool.py

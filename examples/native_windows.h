@@ -54,10 +54,12 @@ static size_t native_window_bytes(int i)
 static int linux_open(int i)
 {
     struct native_window *w = &native[i];
-    /* MFD_NOEXEC_SEAL for all channels crossing the UID 1000 boundary. */
+    /* MFD_NOEXEC_SEAL for every channel handed to a restricted client. */
     int svga_client = i == NATIVE_SVGA || i == NATIVE_GAME;
     int guest = native_xwindow(i) || svga_client;
-    int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING | (guest ? 8 : 0));
+    int restrict_client = !guest && getuid() == DESKTOP_UID;
+    int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING |
+                          ((guest || restrict_client) ? 8 : 0));
     size_t bytes = native_window_bytes(i);
     int input[2] = {-1, -1};
     struct desktop_surface *surface = MAP_FAILED;
@@ -81,6 +83,19 @@ static int linux_open(int i)
             char *argv[] = {i == NATIVE_GAME ? "svga-game" : "svga-window", NULL};
             execve(i == NATIVE_GAME ? "/usr/bin/svga-game" : "/usr/bin/svga-window", argv, env);
             _exit(127);
+        }
+        if (restrict_client) {
+            /* The ordinary user's compositor owns console device access.
+             * Drop it before Qt, Konsole, Firefox or a Wayland launcher
+             * runs. Keep the existing Qt paths and authenticated D-Bus
+             * session. The kernel replaces descriptors and the cwd. */
+            if (syscall(USHERB_ENTER_WINDOW, fd, input[0]) ||
+                syscall(USHERB_PRIVATE_TMP) ||
+                setenv("HOME", DESKTOP_HOME, 1) ||
+                setenv("TMPDIR", DESKTOP_TMP, 1) ||
+                setenv("XDG_RUNTIME_DIR", DESKTOP_TMP, 1)) _exit(126);
+            fd = 3;
+            input[0] = 4;
         }
         if (inherit_channel(fd, DESKTOP_SURFACE_FD) ||
             inherit_channel(input[0], DESKTOP_INPUT_FD)) _exit(126);

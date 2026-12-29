@@ -3,7 +3,9 @@
  * its client. Do not mix the client's runtime linker or Wine session
  * with the system Python, Proton and Wine binaries. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -18,17 +20,34 @@ int main(int argc, char **argv)
         fputs("Usherb PE64 requires the private Steam desktop session.\n", stderr);
         return 126;
     }
+    /* The first pass resolves a specific approved PE in the library.
+       The second runs a fresh interpreter after the irrevocable game
+       handoff. Do not retain client-side file descriptors or credentials. */
+    int game = argc > 1 && !strcmp(argv[1], "--isolated-game");
+    if (game) {
+        if (syscall(USHERB_ENTER_GAME) || syscall(USHERB_IS_GAME) != 1 ||
+            syscall(USHERB_IS_STEAM) != 0 || syscall(USHERB_PRIVATE_TMP)) {
+            perror("Usherb PE64 game profile");
+            return 126;
+        }
+        struct stat st;
+        if (!stat(STEAM_HOME, &st) || errno != EACCES ||
+            !stat(DESKTOP_HOME, &st) || errno != EACCES) {
+            fputs("Usherb PE64 unexpected home access\n", stderr);
+            return 126;
+        }
+    }
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("Usherb PE64 subreaper");
         return 126;
     }
     umask(0077);
     /* All entries refer to the initial execve environment on the stack. */
-    const char *data = getenv("STEAM_COMPAT_DATA_PATH");
-    const char *client = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
-    const char *app = getenv("SteamAppId");
-    if (clearenv() || setenv("HOME", STEAM_HOME, 1) ||
-        setenv("TMPDIR", STEAM_TMP, 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
+    const char *data = game ? NULL : getenv("STEAM_COMPAT_DATA_PATH");
+    const char *client = game ? NULL : getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
+    const char *app = game ? NULL : getenv("SteamAppId");
+    if (clearenv() || setenv("HOME", game ? GAME_HOME : STEAM_HOME, 1) ||
+        setenv("TMPDIR", game ? GAME_TMP : STEAM_TMP, 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
         setenv("LC_ALL", "en_US.UTF-8", 1) || setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
         (data && setenv("STEAM_COMPAT_DATA_PATH", data, 1)) ||
         (client && setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", client, 1)) ||
