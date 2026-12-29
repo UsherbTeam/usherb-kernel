@@ -23,6 +23,8 @@ def main(build, tests):
     def check(exe, mode, rc, marker, count=0):
         args = [str(exe)]
         env = dict(base, USHERB_MESA_TEST=mode)
+        if mode == "mixed-depth":
+            args.append("--mixed-depth")
         if mode == "nonlinear":
             args.append("--nonlinear")
         if mode == "software":
@@ -44,14 +46,15 @@ def main(build, tests):
                                                "mesa svga3d glsl", "mesa device submit")):
             raise RuntimeError("Unexpected fallback or device claim from model")
         completed = re.findall(r"Usherb Mesa model submit triangles=(\d+) fence=(\d+)", p.stdout)
-        if count == 3 and not all(re.search(fr"VGPU9 indexed width={width} length={size}\b", p.stdout)
+        if mode == "valid" and not all(re.search(fr"VGPU9 indexed width={width} length={size}\b", p.stdout)
                                   for width, size in ((2, 3), (4, 6))):
             raise RuntimeError("Both index widths must reach the driver")
-        if completed != [("1", "1"), ("1", "2"), ("2", "3")][:count]:
+        if completed != [(str(n), str(i+1)) for i, n in enumerate((1, 1, 2, 1, 2, 3)[:count])]:
             raise RuntimeError(f"Incorrect number or order of model submissions {completed!r}")
 
     for exe in tests:
-        check(exe, "valid", 0, "Mesa host ioctl model GLSL VBO FBO glReadPixels OK", 3)
+        check(exe, "valid", 0, "Mesa host ioctl model GLSL VBO FBO glReadPixels OK", 6)
+        check(exe, "mixed-depth", 1, "rejected mixed depth modes", 4)
         for mode in ("absent", "sm2", "query-fence", "software"):
             check(exe, mode, 77, "private EGL initialization unavailable")
         check(exe, "nonlinear", 1, "rejected fragment shader")

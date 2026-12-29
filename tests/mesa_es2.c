@@ -67,7 +67,8 @@ static void pixel(const uint8_t *image, int x, int y, int r, int g, int b, int t
 int main(int argc, char **argv)
 {
     int nonlinear = argc == 2 && !strcmp(argv[1], "--nonlinear");
-    if (argc != 1 && !nonlinear)
+    int mixed = argc == 2 && !strcmp(argv[1], "--mixed-depth");
+    if (argc != 1 && !nonlinear && !mixed)
         return 2;
     EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
                                           EGL_DEFAULT_DISPLAY, NULL);
@@ -157,7 +158,7 @@ int main(int argc, char **argv)
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx16, idx16, GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo[1]);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx32, idx32, GL_STATIC_DRAW);
-    for (int frame = 0; frame < 3; frame++) {
+    for (int frame = 0; frame < 4; frame++) {
         if (frame == 2) {
             glGenRenderbuffers(1, &zbo);
             glBindRenderbuffer(GL_RENDERBUFFER, zbo);
@@ -169,9 +170,22 @@ int main(int argc, char **argv)
         }
         int center = frame ? 88 : 40;
         glClearColor(11.0f/255, 27.0f/255, (49.0f + frame*24)/255, 1);
-        glClear(GL_COLOR_BUFFER_BIT | (frame == 2 ? GL_DEPTH_BUFFER_BIT : 0));
+        glClear(GL_COLOR_BUFFER_BIT | (frame >= 2 ? GL_DEPTH_BUFFER_BIT : 0));
         glUniform4f(shift, frame ? 0.375f : -0.375f, 0, 0, 0);
-        if (!frame) {
+        if (frame == 3) {
+            /* Keep one scene across explicit flushes. Different uniforms,
+             * draw types and VBO offsets must not rewrite earlier vertices. */
+            glUniform4f(shift, -0.375f, 0, 0, 0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFinish();
+            if (mixed) glDisable(GL_DEPTH_TEST);
+            glUniform4f(shift, 0.375f, 0, 0, 0);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo[0]);
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (void *)(uintptr_t)4);
+            glFinish();
+            /* The far primitive overlaps only the right (near) one. */
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        } else if (!frame) {
             glDrawArrays(GL_TRIANGLES, 0, 3);
         } else {
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo[frame - 1]);
@@ -183,7 +197,13 @@ int main(int argc, char **argv)
         glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, image);
         check(glGetError() == GL_NO_ERROR, "draw and readback");
         pixel(image, 3, 5, 11, 27, 49 + frame*24, 1);
-        pixel(image, W - center, 64, 11, 27, 49 + frame*24, 1);
+        if (frame == 3) {
+            pixel(image, 40, 64, 64, 64, 128, 12);
+            pixel(image, 28, 44, 167, 40, 48, 12);
+            pixel(image, 64, 64, 11, 27, 49 + frame*24, 1);
+        } else {
+            pixel(image, W - center, 64, 11, 27, 49 + frame*24, 1);
+        }
         if (!frame) {
             pixel(image, center, 64, 64, 64, 128, 12);
             pixel(image, center - 12, 44, 167, 40, 48, 12);
@@ -204,6 +224,7 @@ int main(int argc, char **argv)
     check(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
     check(eglDestroyContext(d, ctx) && eglTerminate(d), "release EGL");
     check(!nonlinear, "unexpected nonlinear shader acceptance");
+    check(!mixed, "unexpected depth state transition");
 #ifdef US_HOST_MODEL
     puts(PROFILE " Mesa host ioctl model GLSL VBO FBO glReadPixels OK");
 #else

@@ -49,8 +49,11 @@ static int play_local(const char *app, const char *path)
     unsigned expected = 0;
     if (app && (play_id(app, &expected) || !expected || (path && (!*path || *path == '/'))))
         return 2;
-    if (!app && access("/usr/lib/wine/x86_64-windows/gdi.exe", R_OK)) {
-        fputs("steam-game demo requires the Wine graphics components.\n", stderr);
+    if ((!app && access("/usr/lib/wine/x86_64-windows/gdi.exe", R_OK)) ||
+        access("/usr/lib/wine/x86_64-windows/winex11.drv", R_OK) ||
+        access("/usr/lib/wine/x86_64-windows/explorer.exe", R_OK) ||
+        access("/usr/lib/wine/i386-unix/wine64", X_OK)) {
+        fputs("steam-game needs a Native image with Wine graphics installed.\n", stderr);
         return 126;
     }
     pid_t parent = getpid(), sender = fork();

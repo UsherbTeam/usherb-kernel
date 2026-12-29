@@ -58,7 +58,7 @@ static int expected_device(void)
            (q.diagnostics.ps == 13 || q.diagnostics.ps == 15);
 }
 
-static int run_client(int desktop_gl, int eligible, uint32_t previous[6])
+static int run_client(int desktop_gl, int eligible, uint32_t previous[12])
 {
     int channel[2];
     if (pipe2(channel, O_CLOEXEC))
@@ -123,21 +123,24 @@ static int run_client(int desktop_gl, int eligible, uint32_t previous[6])
         strstr(text, "rejected") || strstr(text, "model"))
         return 1;
     char *scan = text;
-    for (unsigned i = 0; i < 3; ++i) {
+    static const char *draws[] = {
+        "1 fence=", "1 fence=", "2 fence=", "1 fence=", "2 fence=", "3 fence="
+    };
+    for (unsigned i = 0; i < 6; ++i) {
         char *marker = strstr(scan, prefix);
         if (!marker)
             return 1;
         marker += sizeof prefix - 1;
-        if (strncmp(marker, i == 2 ? "2 fence=" : "1 fence=", 8))
+        if (strncmp(marker, draws[i], 8))
             return 1;
         marker += 8;
         unsigned long n = strtoul(marker, &scan, 10);
         if (!n || n > UINT32_MAX || *scan != '\n')
             return 1;
-        for (unsigned j = 0; j < 6; ++j)
+        for (unsigned j = 0; j < 12; ++j)
             if (previous[j] == n)
                 return 1;
-        previous[3 * desktop_gl + i] = (uint32_t)n;
+        previous[6 * desktop_gl + i] = (uint32_t)n;
     }
     return strstr(scan, prefix) ? 1 : 0;
 }
@@ -150,7 +153,7 @@ static int verify(void)
     int eligible = expected_device();
     if (eligible < 0)
         return 1;
-    uint32_t fences[6] = {0};
+    uint32_t fences[12] = {0};
     for (int api = 0; api < 2; ++api) {
         if (run_client(api, eligible, fences) != (eligible ? 0 : 77))
             return 10 + api;
@@ -189,6 +192,6 @@ int main(int argc, char **argv)
                 result == 10 ? "GLES2" : result == 11 ? "OpenGL" : "isolation");
         return 1;
     }
-    puts("Mesa SVGA OpenGL and GLES2 readback OK, six distinct device fences");
+    puts("Mesa SVGA OpenGL and GLES2 readback OK, twelve distinct device fences");
     return 0;
 }

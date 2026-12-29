@@ -2,6 +2,8 @@
 /* Consume the supported VGPU9 protocol locally. These are never FIFO
  * buffers. Mesa supplies only CPU storage and batch-scoped tokens. */
 
+static bool us_present(struct us_context *c);
+
 static bool us_dma(struct us_context *c, const uint32_t *p, unsigned bytes)
 {
    SVGA3dCmdSurfaceDMA dma;
@@ -16,6 +18,8 @@ static bool us_dma(struct us_context *c, const uint32_t *p, unsigned bytes)
    struct us_storage *host = us_lookup(c, dma.host.sid, true);
    struct us_storage *guest = us_lookup(c, dma.guest.ptr.gmrId, false);
    bool upload = dma.transfer == SVGA3D_WRITE_HOST_VRAM;
+   if (!upload && host == c->color && !us_present(c))
+      return false;
    if (!host || !guest || (!upload && dma.transfer != SVGA3D_READ_HOST_VRAM) ||
        dma.guest.ptr.offset > guest->size || (!upload && !host->ready))
       return false;
@@ -70,8 +74,12 @@ static bool us_target(struct us_context *c, const uint32_t *p, unsigned bytes)
    if (t.type == SVGA3D_RT_COLOR0) {
       if (s && s->format != SVGA3D_A8R8G8B8 && s->format != SVGA3D_X8R8G8B8)
          return false;
-      if (s != c->color)
+      if (s != c->color) {
+         if (!us_present(c))
+            return false;
+         c->triangles = 0;
          c->cleared = false;
+      }
       slot = &c->color;
    } else if (t.type == SVGA3D_RT_DEPTH) {
       if (s && s->format != SVGA3D_Z_D24X8 && s->format != SVGA3D_Z_D24S8)
@@ -108,6 +116,9 @@ static bool us_clear(struct us_context *c, const uint32_t *p, unsigned bytes)
    c->depth_cleared = (clear.clearFlag & SVGA3D_CLEAR_DEPTH) != 0;
    if (c->depth_cleared && (clear.depth != 1.0f || !us_full_rect(rect, c->depth)))
       return false;
+   /* Full clears supersede any unobserved draw on the same target. */
+   c->triangles = 0;
+   c->dirty = false;
    c->clear = clear.color & 0x00ffffff;
    c->cleared = true;
    c->color->ready = false;
@@ -164,7 +175,12 @@ static bool us_draw(struct us_context *c, const uint32_t *p, unsigned bytes)
    const char *q = (const char *)p + sizeof draw;
    memcpy(decl, q, n * sizeof *decl);
    q += n * sizeof *decl;
-   unsigned count = 0;
+   bool with_z = c->render[SVGA3D_RS_ZENABLE] != 0;
+   if (c->triangles && with_z != c->with_z) {
+      us_fail(c, "mixed depth modes");
+      return false;
+   }
+   unsigned count = c->triangles;
    for (unsigned r = 0; r < draw.numRanges; ++r) {
       SVGA3dPrimitiveRange range;
       memcpy(&range, q + r * sizeof range, sizeof range);
@@ -205,15 +221,31 @@ static bool us_draw(struct us_context *c, const uint32_t *p, unsigned bytes)
       count += range.primitiveCount;
    }
 
+   c->triangles = count;
+   c->with_z = with_z;
+   c->dirty = true;
+   c->color->ready = false;
+   return true;
+}
+
+/* The kernel renders one bounded list into a new color/depth pair. Collect
+ * the complete scene since the last clear, snapshotting each draw with
+ * its own bindings and uniforms. A flush without further draws is a no-op.
+ * If drawing resumes after a flush, replay only resolved clip vertices,
+ * never stale Mesa buffers or old shader constants. */
+static bool us_present(struct us_context *c)
+{
+   if (!c->dirty)
+      return true;
+   unsigned count = c->triangles;
    struct us_storage *target = c->color;
-   if (target->width < 64 || target->height < 64)
+   if (!target || !count || target->width < 64 || target->height < 64)
       return false;
    struct fb3d_frame_size req = {
       .width = target->width, .height = target->height,
       .frame = {.background = c->clear, .count = count,
                 .vertices = (uintptr_t)c->vertices, .pixels = (uintptr_t)target->data}
    };
-   c->cleared = c->depth_cleared = false;
    memset(target->data, 0, target->size);
    if (us_ioctl(c->screen->fd, USHERB_FB_3D_SIZE, &req) ||
        !req.frame.fence || req.frame.fence == c->screen->last) {
@@ -228,6 +260,7 @@ static bool us_draw(struct us_context *c, const uint32_t *p, unsigned bytes)
    }
    c->screen->last = req.frame.fence;
    target->ready = true;
+   c->dirty = false;
    fprintf(stderr, "Usherb Mesa %s submit triangles=%u fence=%u\n",
            US_TRANSPORT, count, req.frame.fence);
    return true;

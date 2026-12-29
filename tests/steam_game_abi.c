@@ -74,6 +74,7 @@ int main(int argc, char **argv)
     setbuf(stdout, NULL);
     int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
     int launcher = argc == 2 && !strcmp(argv[1], "--launcher");
+    int receiving = 0;
     int approved = argc == 3 && !strcmp(argv[1], "waitforexitandrun") &&
                    !strcmp(argv[2], PROGRAM);
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
@@ -86,6 +87,17 @@ int main(int argc, char **argv)
               !strcmp(compat, GAME_HOME "/.local/share/Steam/steamapps/compatdata/0") &&
               !getenv("DBUS_SESSION_BUS_ADDRESS") && !getenv("DISPLAY") &&
               !getenv("XAUTHORITY") && !access(PROGRAM, R_OK));
+        struct stat input;
+        CHECK(!fstat(STDIN_FILENO, &input));
+        receiving = S_ISFIFO(input.st_mode);
+        if (receiving) {
+            /* The ordinary profile transition retains only an anonymous
+             * read pipe. Never accept a directory or a client-side file.
+             * The isolated local-copy test starts without the old fixture. */
+            struct stat previous;
+            CHECK((fcntl(0, F_GETFL) & O_ACCMODE) == O_RDONLY &&
+                  lstat(RUNTIME, &previous) < 0 && errno == ENOENT);
+        }
         puts("SLR4 approved game mediator in private GAME profile OK");
     } else {
         CHECK((argc == 1 || graphics || launcher) && syscall(USHERB_IS_STEAM) == 1 &&
@@ -95,7 +107,13 @@ int main(int argc, char **argv)
               !syscall(USHERB_PRIVATE_TMP));
     }
     umask(0077);
-    CHECK(!chdir(RUNTIME) && !access("run", X_OK));
+    if (receiving) {
+        struct statfs space;
+        CHECK(!chdir(GAME_HOME) && !statfs(GAME_HOME, &space) &&
+              space.f_bavail >= 13501 && space.f_ffree >= 17124);
+    } else {
+        CHECK(!chdir(RUNTIME) && !access("run", X_OK));
+    }
     /* The compatibility tool clears client-provided names on handoff. */
     const char *user = approved ? "games" : getenv("USER");
     CHECK(user && *user && strlen(user) <= 24 &&
@@ -127,6 +145,12 @@ int main(int argc, char **argv)
           S_ISDIR(mountpoint.st_mode) && mountpoint.st_uid == DESKTOP_UID &&
           (mountpoint.st_mode & 07777) == 0700);
     puts("SLR4 private headless X11 mountpoint OK");
+    if (receiving) {
+        execl("/usr/bin/python3.12", "/usr/bin/python3.12", "-I", "-B", "-S",
+              "/usr/share/usherb/slr4_local.py", "--receive", (char *)NULL);
+        perror("SLR4 private importer");
+        return 126;
+    }
     execl(RUNTIME "/run", RUNTIME "/run", "--", ABI64,
           approved ? "--approved" : "--inside", (char *)NULL);
     perror("SLR4 run");

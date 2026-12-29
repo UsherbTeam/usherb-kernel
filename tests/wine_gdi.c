@@ -186,8 +186,8 @@ int wmain(int argc, wchar_t **argv)
     interactive = device_frames || !wcscmp(argv[1], L"--play");
     int window = interactive || !wcscmp(argv[1], L"--window");
     if (!window && wcscmp(argv[1], L"--memory")) return 99;
-    /* This diagnostic prefix has no Explorer. Ask Wine to load its own
-     * display driver explicitly before the first DC selects a driver. */
+    /* Select the same X11 driver as the private Wine desktop service
+     * before creating a DC. Memory-only diagnostics need no display. */
     if (window && !LoadLibraryW(L"winex11.drv")) return 100;
     canvas = CreateCompatibleDC(NULL);
     if (!canvas) return 101;

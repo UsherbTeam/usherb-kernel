@@ -22,6 +22,7 @@ import steam_client as steam
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import slr4_inventory as inventory
+import slr4_stage as stage
 sys.path.pop(0)
 
 BASE = source.ROOT + "/"
@@ -222,6 +223,78 @@ class Inventory(unittest.TestCase):
         layout = metadata.tree_hash(self.entries, layout=True)
         return inventory.inspect(str(self.home), inventory.ROOT, os.getuid(), self.expected,
                                  layout, staging=output)
+
+    def local_fixture(self, label):
+        home = self.home.parent / label
+        home.mkdir(mode=0o700)
+        return home
+
+    def transfer(self):
+        layout = metadata.tree_hash(self.entries, layout=True)
+        args = (str(self.home), inventory.ROOT, os.getuid(), self.expected, layout)
+        plan = stage.plan_transfer(*args)
+        stream = io.BytesIO()
+        stage.transmit(plan, stream, *args)
+        return stream.getvalue(), layout
+
+    def test_transfer_private_copy(self):
+        raw, layout = self.transfer()
+        home = self.local_fixture("games")
+        root = Path(stage.receive(io.BytesIO(raw), str(home), os.getuid(), self.expected, layout))
+        self.assertEqual(root.parent.parent, home)
+        self.assertEqual(root.name, inventory.ROOT[-1])
+        self.assertEqual((root / "r").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((root / "d" / "data").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(os.readlink(root / "d" / "alias"), "../r")
+        self.assertNotEqual(self.data.stat().st_ino, (root / "d" / "data").stat().st_ino)
+        self.data.write_bytes(b"changed")
+        self.assertEqual((root / "d" / "data").read_bytes(), b"payload")
+        self.assertEqual((root / "hard").read_bytes(), b"payload")
+
+    def test_changed_source_block_never_forwarded(self):
+        layout = metadata.tree_hash(self.entries, layout=True)
+        args = (str(self.home), inventory.ROOT, os.getuid(), self.expected, layout)
+        plan = stage.plan_transfer(*args)
+        self.leaf.write_bytes(b"other")
+        output = io.BytesIO()
+        with self.assertRaises(inventory.InvalidTree):
+            stage.transmit(plan, output, *args)
+        self.assertNotIn(b"other", output.getvalue())
+        self.assertFalse(output.getvalue().endswith(bytes(12) + self.expected[2]))
+
+    def test_malformed_stream_cannot_enable_files(self):
+        raw, layout = self.transfer()
+        for i, malformed in enumerate((raw.replace(b"inert", b"other", 1), raw[:-1],
+                                       raw + b"extra", raw[:-32] + bytes(32))):
+            home = self.local_fixture("incomplete-" + str(i))
+            with self.subTest(case=i), self.assertRaises(inventory.InvalidTree):
+                stage.receive(io.BytesIO(malformed), str(home), os.getuid(), self.expected, layout)
+            child, = home.iterdir()
+            dest = child / inventory.ROOT[-1]
+            self.assertFalse(os.path.lexists(dest / "d" / "alias"))
+            self.assertFalse((dest / "r").stat().st_mode & 0o111)
+
+    def test_malformed_record_names_and_sizes(self):
+        raw, layout = self.transfer()
+        broken = (raw.replace(b"d/data", b"../xxx", 1),
+                  raw.replace(b"d/data", b"d/../x", 1),
+                  raw.replace(b"d/data", b"d//xxx", 1),
+                  raw.replace(b"d/data", b"d/\0xxx", 1),
+                  raw.replace(b"d/data", b"d\\data", 1),
+                  struct.pack("<III", 3, 1, (1 << 30) + 1) + raw[12:],
+                  struct.pack("<III", 5, 1, 0) + raw[12:])
+        for i, malformed in enumerate(broken):
+            home = self.local_fixture("invalid-" + str(i))
+            with self.subTest(case=i), self.assertRaises(inventory.InvalidTree):
+                stage.receive(io.BytesIO(malformed), str(home), os.getuid(), self.expected, layout)
+            self.assertFalse(list(home.rglob("xxx")))
+
+    def test_short_reads_keep_record_boundaries(self):
+        original, _ = self.transfer()
+        read = os.read
+        with patch.object(inventory.os, "read", side_effect=lambda fd, n: read(fd, min(n, 2))):
+            fragmented, _ = self.transfer()
+        self.assertEqual(fragmented, original)
 
     def test_guest_constants(self):
         ref = json.loads(metadata.REFERENCE.read_bytes())

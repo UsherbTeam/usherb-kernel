@@ -209,8 +209,8 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config xauth xvfb
           timeout 24m bash host/valve_wineserver.sh
-      - name: Compare both Win32 launch paths on Linux in a private Xvfb session
-        run: python3 -I -B -u tests/wine_reference.py
+      - name: Verify GDI, WGL and Direct3D 9 in private Linux Xvfb sessions
+        run: python3 -I -B -u tests/wine_reference.py --graphics
       - name: Boot the disposable image and verify Wine server IPC as UID 1000
         if: ${{ !cancelled() && steps.wine.outcome == 'success' }}
         run: |
@@ -238,7 +238,7 @@ jobs:
         if: always() && !cancelled()
         run: |
           if [ -f build/native/Usherb-flat.vmdk ]; then
-            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-play wine-folder wine-wgl wine-d3d9 wine-steamrt wine-prefix wine-helper
+            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-play wine-folder wine-wgl wine-d3d9 wine-steamrt wine-prefix wine-helper wine-beacon
           fi
 
   steam-installer-audit:

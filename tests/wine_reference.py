@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Disposable Linux reference for Usherb's two minimal GDI launch layouts."""
+"""Disposable Linux reference for the bundled Win32 boards on private Xvfb."""
 import os
 from pathlib import Path
 import re
@@ -13,7 +13,13 @@ sys.path.insert(0, str(ROOT / "host"))
 import valve_wine
 sys.path.pop(0)
 
-RESULT = b"Wine GDI DIB PatBlt BitBlt GetPixel OK\r\nBeacon Lights Win32 three clicks OK\r\n"
+GDI = b"Wine GDI DIB PatBlt BitBlt GetPixel OK\r\nBeacon Lights Win32 three clicks OK\r\n"
+CASES = {
+    "direct": ("GDI direct", GDI),
+    "drive": ("GDI drive", GDI),
+    "wgl": ("WGL", b"Wine WGL three frames OK\r\n"),
+    "d3d9": ("D3D9", b"Wine D3D9 three frames OK\r\n"),
+}
 
 
 class Volume:
@@ -32,34 +38,43 @@ class Volume:
         pass  # The host provides its own ELF dependencies.
 
 
-def prepare(root):
+def prepare(root, graphics):
+    boards = ("gdi.exe", "render.exe") if graphics else ("gdi.exe",)
     volume = Volume()
     valve_wine.add_runtime(volume, ROOT / "build/valve-wine")
     for path, data in volume.files.items():
         name = Path(path)
         # Exclude the entire experimental prefix, Steam helper and all
-        # executable programs other than our own board and its runtime.
-        if (path != "/usr/bin/wineserver" and
+        # executable programs other than our own boards and their runtime.
+        if (path not in ("/usr/bin/wineserver", "/usr/lib/wine/i386-unix/wine64") and
                 not (name.parent == Path("/usr/lib/wine/x86_64-unix")
                      and (name.name == "wine" or name.suffix == ".so")) and
                 not (name.parent == Path("/usr/lib/wine/x86_64-windows")
-                     and (name.name == "gdi.exe" or name.suffix.lower() in (".dll", ".drv"))) and
+                     and (name.name in (*boards, "explorer.exe") or name.suffix.lower() in (".dll", ".drv"))) and
                 not (name.parent == Path("/usr/share/wine/nls") and name.suffix == ".nls")):
             continue
         target = root / name.relative_to("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(data)
-        target.chmod(0o500 if name.name in ("wine", "wineserver") else 0o400)
-    if not (root / "usr/lib/wine/x86_64-windows/gdi.exe").is_file():
-        raise ValueError("Build the GDI components first")
+        target.chmod(0o500 if name.name in ("wine", "wine64", "wineserver") else 0o400)
+    windows = root / "usr/lib/wine/x86_64-windows"
+    required = [windows / name for name in (*boards, "winex11.drv", "explorer.exe")]
+    required.append(windows.parent / "i386-unix/wine64")
+    if graphics:
+        required.extend(windows / name for name in ("opengl32.dll", "d3d9.dll", "wined3d.dll"))
+        required.append(windows.parent / "x86_64-unix/opengl32.so")
+    if not all(path.is_file() for path in required):
+        raise ValueError("Build the requested Wine graphics components first")
     subprocess.run(["/usr/bin/gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
-                    ROOT / "tests/wine_reference.c", "-o", root / "observe", "-lX11", "-lXtst"],
+                    ROOT / "tests/wine_reference.c", "-o", root / "observe", "-lX11", "-lXtst", "-lGL"],
                    cwd=root, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(root), "LC_ALL": "C"},
                    check=True, timeout=30)
 
 
 def probe(root, mode):
+    label, expected = CASES[mode]
+    graphics = mode in ("wgl", "d3d9")
     home = root / mode
     prefix = home / "pfx"
     (prefix / "drive_c/windows/system32").mkdir(parents=True)
@@ -68,6 +83,10 @@ def probe(root, mode):
     (devices / "c:").symlink_to("../drive_c")
     lib = root / "usr/lib/wine"
     windows = lib / "x86_64-windows"
+    # win32u starts the Wine desktop process at this exact NT path.
+    explorer = prefix / "drive_c/windows/system32/explorer.exe"
+    with explorer.open("xb") as target:
+        target.write((windows / explorer.name).read_bytes())
     if mode == "drive":
         game = home / "game"
         game.mkdir()
@@ -85,10 +104,14 @@ def probe(root, mode):
                LD_LIBRARY_PATH=str(lib / "x86_64-unix"), WINEDEBUG="-all,err+module",
                XMODIFIERS="@im=local", LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe",
                LP_NUM_THREADS="1", MESA_SHADER_CACHE_DISABLE="true")
+    extensions = "-extension GLX"
+    if graphics:
+        env.update(PROTON_USE_WINED3D="1", WINE_D3D_CONFIG="renderer=gl,csmt=0x0")
+        extensions = "+extension GLX +extension RENDER +extension RANDR +extension XFIXES"
     # No inherited DISPLAY, Xauthority, D-Bus address, Steam or CI environment.
     # xvfb-run defaults to -nolisten tcp. Give each case a fresh cookie.
     args = ["/usr/bin/xvfb-run", "-a", "-f", authority, "-s",
-            "-screen 0 800x600x24 -noreset -extension GLX", root / "observe", mode]
+            f"-screen 0 800x600x24 -noreset +extension XTEST {extensions}", root / "observe", mode]
     with tempfile.TemporaryFile(dir=tmp) as log:
         proc = subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.DEVNULL,
                                 stderr=log, start_new_session=True)
@@ -115,9 +138,10 @@ def probe(root, mode):
         missing = re.search(rb":err:module:import_dll Library ([A-Za-z0-9_.-]{1,80}) ", line)
         if missing:
             print("Wine import failed", missing[1].decode("ascii"))
-    output = home / "gdi.out"
-    exact = output.is_file() and output.stat().st_size == len(RESULT) and output.read_bytes() == RESULT
-    print(f"Linux GDI {mode} observer={rc} output_match={exact} server_stopped={stopped}", flush=True)
+    output = home / "probe.out"
+    exact = (output.is_file() and not output.is_symlink() and
+             output.stat().st_size == len(expected) and output.read_bytes() == expected)
+    print(f"Linux {label} observer={rc} output_match={exact} server_stopped={stopped}", flush=True)
     return rc == 0 and exact and stopped
 
 
@@ -125,15 +149,23 @@ def main():
     if (os.geteuid() == 0 or os.getuid() != os.geteuid() or
             os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_JOB") != "valve-wine"):
         raise SystemExit("This reference is only for the disposable valve-wine runner")
+    if sys.argv[1:] and sys.argv[1:] != ["--graphics"]:
+        raise SystemExit("usage: wine_reference.py [--graphics]")
+    graphics = len(sys.argv) > 1
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="usherb-wine-reference-", dir="/tmp") as work:
         root = Path(work)
-        prepare(root)
-        # Collect both results even if the packaged or G: layout fails.
-        results = [probe(root, mode) for mode in ("direct", "drive")]
-    if not all(results):
-        raise SystemExit("Linux Wine GDI reference incomplete")
-    print("Linux Wine GDI direct and drive G: three clicks and exit 89 OK")
+        prepare(root, graphics)
+        # No shared display, prefix or save files, even between test cases.
+        modes = tuple(CASES) if graphics else ("direct", "drive")
+        results = {mode: probe(root, mode) for mode in modes}
+    if results["direct"] and results["drive"]:
+        print("Linux Wine GDI direct and drive G: three clicks and exit 89 OK")
+    if graphics and results["wgl"] and results["d3d9"]:
+        print("Linux Wine WGL and D3D9 three frames, clicks and exits 90 and 91 OK")
+    failed = [mode for mode, ok in results.items() if not ok]
+    if failed:
+        raise SystemExit("Linux Wine reference failed for " + ", ".join(failed))
 
 
 if __name__ == "__main__":

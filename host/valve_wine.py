@@ -7,7 +7,13 @@ import re
 def add_runtime(volume, root):
     """Keep Unix binaries, PE files and NLS data in Wine's own layout."""
     expected = {}
+    desktop = None
     for line in (root / "SOURCE").read_text(encoding="ascii").splitlines():
+        if line.startswith("DESKTOP_DLLS="):
+            if desktop is not None:
+                raise ValueError("Duplicate Wine desktop record")
+            desktop = line.partition("=")[2].split()
+            continue
         pair = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9_.-]+)", line)
         if pair:
             digest, name = pair.groups()
@@ -32,12 +38,24 @@ def add_runtime(volume, root):
         programs.append("winegditest")
         windows += ["win32u.dll", "winex11.drv", "user32.dll", "gdi32.dll", "imm32.dll",
                     "ucrtbase.dll", "sechost.dll", "advapi32.dll", "rpcrt4.dll", "combase.dll",
-                    "coml2.dll", "ole32.dll", "gdi.exe", "folder.exe"]
+                    "coml2.dll", "ole32.dll", "comctl32.dll", "shell32.dll", "oleaut32.dll",
+                    "shlwapi.dll", "shcore.dll", "cryptbase.dll", "explorer.exe", "gdi.exe", "folder.exe"]
         if "render.exe" in expected:
             unix.append("opengl32.so")
             windows += ["opengl32.dll", "render.exe"]
             if "d3d9.dll" in expected:
                 windows += ["d3d9.dll", "wined3d.dll"]
+        # The builder recorded this closure before staging any diagnostic
+        # helpers. Every module is also checked against SOURCE by add_pe.
+        required = {name for name in windows if name.endswith(".dll")}
+        if (not desktop or len(desktop) > 160 or desktop != sorted(set(desktop)) or
+                not required.issubset(desktop) or
+                any(not re.fullmatch(r"[a-z0-9_][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\.dll", name)
+                    or name not in expected for name in desktop)):
+            raise ValueError("Invalid Wine desktop DLL manifest")
+        windows.extend(name for name in desktop if name not in required)
+    elif desktop is not None:
+        raise ValueError("Unexpected Wine desktop DLL manifest")
 
     def add_elf(name, target):
         data = add(name, target)
@@ -73,6 +91,14 @@ def add_runtime(volume, root):
                         "win32u.so", "winex11.so", "opengl32.so"):
             volume.dependencies(root / name)
 
+    if "winegditest" in expected:
+        # AMD64 CreateProcess (including explorer /desktop) tries
+        # i386-unix/wine64-preloader, then execs i386-unix/wine64.
+        # Publish only the already verified x86-64 loader fallback.
+        loader = volume.files["/usr/lib/wine/x86_64-unix/wine"]
+        if volume.files.setdefault("/usr/lib/wine/i386-unix/wine64", loader) != loader:
+            raise ValueError("Conflicting Wine child loader")
+
     for name in windows:
         # A fresh prefix has no wineboot-populated C:\\windows\\system32.
         # Wine searches the application's directory first, so keep our
@@ -106,7 +132,7 @@ def add_runtime(volume, root):
             # Valve's ntdll preloader_exec redirects AMD64 subprocesses
             # to i386-unix/wine64{,-preloader}. loader/main.c maps those
             # names back to x86_64-unix for ntdll.so. Both are 64-bit ELF.
-            # Only the private diagnostic system has a full child loader.
+            # Only the private diagnostic tree includes a preloader.
             for suffix in ("", "-preloader"):
                 files[private + "i386-unix/wine64" + suffix] = files[private + "x86_64-unix/wine" + suffix]
             # load_ntdll and load_apiset_dll open these two files directly,

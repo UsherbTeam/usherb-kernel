@@ -220,6 +220,14 @@ def retire(prefix):
         try:
             windows = os.open("windows", flags, dir_fd=drive)
             try:
+                sysdir = os.open("system32", flags, dir_fd=windows)
+                try:
+                    try:
+                        os.unlink("explorer.exe", dir_fd=sysdir)
+                    except FileNotFoundError:
+                        pass
+                finally:
+                    os.close(sysdir)
                 os.rmdir("system32", dir_fd=windows)
             finally:
                 os.close(windows)
@@ -257,6 +265,9 @@ def offer(app, data):
     # arguments are accepted by the independent viewer. Transfer only data.
     require(re.fullmatch(r"0|[1-9][0-9]{0,9}", app) and int(app) < 0xffffffff,
             "Invalid application identifier")
+    require((WINDOWS / "winex11.drv").is_file() and (WINDOWS / "explorer.exe").is_file()
+            and os.access(WINDOWS.parent / "i386-unix/wine64", os.X_OK),
+            "This image has no Wine desktop service")
     fd = os.memfd_create("win64-game", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | 8)
     duped = False
     try:
@@ -374,6 +385,19 @@ def save_drive(directory, devices):
             "HOMEDRIVE": "S:", "HOMEPATH": r"\Player"}
 
 
+def prepare_display(prefix):
+    """Populate only Wine's desktop service in a new private C: drive."""
+    # The window station uses an absolute path, even if the PE itself
+    # lives on G:. Never copy a service from a game's search path.
+    source = WINDOWS / "explorer.exe"
+    target = prefix / "drive_c/windows/system32" / source.name
+    data = read_regular(source, 32 << 20)
+    with target.open("xb") as stream:
+        stream.write(data)
+    require(hashlib.sha256(read_regular(target, len(data), private=True)).digest()
+            == hashlib.sha256(data).digest(), "Wine desktop service copy failed")
+
+
 def run_game(verb, program, args, directory, game_root=None):
     display = game_root is not None
     require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
@@ -399,6 +423,7 @@ def run_game(verb, program, args, directory, game_root=None):
         devices.mkdir(mode=0o700)
         (devices / "c:").symlink_to("../drive_c")
         if display:
+            prepare_display(prefix)
             # A separate drive lets the PE find adjacent assets and DLLs.
             (devices / "g:").symlink_to(game_root)
             if os.environ.get("SteamAppId") not in (None, "0"):
@@ -531,6 +556,18 @@ def main(argv):
             and TMP.samefile("/tmp"), "Use the private Steam desktop session")
     os.umask(0o077)
     if GAME:
+        if argv == ["--isolated-game", "--session-beacon"]:
+            # This diagnostic has no externally selectable path or game arguments.
+            require(not os.path.lexists("/home/steam") and not os.path.lexists("/home/guest"),
+                    "Expected the private game profile")
+            target = WINDOWS / "beacon.exe"
+            require(verified_program(target) == target, "Unexpected bundled game")
+            probe = Path("/usr/lib/usherb/wineboot/test.py")
+            for path in (probe, probe.parent / "lib/wine/x86_64-windows/steam.exe"):
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222,
+                        "Expected an immutable diagnostic build with the Valve helper")
+            return runpy.run_path(str(probe))["beacon_session"]()
         if len(argv) == 2 and argv[0] == "--play-window":
             return play_window(argv[1])
         require(len(argv) >= 4 and argv[0] == "--isolated-game" and

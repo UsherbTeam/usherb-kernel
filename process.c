@@ -2065,7 +2065,12 @@ void process_vm_trap(unsigned vector, unsigned error, unsigned address_class, un
 
 static void emit_diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
 {
-    uint16_t record[] = {pid, nr, status < 0 && status >= -4096 ? (int)status : 0, option};
+    /* Seccomp records a fixed action class, which can be positive. The
+     * normal syscall stream still omits all successful return values. */
+    uint16_t result = status < 0 && status >= -4096 ? (int)status : 0;
+    if (nr == 0x7f23 && (status == 3 || status == 5 || status == -32768))
+        result = (uint16_t)status;
+    uint16_t record[] = {pid, nr, result, option};
     for (unsigned i = 0; i < sizeof(record); ++i)
         __asm__ volatile ("outb %0,$0xe9" :: "a"(((const unsigned char *)record)[i]));
 }

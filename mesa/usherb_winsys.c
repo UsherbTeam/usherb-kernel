@@ -64,6 +64,9 @@ struct us_context {
    SVGA3dRect viewport;
    uint32_t clear;
    bool cleared, depth_cleared, full_z;
+   /* Resolved vertices outlive the batch relocation table. */
+   unsigned triangles;
+   bool dirty, with_z;
    struct fb3d_clip_vertex vertices[3 * FB3D_MAX_TRIANGLES];
 };
 
@@ -372,6 +375,8 @@ static enum pipe_error us_flush(struct svga_winsys_context *wc,
       }
       off += p[1] + 8;
    }
+   if (!c->screen->failed && !us_present(c))
+      us_fail(c, "final draw");
    us_reset_batch(c);
    if (fence) {
       /* A Gallium flush may cover uploads only. Its synchronous lifetime

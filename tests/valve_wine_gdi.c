@@ -96,6 +96,42 @@ static Display *start_display(pid_t *server, int glx)
 
 #include "beacon_svga.h"
 
+/* A fresh prefix has no installed Windows files. win32u opens this
+ * service by its full system32 name. Use only our immutable Wine build. */
+static int prepare_display(void)
+{
+    int src = open("/usr/lib/wine/x86_64-windows/explorer.exe",
+                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (src < 0) return -1;
+    struct stat st;
+    int dst = -1, rc = -1;
+    if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_size < 1 ||
+        st.st_size > (32 << 20)) goto done;
+    dst = open("windows/system32/explorer.exe",
+               O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (dst < 0) goto done;
+    for (off_t pos = 0; pos < st.st_size;) {
+        char data[16384], copy[sizeof data];
+        ssize_t got = read(src, data, sizeof data);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0 || got > st.st_size - pos) goto done;
+        ssize_t sent = 0;
+        while (sent < got) {
+            ssize_t n = write(dst, data + sent, got - sent);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) goto done;
+            sent += n;
+        }
+        if (pread(dst, copy, got, pos) != got || memcmp(copy, data, got)) goto done;
+        pos += got;
+    }
+    rc = 0;
+done:
+    if (dst >= 0 && close(dst)) rc = -1;
+    close(src);
+    return rc;
+}
+
 static int launch(enum mode mode, Display *display, const char *scratch)
 {
     const int graphics = mode == WGL || mode == D3D9;
@@ -130,7 +166,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
              * The board needs only the new prefix and the packaged PE. */
             mkdir("drive_c", 0700) || mkdir("dosdevices", 0700) ||
             symlink("../drive_c", "dosdevices/c:") || chdir("drive_c") ||
-            mkdir("windows", 0700) || mkdir("windows/system32", 0700) ||
+            mkdir("windows", 0700) || mkdir("windows/system32", 0700) || (mode != MEMORY && prepare_display()) ||
             setenv("STEAM_COMPAT_DATA_PATH", scratch, 1) ||
             setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", GAME_HOME, 1) ||
             setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
@@ -247,6 +283,11 @@ static int finish(const char *scratch)
         if (drive >= 0) {
             int win = openat(drive, "windows", flags);
             if (win >= 0) {
+                int sysdir = openat(win, "system32", flags);
+                if (sysdir >= 0) {
+                    unlinkat(sysdir, "explorer.exe", 0);
+                    close(sysdir);
+                }
                 unlinkat(win, "system32", AT_REMOVEDIR);
                 close(win);
             }

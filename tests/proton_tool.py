@@ -57,6 +57,21 @@ class CompatibilityTool(unittest.TestCase):
             "STEAM_COMPAT_DATA_PATH": str(tool.COMPAT / "0")
         }, clear=True))
 
+    def test_beacon_is_not_an_external_program(self):
+        old = os.umask(0o077)
+        self.addCleanup(os.umask, old)
+        with patch.multiple(tool, GAME=True, TMP=Path("/tmp")), \
+                patch.dict(os.environ, HOME=str(tool.HOME), TMPDIR="/tmp"), \
+                patch("os.getgid", return_value=tool.UID), patch("os.getegid", return_value=tool.UID), \
+                patch.object(tool.runpy, "run_path") as run:
+            for tail in (["/tmp/file"], ["run", "/tmp/file"], ["0", "run", "beacon.exe"]):
+                with self.assertRaisesRegex(ValueError, "Invalid isolated game handoff"):
+                    tool.main(["--isolated-game", "--session-beacon", *tail])
+            with patch("os.path.lexists", return_value=True):
+                with self.assertRaisesRegex(ValueError, "Expected the private game profile"):
+                    tool.main(["--isolated-game", "--session-beacon"])
+            run.assert_not_called()
+
     def test_registration(self):
         vdf = self.files[str(self.system / "compatibilitytool.vdf")]
         self.assertIn(b'"install_path" "' + bytes(self.system) + b'"', vdf)
@@ -202,6 +217,26 @@ class CompatibilityTool(unittest.TestCase):
             tool.save_drive(directory, directory)
         self.assertFalse((directory / "s:").exists())
         self.assertFalse((tool.HOME / "Player").exists())
+
+    def test_fresh_display_service(self):
+        prefix = tool.HOME / "display"
+        system32 = prefix / "drive_c/windows/system32"
+        system32.mkdir(parents=True)
+        helper = system32 / "explorer.exe"
+        source = tool.TOOL / "explorer.exe"
+        source.write_bytes(b"fixture")
+        old = os.umask(0o077)
+        self.addCleanup(os.umask, old)
+        with patch.object(tool, "WINDOWS", tool.TOOL):
+            tool.prepare_display(prefix)
+            self.assertEqual(helper.read_bytes(), source.read_bytes())
+            with self.assertRaises(FileExistsError):
+                tool.prepare_display(prefix)
+        helper.unlink()
+        helper.symlink_to(source)
+        tool.retire(prefix)
+        self.assertEqual(source.read_bytes(), b"fixture")
+        self.assertFalse(prefix.exists())
 
     def test_lock_and_cleanup(self):
         directory = tool.owned_dir(tool.compat_path(), create=True)

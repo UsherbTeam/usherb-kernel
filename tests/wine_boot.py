@@ -117,14 +117,15 @@ def prepare_prefix(scratch, mode):
         (system32.parent / "temp").mkdir(mode=0o700)
         for name in ("wineboot.exe", "rundll32.exe", "services.exe"):
             copy_program(BOOT / WINDOWS / name, system32)
-        if mode == "--helper":
+        if mode in ("--helper", "--session-beacon"):
             copy_program(BOOT / WINDOWS / "steam.exe", system32)
+        if mode == "--helper":
             copy_program(BASE / "apps/child.exe", system32)
     check_layout(prefix)
     return prefix
 
 
-def check_helper(scratch, prefix):
+def run_helper(scratch, prefix, beacon):
     """Run Session.run, its preloader, Valve steam.exe and one fixed child.
 
     No SteamAppId, account, Steam client data, launch arguments from outside
@@ -140,19 +141,26 @@ def check_helper(scratch, prefix):
     old_cwd, argv = os.getcwd(), sys.argv
     try:
         os.chdir(prefix / "drive_c")
-        sys.argv = [str(PROTON / "proton"), "waitforexitandrun",
-                    r"C:\windows\system32\child.exe", "board one", "", "Маяк"]
+        # The tool already verified Beacon Run against its SHA-256 allowlist.
+        # Always open that immutable executable, never an app in the prefix.
+        args = ([nt(SYSTEM / WINDOWS / "beacon.exe")] if beacon else
+                [r"C:\windows\system32\child.exe", "board one", "", "Маяк"])
+        sys.argv = [str(PROTON / "proton"), "waitforexitandrun", *args]
         wait_server(env, identity)
         rc = proton.g_session.run()
-        print("Valve Proton Session.run child status", rc, flush=True)
+        print("Valve Proton Session.run child status", rc, file=sys.stderr, flush=True)
         wait_server(env, identity)
     finally:
         sys.argv = argv
         os.chdir(old_cwd)
+    if beacon:
+        require(isinstance(rc, int) and 0 <= rc <= 255, "Unexpected Valve helper status")
+        return rc
     result = prefix / "drive_c/child-result.dat"
     require(rc == 80 and stat.S_ISREG(result.lstat().st_mode) and
             result.read_bytes() == b"Proton PE64 child and Unicode arguments OK\n",
             "The original Valve helper did not complete the Win32 child")
+    return 0
 
 
 def check(scratch, prefix, boot):
@@ -198,12 +206,10 @@ def check(scratch, prefix, boot):
     sys.stdout.flush()
 
 
-def main():
-    require(sys.argv[1:] in (["--preloader"], ["--prefix"], ["--helper"]), "Expected one test mode")
+def run_private(mode):
     require(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1000 and
             TMP.samefile("/tmp") and HOME.is_dir() and not os.path.lexists("/home/steam") and
             not os.path.lexists("/home/guest"), "Expected the private game profile")
-    mode = sys.argv[1]
     os.umask(0o077)
     scratch = Path(tempfile.mkdtemp(prefix="valve-boot-", dir=TMP))
     before = scratch.lstat()
@@ -211,10 +217,11 @@ def main():
             "Unexpected scratch directory")
     try:
         prefix = prepare_prefix(scratch, mode)
-        if mode == "--helper":
-            check_helper(scratch, prefix)
+        if mode in ("--helper", "--session-beacon"):
+            code = run_helper(scratch, prefix, mode == "--session-beacon")
         else:
             check(scratch, prefix, mode == "--prefix")
+            code = 0
         check_layout(prefix)
         # Work only beneath the original parent, after Wine has stopped.
         # The prefix can contain drive symlinks. Never descend into them.
@@ -229,6 +236,33 @@ def main():
     except Exception:
         print(f"Retaining test prefix {scratch}", file=sys.stderr)
         raise
+    return code
+
+
+def beacon_session():
+    """Only the tool's fixed, SHA-checked offline Beacon Run handoff."""
+    require(Path(__file__) == BASE / "test.py" and sys.flags.isolated and sys.flags.no_site and
+            sys.argv == ["/usr/share/usherb/proton_steam.py", "--isolated-game", "--session-beacon"],
+            "Expected the packaged compatibility tool")
+    require(all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1)),
+            "Expected private Beacon Run pipes")
+    # git hash-object identities from ValveSoftware/Proton at e78e1232.
+    for name, expected in (("proton", "268d6e0039278633fc4aaee3c230643743203fcb"),
+                           ("filelock.py", "4c981672bc5b97bfff0ddb8aad9402c61c39d1bf")):
+        path = PROTON / name
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222,
+                f"Expected an immutable copy of {name}")
+        data = path.read_bytes()
+        header = f"blob {len(data)}\0".encode("ascii")
+        require(hashlib.sha1(header + data).hexdigest() == expected, f"Unexpected Valve {name}")
+    return run_private("--session-beacon")
+
+
+def main():
+    require(sys.argv[1:] in (["--preloader"], ["--prefix"], ["--helper"]), "Expected one test mode")
+    mode = sys.argv[1]
+    run_private(mode)
     print("Valve Proton Session.run steam.exe PE64 child OK" if mode == "--helper" else
           "Valve Wine minimal wineboot prefix OK" if mode == "--prefix" else "Valve Wine preloader PE64 OK")
 

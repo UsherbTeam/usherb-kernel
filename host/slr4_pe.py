@@ -36,8 +36,10 @@ def add_probe(volume):
             files["/usr/share/usherb/proton_steam.py"]):
         raise ValueError("Missing or ambiguous approved game handoff")
     files[bridge] = files["/usr/bin/slr4-test"]
-    files["/usr/share/usherb/slr4_inventory.py"] = (
-        Path(__file__).resolve().parents[1] / "examples/slr4_inventory.py").read_bytes()
+    source = Path(__file__).resolve().parents[1]
+    for script in ("slr4_inventory.py", "slr4_stage.py"):
+        files["/usr/share/usherb/" + script] = (source / "examples" / script).read_bytes()
+    files["/usr/share/usherb/slr4_local.py"] = (source / "tests/slr4_local.py").read_bytes()
     for name in ("proton", "filelock.py", "LICENSE", "LICENSE.proton", "ORIGIN",
                  "files/bin/wineserver", "files/share/default_pfx/drive_c/windows/system32/README"):
         files[probe + name] = files[normal + name]

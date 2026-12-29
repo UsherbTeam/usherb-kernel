@@ -163,6 +163,10 @@ if [[ $boot == prefix ]]; then
     echo 'Usherb change (2026-12-29): configure.ac registers programs/steam for Win64.' >>result/SOURCE
 fi
 
+if [[ $gdi == 1 ]]; then
+    echo 'Wine X11 desktop: Valve explorer.exe and AMD64 child loader (no public preloader).' >>result/SOURCE
+fi
+
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
@@ -215,8 +219,12 @@ if [[ $gdi == 1 ]]; then
     grep -q '^#define SONAME_LIBEGL ' include/config.h || { echo "Wine needs EGL for win32u" >&2; exit 1; }
     grep -q '^#define SONAME_LIBFREETYPE ' include/config.h
     grep -q '^#define SONAME_LIBFONTCONFIG ' include/config.h
-    dlls+=(ucrtbase sechost advapi32 win32u user32 gdi32 imm32 rpcrt4 combase coml2 ole32)
-    targets+=(dlls/win32u/win32u.so dlls/winex11.drv/winex11.so
+    # Explorer selects the graphics driver on the game's own X display.
+    # Include its delayed imports and the UuidCreate random source as well.
+    dlls+=(ucrtbase sechost advapi32 win32u user32 gdi32 imm32 rpcrt4 combase coml2 ole32
+           comctl32 shell32 oleaut32 shlwapi shcore cryptbase)
+    targets+=(programs/explorer/x86_64-windows/explorer.exe
+              dlls/win32u/win32u.so dlls/winex11.drv/winex11.so
               dlls/winex11.drv/x86_64-windows/winex11.drv)
     extra=(win32u.so winex11.so winex11.drv winegditest)
     if [[ $render != 0 ]]; then
@@ -233,10 +241,11 @@ if [[ $boot != 0 ]]; then
     targets+=(loader/wine-preloader)
     extra+=(preloader wineboottest wine_boot.py)
 fi
+boot_dlls=()
 if [[ $boot == prefix ]]; then
-    dlls+=(setupapi newdev version userenv shell32 shcore shlwapi oleaut32 comctl32
-           comdlg32 cabinet wintrust crypt32 cryptsp cryptbase bcrypt wininet mpr ws2_32
-           dnsapi iphlpapi nsi dhcpcsvc secur32 netapi32 netutils)
+    boot_dlls=(setupapi newdev version userenv comdlg32 cabinet wintrust crypt32
+               cryptsp bcrypt wininet mpr ws2_32 dnsapi iphlpapi nsi dhcpcsvc
+               secur32 netapi32 netutils)
     boot_unix=(ws2_32 dnsapi netapi32 bcrypt crypt32 secur32)
     boot_programs=(wineboot services rundll32 steam)
     for name in "${boot_unix[@]}"; do
@@ -248,7 +257,7 @@ if [[ $boot == prefix ]]; then
     done
     extra+=(wine.inf)
 fi
-for name in "${dlls[@]}"; do
+for name in "${dlls[@]}" "${boot_dlls[@]}"; do
     targets+=("dlls/$name/x86_64-windows/$name.dll")
 done
 make -s -j3 "${targets[@]}" > ../make.log 2>&1 || {
@@ -281,6 +290,7 @@ test "$(awk '/DLL Name:/ {print toupper($3)}' ../argv.imports | sort -u)" = $'KE
 if [[ $gdi == 1 ]]; then
     install -m 0755 dlls/win32u/win32u.so dlls/winex11.drv/winex11.so ../result/
     install -m 0644 dlls/winex11.drv/x86_64-windows/winex11.drv ../result/
+    install -m 0644 programs/explorer/x86_64-windows/explorer.exe ../result/
     x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
         -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
         "$here/tests/wine_gdi.c" -lgdi32 -luser32 -o ../result/gdi.exe
@@ -303,6 +313,11 @@ if [[ $render != 0 ]]; then
     test "$(awk '/DLL Name:/ {print toupper($3)}' ../render.imports | sort -u)" = \
         $'GDI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL\nOPENGL32.DLL\nUSER32.DLL'
 fi
+if [[ $gdi == 1 ]]; then
+    # Record only the desktop's actual dependencies. The optional helper
+    # and its private libraries must not influence the public module list.
+    python3 -I -B "$here/host/wine_pe_deps.py" --desktop
+fi
 if [[ $boot != 0 ]]; then
     # The kernel loads a static PIE here. Wine then maps its own loader
     # and ld.so, and rewrites the ELF auxiliary vector before handing off.
@@ -317,6 +332,9 @@ if [[ $boot != 0 ]]; then
     python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' ../result/wine_boot.py
 fi
 if [[ $boot == prefix ]]; then
+    for name in "${boot_dlls[@]}"; do
+        install -m 0644 "dlls/$name/x86_64-windows/$name.dll" ../result/
+    done
     for name in "${boot_unix[@]}"; do
         install -m 0755 "dlls/$name/$name.so" ../result/
     done

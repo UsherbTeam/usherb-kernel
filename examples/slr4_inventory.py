@@ -86,6 +86,20 @@ def tree_hash(records, *, layout=False):
     return root.digest()
 
 
+def read_chunk(fd, size):
+    """Keep record boundaries independent of short reads from Home."""
+    data = os.read(fd, size)
+    if len(data) == size:
+        return data
+    require(data)
+    result = bytearray(data)
+    while len(result) < size:
+        part = os.read(fd, size - len(result))
+        require(part)
+        result.extend(part)
+    return bytes(result)
+
+
 def inspect(home, components, uid, expected, layout, *, staging=None):
     """Index directories by descriptor and recheck all names before finishing.
 
@@ -164,8 +178,7 @@ def inspect(home, components, uid, expected, layout, *, staging=None):
                     else:
                         remaining = length
                         while remaining:
-                            chunk = os.read(fd, min(remaining, BLOCK))
-                            require(chunk)
+                            chunk = read_chunk(fd, min(remaining, BLOCK))
                             digest.update(chunk)
                             write(chunk)
                             remaining -= len(chunk)

@@ -1723,10 +1723,11 @@ if __name__ == "__main__":
                 if "pe-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE console teardown")
                 (MACHINE.parent / "valve-pe-ok").touch()
-        elif sys.argv[1:] in (["wine-preloader"], ["wine-prefix"], ["wine-helper"]):
+        elif sys.argv[1:] in (["wine-preloader"], ["wine-prefix"], ["wine-helper"], ["wine-beacon"]):
             mode = sys.argv[1].removeprefix("wine-")
             marker = ("Valve Wine preloader PE64 OK" if mode == "preloader" else
                       "Valve Proton Session.run steam.exe PE64 child OK" if mode == "helper" else
+                      "Valve Proton Session.run Beacon Run five moves exit 74 OK" if mode == "beacon" else
                       "Valve Wine minimal wineboot prefix OK")
             with session() as vm:
                 out = vm.run(f"desktopuser --steam /usr/bin/wineboottest --{mode}; echo boot-rc=$?",

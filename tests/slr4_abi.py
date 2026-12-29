@@ -8,8 +8,9 @@ compatibility tool in a third snapshot. --launcher selects only this check.
 Add USHERB_SRT_AUDIT=1 for a fourth snapshot using the real client-side
 launch service. --client selects that check alone. After all runtime
 snapshots, a separate read-only boot inspects the actual local library
-path. --inventory selects just the latter. The VM has no network device.
-The input disk is removed after the final run.
+path. --inventory selects that read-only inspection. --local selects a
+sixth snapshot which verifies and streams the local runtime into GAME.
+The VM has no network device. The disk is removed after the final run.
 """
 import argparse
 from contextlib import chdir
@@ -169,7 +170,62 @@ def identity(path):
             info.st_blocks, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def inspect_library(disk, original):
+def local_game(disk, prepared):
+    """The sender sees only a pinned local installation, with no Steam client."""
+    markers = (
+        "SLR4 local Steam inventory and transfer plan OK",
+        "SteamRT4 approved PE64 handoff OK",
+        "SLR4 approved game mediator in private GAME profile OK",
+        "SLR4 private game profile OK",
+        "SLR4 private headless X11 mountpoint OK",
+        "SLR4 local receiver in isolated GAME with one-way input OK",
+        "SLR4 private copy reverified and transfer input closed OK",
+        "Steam Linux Runtime 4 amd64 ABI OK",
+        "SLR4 approved PE64 after pivot SHA256 OK",
+        "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 private C drive only OK",
+        "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
+        "SLR4 verified local runtime returned Beacon Run status 74 OK",
+        "SLR4-LOCAL=74",
+    )
+    command = ("desktopuser --steam /usr/bin/python3.12 -I -B -S "
+               "/usr/share/usherb/slr4_local.py --send; echo SLR4-LOCAL=$?")
+    print("SLR4 fresh read-only snapshot local", flush=True)
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory() as work, chdir(work):
+        with native.session(disk, nat=False, prefer_kvm=True, home_snapshot=True) as vm:
+            output = vm.run(command, "SLR4-LOCAL=74", timeout=840)
+            # Multiple inventory passes can generate a large syscall trace.
+            # Retain only the three required pressure-vessel exec classes.
+            wanted = [4, 2, 3]
+            with Path("trace.bin").open("rb") as trace:
+                while wanted and (block := trace.read(1 << 20)):
+                    for _, nr, _, kind in struct.iter_unpack("<HHhH", block[:len(block) // 8 * 8]):
+                        if nr == 0x7ff7 and kind == wanted[0]:
+                            wanted.pop(0)
+                            if not wanted:
+                                break
+            if wanted:
+                raise AssertionError("Missing local pressure-vessel execution")
+    if identity(disk) != prepared:
+        raise AssertionError("The local transfer VM changed its input disk")
+    lines = output.splitlines()[1:]
+    if (any(lines.count(m) != 1 for m in markers)
+            or [line for line in lines if line in markers] != list(markers)):
+        raise AssertionError("Incomplete SLR4 isolated local transfer")
+    source = storage_sample(output, "source")
+    pivot = storage_sample(output, "pivot")
+    blocks, inodes = (a - b for a, b in zip(source, pivot))
+    if not (11531 <= blocks <= 13501 and 8028 <= inodes <= 17124):
+        raise AssertionError(f"Unexpected local M4 footprint {blocks=} {inodes=}")
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    print("SLR4 local transfer plus pivot delta", blocks * 131072, "bytes,", inodes, "inodes")
+    print("SLR4 local wall seconds", round(time.monotonic() - start, 1),
+          "peak child KiB across modes", usage.ru_maxrss)
+    print("SLR4 verified local Steam-to-GAME transfer and PE64 exit 74 OK", flush=True)
+
+
+def inspect_library(disk, original, inventory, local):
     """Use the verified, unchanged fixture after every runtime VM has exited."""
     reference = json.loads(metadata.REFERENCE.read_bytes())
     metadata.verify(reference)
@@ -191,6 +247,13 @@ def inspect_library(disk, original):
     finally:
         os.close(fd)
     prepared = identity(disk)
+    if inventory:
+        inspect_snapshot(disk, prepared, reference, digest)
+    if local:
+        local_game(disk, prepared)
+
+
+def inspect_snapshot(disk, prepared, reference, digest):
     command = ("desktopuser --steam /usr/bin/python3.12 -I -B -S "
                "/usr/share/usherb/slr4_inventory.py; echo SLR4-INVENTORY=$?")
     print("SLR4 fresh read-only snapshot inventory", flush=True)
@@ -206,7 +269,7 @@ def inspect_library(disk, original):
     print("SLR4 guest verified the exact local Steam library tree without execution")
 
 
-def test(modes, inventory=False):
+def test(modes, inventory=False, local=False):
     disk = runtime.disk_path()
     folder = disk.parent.lstat()
     if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid()
@@ -244,8 +307,8 @@ def test(modes, inventory=False):
             raise ExceptionGroup("Isolated SLR4 probe failures", failures)
         if modes:
             print("SLR4 private snapshots left the input disk unchanged")
-        if inventory:
-            inspect_library(disk, original)
+        if inventory or local:
+            inspect_library(disk, original, inventory, local)
     finally:
         disk.unlink()
         disk.parent.rmdir()
@@ -259,11 +322,12 @@ if __name__ == "__main__":
     mode.add_argument("--launcher", action="store_true")
     mode.add_argument("--client", action="store_true")
     mode.add_argument("--inventory", action="store_true")
+    mode.add_argument("--local", action="store_true")
     args = parser.parse_args()
     pe = os.getenv("USHERB_SLR4_PE") == "1"
     if args.launcher and not pe:
         parser.error("--launcher requires USHERB_SLR4_PE=1")
-    if (args.client or args.inventory) and not runtime.paired():
+    if (args.client or args.inventory or args.local) and not runtime.paired():
         parser.error("Client fixtures require USHERB_SLR4_PE=1 and USHERB_SRT_AUDIT=1")
     if args.both:
         modes = ["graphics", "headless"]
@@ -271,7 +335,9 @@ if __name__ == "__main__":
             modes.append("launcher")
         if runtime.paired():
             modes.append("client")
-        test(modes, inventory=runtime.paired())
+        test(modes, inventory=runtime.paired(), local=runtime.paired())
+    elif args.local:
+        test([], local=True)
     elif args.inventory:
         test([], inventory=True)
     elif args.client:
