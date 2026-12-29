@@ -7,6 +7,9 @@
 #include <X11/Xproto.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
+#ifdef NATIVE_DIAGNOSTICS
+#include <X11/extensions/Xfixes.h>
+#endif
 #include <time.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -390,6 +393,7 @@ static int login_title(Display *d, Window w, Atom atom)
 
 /* Observe desktop-routed motion only. Never inject events into Steam,
  * read text, or record data outside these categorical test markers. */
+static unsigned long steam_cursor;
 static void login_pointer(Display *d, Window w, const XWindowAttributes *a,
                           const struct desktop_surface *s, const struct login_pair *pair)
 {
@@ -404,11 +408,11 @@ static void login_pointer(Display *d, Window w, const XWindowAttributes *a,
         abs(rx - x) <= 9) {
         if (abs(ry - y0) <= 9) target = 1;
         else if (abs(ry - y1) <= 9) target = 2;
-        else if (abs(ry - (y0 + y1)/2) <= 6) target = 3;
+        else if (abs(ry - (y0 - 3*(y1-y0)/4)) <= 6) target = 3;
     }
-    fprintf(stderr, "X11 Steam interaction %d %d %d %d %d %d %u\n", x, y0, y1,
+    fprintf(stderr, "X11 Steam interaction %d %d %d %d %d %d %u %lu\n", x, y0, y1,
             target, login_highlight(s, left, top, a->width, pair),
-            root_child(d, focus) == w, s->sequence);
+            root_child(d, focus) == w, s->sequence, steam_cursor);
 }
 
 static void observe_steam_windows(Display *d, struct desktop_surface *surface,
@@ -617,6 +621,13 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         damage = XDamageCreate(d, DefaultRootWindow(d), XDamageReportNonEmpty);
         XFlush(d);
     }
+#ifdef NATIVE_DIAGNOSTICS
+    /* Watch X11 cursor transitions without requesting cursor pixels. */
+    int cursor_base = -1, cursor_error;
+    if (s && steam && XFixesQueryExtension(d, &cursor_base, &cursor_error))
+        XFixesSelectCursorInput(d, DefaultRootWindow(d), XFixesDisplayCursorNotifyMask);
+    else cursor_base = -1;
+#endif
     int result = 0;
     struct x_capture capture = {.info.shmid = -1};
     if (s) capture_open(d, &capture);
@@ -638,6 +649,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
             while (XPending(d)) {
                 XEvent event;
                 XNextEvent(d, &event);
+#ifdef NATIVE_DIAGNOSTICS
+                if (cursor_base >= 0 && event.type == cursor_base + XFixesCursorNotify)
+                    steam_cursor = ((XFixesCursorNotifyEvent *)&event)->cursor_serial;
+#endif
                 if (activation_event(d, &ctx, &event)) dirty = 1;
                 if (damage && event.type == base + XDamageNotify) dirty = 1;
             }

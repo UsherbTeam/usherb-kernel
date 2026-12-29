@@ -363,6 +363,12 @@ def runtime_abi(events):
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
           [(p, opt, -rc & 127, int(bool(-rc & 128))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])
+    # Compare creation and initial use by another process without logging
+    # paths, contents or raw identifiers. One timestamp tick is 100 ms.
+    views = [(events[i-1][3], pid, obj, -rc & 127)
+             for i, (pid, nr, rc, obj) in enumerate(events)
+             if nr == 0x7f1b and i and events[i-1][:2] == (pid, 0x7f13)]
+    print("SteamRT shared startup (deciseconds, pid, ordinal, 2 MiB chunks)", views[:28])
     stores = ("missing", "posix", "memfd", "mount-tmpfs", "home", "other")
     print("SteamRT ftruncate limits (pid, storage, errno, MiB rounded)", Counter(
         (p, stores[opt >> 12], -rc, opt & 4095) for p, nr, rc, opt in events
@@ -387,7 +393,7 @@ def runtime_abi(events):
         (p, opt & 1023, opt >> 10, -rc) for p, nr, rc, opt in events if nr == 0x7f14][-32:])
     print("SteamRT startup (deciseconds, pid, event, detail)", [
         (stamp, p, {0x7ff7: "exec", 0x7ff6: "exit", 0x7f07: "inet", 0x7f10: "ping",
-                    0x7f0b: "reserve", 0x7f04: "trap"}.get(nr, "?"),
+                    0x7f0b: "reserve", 0x7f04: "trap", 0x7f1b: "shared"}.get(nr, "?"),
          opt & 1023 if nr == 0x7f07 else opt)
         for i, (p, event, _, stamp) in enumerate(events[:-1]) if event == 0x7f13
         for pid, nr, _, opt in (events[i+1],) if p == pid][-56:])

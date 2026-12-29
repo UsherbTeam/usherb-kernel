@@ -6,7 +6,7 @@ import time
 # X11 uses an 800x600 surface. The desktop is explicitly launched at
 # 1280x720, with the pointer at (1200, 660) and content at (240, 96).
 _REPORT = re.compile(rb"^X11 Steam interaction ([0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,3}) "
-                     rb"([0-3]) ([0-3]) ([01]) ([0-9]{1,10})\r?$", re.M)
+                     rb"([0-3]) ([0-3]) ([01]) ([0-9]{1,10}) ([0-9]{1,20})\r?$", re.M)
 _SHOWN = re.compile(rb"^YDE Steam frame ([0-9]{1,10})\r?$", re.M)
 
 
@@ -27,7 +27,8 @@ def move(vm, pos, destination):
 
 class SteamHover:
     """Require each field to change and change back in presented frames."""
-    # 3 is the gap between inputs, 1 and 2 are the fields.
+    # 3 is empty space above the inputs. The gap between inputs can
+    # itself be part of a control. 1 and 2 are the empty fields.
     order = (3, 1, 3, 2, 3)
 
     def __init__(self):
@@ -38,6 +39,10 @@ class SteamHover:
         self.until = None
         self.reason = "awaiting presentation"
         self.last_state = None
+        self.arrived = None
+        self.nudged = False
+        self.states = [[] for _ in self.order]
+        self.cursors = {0: 0}
 
     def observe(self, vm, log):
         now = time.monotonic()
@@ -48,10 +53,11 @@ class SteamHover:
         matches = _REPORT.findall(log, self.offset)
         if not matches:
             return False
-        x, y1, y2, target, shade, focused, seq = map(int, matches[-1])
+        x, y1, y2, target, shade, focused, seq, cursor = map(int, matches[-1])
         shown = str(seq).encode() in _SHOWN.findall(log)
         self.last_state = target, shade, focused, int(shown)
-        if not (0 < x < 800 and 0 < y1 < y2 < 600 and y2 - y1 >= 32):
+        neutral = y1 - 3 * (y2 - y1) // 4
+        if not (0 < x < 794 and 6 < neutral < y1 < y2 < 600 and y2 - y1 >= 32):
             self.reason = "invalid field geometry"
             return True
         if self.field is not None and self.field != (x, y1, y2):
@@ -65,19 +71,35 @@ class SteamHover:
                 self.reason = "pointer routing"
                 return False
             self.routes |= 1 << self.step
-            if shade != (0 if target == 3 else target):
-                self.reason = "hover state"
-                return False
-            if seq == self.last:
-                self.reason = "unchanged frame"
-                return False
-            self.responses |= 1 << self.step
+            if self.arrived is None:
+                self.arrived = now
+            state = (shade, self.cursors.setdefault(cursor, len(self.cursors)))
+            history = self.states[self.step]
+            if len(history) < 6 and (not history or history[-1] != state):
+                history.append(state)
+            matches = shade == (0 if target == 3 else target)
+            if matches and seq != self.last:
+                self.responses |= 1 << self.step
+            else:
+                self.reason = "unchanged frame" if matches else "hover state"
+                if not self.nudged and now - self.arrived >= 2:
+                    # Motion within the same destination lets the client
+                    # process a separate motion after an EnterNotify.
+                    self.nudged = True
+                    self.offset = len(log)
+                    self.pos = move(vm, self.pos, (self.pos[0] + 4, self.pos[1]))
+                    return False
+                if now - self.arrived < 7:
+                    return False
+                # Preserve the failed bit. Still check the other target.
             self.last = seq
+            self.arrived = None
+            self.nudged = False
             self.step += 1
             if self.step == len(self.order):
                 return True
         self.field = x, y1, y2
-        y = (y1, y2, (y1 + y2) // 2)[self.order[self.step] - 1]
+        y = (y1, y2, neutral)[self.order[self.step] - 1]
         self.reason = "waiting for pointer feedback"
         self.offset = len(log)
         self.pos = move(vm, self.pos, (240 + x, 96 + y))
@@ -85,8 +107,10 @@ class SteamHover:
 
     def summary(self):
         print("Steam focused mouse targets seen", self.routes.bit_count(),
-              "reversible field states presented", self.responses.bit_count(),
+              "matching field states presented", self.responses.bit_count(),
               "of", len(self.order))
+        print("Steam mouse states (field highlight, anonymous cursor index)", self.states)
+        print("Steam both fields changed and restored:", self.responses == 31)
         if self.step != len(self.order):
             print("Steam mouse stopped at step", self.step + 1, self.reason,
                   "(target, shade, focus, shown)", self.last_state)

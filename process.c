@@ -1929,7 +1929,7 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
         if (!event && nr != 0x7ff8 && nr != 0x7ff9 && nr != 157) option = 0;
     }
     if (nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7f07 || nr == 0x7f10 ||
-        nr == 0x7f0b || nr == 0x7f04)
+        nr == 0x7f0b || nr == 0x7f04 || nr == 0x7f1b)
         emit_diagnostic(pid, 0x7f13, 0, (net_millis() / 100) & 65535);
     emit_diagnostic(pid, nr, status, option);
 }

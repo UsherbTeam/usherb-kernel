@@ -388,6 +388,11 @@ static void nested_tree(void)
         write_all("/proc/self/gid_map", "0 0 1\n", 0);
         CHECK(!getuid() && !getgid());
         starts_with("/tmp/base/data", "nested");
+        struct statfs parent, own;
+        CHECK(!statfs("/tmp/alias", &parent) && !statfs("/tmp/base", &own));
+        CHECK(parent.f_type == 0x01021994 && own.f_type == 0x01021994);
+        CHECK((parent.f_flags & MS_RDONLY) && !(own.f_flags & MS_RDONLY));
+        CHECK(parent.f_ffree < own.f_ffree);
         CHECK(umount2("/tmp/base", MNT_DETACH) == -1 && errno == EINVAL);
         CHECK(umount2("/tmp/alias", MNT_DETACH) == -1 && errno == EINVAL);
         CHECK(!mount(NULL, "/tmp/alias", NULL, MS_REMOUNT | MS_BIND, NULL));

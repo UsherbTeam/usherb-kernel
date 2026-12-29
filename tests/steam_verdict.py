@@ -23,7 +23,7 @@ def check_motion():
     def feed(target, shade, seq, focus=1, shown=True):
         if shown:
             log.extend(f"YDE Steam frame {seq}\r\n".encode())
-        log.extend(f"X11 Steam interaction 240 180 250 {target} {shade} {focus} {seq}\r\n".encode())
+        log.extend(f"X11 Steam interaction 240 180 250 {target} {shade} {focus} {seq} 4\r\n".encode())
         return state.observe(vm, log)
 
     with patch("steam_hover.time.sleep"):
@@ -40,6 +40,19 @@ def check_motion():
         assert not feed(2, 2, 14)
         assert feed(3, 0, 16)
         assert state.responses == state.routes == 31
+        # A persistent highlight must never count as a reversible change.
+        with patch("steam_hover.time.monotonic", return_value=0) as clock:
+            log.clear()
+            state = SteamHover()
+            assert not feed(0, 2, 2)
+            for i, t in enumerate(state.order):
+                clock.return_value = 8 * i
+                assert not feed(t, 2, 2)
+                clock.return_value += 3
+                assert not feed(t, 2, 2)
+                clock.return_value += 5
+                assert feed(t, 2, 2) == (i == 4)
+            assert state.routes == 31 and not state.responses
 
 
 def check():

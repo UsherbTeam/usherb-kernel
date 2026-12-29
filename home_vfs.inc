@@ -241,9 +241,11 @@ static int home_stats(int by_fd, unsigned long source, unsigned long dst, int wi
         } else if (st.dev == 10 && m_ram(path)) {
             result[0] = 0x01021994;
             result[1] = result[9] = 4096;
+            struct m_store *store = m_backing(path);
+            if (!store) return -ENOENT;
             result[2] = result[3] = result[5] = M_NODES;
             for (unsigned i = 0; i < M_NODES; ++i)
-                if (m_current()->nodes[i].name[0]) --result[3];
+                if (store->nodes[i].name[0]) --result[3];
             result[4] = result[6] = result[3];
             result[10] = 0x2e;
         } else if (st.dev == SYSFS_DEV && sysfs_tree(path)) {
