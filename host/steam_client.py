@@ -20,6 +20,13 @@ import zipfile
 # manifests. Ubuntu12 is the bridge from the i386 .deb to the amd64 client.
 # Review new pins when upstream updates the executables. Never learn them
 # from a writable guest disk, an unpinned package or a failed download.
+# Current client and Ubuntu bridge install different versions of the
+# identically named graphics probes. Pin each distribution archive, even
+# though the extracted paths in both have the old ubuntu12_* prefix.
+GRAPHICS_ARCHIVE = (
+    "bins_misc_steamrt64.zip.20bd05fe3d7ec83cea96ee368a7e9bc2cbc1839e", 30853609,
+    "e2516b7425013fae82151580f0b98884c496ef7f97f9a6c0a8d7c4416b553190",
+)
 ARCHIVES = (
     # steam_client_ubuntu12, version 1792618285
     ("steam_ubuntu12.zip.2d79dcdc2ac3b644f2663cb2607964d537ee7f13", 4552071,
@@ -41,6 +48,7 @@ ARCHIVES = (
     ("bins_misc_steamrt_ubuntu12.zip.baa75862df05243875fbc0f5d9c52c6ad9ca704d", 1080650,
      "67b6d63efa3a70500c5668cf71d78b3bf7046133ee8700b1371c1a1680317a8a"),
     # steam_client_steamrt64, version 1797911173
+    GRAPHICS_ARCHIVE,
     ("steam_steamrt64.zip.8ea5134e47f09fa0112c21f401feed6c8c56f576", 4597279,
      "e8a89d1984cf7a8e5ab27d6311d465bd15e82f2b635f087ebac7be0c39b177ef"),
     ("steam_steamrt_steamrt64.zip.d9fec085877aafe6f9959598d3ae8fbdbf893c8c", 5692655,
@@ -56,8 +64,7 @@ ARCHIVES = (
 # No general-purpose linker, shell, debugger or script interpreter.
 PROGRAMS = {
     "ubuntu12_32/steam", "ubuntu12_32/steam_monitor", "ubuntu12_32/reaper",
-    "ubuntu12_32/steam-launch-wrapper", "ubuntu12_32/gldriverquery",
-    "ubuntu12_64/steamwebhelper", "ubuntu12_64/gldriverquery",
+    "ubuntu12_32/steam-launch-wrapper", "ubuntu12_64/steamwebhelper",
     "steamrt64/steam", "steamrt64/steamwebhelper", "steamrt64/steam_monitor",
     "steamrt64/steam-launch-wrapper", "steamrt64/reaper", "steamrt64/gamelauncher",
 }
@@ -78,6 +85,11 @@ CONTAINER_ELFS = {
 # pressure-vessel/runtime.c tests each architecture's graphics
 # provider with this helper's --print-ld-so. Never approve a tuple by
 # wildcard, or an unsupported, cross-labelled or missing optional helper.
+DRIVER_QUERIES = {
+    "ubuntu12_" + bits + "/" + command: abi
+    for bits, abi in (("32", (1, 3)), ("64", (2, 62)))
+    for command in ("gldriverquery", "vulkandriverquery")
+}
 CAPTURE_ELFS = {
     LIBEXEC + "x86_64-linux-gnu-capsule-capture-libs": (2, 62),
     LIBEXEC + "i386-linux-gnu-capsule-capture-libs": (1, 3),
@@ -87,8 +99,7 @@ CAPTURE_ELFS = {
        for arch, abi in (("x86_64", (2, 62)), ("i386", (1, 3)))
        for token in ("lib", "platform")},
     "steamrt64/steamsysinfo": (2, 62),
-    "ubuntu12_32/vulkandriverquery": (1, 3),
-    "ubuntu12_64/vulkandriverquery": (2, 62),
+    **DRIVER_QUERIES,
     LIBEXEC + "pv-locale-gen": (2, 62),
 }
 PROGRAMS.update(CAPTURE_ELFS)
@@ -331,6 +342,8 @@ def collect(audit=None):
                 seen = set()
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
+                    if pin == GRAPHICS_ARCHIVE and name not in DRIVER_QUERIES:
+                        continue
                     tool = RT_MEMBERS.get((pin, name))
                     if pin in LD_ARCHIVES and name.endswith(("/steam-runtime-launch-client", "/pv-locale-gen", "/lsof")):
                         print("Runtime launcher inventory", name, member.file_size,

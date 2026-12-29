@@ -129,6 +129,17 @@ class SteamPins(unittest.TestCase):
                                  [(arch, variant, len(image), hashlib.sha256(image).hexdigest())])
                 opposite = "ubuntu12_" + ("32" if bits == "--64" else "64") + "/vulkandriverquery"
                 self.assertEqual(self.collect([(opposite, image), (variant + ".bak", image)]), [])
+                # The stable steamrt64 archive may supply only its four
+                # graphics probes. Even an otherwise valid executable with
+                # a different role may not be learned from this ZIP.
+                self.assertIn(client.GRAPHICS_ARCHIVE, client.ARCHIVES)
+                gl = variant.replace("vulkandriverquery", "gldriverquery")
+                probe_entries = [(variant, image), (gl, image), (opposite, image),
+                                 (name, image), (variant + ".bak", image),
+                                 ("steamrt64/steam", image)]
+                self.assertEqual(self.collect(probe_entries, client.GRAPHICS_ARCHIVE),
+                                 [(arch, n, len(image), hashlib.sha256(image).hexdigest())
+                                  for n in (gl, variant)])
                 entries.append((name, image))
                 expected.append((arch, name, len(image), hashlib.sha256(image).hexdigest()))
                 self.assertIn(loader.encode(), image)

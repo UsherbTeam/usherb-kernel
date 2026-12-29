@@ -4,10 +4,46 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+from unittest.mock import patch
 from native import steam_outcome, steam_issue, steam_socket_counts
+from steam_hover import SteamHover
+
+
+def check_motion():
+    # Feed only categorical records. No client window, pixels or account.
+    class Mouse:
+        def qmp(self, command, *, events):
+            assert command == "input-send-event" and len(events) == 2
+            for event, axis in zip(events, "xy"):
+                assert event["type"] == "rel" and event["data"]["axis"] == axis
+                assert abs(event["data"]["value"]) <= 94
+
+    log = bytearray()
+
+    def feed(target, shade, seq, focus=1, shown=True):
+        if shown:
+            log.extend(f"YDE Steam frame {seq}\r\n".encode())
+        log.extend(f"X11 Steam interaction 240 180 250 {target} {shade} {focus} {seq}\r\n".encode())
+        return state.observe(vm, log)
+
+    with patch("steam_hover.time.sleep"):
+        vm, state = Mouse(), SteamHover()
+        assert not feed(0, 0, 2)
+        assert not feed(3, 0, 2)
+        assert not feed(1, 0, 4)
+        assert not feed(1, 1, 6, focus=0)
+        assert not feed(1, 1, 8, shown=False)
+        assert not feed(1, 1, 2)
+        assert state.responses == 1
+        assert not feed(1, 1, 10)
+        assert not feed(3, 0, 12)
+        assert not feed(2, 2, 14)
+        assert feed(3, 0, 16)
+        assert state.responses == state.routes == 31
 
 
 def check():
+    check_motion()
     with TemporaryDirectory() as tmp:
         binary = Path(tmp) / "steam-bands"
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2",

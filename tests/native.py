@@ -535,6 +535,7 @@ def steam_disk_logs(disk):
         # guest queries to stay below the interactive command line limit.
         prefix = "/home/guest/.local/share/Steam/"
         paths = ("package/steam_client_steamrt64.installed", "package/steam_client_steamrt64.manifest",
+                 "ubuntu12_32/vulkandriverquery", "ubuntu12_64/vulkandriverquery",
                  "steamrt64/steam", "steamrt64/steamsysinfo", "steamrt64/steamwebhelper.sh",
                  "steamrt64/steamwebhelper", "steamrt64/steamui.so", "steamrt64/steamclient.so",
                  "steamrt64/libcef.so", "steamrt64/libtier0_s.so", "clientui/steamui.html",
@@ -669,13 +670,21 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     watching = False
     client_started = False
     monitor = HomeProgress(Path("data.raw"), vm) if download else None
+    hover = None
     while time.monotonic() < deadline:
         if monitor is not None:
             monitor.sample(log)
         if (download or reuse) and b"X11 mapped window" in log:
             captured = True
         if presented_steam_form(log):
-            break
+            if not (download or reconnect):
+                break
+            if hover is None:
+                from steam_hover import SteamHover
+                hover = SteamHover()
+                deadline = max(deadline, time.monotonic() + 55)
+            if hover.observe(vm, log):
+                break
         if not select.select([vm.process.stdout], [], [], .25)[0]:
             continue
         data = os.read(vm.process.stdout.fileno(), 8192)
@@ -804,6 +813,9 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
               "write counts (fd, bytes, errno)", Counter((1 + (k >> 15), k & 32767, -rc)
                   for p, nr, rc, k in events if p in probes and nr == 0x7f1e).most_common(10))
     statuses = {p: opt for p, nr, _, opt in events if nr == 0x7ff6}
+    print("Steam Vulkan driver queries (ABI, wait status)",
+          [(32 if kind == 22 else 64, statuses.get(pid)) for pid, kind in stages
+           if kind in (22, 23)][-8:])
     print("Steam process exits (pid, wait status)", [(p, opt) for p, opt in statuses.items()
           if opt or any(pid == p for pid, _ in stages)][-48:])
     runtime_abi(events)
@@ -824,6 +836,8 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     print("Steam webhelper executed and painted sign-in window observed:", signin)
     if (download or reconnect) and not signin:
         print("::warning::Steam sign-in window not confirmed by the live guest.")
+    if hover is not None:
+        hover.summary()
     print("Steam account login and library games: UNTESTED")
     if download or reuse:
         if b"FATAL: Steam cannot run." in log or b"Fatal Assertion Failed" in log:

@@ -388,6 +388,29 @@ static int login_title(Display *d, Window w, Atom atom)
 
 #include "../tests/steam_layout.inc"
 
+/* Observe desktop-routed motion only. Never inject events into Steam,
+ * read text, or record data outside these categorical test markers. */
+static void login_pointer(Display *d, Window w, const XWindowAttributes *a,
+                          const struct desktop_surface *s, const struct login_pair *pair)
+{
+    int left = a->x + a->border_width, top = a->y + a->border_width;
+    int x = left + a->width * 29 / 100, y0 = top + pair->y[0], y1 = top + pair->y[1];
+    Window root = DefaultRootWindow(d), child, r, focus;
+    unsigned mask;
+    int rx, ry, wx, wy, revert, target = 0;
+    XGetInputFocus(d, &focus, &revert);
+    if (XQueryPointer(d, root, &r, &child, &rx, &ry, &wx, &wy, &mask) &&
+        r == root && child == w && !(mask & (Button1Mask|Button2Mask|Button3Mask)) &&
+        abs(rx - x) <= 9) {
+        if (abs(ry - y0) <= 9) target = 1;
+        else if (abs(ry - y1) <= 9) target = 2;
+        else if (abs(ry - (y0 + y1)/2) <= 6) target = 3;
+    }
+    fprintf(stderr, "X11 Steam interaction %d %d %d %d %d %d %u\n", x, y0, y1,
+            target, login_highlight(s, left, top, a->width, pair),
+            root_child(d, focus) == w, s->sequence);
+}
+
 static void observe_steam_windows(Display *d, struct desktop_surface *surface,
                                   const XImage *image)
 {
@@ -427,9 +450,10 @@ static void observe_steam_windows(Display *d, struct desktop_surface *surface,
             int helper = named && steam_class(d, w) == 1 && owner_kind(d, w) == 2;
             static unsigned samples[25];
             unsigned sample = helper ? ++samples[ordinal] : 0;
+            struct login_pair pair = {0};
             int layout = login_layout(surface, a.x + a.border_width, a.y + a.border_width,
                                       a.width, a.height, sample == 1 || sample == 4 ||
-                                      sample == 12 || sample == 45);
+                                      sample == 12 || sample == 45, &pair);
             /* A title alone may be an error dialog. An unidentified
                form is diagnostic evidence only. Neither counts as login. */
             static unsigned outcomes[25];
@@ -454,9 +478,11 @@ static void observe_steam_windows(Display *d, struct desktop_surface *surface,
                     desktop_end(surface);
                 }
                 last_sequence = surface->sequence;
-                if (seen >= 3)
+                if (seen >= 3) {
+                    login_pointer(d, w, &a, surface, &pair);
                     fprintf(stderr, "X11 Steam sign-in title and painted window %dx%d frame %u\n",
                             a.width, a.height, surface->sequence);
+                }
                 break;
             }
         }

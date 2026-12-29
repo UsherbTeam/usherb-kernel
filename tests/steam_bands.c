@@ -33,21 +33,28 @@ int main(void)
         memset(rows, 0, sizeof rows);
         memset(rows + 266, ROW_BUTTON, 44);
         memset(rows + 161, palette, 40);
-        assert(!login_geometry(rows, 440, 700));
+        assert(!login_geometry(rows, 440, 700, NULL));
         memset(rows + 93, palette, 40);
-        assert(login_geometry(rows, 440, 700));
+        struct login_pair pair;
+        assert(login_geometry(rows, 440, 700, &pair));
+        assert(pair.y[0] == 113 && pair.y[1] == 181 && pair.palette == palette);
         memset(rows + 93, palette == ROW_FIELD ? ROW_LIGHT : ROW_FIELD, 40);
-        assert(!login_geometry(rows, 440, 700));
+        assert(!login_geometry(rows, 440, 700, NULL));
         memset(rows + 93, palette, 40);
         memset(rows + 266, ROW_BLUE, 44);
-        assert(!login_geometry(rows, 440, 700));
+        assert(!login_geometry(rows, 440, 700, NULL));
         memset(rows + 20, ROW_BUTTON, 44);
-        assert(!login_geometry(rows, 440, 700));
+        assert(!login_geometry(rows, 440, 700, NULL));
     }
     static struct desktop_surface empty;
-    assert(!login_layout(&empty, 50, 80, 700, 440, 0));
-    assert(!login_layout(&empty, 101, 80, 700, 440, 0));
-    assert(!login_layout(&empty, -1, 0, 700, 440, 0));
+    assert(!login_layout(&empty, 50, 80, 700, 440, 0, NULL));
+    assert(!login_layout(&empty, 101, 80, 700, 440, 0, NULL));
+    assert(!login_layout(&empty, -1, 0, 700, 440, 0, NULL));
+    struct login_pair pair = {{20, 90}, ROW_LIGHT};
+    assert(login_highlight(&empty, 50, 80, 700, &pair) == 0);
+    for (int i = 0; i < DESKTOP_W; ++i)
+        empty.pixels[(80 + 90)*DESKTOP_W + i] = 0x393c44;
+    assert(login_highlight(&empty, 50, 80, 700, &pair) == 2);
     puts("Steam palette, gradient, spacing and invalid strip checks OK");
     return 0;
 }

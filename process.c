@@ -468,6 +468,12 @@ void process_exec_commit(void)
     };
     for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i)
         if (!strcmp(name, classes[i])) diagnostic(current.pid, 0x7ff7, 0, i + 1);
+    /* The two Valve probes share a basename. Record the installed variant
+       only after successful exec, never the Home path or query output. */
+    if (!strcmp(name, "vulkandriverquery") && name - executable >= 12) {
+        if (!strncmp(name - 12, "ubuntu12_32/", 12)) diagnostic(current.pid, 0x7ff7, 0, 22);
+        if (!strncmp(name - 12, "ubuntu12_64/", 12)) diagnostic(current.pid, 0x7ff7, 0, 23);
+    }
 #endif
     for (unsigned i = 1; i < task_end; ++i) {
         if (i == active || !live(i) || tasks[i].leader != active) continue;
