@@ -36,7 +36,12 @@ gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 if [[ ${USHERB_SLR4_TEST:-0} == 1 ]]; then
   gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_game_home.c -o build/slr4-home
   gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -static -DSLR4_SUPERVISOR tests/steam_game_abi.c -o build/slr4-test
-  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/steam_game_abi.c sha256.c -o build/slr4-abi -ldl
+  slr4_extra=()
+  if [[ ${USHERB_SLR4_PE:-0} == 1 ]]; then
+    slr4_extra+=(-DUSHERB_SLR4_PE)
+    gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -static tests/slr4_proton.c -o build/slr4-proton
+  fi
+  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie "${slr4_extra[@]}" tests/steam_game_abi.c sha256.c -o build/slr4-abi -ldl
   gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie tests/steam_game_abi.c sha256.c -o build/slr4-abi32 -ldl
 fi
 if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then

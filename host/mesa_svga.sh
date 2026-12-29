@@ -80,6 +80,8 @@ compile_clients() {
     gcc "${opts[@]}" "$@" -DUS_DESKTOP_GL -lOpenGL -o mesa-svga-gl
 }
 (cd guest && compile_clients)
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-pie -no-pie \
+    "$root/tests/mesa_guest.c" -o guest/mesa-svga-report
 ldd guest/mesa-svga-check | grep -E 'lib(EGL|GLESv2|GLdispatch)'
 if [[ $mode == check ]]; then
     cp "$root/tests/mesa_ioctl.h" mesa/src/gallium/drivers/svga/usherb_io.h
@@ -87,15 +89,35 @@ if [[ $mode == check ]]; then
     compile_clients -DUS_HOST_MODEL
     python3 "$root/tests/mesa_svga.py" "$work/out" "$work/mesa-svga-check" "$work/mesa-svga-gl"
 fi
-mkdir -p "$root/build/mesa-svga"
-install -m 755 guest/* "$root/build/mesa-svga/"
+target="$root/build/mesa-svga"
+mkdir -p "$target/licenses"
+install -m 755 guest/* "$target/"
+install -m 644 mesa/docs/license.rst "$root/mesa/README.md" "$root/LICENSE" "$target/"
+find mesa/licenses -maxdepth 1 -type f -exec install -m 644 -t "$target/licenses" {} +
+# The optional Native packager accepts only validated guest artifacts.
+python3 - "$mode" "$target" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+mode, target = sys.argv[1:]
+manifest = {}
+if mode == "check":
+    for binary in Path("guest").iterdir():
+        manifest[binary.name] = hashlib.sha256(binary.read_bytes()).hexdigest()
+Path(target, "verified.json").write_text(json.dumps(manifest, sort_keys=True), encoding="ascii")
+PY
+if [[ $mode == check ]]; then
+    python3 -B "$root/host/mesa_svga_package.py"
+fi
 # Include all the upstream notices, unmodified original source, exact
 # build tool and local changes. No CI checkout data or test model in guest.
 mkdir -p local/{mesa,host,tests}
 cp "$root/fb3d.h" "$root/LICENSE" local/
 cp "$root/mesa/"* local/mesa/
-cp "$root/host/mesa_svga.sh" "$root/host/mesa_svga_prepare.py" local/host/
-cp "$root/tests/"{mesa_es2.c,mesa_ioctl.h,mesa_svga.py} local/tests/
+cp "$root/host/"{mesa_svga.sh,mesa_svga_prepare.py,mesa_svga_package.py,native_packages.py} local/host/
+cp "$root/tests/"{mesa_es2.c,mesa_guest.c,mesa_ioctl.h,mesa_svga.py} local/tests/
+cp "$root/desktop.h" local/
 git -C mesa archive --prefix=mesa/ "$mesa" >source.tar
 git -C meson archive --prefix=meson/ "$meson" >tool.tar
 tar -Af source.tar tool.tar

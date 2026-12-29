@@ -74,6 +74,37 @@ def main(source):
    case DRI_SCREEN_DRI3:""")
     edit(svga / "meson.build", "  'svga_cmd.c',",
          "  'usherb_winsys.c',\n  'svga_cmd.c',")
+    # Initialize both shader output and framebuffer limits before the
+    # read-only pipe_screen caps are published by svga_screen_create.
+    edit(svga / "svga_screen.c", "      svgascreen->max_color_buffers = 4;",
+         "      svgascreen->max_color_buffers = 1;")
+    edit(svga / "svga_screen.c", "   caps->max_render_targets = svgascreen->max_color_buffers;",
+         "   caps->max_render_targets = svgascreen->max_color_buffers;\n   caps->dmabuf = 0;")
+    # Mesa's normal SVGA driver can draw a constant color if shader
+    # compilation fails. That must never pass a device verification test.
+    replace_block(svga / "svga_shader.c",
+                  "   if (variant == NULL) {\n      if (shader->get_dummy_shader",
+                  "   ret = svga_define_shader(svga, variant);", """
+   if (!variant || svga_shader_too_large(svga, variant)) {
+      extern void usherb_reject_program(struct svga_winsys_context *wc);
+      if (variant)
+         svga_destroy_shader_variant(svga, variant);
+      usherb_reject_program(svga->swc);
+      return PIPE_ERROR_BAD_INPUT;
+   }
+
+""")
+    replace_block(svga / "svga_pipe_draw.c",
+                  "   if (svga->state.sw.need_swtnl) {\n      svga->hud.num_fallbacks++;",
+                  "   else {\n      if (!svga_update_state_retry(svga, SVGA_STATE_HW_DRAW))",
+                  """   if (svga->state.sw.need_swtnl) {
+      extern void usherb_reject_program(struct svga_winsys_context *wc);
+      usherb_reject_program(svga->swc);
+      goto done;
+   }
+""")
+    edit(svga / "svga_pipe_draw.c", "   bool needed_swtnl;\n", "")
+    edit(svga / "svga_pipe_draw.c", "   needed_swtnl = svga->state.sw.need_swtnl;\n", "")
     shutil.copyfile(root / "fb3d.h", svga / "fb3d.h")
     for name in ("usherb_winsys.c", "usherb_io.h", "usherb_shader.h", "usherb_commands.h"):
         shutil.copyfile(root / "mesa" / name, svga / name)

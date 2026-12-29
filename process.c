@@ -178,9 +178,8 @@ static long enter_desktop(int surface, int input, int console, int domain, unsig
         for (unsigned i = 1; i < task_end; ++i)
             if (group_live(i) && domain_at(i) == domain) return -16;
     }
-    /* No running GAME group or inherited channel can cross sessions.
-       Abort the handoff if an object still has a live external reference. */
-    if (domain == DOMAIN_GAME && vfs_clear_game_ipc() < 0) return -16;
+    /* All groups of this profile are gone. Never release a live external pin. */
+    if (domain && vfs_clear_profile_ipc(domain) < 0) return -16;
     int rc = vfs_enter_desktop(surface, input, console, domain, app);
     if (rc < 0) return rc;
     if (domain == DOMAIN_GAME) game_storage = app;

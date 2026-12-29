@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Optional diagnostic-only Proton bridge for the Usherb guest's /run/host."""
+import hashlib
+import os
+from pathlib import Path
+
+from steam_game_runtime import BUILD, disk_path
+
+
+def add_probe(volume):
+    # Reuse the checked production inputs. Nothing below replaces the
+    # standard launcher, Wine, the PE approval policy or the SLR4 depot.
+    if (os.getenv("USHERB_SLR4_PE") != "1" or os.getenv("USHERB_WINE_TEST") != "1"
+            or not disk_path().is_file()):
+        raise ValueError("SLR4 PE requires the isolated CI runtime and the tested Wine build")
+    files = volume.files
+    normal = "/usr/lib/usherb/proton11/"
+    probe = "/usr/lib/usherb/slr4-proton11/"
+    if any(key.startswith(probe) for key in files):
+        raise ValueError("Unexpected second SLR4 Proton install")
+    for path in ("/usr/bin/python3.12", "/usr/bin/wineserver", "/usr/lib/wine/x86_64-unix/wine",
+                 "/usr/lib/wine/x86_64-unix/ntdll.so", normal + "files/bin/wine",
+                 "/usr/share/usherb/slr4-release.sha256", "/usr/bin/slr4-abi"):
+        if not files.get(path):
+            raise ValueError(f"Missing guest component {path}")
+    if b"/run/host/usr/lib/usherb/slr4-proton11/files/bin/wine" not in files["/usr/bin/slr4-abi"]:
+        raise ValueError("SLR4 amd64 probe requires -DUSHERB_SLR4_PE")
+    pe = files["/usr/lib/wine/x86_64-windows/beacon.exe"]
+    record = f"{hashlib.sha256(pe).hexdigest()} {len(pe)} beacon.exe".encode("ascii")
+    if record not in files["/usr/lib/usherb/steam-pe64/approved-pe64"].splitlines():
+        raise ValueError("Unapproved diagnostic PE")
+    for name in ("proton", "filelock.py", "LICENSE", "LICENSE.proton", "ORIGIN",
+                 "files/bin/wineserver", "files/share/default_pfx/drive_c/windows/system32/README"):
+        files[probe + name] = files[normal + name]
+    # The original production helper opens /usr/lib/wine. Inside Valve's
+    # pivot that path belongs to the runtime. Use a separate fixed adapter.
+    volume.add(BUILD / "slr4-proton", probe + "files/bin/wine")
+    files[probe + "beacon.py"] = (Path(__file__).resolve().parents[1] /
+                                  "tests/slr4_beacon.py").read_bytes()

@@ -79,6 +79,13 @@ static void us_fail(struct us_context *c, const char *why)
    c->screen->failed = true;
 }
 
+void usherb_reject_program(struct svga_winsys_context *wc);
+
+void usherb_reject_program(struct svga_winsys_context *wc)
+{
+   us_fail((void *)wc, "unsupported shader or vertex path");
+}
+
 static struct us_storage *us_alloc(unsigned bytes, unsigned alignment)
 {
    if (!bytes || bytes > 8u * 1024 * 1024 || alignment > 4096)
@@ -177,6 +184,18 @@ static void us_reference(struct svga_winsys_screen *ws, struct svga_winsys_surfa
    struct us_storage *old = (void *)*dst;
    *dst = (void *)us_hold((void *)src);
    us_drop(old);
+}
+
+static struct svga_winsys_surface *
+us_import(struct svga_winsys_screen *ws, struct winsys_handle *handle, SVGA3dSurfaceFormat *format)
+{
+   return NULL;
+}
+
+static bool us_export(struct svga_winsys_screen *ws, struct svga_winsys_surface *s,
+                      unsigned stride, struct winsys_handle *handle)
+{
+   return false;
 }
 
 static bool us_flushed(struct svga_winsys_screen *ws, struct svga_winsys_surface *s)
@@ -442,6 +461,7 @@ static struct pipe_screen *us_create(struct pipe_loader_device *dev,
       .destroy = us_destroy, .get_hw_version = us_hw, .get_fd = us_fd,
       .get_cap = us_cap, .context_create = us_create_ctx,
       .surface_create = us_surface, .surface_can_create = us_possible,
+      .surface_from_handle = us_import, .surface_get_handle = us_export,
       .surface_init = us_init_surface, .surface_reference = us_reference,
       .surface_is_flushed = us_flushed, .buffer_create = us_buf,
       .buffer_map = us_map, .buffer_unmap = us_unmap, .buffer_destroy = us_free_buf,
@@ -456,8 +476,6 @@ static struct pipe_screen *us_create(struct pipe_loader_device *dev,
       return NULL;
    }
    pipe->get_name = us_name;
-   pipe->caps.dmabuf = 0;
-   pipe->caps.max_render_targets = 1;
    return pipe;
 }
 

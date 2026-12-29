@@ -81,6 +81,11 @@ class CompatibilityTool(unittest.TestCase):
         descriptor.chmod(0o600)
         self.assertEqual(tool.install(), entry)
         self.assertFalse(list(descriptor.parent.glob(".pe64-*")))
+        legacy = descriptor.read_bytes().replace(b"approved games only", b"bundled programs only")
+        self.assertIn(b"bundled programs only", legacy)
+        descriptor.write_bytes(legacy)
+        self.assertEqual(tool.install(), entry)
+        self.assertEqual(descriptor.read_bytes(), legacy)
         descriptor.write_bytes(b"other tool")
         with self.assertRaises(ValueError):
             tool.install()
@@ -174,6 +179,29 @@ class CompatibilityTool(unittest.TestCase):
         (tool.COMPAT / "2").symlink_to(tool.HOME)
         with self.assertRaises(ValueError):
             tool.owned_dir(tool.COMPAT / "2", create=True)
+
+    def test_save_drive(self):
+        for index, app in enumerate(("142", "143", "142")):
+            directory = tool.owned_dir(tool.COMPAT / app / "usherb-pe64", create=True)
+            with tempfile.TemporaryDirectory(dir=directory) as work:
+                devices = Path(work)
+                env = tool.save_drive(directory, devices)
+                self.assertEqual(env["USERPROFILE"], r"S:\Player")
+                self.assertTrue((devices / "s:/Player/AppData/Local").is_dir())
+                score = devices / "s:/Player/Saved Games/board"
+                if app == "143":
+                    self.assertFalse(score.exists())
+                elif index == 0:
+                    score.write_bytes(b"3")
+                else:
+                    self.assertEqual(score.read_bytes(), b"3")
+        # A stale link must never be accepted as a directory or followed.
+        directory = tool.owned_dir(tool.COMPAT / "144/usherb-pe64", create=True)
+        (directory / "saves").symlink_to(tool.HOME)
+        with self.assertRaises(ValueError):
+            tool.save_drive(directory, directory)
+        self.assertFalse((directory / "s:").exists())
+        self.assertFalse((tool.HOME / "Player").exists())
 
     def test_lock_and_cleanup(self):
         directory = tool.owned_dir(tool.compat_path(), create=True)

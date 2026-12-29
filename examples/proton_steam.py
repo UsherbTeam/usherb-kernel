@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Guest-only Steam compatibility tool for the packaged x86-64 PE programs."""
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 import os
@@ -102,8 +103,12 @@ def install():
                 pass
         finally:
             os.unlink(tmp)
-    actual = read_regular(descriptor, len(expected), private=True)
-    require(actual == expected, "Existing Steam tool descriptor differs from the system copy")
+    # The first Native preview used a different human-readable label.
+    # Accept that exact descriptor without rewriting existing user files.
+    legacy = expected.replace(b"(experimental, approved games only)",
+                              b"(experimental, bundled programs only)")
+    actual = read_regular(descriptor, max(len(expected), len(legacy)), private=True)
+    require(actual in (expected, legacy), "Existing Steam tool descriptor differs from the system copy")
     directory = re.search(rb'"install_path"\s+"([^"]+)"', actual)
     require(directory and directory[1] == bytes(TOOL), "Unexpected compatibility tool directory")
     manifest = (TOOL / "toolmanifest.vdf").read_bytes()
@@ -197,7 +202,7 @@ def retire(prefix):
             pass
         else:
             try:
-                for link in ("c:", "g:", "z:"):
+                for link in ("c:", "g:", "s:", "z:"):
                     try:
                         os.unlink(link, dir_fd=devices)
                     except FileNotFoundError:
@@ -347,6 +352,18 @@ def launch(verb, path, args):
     return run_game(verb, program, args, owned_dir(data, create=True))
 
 
+def save_drive(directory, devices):
+    """Only per-AppID user data persists. Nothing here enters the DLL search path."""
+    root = owned_dir(directory / "saves", create=True)
+    require(not root.lstat().st_mode & 0o077, "Private save directory required")
+    for child in ("Documents", "Saved Games", "AppData/Local", "AppData/Roaming"):
+        owned_dir(root / "Player" / child, create=True)
+    (devices / "s:").symlink_to(root)
+    return {"USERPROFILE": r"S:\Player", "APPDATA": r"S:\Player\AppData\Roaming",
+            "LOCALAPPDATA": r"S:\Player\AppData\Local",
+            "HOMEDRIVE": "S:", "HOMEPATH": r"\Player"}
+
+
 def run_game(verb, program, args, directory, game_root=None):
     display = game_root is not None
     require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
@@ -354,8 +371,12 @@ def run_game(verb, program, args, directory, game_root=None):
     with session_lock(directory, wait):
         # A previous crash may have left untrusted Wine registry or startup
         # files. Never adopt or delete a pre-existing prefix.
-        prefix = directory / "pfx"
+        # A terminated game can leave an interrupted prefix. Give each
+        # graphical launch its own directory, never loading old startup data.
+        run_root = Path(tempfile.mkdtemp(prefix="run-", dir=directory)) if display else directory
+        prefix = run_root / "pfx"
         prefix.mkdir(mode=0o700)
+        profile = {}
         template = VALVE / "files/share/default_pfx"
         for name in ("drive_c", "drive_c/windows", "drive_c/windows/system32"):
             require((template / name).is_dir(), "Incomplete PE64 template")
@@ -368,6 +389,8 @@ def run_game(verb, program, args, directory, game_root=None):
             devices.mkdir(mode=0o700)
             (devices / "c:").symlink_to("../drive_c")
             (devices / "g:").symlink_to(game_root)
+            if os.environ.get("SteamAppId") not in (None, "0"):
+                profile = save_drive(directory, devices)
             program_nt = "G:\\" + str(program.relative_to(game_root)).replace("/", "\\")
         os.chdir(game_root if display else prefix / "drive_c")
         # No inherited caches, media pruning, appcache mirroring, global
@@ -378,7 +401,8 @@ def run_game(verb, program, args, directory, game_root=None):
         os.environ.update(HOME=str(HOME), PATH="/usr/bin:/bin", TMPDIR=str(TMP),
                           LC_ALL="en_US.UTF-8", HOST_LC_ALL="en_US.UTF-8",
                           STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
-                          STEAM_COMPAT_DATA_PATH=str(directory), WINEPREFIX=str(prefix))
+                          STEAM_COMPAT_DATA_PATH=str(run_root), WINEPREFIX=str(prefix))
+        os.environ.update(profile)
         if display:
             os.environ.update(WINEPATH=nt_path(WINDOWS), WINEBOOTSTRAPMODE="1",
                               DISPLAY=":7", XAUTHORITY=auth, XMODIFIERS="@im=local",
@@ -406,8 +430,17 @@ def run_game(verb, program, args, directory, game_root=None):
         finally:
             os.chdir(directory)
             wait_server(prefix)
-            retire(prefix)
-            require(not os.path.lexists(prefix), "Wine prefix still active")
+            try:
+                retire(prefix)
+                require(not os.path.lexists(prefix), "Wine prefix still active")
+                if display:
+                    run_root.rmdir()
+            except OSError as exc:
+                if not display or exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                # Do not recursively erase unknown saves created on C:.
+                # This directory cannot become a subsequent launch prefix.
+                print("Additional game files retained in private Home", flush=True)
         require(isinstance(code, int), "Invalid Valve launcher status")
         return code if code >= 0 else 128 - code
 
@@ -449,7 +482,9 @@ def check():
         # be bound as a unit. Never execute the extracted copy in this test.
         snapshot = read_library_folder(sample)
         require(snapshot == read_library_folder(sample), "Unstable game folder")
-        with tempfile.TemporaryDirectory(prefix="bundle-", dir=TMP) as root:
+        # The private /tmp dirfd already names this profile's temporary
+        # directory. Walking "steam" again below it would select a child.
+        with tempfile.TemporaryDirectory(prefix="bundle-", dir="/tmp") as root:
             staged = Path(root) / "game"
             staged.mkdir(mode=0o700)
             target = game_bundle.extract(snapshot, staged)

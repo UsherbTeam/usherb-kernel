@@ -36,7 +36,10 @@ def write_image(path, gib=8, *, legacy=False, m3=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         image = Path(tmp) / "volume"
-        with image.open("xb") as disk:
+        # The guest will store private profiles here. The hard link below
+        # publishes this same inode, including its initial permissions.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with os.fdopen(os.open(image, flags, 0o600), "wb") as disk:
             disk.write(struct.pack("<512s", marker))
             # Two selectors with generations 0 and 1, both point to bank 0.
             for gen in (0, 1):

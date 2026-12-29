@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include "guest_network.h"
 #include "steam_status.h"
+#include "steam_install.h"
 #include "../desktop.h"
 #include "session_bus.h"
 #include "x_authority.h"
@@ -214,27 +215,6 @@ static void layout(void)
         CHECK((n == (ssize_t)sizeof(ROOT) - 1 ||
                (n == (ssize_t)sizeof(ROOT) && buf[sizeof(ROOT) - 1] == '/')) &&
               !memcmp(buf, ROOT, sizeof(ROOT) - 1));
-    }
-}
-
-static void install(struct bytes image)
-{
-    const char *temp = ROOT "/ubuntu12_32/.new-bootstrap";
-    int fd = open(temp, O_CREAT | O_WRONLY | O_CLOEXEC | O_EXCL | O_NOFOLLOW, 0700);
-    CHECK(fd >= 0);
-    size_t pos = 0;
-    while (pos < image.n) {
-        ssize_t n = write(fd, image.p + pos, image.n - pos);
-        if (n <= 0) break;
-        pos += n;
-    }
-    if (close(fd) || pos != image.n ||
-        renameat2(AT_FDCWD, temp, AT_FDCWD, EXECUTABLE, RENAME_NOREPLACE)) {
-        int error = errno;
-        unlink(temp);
-        errno = error;
-        perror("steam-probe: installing bootstrap without replacing existing files");
-        exit(1);
     }
 }
 
@@ -495,7 +475,11 @@ int main(int argc, char **argv)
     CHECK(!close(fd));
     puts("Steam sealed i386 ELF SHA256 OK");
     if (run) {
-        install(elf);
+        if (steam_install_bootstrap(EXECUTABLE, elf.p, elf.n)) {
+            perror("steam-probe: installing bootstrap without replacing existing files");
+            free(elf.p);
+            return 1;
+        }
         free(elf.p);
         return start(elf_size, elf_digest, 0);
     }

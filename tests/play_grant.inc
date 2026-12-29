@@ -83,6 +83,78 @@ static int check_game_view(unsigned round)
     return 0;
 }
 
+/* Synchronize the synthetic game with its test seat over just fd 3/4.
+   No clock-based assumption about when the sender or payload exits. */
+static int play_pause(char stage)
+{
+    CHECK(pwrite(3, &stage, 1, 0) == 1);
+    for (unsigned i = 0; i < 1000; ++i) {
+        char c;
+        ssize_t n = read(4, &c, 1);
+        if (n == 1) {
+            CHECK(c == stage);
+            return 0;
+        }
+        CHECK(n < 0 && errno == EAGAIN);
+        usleep(10000);
+    }
+    return failed(__LINE__);
+}
+
+static int play_sender_exit(pid_t source, long ticket, unsigned char *data, unsigned size,
+                            const SHA256_HASH *digest)
+{
+    int frame = memfd_create("play-lifetime", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
+    int input[2];
+    CHECK(frame >= 0 && !ftruncate(frame, USHERB_XWINDOW_BYTES));
+    CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+    CHECK(!pipe2(input, O_NONBLOCK | O_CLOEXEC));
+    pid_t view = fork();
+    CHECK(view >= 0);
+    if (!view) {
+        CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, input[0], ticket) == (long)TEST_APP);
+        CHECK(syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
+        CHECK(fcntl(USHERB_PLAY_PAYLOAD, F_GETFD) == FD_CLOEXEC && !play_pause('H'));
+        /* The sender is gone and the first restart was rejected. The
+           confirmed bytes must still be readable and unchanged. */
+        CHECK(read(USHERB_PLAY_PAYLOAD, data, size) == (ssize_t)size);
+        SHA256_HASH actual;
+        Sha256Calculate(data, size, &actual);
+        CHECK(!memcmp(&actual, digest, sizeof actual) && !close(USHERB_PLAY_PAYLOAD));
+        CHECK(!play_pause('C') && open(STEAM_HOME, O_RDONLY) < 0);
+        _exit(0);
+    }
+    for (int closed = 0; closed < 2; ++closed) {
+        char stage = closed ? 'C' : 'H', c = 0;
+        for (unsigned i = 0; i < 1000; ++i) {
+            CHECK(pread(frame, &c, 1, 0) == 1);
+            if (c == stage) break;
+            usleep(10000);
+        }
+        CHECK(c == stage);
+        if (!closed) {
+            int status;
+            CHECK(!kill(source, SIGKILL) && waitpid(source, &status, 0) == source &&
+                  WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+            CHECK(!syscall(USHERB_PLAY_PENDING) && !syscall(USHERB_PLAY_PREVIEW));
+        }
+        /* No live STEAM group remains. Only the outstanding fd 5 can
+           delay the next launch, even if the game itself stays open. */
+        pid_t probe = fork();
+        CHECK(probe >= 0);
+        if (!probe) {
+            long rc = syscall(USHERB_ENTER_STEAM);
+            if (!closed) _exit(!(rc == -1 && errno == EBUSY));
+            CHECK(!rc && !syscall(USHERB_PRIVATE_TMP) && !profile_ipc_empty(NULL, 1));
+            _exit(0);
+        }
+        CHECK(!profile_wait(probe) && write(input[1], &stage, 1) == 1);
+    }
+    CHECK(!profile_wait(view) && !close(frame) && !close(input[0]) && !close(input[1]));
+    puts("Approved payload survives sender exit, Steam restarts after last close OK");
+    return 0;
+}
+
 static int play_test(void)
 {
     CHECK(!game_ipc_test());
@@ -113,13 +185,13 @@ static int play_test(void)
     CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP - 1, digest.bytes));
     long previous = 0;
     CHECK(syscall(USHERB_PLAY_PREVIEW) == 0);
-    for (unsigned round = 0; round < 6; ++round) {
+    for (unsigned round = 0; round < 7; ++round) {
         unsigned long app = round == 2 ? TEST_APP - 1 : TEST_APP;
-        int code = round < 4 ? PLAY_OK : round == 4 ? 126 : -1;
+        int code = round < 5 ? PLAY_OK : round == 5 ? 126 : -1;
         pid_t source = fork();
         CHECK(source >= 0);
         if (!source) _exit(test_offer(code, app));
-        if (round == 5) {
+        if (round == 6) {
             CHECK(!profile_wait(source));
             break;
         }
@@ -161,6 +233,8 @@ static int play_test(void)
             int status;
             CHECK(waitpid(view, &status, 0) == view && WIFEXITED(status) &&
                   WEXITSTATUS(status) == PLAY_OK && !profile_wait(source));
+        } else if (round == 4) {
+            CHECK(!play_sender_exit(source, shown, data, size, &digest));
         } else {
             CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL));
             CHECK(!profile_wait(source));

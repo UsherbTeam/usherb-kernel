@@ -189,6 +189,8 @@ def collect():
         add_runtime(volume, wine)
     from svga_x11 import add_svga_x11
     add_svga_x11(volume)
+    from mesa_svga_package import add_mesa_svga
+    add_mesa_svga(volume)
     manifest = volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
     digest = bytes.fromhex(manifest.decode("ascii").splitlines()[4])
     if len(digest) != 32:
@@ -217,6 +219,9 @@ def collect():
     if "/usr/bin/wineserver" in volume.files:
         from proton_runtime import add_compat_tool
         add_compat_tool(volume)
+    if os.getenv("USHERB_SLR4_PE") == "1":
+        from slr4_pe import add_probe
+        add_probe(volume)
     if os.getenv("USHERB_SRT_AUDIT") == "1":
         if os.getenv("NATIVE_DIAGNOSTICS") == "1" and os.getenv("USHERB_WINE_TEST") == "1":
             volume.add(BUILD / "steamrt-pe64test", "/usr/bin/steamrt-pe64test")

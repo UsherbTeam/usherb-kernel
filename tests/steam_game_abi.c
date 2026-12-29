@@ -159,6 +159,9 @@ int main(int argc, char **argv)
     if (graphics) failures += child(GUEST "shift-lane", "--verify");
     CHECK(!failures);
     puts(graphics ? "SLR4 Vulkan X11 and Shift Lane OK" : "SLR4 Vulkan offscreen OK");
+#ifdef USHERB_SLR4_PE
+    CHECK(!child("/run/host/usr/lib/usherb/slr4-proton11/files/bin/wine", "--probe"));
+#endif
 #endif
     return 0;
 }

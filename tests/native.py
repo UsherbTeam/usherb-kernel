@@ -1737,7 +1737,9 @@ if __name__ == "__main__":
                 vm.process.stdin.write(b"desktopuser --play-test; echo approval-rc=$?\n")
                 vm.process.stdin.flush()
                 out = vm.expect(b"tester@usherb:~$ ", timeout=190).splitlines()
-                if not {"Game IPC reset, live profile and retained rights OK",
+                if not {"Steam volatile IPC reset after exit and SIGKILL, Home preserved OK",
+                        "Approved payload survives sender exit, Steam restarts after last close OK",
+                        "Game IPC reset, live profile and retained rights OK",
                         "Distinct AppID Home and temporary storage OK",
                         "Play approval, transfer, sender exit and revoke OK", "approval-rc=0"}.issubset(out):
                     raise AssertionError("Play approval check failed")
@@ -1877,7 +1879,9 @@ if __name__ == "__main__":
                        " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
-                vm.run("desktopuser --profile-test", "Steam profile isolation OK", timeout=60)
+                security = vm.run("desktopuser --profile-test", "Steam profile isolation OK", timeout=90)
+                if "Private bootstrap retry and no replacement OK" not in security.splitlines():
+                    raise AssertionError("Steam bootstrap recovery was not exercised")
                 vm.run("desktopuser /usr/bin/ptytest", "PTY guest ABI passed", timeout=40)
                 vm.run("desktopuser /usr/bin/kptytest --no-utmp", "kptytest OK", timeout=75)
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)

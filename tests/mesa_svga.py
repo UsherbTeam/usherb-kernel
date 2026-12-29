@@ -3,6 +3,7 @@
 """Load only this vendor through GLVND. Headless, no DRM, X11 or swrast."""
 from pathlib import Path
 import json
+import os
 import re
 import subprocess as sp
 import sys
@@ -25,6 +26,8 @@ def main(build, tests):
             args.append("--nonlinear")
         if mode == "software":
             env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        if mode == "swtnl":
+            env["SVGA_FORCE_SWTNL"] = "1"
         p = sp.run(args, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=30)
         print(f"Testing {exe.name} {mode} exited {p.returncode}\n{p.stdout}", flush=True)
         if p.returncode != rc or marker not in p.stdout:
@@ -41,10 +44,26 @@ def main(build, tests):
         for mode in ("absent", "sm2", "query-fence", "software"):
             check(exe, mode, 77, "private EGL initialization unavailable")
         check(exe, "nonlinear", 1, "rejected fragment shader")
+        check(exe, "swtnl", 1, "rejected unsupported shader or vertex path")
         for mode in ("error", "no-fence", "stale"):
             check(exe, mode, 1, "rejected submission or fence", int(mode == "stale"))
         check(exe, "corrupt", 1, "rejected incomplete readback")
         check(exe, "wrong-color", 1, "bad pixel", 1)
+
+    # Exercise the actual guest binaries with no device, including
+    # dynamic SONAME resolution, without ever touching host hardware.
+    guest = build.parent / "guest"
+    if not os.path.lexists("/dev/usherb3d"):
+        manifest.write_text(json.dumps({"file_format_version": "1.0.0",
+                                        "ICD": {"library_path": str(guest / "libEGL_usherb_svga.so.0")}}))
+        for exe in tests:
+            p = sp.run([str(guest / exe.name)], env=dict(base, LD_LIBRARY_PATH=str(guest)),
+                       stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=30)
+            if (p.returncode != 77 or "Usherb Mesa device VGPU9 unavailable" not in p.stdout or
+                    "private EGL initialization unavailable" not in p.stdout or
+                    "model" in p.stdout or "device submit" in p.stdout):
+                raise RuntimeError(f"Guest provider failed the no-device path: {p.stdout}")
+            print(f"{exe.name} guest GLVND no-device test OK")
 
 
 if __name__ == "__main__":

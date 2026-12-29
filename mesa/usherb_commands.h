@@ -224,6 +224,12 @@ static bool us_command(struct us_context *c, unsigned op, const uint32_t *p, uns
    case SVGA_3D_CMD_SETZRANGE:
       c->full_z = bytes == 12 && !(p[1] & 0x7fffffffu) && p[2] == 0x3f800000u;
       return bytes == 12;
+   case SVGA_3D_CMD_SETCLIPPLANE:
+      /* svga_context_create starts with SVGA_NEW_ALL. Gallium emits
+       * all six zero equations even when user clipping is disabled.
+       * Reject every other equation and every enable bit. */
+      return bytes == sizeof(SVGA3dCmdSetClipPlane) && p[1] < SVGA3D_MAX_CLIP_PLANES &&
+             !((p[2] | p[3] | p[4] | p[5]) & 0x7fffffffu);
    case SVGA_3D_CMD_SETSCISSORRECT:
       /* SCISSORTESTENABLE must stay disabled. */
       return bytes == sizeof(SVGA3dCmdSetScissorRect);

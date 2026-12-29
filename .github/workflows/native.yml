@@ -153,6 +153,8 @@ jobs:
     timeout-minutes: 25
     env:
       USHERB_SLR4_TEST: 1
+      USHERB_SLR4_PE: 1
+      USHERB_WINE_TEST: 1
       NATIVE_DIAGNOSTICS: 1
     steps:
       - name: Fetch kernel sources at the triggering commit
@@ -163,6 +165,10 @@ jobs:
           tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
+      - name: Reject malformed Steam Linux Runtime snapshots before writing a disk
+        run: python3 -I -B tests/slr4_policy.py
+      - name: Build the verified Valve Wine modules for the offline PE check
+        run: timeout 15m bash host/valve_wineserver.sh
       - name: Build a private game disk from the pinned Steam Linux Runtime 4 archive
         run: bash host/build_native.sh
       - name: Run pressure-vessel, both ABIs and private X11 in an offline guest
@@ -192,6 +198,12 @@ jobs:
             libexpat1-dev zlib1g-dev libzstd-dev libudev-dev libunwind-dev
       - name: Build Mesa Gallium SVGA and exercise desktop GL and GLES2 through GLVND
         run: bash host/mesa_svga.sh
+      - name: Install independent guest image dependencies
+        run: bash host/native_deps.sh
+      - name: Package the verified guest driver in an unpublished VM
+        run: USHERB_MESA_SVGA=1 bash host/build_native.sh
+      - name: Check both GLVND clients without 3D hardware in QEMU
+        run: python3 -I -B -u tests/mesa_native.py
 
   valve-wine:
     runs-on: ubuntu-24.04

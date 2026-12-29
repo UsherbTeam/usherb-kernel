@@ -51,7 +51,7 @@ def add_compat_tool(volume):
     "usherb-pe64"
     {
       "install_path" "/usr/lib/usherb/steam-pe64"
-      "display_name" "Usherb PE64 (experimental, bundled programs only)"
+      "display_name" "Usherb PE64 (experimental, approved games only)"
       "from_oslist" "windows"
       "to_oslist" "linux"
     }

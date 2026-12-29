@@ -372,15 +372,26 @@ def run_folder(vm):
     setup('(p/"board.exe").write_bytes(Path("/usr/lib/wine/x86_64-windows/folder.exe").read_bytes())')
     board = '(p/"board.bin").write_bytes(b"L R L 3")'
     setup(board)
-    lines = command(f"steam-game inspect-folder {FOLDER_TARGET}")
-    digests = [s.split()[-1] for s in lines if re.fullmatch("SHA-256 [0-9a-f]{64}", s)]
-    if len(digests) != 1:
-        raise AssertionError("Missing canonical folder approval digest")
-    command(f"steam-game allow-folder {FOLDER_ID} {digests[0]}")
+    def approve():
+        lines = command(f"steam-game inspect-folder {FOLDER_TARGET}")
+        digests = [s.split()[-1] for s in lines if re.fullmatch("SHA-256 [0-9a-f]{64}", s)]
+        if len(digests) != 1:
+            raise AssertionError("Missing canonical folder approval digest")
+        command(f"steam-game allow-folder {FOLDER_ID} {digests[0]}")
+        return digests[0]
+
+    original = approve()
     setup('(p/"board.bin").write_bytes(b"L R L 4")')
     command(f"steam-game run {FOLDER_ID} {FOLDER_TARGET}", expect=126)
     setup(board)
     run_play(vm, folder=True)
+    # A separately approved update can only start after reading the exact
+    # save written by the previous PE from the same application's S: drive.
+    setup('(p/"board.bin").write_bytes(b"LOAD v1")')
+    if approve() == original:
+        raise AssertionError("Changing a game asset must change its approval digest")
+    run_play(vm, folder=True)
+    print("Steam Play private S: save loaded after approved game update OK", flush=True)
     # No account state is consumed during any of these transitions.
     print("Approved Steam library fixture, altered asset refused, exact AppID and Win32 folder OK", flush=True)
 

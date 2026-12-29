@@ -389,6 +389,40 @@ static void game_views(void)
     }
 }
 
+/* All paths below are local fixtures in the same disposable child as
+   game_views(). The guest profile test covers access by other domains. */
+static void steam_views(void)
+{
+    static const char *roots[] = {DESKTOP_HOME, STEAM_HOME, STEAM_TMP, STEAM_RUN_STORE};
+    const char *saved = STEAM_HOME "/saved", *fresh = STEAM_HOME "/new";
+    char value;
+    assert(!test_game_app);
+    for (unsigned i = 0; i < sizeof roots / sizeof *roots; ++i)
+        assert(!home_session_dir(roots[i], 1));
+    assert(!home_create(saved, 0, 0600) && home_write(saved, 0, "S", 1) == 1);
+    assert(!home_create(fresh, 0, 0600) && home_write(fresh, 0, "N", 1) == 1);
+    /* Power loss before publication must preserve the previous file
+       and all private directory markers on both supported layouts. */
+    stop_before_selector = 1;
+    assert(home_rename(fresh, saved) == -5);
+    stop_before_selector = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        assert(home_mount() == 1);
+        for (unsigned i = 0; i < sizeof roots / sizeof *roots; ++i) {
+            assert(!home_session_dir(roots[i], 0));
+            assert(home_mode(home_ino(roots[i])) == 0700);
+        }
+        assert(home_read(saved, 0, &value, 1) == 1 && value == (pass ? 'N' : 'S'));
+        assert(home_mode(home_ino(saved)) == 0600 && home_nlink(home_ino(saved)) == 1);
+        assert(home_link(saved, DESKTOP_HOME "/copy") == -18);
+        assert(home_link(saved, GAME_HOME "-fffffffe/copy") == -18);
+        assert(home_link(saved, STEAM_RUN_STORE "/copy") == -18);
+        assert(home_unlink(STEAM_RUN_STORE, 1) == -16);
+        assert(home_rename(STEAM_HOME, "/home/other") == -16);
+        if (!pass) assert(!home_rename(fresh, saved));
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 && (argc != 3 || strcmp(argv[2], "--m3"))) return 2;
@@ -396,6 +430,7 @@ int main(int argc, char **argv)
     int fd = open(argv[1], O_RDONLY);
     struct stat s;
     assert(fd >= 0 && !fstat(fd, &s) && s.st_size == (8L << 30));
+    assert((s.st_mode & 0777) == 0600);
     image = mmap(NULL, s.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     assert(image != MAP_FAILED);
     close(fd);
@@ -405,10 +440,11 @@ int main(int argc, char **argv)
     assert(home_mount() == 1 && home_extended());
     pid_t games = fork();
     assert(games >= 0);
-    if (!games) { game_views(); _exit(0); }
+    if (!games) { game_views(); steam_views(); _exit(0); }
     int status;
     assert(waitpid(games, &status, 0) == games && WIFEXITED(status) && !WEXITSTATUS(status));
     puts("Private AppID storage, warm cache, rename, links and remount OK");
+    puts("Steam profile markers, file modes and interrupted replacement OK");
     tree();
     allocation();
     extraction();

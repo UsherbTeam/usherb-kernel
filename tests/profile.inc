@@ -7,6 +7,7 @@
 #include <sys/shm.h>
 #include <sys/un.h>
 #include <time.h>
+#include "../examples/steam_install.h"
 
 struct profile_sync { int ready, shmid, semid, port; };
 #define PROFILE_SHM "/dev/shm/usherb-profile-check"
@@ -50,6 +51,31 @@ static int profile_read(const char *path, char c)
     return 0;
 }
 
+/* Reproduce the on-disk state after an interrupted installation using
+ * one-byte fixtures only. No path in the real client tree is touched. */
+static int profile_bootstrap(void)
+{
+    const char *dir = STEAM_HOME "/.bootstrap-check";
+    const char *target = STEAM_HOME "/.bootstrap-check/steam";
+    const char *legacy = STEAM_HOME "/.bootstrap-check/.new-bootstrap";
+    char partial[STEAM_STAGE_BYTES];
+    struct stat st;
+    CHECK(!mkdir(dir, 0700) && !profile_mark(legacy, 'L'));
+    int fd = steam_stage_open(target, partial);
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC && !fstat(fd, &st));
+    CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0600);
+    CHECK(write(fd, "P", 1) == 1 && !close(fd));
+    CHECK(lstat(target, &st) < 0 && errno == ENOENT);
+
+    CHECK(!steam_install_bootstrap(target, (const unsigned char *)"A", 1));
+    CHECK(!lstat(target, &st) && S_ISREG(st.st_mode) && st.st_uid == DESKTOP_UID &&
+          (st.st_mode & 07777) == 0700 && st.st_nlink == 1 && st.st_size == 1);
+    CHECK(steam_install_bootstrap(target, (const unsigned char *)"B", 1) < 0 && errno == EEXIST);
+    CHECK(!profile_read(target, 'A') && !profile_read(legacy, 'L') && !profile_read(partial, 'P'));
+    CHECK(!unlink(target) && !unlink(legacy) && !unlink(partial) && !rmdir(dir));
+    return 0;
+}
+
 static int profile_game(int output)
 {
     pid_t parent = getppid();
@@ -90,6 +116,7 @@ static int profile_owner(int frame, int input)
     CHECK(DENIED(syscall(USHERB_ENTER_GAME_WINDOW, 3, 4)));
     struct desktop_account account;
     CHECK(!desktop_account_read(&account));
+    CHECK(!profile_bootstrap());
     CHECK(!profile_mark(PROFILE_MARK, 'S') && !profile_mark(PROFILE_RT, 'T'));
     CHECK(!profile_read(STEAM_RUN_STORE "/.profile-check", 'T'));
     CHECK(!profile_mark(PROFILE_SHM, 'M'));
@@ -236,6 +263,7 @@ static int profile_test(void)
     CHECK(other >= 0);
     if (!other) _exit(syscall(USHERB_ENTER_STEAM) || !syscall(USHERB_IS_STEAM));
     CHECK(!profile_wait(other));
+    puts("Private bootstrap retry and no replacement OK");
     puts("Steam profile isolation OK");
     return 0;
 }

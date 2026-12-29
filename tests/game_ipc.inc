@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by play_grant.inc, after profile.inc. Only local synthetic
  * fixtures, including the one-byte Xauthority stand-in from xauth_test. */
+#define STEAM_TEST_MARK STEAM_HOME "/.ipc-restart-check"
 #define GAME_TEST_KEY 0x757301
 #define GAME_TEST_SHM "/dev/shm/usherb-game-ipc"
 #define GAME_TEST_FIFO DESKTOP_RUN "/.game-ipc-fifo"
@@ -11,10 +12,10 @@ static const struct sockaddr_un game_abstract = {
 
 struct game_ipc_ids { int shm[2], sem[2]; };
 
-static int game_ipc_empty(const struct game_ipc_ids *old)
+static int profile_ipc_empty(const struct game_ipc_ids *old, int steam)
 {
     struct stat st;
-    CHECK(identity() && syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
+    CHECK(identity() && syscall(USHERB_IS_GAME) == !steam && syscall(USHERB_IS_STEAM) == steam);
     CHECK(open(GAME_TEST_SHM, O_RDONLY) < 0 && errno == ENOENT);
     CHECK(lstat(XA_FILE, &st) < 0 && errno == ENOENT);
     CHECK(lstat(GAME_TEST_FIFO, &st) < 0 && errno == ENOENT);
@@ -102,7 +103,7 @@ static int game_ipc_seed(struct game_ipc_ids *ids, char byte)
 static int game_ipc_view(unsigned round)
 {
     struct game_ipc_ids ids;
-    CHECK(round >= 1 && round <= 3 && !game_ipc_empty(NULL));
+    CHECK(round >= 1 && round <= 3 && !profile_ipc_empty(NULL, 0));
     if (round < 3) CHECK(!game_ipc_seed(&ids, '0' + round));
     return 0;
 }
@@ -115,7 +116,7 @@ struct game_ipc_report {
 static int game_ipc_child(unsigned round, const struct game_ipc_ids *old, int in, int out)
 {
     CHECK(dup2(in, 0) == 0 && dup2(out, 1) == 1);
-    CHECK(!syscall(USHERB_ENTER_GAME) && !game_ipc_empty(old));
+    CHECK(!syscall(USHERB_ENTER_GAME) && !profile_ipc_empty(old, 0));
     struct statfs st;
     CHECK(!statfs("/dev/shm", &st));
     struct game_ipc_report report = { .pages = st.f_bfree, .slots = st.f_ffree };
@@ -131,9 +132,10 @@ static int game_ipc_child(unsigned round, const struct game_ipc_ids *old, int in
     return 0;
 }
 
-static int game_ipc_holder(void)
+static int game_ipc_holder(int frame, int input)
 {
-    CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
+    CHECK(!syscall(USHERB_ENTER_STEAM_WINDOW, frame, input) && !syscall(USHERB_PRIVATE_TMP));
+    CHECK(!profile_ipc_empty(NULL, 1));
     struct game_ipc_ids keeper;
     CHECK(!game_ipc_seed(&keeper, 'S'));
     struct game_ipc_report last = {0};
@@ -159,19 +161,54 @@ static int game_ipc_holder(void)
         else CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
         CHECK(!game_ipc_live(&keeper, 'S'));
     }
-    CHECK(!unlink(XA_FILE) && !unlink(GAME_TEST_SHM));
-    CHECK(!unlink(GAME_TEST_FIFO) && !unlink(GAME_TEST_SOCKET));
-    for (int j = 0; j < 2; ++j)
-        CHECK(!shmctl(keeper.shm[j], IPC_RMID, NULL) && !semctl(keeper.sem[j], 0, IPC_RMID));
+    /* A synthetic, exclusively created Home file must survive. Leave
+     * the volatile resources live for the next Steam entry to retire. */
+    CHECK(!profile_mark(STEAM_TEST_MARK, 'P'));
+    CHECK(pwrite(3, &keeper, sizeof keeper, 0) == (ssize_t)sizeof keeper);
     return 0;
+}
+
+/* The test seat passes only the previous synthetic SysV IDs through a
+ * sealed-size scratch surface. No Steam client or account is involved. */
+static int steam_ipc_restart(int frame, int input, int abrupt)
+{
+    CHECK(!syscall(USHERB_ENTER_STEAM_WINDOW, frame, input) && !syscall(USHERB_PRIVATE_TMP));
+    struct game_ipc_ids ids;
+    CHECK(pread(3, &ids, sizeof ids, 0) == (ssize_t)sizeof ids);
+    CHECK(!profile_ipc_empty(&ids, 1) && !profile_read(STEAM_TEST_MARK, 'P'));
+    if (!abrupt) {
+        CHECK(!unlink(STEAM_TEST_MARK));
+        return 0;
+    }
+    CHECK(!game_ipc_seed(&ids, 'R'));
+    CHECK(pwrite(3, &ids, sizeof ids, 0) == (ssize_t)sizeof ids);
+    kill(getpid(), SIGKILL);
+    return 1;
 }
 
 static int game_ipc_test(void)
 {
+    int frame = memfd_create("ipc-restart", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
+    int input[2];
+    CHECK(frame >= 0 && !ftruncate(frame, USHERB_XWINDOW_BYTES));
+    CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+    CHECK(!pipe2(input, O_NONBLOCK | O_CLOEXEC));
     pid_t holder = fork();
     CHECK(holder >= 0);
-    if (!holder) _exit(game_ipc_holder());
+    if (!holder) _exit(game_ipc_holder(frame, input[0]));
     CHECK(!profile_wait(holder));
     puts("Game IPC reset, live profile and retained rights OK");
+    for (int abrupt = 1; abrupt >= 0; --abrupt) {
+        pid_t next = fork();
+        CHECK(next >= 0);
+        if (!next) _exit(steam_ipc_restart(frame, input[0], abrupt));
+        if (abrupt) {
+            int status;
+            CHECK(waitpid(next, &status, 0) == next &&
+                  WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        } else CHECK(!profile_wait(next));
+    }
+    CHECK(!close(frame) && !close(input[0]) && !close(input[1]));
+    puts("Steam volatile IPC reset after exit and SIGKILL, Home preserved OK");
     return 0;
 }

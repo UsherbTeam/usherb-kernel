@@ -66,6 +66,10 @@ def test(graphics):
                                  "SLR4 graphical runtime wait 0"))
             else:
                 expected.add("SLR4 Vulkan offscreen OK")
+            if os.getenv("USHERB_SLR4_PE") == "1":
+                expected.update(("SLR4 isolated Proton 11 runinprefix starting",
+                                 "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
+                                 "SLR4 wine spawn 0 wait 0"))
             if expected - lines:
                 raise AssertionError(f"Missing SLR4 guest checks {sorted(expected - lines)}")
             print("Official SLR4 isolated amd64 and i386 guest checks passed")

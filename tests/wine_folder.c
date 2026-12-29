@@ -21,10 +21,26 @@ int wmain(int argc, wchar_t **argv)
     if (file == INVALID_HANDLE_VALUE) return 108;
     char data[8];
     DWORD len = 0;
-    int ok = ReadFile(file, data, sizeof data, &len, NULL) && len == 7 &&
-             !memcmp(data, "L R L 3", 7);
+    int ok = ReadFile(file, data, sizeof data, &len, NULL) && len == 7;
     if (!CloseHandle(file) || !ok) return 109;
+    int second = !memcmp(data, "LOAD v1", 7);
+    if (!second && memcmp(data, "L R L 3", 7)) return 110;
+    const WCHAR *save = L"S:\\Player\\Saved Games\\board.sav";
+    if (second) {
+        file = CreateFileW(save, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) return 111;
+        ok = ReadFile(file, data, sizeof data, &len, NULL) && len == 6 &&
+             !memcmp(data, "WIN3/3", 6);
+        if (!CloseHandle(file) || !ok) return 112;
+    }
     wchar_t *sample[] = { L"board.exe", L"--play", NULL };
     int result = beacon_main(2, sample);
-    return result == 89 ? 0 : result;
+    if (result != 89) return result;
+    if (second) return 0;
+    file = CreateFileW(save, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 113;
+    ok = WriteFile(file, "WIN3/3", 6, &len, NULL) && len == 6;
+    if (!CloseHandle(file) || !ok) return 114;
+    return 0;
 }
