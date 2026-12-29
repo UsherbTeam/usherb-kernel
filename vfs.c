@@ -1717,8 +1717,8 @@ int vfs_is_package(int fd)
     return f && f->kind == PACKAGE_NODE;
 }
 
-/* The private mapping path copies bytes synchronously, including keymaps
- * sent over Wayland as sealed memfds. MAP_SHARED uses vfs_shm_get instead.
+/* A private view copies bytes or pins full memfd pages via vfs_shm_get.
+ * The latter keeps server changes visible to Wine until the first write.
  * Never lend a pointer to a write-only file or a non-file descriptor. */
 const unsigned char *vfs_mapping(int fd, unsigned long *size)
 {

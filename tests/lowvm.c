@@ -459,6 +459,15 @@ int main(int argc, char **argv)
     reduced_data(argv[0]);
     resize_mapping();
     file_fork_mapping();
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned char *region = (void *)(i ? 12UL << 30 : 156UL << 20);
+        size_t span = 4 * PAGE;
+        CHECK(mmap(region, span, PROT_NONE, RESERVE, -1, 0) == region);
+        private_overlay(region);
+        shared_overlay(region);
+        CHECK(!munmap(region, span));
+    }
+    puts("guest ordinary memfd live views and shared aliases OK");
     wide_browser_mapping(argv[0]);
     protected_page((uintptr_t)MNT_POOL_MIB << 20);
     protected_page((uintptr_t)NATIVE_SPACES_MIB << 20);

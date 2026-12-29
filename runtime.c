@@ -716,10 +716,9 @@ int runtime_fault(word addr, word error)
     if (error & 1) {
         /* Only a user write to a present copy-on-write page is recoverable.
            An execute or reserved-bit fault is never a write fault. */
-        if ((error & 31) != 7 || !wide_address(addr)) return 0;
-        word unit;
-        word *p = wide_find(addr, &unit);
-        return unit == PAGE && wide_detach(p, addr);
+        if ((error & 31) != 7) return 0;
+        volatile word *p = leaf(addr);
+        return p && wide_detach(p, addr);
     }
     unsigned mask = (error & 2) ? WRITE : (error & 16) ? EXEC : (READ | WRITE | EXEC);
     volatile word *p = wide_address(addr) ? wide_touch(addr, mask) : leaf(addr);
@@ -746,7 +745,7 @@ static int native_access(word addr, word size, unsigned mask)
         if (!p || !(MODE(*p) & mask) || !populate(p)) return 0;
         /* Supervisor stores bypass CR0.WP, so detach before copying any
            bytes into a destination supplied to a system call. */
-        if (wide && mask == WRITE && (*p & WIDE_PRIVATE) && !wide_detach(p, a)) return 0;
+        if (mask == WRITE && (*p & WIDE_PRIVATE) && !wide_detach(p, a)) return 0;
     }
     return 1;
 }
@@ -755,7 +754,8 @@ static void release_leaves(volatile word *table, word count)
 {
     for (word i = 0; i < count; ++i) {
         word frame = table[i] & PHYSICAL;
-        if (frame) give_frame(frame);
+        if (table[i] & NORMAL_ALIAS) wide_free(table[i], PAGE);
+        else if (frame) give_frame(frame);
         table[i] = 0;
     }
 }
@@ -801,6 +801,10 @@ static word copy_leaves(volatile word *target, const volatile word *source, word
     word retained = 0;
     for (word i = 0; i < count; ++i) {
         word old = source[i], frame = old & PHYSICAL;
+        if (old & NORMAL_ALIAS) {
+            target[i] = wide_copy(old, PAGE);
+            continue;
+        }
         /* The fixed memfd PTE is pinned separately, never a private
            frame. Preserve its physical backing and access mask on fork. */
         if (frame && frame != maps.fixed.physical) {
@@ -1081,6 +1085,29 @@ static void unmap_fixed_data(void)
 }
 #endif
 
+#ifdef NATIVE_DESKTOP
+/* The ordinary alias walk covers exactly native_range on amd64 except
+   LOW64, whose KUSER_SHARED_DATA pin is managed separately. With from=0
+   only the active VM is visited for revocation. Relocation also visits
+   inactive VMs before the shared allocator moves a backing extent. */
+static unsigned normal_aliases(unsigned vm, word from, word bytes, word to)
+{
+    volatile word *low = low_tables[vm] + (MAP_START - FIRST) / PAGE;
+    unsigned n = (MAP_END - MAP_START) / PAGE, count = 0;
+    if (from) count = wide_relocate(low, n, PAGE, from, bytes, to);
+    else wide_drop_aliases(low, n, PAGE);
+    for (unsigned i = EXT32_COUNT; i < LOW64_INDEX; ++i) {
+        if (!from && !maps.wide_aliases) break;
+        word dir = spaces[vm].directory[i] & PHYSICAL;
+        if (!dir) continue;
+        volatile word *table = (volatile word *)frame_alias(dir);
+        if (from) count += wide_relocate(table, 512, PAGE, from, bytes, to);
+        else wide_drop_aliases(table, 512, PAGE);
+    }
+    return count;
+}
+#endif
+
 void runtime_unmap_shared(void)
 {
     runtime_unmap_fb();
@@ -1089,6 +1116,7 @@ void runtime_unmap_shared(void)
 #ifdef NATIVE_DESKTOP
     if (maps.wide_aliases) {
         wide_drop_aliases(far_root, FAR_ROOTS, FAR_UNIT);
+        if (maps.wide_aliases) normal_aliases(VM_SLOT, 0, 0, 0);
         changed = 1;
     }
     if (maps.fixed.physical) {
@@ -1163,8 +1191,10 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
     for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
         if (!vm_refs[vm]) continue;
         const struct vm_state *v = &spaces[vm].memory;
-        if (v->wide_aliases)
+        if (v->wide_aliases) {
             found += wide_relocate(spaces[vm].wide, FAR_ROOTS, FAR_UNIT, from, bytes, 0);
+            found += normal_aliases(vm, from, bytes, 0);
+        }
         if (v->fixed.physical && v->fixed.id == id) {
             volatile word *p = fixed_pte(vm);
             if (v->fixed.physical != from || bytes < PAGE ||
@@ -1184,8 +1214,10 @@ int runtime_move_shared(int id, unsigned aliases, word from, word to, word bytes
     for (unsigned vm = 0; vm < RUNTIME_SLOTS; ++vm) {
         if (!vm_refs[vm]) continue;
         struct vm_state *v = &spaces[vm].memory;
-        if (v->wide_aliases)
+        if (v->wide_aliases) {
             wide_relocate(spaces[vm].wide, FAR_ROOTS, FAR_UNIT, from, bytes, to);
+            normal_aliases(vm, from, bytes, to);
+        }
         if (v->fixed.physical && v->fixed.id == id) {
             volatile word *p = fixed_pte(vm);
             v->fixed.physical = to;
@@ -1595,7 +1627,7 @@ static word writable_bytes(word addr, word span)
             a = (a & ~(BLOCK - 1)) + BLOCK;
             continue;
         }
-        if (MODE(*p) & WRITE) size += PAGE;
+        if (!(*p & NORMAL_SHARED) && (MODE(*p) & WRITE)) size += PAGE;
         a += PAGE;
     }
     return size;
@@ -1622,6 +1654,75 @@ static void install_tables(word addr, word span)
         ++maps.tables;
     }
     if (low64(addr)) install_low64();
+}
+
+/* Fixed mappings of an amd64 memfd can also land in either ordinary mmap
+   arena. The page tables are prepared first, so failure preserves the old
+   mapping. Shared pages are never counted as private writable data. */
+static long normal_memfd(word addr, word span, unsigned mode, int id, word from,
+                         int private, word old_data, word new_data)
+{
+    if (from % PAGE || from < SHM_BASE || span > SHM_END - SHM_BASE ||
+        from > SHM_END - span || !native_range(addr, span) || low64(addr) || maps.compat)
+        return -EINVAL;
+    if (table_cost(addr, span) > available) return -ENOMEM;
+    install_tables(addr, span);
+    for (word i = 0; i < span; i += PAGE) {
+        volatile word *p = leaf(addr + i);
+        vfs_shm_ref(id);
+        wide_free(*p, PAGE);
+        *p = wide_entry((from + i) | (private ? WIDE_PRIVATE : NORMAL_SHARED), mode);
+    }
+    maps.wide_aliases += span / PAGE;
+    maps.private_data = maps.private_data - old_data + new_data;
+    flush();
+    return addr;
+}
+
+/* MAP_SHARED | MAP_FIXED inside an amd64 address reservation. Keep the
+   fd's write ceiling (including seals), file offset and non-exec rule
+   on all aliases. Screen devices and writable Home have distinct APIs. */
+static long fixed_shared(word addr, word length, word prot, word flags, int fd, word offset)
+{
+    if (!length || offset % PAGE || addr % PAGE || length > MAX_SHARED ||
+        (flags & ~(word)(MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_NORESERVE | MAP_POPULATE))
+        != MAP_SHARED) return -EINVAL;
+    if (!nx || (prot & ~(word)(READ | WRITE))) return -13;
+    word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
+    if (maps.compat || low64(addr)) return -EINVAL;
+    int far = wide_address(addr);
+    long choice = far ? wide_place(addr, length, flags) : placement(addr, span / PAGE, flags);
+    if (choice < 0) return choice;
+    word physical, size;
+    int id = vfs_shm_get(fd, &physical, &size);
+    if (id < 0) return -EBADF;
+    if (size > MAX_SHARED || offset >= size || length > shm_span(size) - offset ||
+        physical % PAGE || physical < SHM_BASE || physical > SHM_END - size)
+        return -EINVAL;
+    unsigned mode = ALLOCATED | DENY_EXEC;
+    if (vfs_shm_readonly(fd)) {
+        if (prot & WRITE) return -13;
+        mode |= SHARED_RO;
+    }
+    if (!vfs_shm_new_writer(id)) {
+        if (prot & WRITE) return -EPERM;
+        mode |= SHARED_RO;
+    }
+    if (!far) return normal_memfd(addr, span, mode | prot, id, physical + offset, 0,
+                                  writable_bytes(addr, span), 0);
+    if (wide_table_bound(addr, span) > available) return -ENOMEM;
+    /* Use an uncharged mode during replacement. All leaves below are
+       backed by shared storage, including the final partial file page. */
+    long rc = wide_change(addr, span, WIDE_SET, META(mode));
+    if (rc < 0) return rc;
+    for (word i = 0; i < span; i += PAGE) {
+        vfs_shm_ref(id);
+        *wide_leaf(addr + i) = native_entry(physical + offset + i, mode | prot);
+    }
+    maps.wide_aliases += span / PAGE;
+    wide_install();
+    flush();
+    return addr;
 }
 
 static void trim_tables(word addr, word span)
@@ -1707,11 +1808,7 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
     install_tables(addr, span);
     for (word i = 0; i < span / PAGE; ++i) {
         volatile word *p = leaf(addr + i * PAGE);
-        word old = *p & PHYSICAL;
-        if (old) {
-            give_frame(old);
-            --maps.resident;
-        }
+        wide_free(*p, PAGE);
         *p = native_entry(i < count ? staged[i] : 0, mode);
     }
     maps.resident += count;
@@ -1740,13 +1837,17 @@ static long native_map(word addr, word span, unsigned mode, const unsigned char 
     word need = table_cost(addr, span);
     for (word i = 0; i < bytes; i += PAGE) {
         volatile word *p = leaf(addr + i);
-        if (!p || !(*p & PHYSICAL)) ++need;
+        if (!p || !(*p & PHYSICAL) || (*p & NORMAL_ALIAS)) ++need;
     }
     if (need > available) return -ENOMEM;
     install_tables(addr, span);
     for (word i = 0; i < span; i += PAGE) {
         volatile word *p = leaf(addr + i);
         word frame = *p & PHYSICAL;
+        if (*p & NORMAL_ALIAS) {
+            wide_free(*p, PAGE);
+            frame = 0;
+        }
         if (i < bytes) {
             if (!frame) {
                 frame = take_frame();
@@ -1785,7 +1886,7 @@ static long change_pages(word addr, word length, word prot, int unmap)
             if (!p || !(MODE(*p) & ALLOCATED)) return -ENOMEM;
             if ((prot & WRITE) && (MODE(*p) & SHARED_RO)) return -13;
             if ((prot & EXEC) && (MODE(*p) & DENY_EXEC)) return -13;
-            if (!maps.loading32 && native_range(a, PAGE)) {
+            if (!maps.loading32 && !(*p & NORMAL_SHARED) && native_range(a, PAGE)) {
                 if (MODE(*p) & WRITE) old_data += PAGE;
                 if (prot & WRITE) new_data += PAGE;
             }
@@ -1799,12 +1900,11 @@ static long change_pages(word addr, word length, word prot, int unmap)
         if (!p) continue;
         word frame = *p & PHYSICAL;
         if (unmap) {
-            if (MODE(*p) & WRITE) old_data += PAGE;
-            if (frame) {
-                give_frame(frame);
-                --maps.resident;
-            }
+            if (!(*p & NORMAL_SHARED) && (MODE(*p) & WRITE)) old_data += PAGE;
+            wide_free(*p, PAGE);
             *p = 0;
+        } else if (*p & NORMAL_ALIAS) {
+            *p = wide_entry(*p, (MODE(*p) & ~7u) | prot);
         } else {
             if (prot & WRITE) frame = exclusive_frame(frame, 1);
             *p = native_entry(frame, (MODE(*p) & ~7u) | prot);
@@ -2134,26 +2234,14 @@ static long map_private(word hint, word length, word prot, word flags,
         if ((prot & EXEC) || !runtime_has_nx()) return -13;
         mode |= DENY_EXEC;
     }
-    if (file && (wide_address(addr)
-#ifdef NATIVE_DIAGNOSTICS
-                 || process_game()
-#endif
-        )) {
+    if (file && bytes == span && !maps.compat && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))) {
         word physical, total;
         int id = vfs_shm_get(fd, &physical, &total);
-#ifdef NATIVE_DIAGNOSTICS
-        if (id >= 0 && process_game()) {
-            static unsigned char reported[4];
-            unsigned kind = 2 * !!wide_address(addr) + (bytes == span);
-            if (!reported[kind]) {
-                reported[kind] = 1;
-                console_write(wide_address(addr) ? "Game private memfd wide " : "Game private memfd ordinary ");
-                console_write(bytes == span ? "full\n" : "partial\n");
-            }
+        if (id >= 0 && offset < total && span <= total - offset) {
+            if (wide_address(addr))
+                return wide_private_memfd(addr, span, mode, id, physical + offset);
+            return normal_memfd(addr, span, mode, id, physical + offset, 1, old_data, new_data);
         }
-#endif
-        if (wide_address(addr) && bytes == span && id >= 0 && offset < total && span <= total - offset)
-            return wide_private_memfd(addr, span, mode, id, physical + offset);
     }
     long mapped = native_map(addr, span, mode, file, bytes, flags);
     if (mapped >= 0) maps.private_data = maps.private_data - old_data + new_data;
@@ -3105,9 +3193,10 @@ long runtime_clock32(unsigned nr, word a, word b, word c)
 static word futex_key(word addr, int private)
 {
 #ifdef NATIVE_DESKTOP
-    if (!private && maps.wide_aliases && wide_address(addr)) {
-        word unit, entry = *wide_find(addr, &unit);
-        if (unit == PAGE && wide_alias(entry) && !(entry & WIDE_PRIVATE)) {
+    if (!private && maps.wide_aliases) {
+        volatile word *p = leaf(addr);
+        word entry = p ? *p : 0;
+        if (wide_alias(entry) && !(entry & WIDE_PRIVATE)) {
             word frame = entry & PHYSICAL;
             int id = vfs_shm_page_owner(frame);
             if (id >= 0) return vfs_shm_key(id, frame + addr % PAGE);
@@ -3859,11 +3948,11 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (maps.compat && (c & WRITE) && (c & EXEC)) return -13;
         if ((d & (MAP_SHARED | MAP_ANONYMOUS)) == (MAP_SHARED | MAP_ANONYMOUS))
             return map_shared(b, c, d, (int)e, f);
-        if (wide_address(a) && (d & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
-            (d & MAP_SHARED) && !vfs_is_package((int)e))
-            return wide_shared(a, b, c, d, (int)e, f);
         if (a == FIXED_DATA && (d & MAP_FIXED) && (d & MAP_SHARED))
             return map_fixed_data(b, c, d, (int)e, f);
+        if (!maps.compat && (d & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+            (d & MAP_SHARED) && !vfs_is_package((int)e))
+            return fixed_shared(a, b, c, d, (int)e, f);
 #endif
         if ((d & 1) && !(d & MAP_ANONYMOUS) && !vfs_is_package((int)e))
             return map_shared(b, c, d, (int)e, f);

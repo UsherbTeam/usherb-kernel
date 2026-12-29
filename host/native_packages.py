@@ -211,6 +211,9 @@ def collect():
     already_present = loader in volume.files
     volume.add(loader)
     add_client(volume)
+    if os.getenv("USHERB_SLR4_TEST") == "1":
+        from steam_game_runtime import add_runtime
+        add_runtime(volume)
     if "/usr/bin/wineserver" in volume.files:
         from proton_runtime import add_compat_tool
         add_compat_tool(volume)

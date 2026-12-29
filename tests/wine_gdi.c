@@ -107,20 +107,31 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
     }
 }
 
+/* Keep diagnostics numeric. No desktop text, environment or paths. */
+static int win32_failure(int status)
+{
+    DWORD error = GetLastError(), n;
+    char line[] = "Wine window last error 0x00000000\r\n";
+    for (unsigned i = 0; i < 8; ++i)
+        line[sizeof line - 4 - i] = "0123456789abcdef"[(error >> (4 * i)) & 15];
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, sizeof line - 1, &n, NULL);
+    return status;
+}
+
 static int play(void)
 {
     WNDCLASSW cls = {0};
     cls.hInstance = GetModuleHandleW(NULL);
     cls.lpfnWndProc = procedure;
     cls.lpszClassName = L"UsherbBeaconLights";
-    if (!RegisterClassW(&cls)) return 96;
+    if (!RegisterClassW(&cls)) return win32_failure(96);
     int scale = interactive ? 2 : 1;
     int width = WIDTH * scale, height = HEIGHT * scale;
     DWORD style = WS_EX_TOOLWINDOW | (interactive ? 0 : WS_EX_NOACTIVATE);
     HWND window = CreateWindowExW(style, cls.lpszClassName, L"Usherb Beacon Lights",
                                   WS_POPUP, (800 - width) / 2, (600 - height) / 2, width, height,
                                   NULL, NULL, cls.hInstance, NULL);
-    if (!window) return 97;
+    if (!window) return win32_failure(97);
     ShowWindow(window, interactive ? SW_SHOW : SW_SHOWNOACTIVATE);
     if (interactive) SetFocus(window);
     UpdateWindow(window);

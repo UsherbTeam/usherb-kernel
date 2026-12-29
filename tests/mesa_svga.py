@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Load only this vendor through GLVND. Headless, no DRM, X11 or swrast."""
+from pathlib import Path
+import json
+import re
+import subprocess as sp
+import sys
+
+
+def main(build, tests):
+    vendor = build / "src/egl/libEGL_usherb_svga.so.0.0.0"
+    manifest = build / "private-vendor.json"
+    manifest.write_text(json.dumps({"file_format_version": "1.0.0",
+                                    "ICD": {"library_path": str(vendor)}}))
+    base = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": str(build),
+            "MESA_SHADER_CACHE_DISABLE": "true", "MESA_GLTHREAD": "false",
+            "__EGL_VENDOR_LIBRARY_FILENAMES": str(manifest),
+            "LD_LIBRARY_PATH": str(build / "src/gallium/targets/dri")}
+
+    def check(exe, mode, rc, marker, count=0):
+        args = [str(exe)]
+        env = dict(base, USHERB_MESA_TEST=mode)
+        if mode == "nonlinear":
+            args.append("--nonlinear")
+        if mode == "software":
+            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        p = sp.run(args, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=30)
+        print(f"Testing {exe.name} {mode} exited {p.returncode}\n{p.stdout}", flush=True)
+        if p.returncode != rc or marker not in p.stdout:
+            raise RuntimeError(f"Expected {rc} and {marker!r}")
+        if any(s in p.stdout.lower() for s in ("llvmpipe", "softpipe", "swrast",
+                                               "mesa svga3d glsl", "mesa device submit")):
+            raise RuntimeError("Unexpected fallback or device claim from model")
+        completed = re.findall(r"Usherb Mesa model submit triangles=1 fence=(\d+)", p.stdout)
+        if completed != [str(i + 1) for i in range(count)]:
+            raise RuntimeError(f"Incorrect number or order of model submissions {completed!r}")
+
+    for exe in tests:
+        check(exe, "valid", 0, "Mesa host ioctl model GLSL VBO FBO glReadPixels OK", 2)
+        for mode in ("absent", "sm2", "query-fence", "software"):
+            check(exe, mode, 77, "private EGL initialization unavailable")
+        check(exe, "nonlinear", 1, "rejected fragment shader")
+        for mode in ("error", "no-fence", "stale"):
+            check(exe, mode, 1, "rejected submission or fence", int(mode == "stale"))
+        check(exe, "corrupt", 1, "rejected incomplete readback")
+        check(exe, "wrong-color", 1, "bad pixel", 1)
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), [Path(name) for name in sys.argv[2:]])

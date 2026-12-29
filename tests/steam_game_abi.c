@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Optional, disposable Game Runtime diagnostic. No Steam client or credentials.
+ * /run/host is pressure-vessel's view of the Usherb guest, never the CI host. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../desktop.h"
+
+#define RUNTIME GAME_HOME "/SteamLinuxRuntime_4"
+#define GUEST "/run/host/usr/bin/"
+#define ABI64 GUEST "slr4-abi"
+#define ABI32 GUEST "slr4-abi32"
+#define CHECK(test) do { if (!(test)) { \
+    fprintf(stderr, "SLR4 check failed at line %d, errno %d\n", __LINE__, errno); \
+    return 1; } } while (0)
+
+static int isolated(void)
+{
+    if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
+        getgid() != DESKTOP_UID || getegid() != DESKTOP_UID) return 0;
+#ifdef __x86_64__
+    if (syscall(USHERB_IS_STEAM) != 0 || syscall(USHERB_IS_GAME) != 1) return 0;
+#endif
+    return access(STEAM_HOME, F_OK) && access(DESKTOP_HOME, F_OK) &&
+           !access(GAME_HOME, X_OK) && getenv("HOME") && !strcmp(getenv("HOME"), GAME_HOME) &&
+           !getenv("SteamAppId") && !getenv("STEAM_COMPAT_APP_ID");
+}
+
+#ifdef SLR4_SUPERVISOR
+#include "slr4_display.h"
+
+int main(int argc, char **argv)
+{
+    setbuf(stdout, NULL);
+    int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
+    CHECK((argc == 1 || graphics) && getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
+          getgid() == DESKTOP_UID && getegid() == DESKTOP_UID &&
+          syscall(USHERB_IS_STEAM) == 1 && syscall(USHERB_IS_GAME) == 0);
+    CHECK(!syscall(USHERB_PRIVATE_TMP) && !syscall(USHERB_ENTER_GAME) &&
+          syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_PRIVATE_TMP));
+    umask(0077);
+    CHECK(!chdir(RUNTIME) && !access("run", X_OK));
+    const char *user = getenv("USER");
+    CHECK(user && *user && strlen(user) <= 24 &&
+          !user[strspn(user, "abcdefghijklmnopqrstuvwxyz0123456789_-")]);
+    char name[25];
+    strcpy(name, user);
+    CHECK(!clearenv() && !setenv("HOME", GAME_HOME, 1) &&
+          !setenv("USER", name, 1) && !setenv("LOGNAME", name, 1) &&
+          !setenv("SHELL", "/bin/bash", 1) && !setenv("LANG", "en_US.UTF-8", 1) &&
+          !setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1) &&
+          !setenv("TMPDIR", "/tmp", 1) && !setenv("XDG_RUNTIME_DIR", DESKTOP_RUN, 1) &&
+          !setenv("XDG_DATA_HOME", GAME_HOME "/.local/share", 1) &&
+          !setenv("PRESSURE_VESSEL_GENERATE_LOCALES", "0", 1) &&
+          !setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1) &&
+          !setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) &&
+          !setenv("LP_NUM_THREADS", "1", 1) && !setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1));
+    CHECK(isolated());
+    puts("SLR4 private game profile OK");
+    if (graphics) return slr4_display(RUNTIME "/run", ABI64);
+    execl(RUNTIME "/run", RUNTIME "/run", "--", ABI64, "--inside", (char *)NULL);
+    perror("SLR4 run");
+    return 126;
+}
+
+#else
+#include <dlfcn.h>
+#include <gnu/libc-version.h>
+#include <spawn.h>
+#include <sys/auxv.h>
+#include "../sha256.h"
+
+#ifdef __x86_64__
+#define ARCH "amd64"
+#define BINARY ABI64
+#else
+#define ARCH "i386"
+#define BINARY ABI32
+#endif
+
+/* pv-adverb can select a graphics provider's libc. Check the actual pivot
+ * and runtime identity separately from the reported glibc ABI. */
+static int platform(void)
+{
+    char path[512] = {0}, data[8192] = {0};
+    CHECK(readlink("/proc/self/exe", path, sizeof path - 1) > 0 && !strcmp(path, BINARY));
+    CHECK(!access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK));
+    int fd = open("/usr/lib/os-release", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    ssize_t n = read(fd, data, sizeof data - 1);
+    CHECK(!close(fd) && n > 0 && n < (ssize_t)sizeof data - 1);
+    SHA256_HASH actual;
+    unsigned char pinned[SHA256_HASH_SIZE + 1];
+    Sha256Calculate(data, (uint32_t)n, &actual);
+    fd = open("/run/host/usr/share/usherb/slr4-release.sha256", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    n = read(fd, pinned, sizeof pinned);
+    CHECK(!close(fd) && n == SHA256_HASH_SIZE && !memcmp(actual.bytes, pinned, SHA256_HASH_SIZE));
+    CHECK(getauxval(AT_PAGESZ) == 4096);
+    const char *libc = gnu_get_libc_version();
+    CHECK(libc && !strncmp(libc, "2.", 2) && strlen(libc) == 4 &&
+          strspn(libc + 2, "0123456789") == 2 && strcmp(libc, "2.34") >= 0);
+    printf("SLR4 " ARCH " pivot OK, glibc %s\n", libc);
+    return 0;
+}
+
+static int graphics_abi(void)
+{
+    static const struct { const char *lib, *symbol; } required[] = {
+        { "libX11.so.6", "XOpenDisplay" }, { "libEGL.so.1", "eglGetProcAddress" },
+        { "libGL.so.1", "glXGetProcAddressARB" }, { "libvulkan.so.1", "vkGetInstanceProcAddr" },
+    };
+    for (unsigned i = 0; i < sizeof required / sizeof *required; ++i) {
+        void *lib = dlopen(required[i].lib, RTLD_NOW | RTLD_LOCAL);
+        if (!lib || !dlsym(lib, required[i].symbol)) {
+            fprintf(stderr, "SLR4 " ARCH " missing %s in %s\n", required[i].symbol, required[i].lib);
+            return 1;
+        }
+        CHECK(!dlclose(lib));
+    }
+    puts("SLR4 " ARCH " X11 EGL GLX Vulkan symbols OK");
+    return 0;
+}
+
+#ifdef __x86_64__
+static int child(const char *binary, const char *option)
+{
+    char *args[] = { (char *)binary, (char *)option, NULL };
+    pid_t pid, done;
+    int status = -1;
+    int rc = posix_spawn(&pid, binary, NULL, NULL, args, environ);
+    if (!rc) {
+        do done = waitpid(pid, &status, 0); while (done < 0 && errno == EINTR);
+        if (done != pid) rc = errno;
+    }
+    printf("SLR4 %s spawn %d wait %d\n", strrchr(binary, '/') + 1, rc, status);
+    return rc || !WIFEXITED(status) || WEXITSTATUS(status);
+}
+#endif
+
+int main(int argc, char **argv)
+{
+    setbuf(stdout, NULL);
+    int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
+    CHECK(argc == 2 && (graphics || !strcmp(argv[1], "--inside")));
+    CHECK(isolated() && !platform() && !graphics_abi());
+    puts("Steam Linux Runtime 4 " ARCH " ABI OK");
+#ifdef __x86_64__
+    CHECK(!child(ABI32, "--inside"));
+    const char *option = graphics ? "--x11" : NULL;
+    int failures = child(GUEST "vkcheck", option);
+    failures += child(GUEST "vkcheck32", option);
+    if (graphics) failures += child(GUEST "shift-lane", "--verify");
+    CHECK(!failures);
+    puts(graphics ? "SLR4 Vulkan X11 and Shift Lane OK" : "SLR4 Vulkan offscreen OK");
+#endif
+    return 0;
+}
+#endif

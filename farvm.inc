@@ -84,11 +84,15 @@ static int wide_alias(word entry)
    writes until a particular page is dirtied by this process. Bit 9 is
    software-only on x86. MODE retains the requested write permission. */
 #define WIDE_PRIVATE (1UL << 9)
+/* Ordinary fixed aliases share the same lifetime and protection machinery
+   as far mappings. Separate them from the single legacy KUSER_SHARED_DATA pin. */
+#define NORMAL_SHARED (1UL << 10)
+#define NORMAL_ALIAS (WIDE_PRIVATE | NORMAL_SHARED)
 
 static word wide_entry(word old, unsigned mode)
 {
     word entry = native_entry(old & PHYSICAL, mode);
-    return old & WIDE_PRIVATE ? (entry & ~2UL) | WIDE_PRIVATE : entry;
+    return old & WIDE_PRIVATE ? (entry & ~2UL) | WIDE_PRIVATE : entry | (old & NORMAL_SHARED);
 }
 
 static int wide_detach(volatile word *p, word address)
@@ -130,7 +134,7 @@ static void wide_free(word entry, word unit)
 /* The privileged desktop handoff drops every shared object while
    preserving private pages. No table allocation is needed to revoke an
    existing leaf. Empty page tables are reclaimed on unmap or exec. */
-static void wide_drop_aliases(word *table, unsigned n, word unit)
+static void wide_drop_aliases(volatile word *table, unsigned n, word unit)
 {
     for (unsigned i = 0; i < n && maps.wide_aliases; ++i) {
         word e = table[i];
@@ -312,7 +316,7 @@ static long wide_map(word hint, word length, word prot, word flags)
 /* During growth of a memfd, runtime_move_shared first accounts for
    every pin and only then moves the extent. Visit present tables only.
    This runs on the one kernel CPU, with no user access between passes. */
-static unsigned wide_relocate(word *table, unsigned n, word unit,
+static unsigned wide_relocate(volatile word *table, unsigned n, word unit,
                               word from, word bytes, word to)
 {
     unsigned count = 0;
@@ -350,48 +354,6 @@ static word *wide_leaf(word addr)
         p = &wide_split(p)[(addr / unit) & 511];
     }
     return p;
-}
-
-/* MAP_SHARED | MAP_FIXED inside a large address reservation. Keep the
-   fd's write ceiling (including seals), file offset and non-exec rule
-   on all aliases. Screen devices and writable Home have distinct APIs. */
-static long wide_shared(word addr, word length, word prot, word flags, int fd, word offset)
-{
-    if (!length || offset % PAGE || addr % PAGE || length > MAX_SHARED ||
-        (flags & ~(word)(MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_NORESERVE | MAP_POPULATE))
-        != MAP_SHARED) return -EINVAL;
-    if (!nx || (prot & ~(word)(READ | WRITE))) return -13;
-    long choice = wide_place(addr, length, flags);
-    if (choice < 0) return choice;
-    word physical, size;
-    int id = vfs_shm_get(fd, &physical, &size);
-    if (id < 0) return -EBADF;
-    if (size > MAX_SHARED || offset >= size || length > shm_span(size) - offset ||
-        physical % PAGE || physical < SHM_BASE || physical > SHM_END - size)
-        return -EINVAL;
-    unsigned mode = ALLOCATED | DENY_EXEC;
-    if (vfs_shm_readonly(fd)) {
-        if (prot & WRITE) return -13;
-        mode |= SHARED_RO;
-    }
-    if (!vfs_shm_new_writer(id)) {
-        if (prot & WRITE) return -EPERM;
-        mode |= SHARED_RO;
-    }
-    word span = (length + PAGE - 1) & ~(word)(PAGE - 1);
-    if (wide_table_bound(addr, span) > available) return -ENOMEM;
-    /* Use an uncharged mode during replacement. All leaves below are
-       backed by shared storage, including the final partial file page. */
-    long rc = wide_change(addr, span, WIDE_SET, META(mode));
-    if (rc < 0) return rc;
-    for (word i = 0; i < span; i += PAGE) {
-        vfs_shm_ref(id);
-        *wide_leaf(addr + i) = native_entry(physical + offset + i, mode | prot);
-    }
-    maps.wide_aliases += span / PAGE;
-    wide_install();
-    flush();
-    return addr;
 }
 
 /* A private view never upgrades the memfd to a shared writer. The first

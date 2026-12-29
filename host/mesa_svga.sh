@@ -74,13 +74,18 @@ mkdir guest
 install -m 755 out/src/egl/libEGL_usherb_svga.so.0.0.0 guest/libEGL_usherb_svga.so.0
 install -m 755 out/src/gallium/targets/dri/libgallium-usherb-26.0.0.so guest/
 readelf -Wd guest/libEGL_usherb_svga.so.0 | grep 'NEEDED.*libgallium-usherb-26.0.0.so'
-gcc -O2 -std=gnu11 -Wall -Wextra -Werror "$root/tests/mesa_es2.c" \
-    -o guest/mesa-svga-check -lEGL -lGLESv2 -lm
+compile_clients() {
+    local -a opts=(-O2 -std=gnu11 -Wall -Wextra -Werror "$root/tests/mesa_es2.c" -lEGL -lm)
+    gcc "${opts[@]}" "$@" -lGLESv2 -o mesa-svga-check
+    gcc "${opts[@]}" "$@" -DUS_DESKTOP_GL -lOpenGL -o mesa-svga-gl
+}
+(cd guest && compile_clients)
 ldd guest/mesa-svga-check | grep -E 'lib(EGL|GLESv2|GLdispatch)'
 if [[ $mode == check ]]; then
     cp "$root/tests/mesa_ioctl.h" mesa/src/gallium/drivers/svga/usherb_io.h
     build_vendor
-    python3 "$root/tests/mesa_svga.py" "$work/out" "$work/guest/mesa-svga-check"
+    compile_clients -DUS_HOST_MODEL
+    python3 "$root/tests/mesa_svga.py" "$work/out" "$work/mesa-svga-check" "$work/mesa-svga-gl"
 fi
 mkdir -p "$root/build/mesa-svga"
 install -m 755 guest/* "$root/build/mesa-svga/"

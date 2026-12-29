@@ -33,6 +33,12 @@ xflags=()
 if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 ]]; then xflags+=(-DNATIVE_DIAGNOSTICS); fi
 gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
+if [[ ${USHERB_SLR4_TEST:-0} == 1 ]]; then
+  gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_game_home.c -o build/slr4-home
+  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -static -DSLR4_SUPERVISOR tests/steam_game_abi.c -o build/slr4-test
+  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/steam_game_abi.c sha256.c -o build/slr4-abi -ldl
+  gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie tests/steam_game_abi.c sha256.c -o build/slr4-abi32 -ldl
+fi
 if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then
   xflags+=(-DUSHERB_SRT_AUDIT)
   if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 && ${USHERB_WINE_TEST:-0} == 1 ]]; then
