@@ -416,7 +416,9 @@ def steam_issue(line):
                    "GetIPCConnectionDetails: /usr/bin/lsof", "GetIPCConnectionDetails: /usr/sbin/lsof",
                    "GetIPCConnectionDetails", "Connection rejected", "Connection accepted",
                    "lsof: WARNING: unsupported format", "lsof: no process ID specified",
-                   "XInput", "WebUITransportController", "Assertion Failed", "Steam Controller",
+                   "XInput", "WebUITransportController", "Assertion Failed",
+                   "WaitingForCredentials - OK", "Waiting for network", "WaitingForCredentials",
+                   "Failed to get IPC connection details", "GetIPCConnectionDetails failed", "Steam Controller",
                    "Steam logging initialized", "XOpenIM() failed", "XRRGetOutputInfo Workaround",
                    "XRRGetCrtcInfo Workaround", "Running query: 1 - GpuTopology",
                    "Response: gpu_topology", "Saving response to:", "browser_subprocess_path",
@@ -557,7 +559,7 @@ def steam_disk_logs(disk):
         for name in ("bootstrap_log.txt", "console-linux.txt", "console_log.txt",
                      "webhelper-linux.txt", "cef_log.txt", "webhelper.txt", "steamwebhelper.log",
                      "steamui_system.txt", "steamui_html.txt", "connection_log.txt", "browser_log.txt",
-                     "steamui_log.txt", "webhelper_js.txt", "steamui.txt", "transport_client.txt",
+                     "steamui_login.txt", "steamui_log.txt", "webhelper_js.txt", "steamui.txt", "transport_client.txt",
                      "transport_steamui.txt"):
             path = "/home/guest/.local/share/Steam/logs/" + name
             # This disposable VM never accepts input from a real Steam user.
@@ -727,6 +729,7 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
         print("Valve amd64 terminal startup count", launches, flush=True)
         for line in log.splitlines():
             if re.fullmatch(rb"(?:X11 Steam candidate [0-9]+x[0-9]+ title [01] geometry [01]|"
+                            rb"X11 Steam window [0-9]{1,2} [0-9]+x[0-9]+ class [0-3]|"
                             rb"X11 Steam metadata [0-9]+x[0-9]+ type [0-6] flags [0-9]{1,3} owner [0-9]{1,5}|"
                             rb"X11 mapped window [0-9]+x[0-9]+|"
                             rb"X11 launcher wait status [0-9]{1,5}|"
@@ -791,6 +794,14 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     probes = {p for p, k in stages if k == 21}
     print("SteamRT lsof executions", len(probes), "wait statuses", Counter(
         code for p, nr, _, code in events if nr == 0x7ff6 and p in probes))
+    starts = {p: events[i-1][3] for i, (p, nr, _, k) in enumerate(events)
+              if i and nr == 0x7ff7 and k == 21 and events[i-1][1] == 0x7f13}
+    elapsed = [(events[i-1][3] - starts[p]) % 65536 for i, (p, nr, _, _) in enumerate(events)
+               if i and nr == 0x7ff6 and p in starts and events[i-1][1] == 0x7f13]
+    if starts:
+        print("SteamRT lsof deciseconds min/max", min(elapsed, default=None), max(elapsed, default=None),
+              "write counts (fd, bytes, errno)", Counter((1 + (k >> 15), k & 32767, -rc)
+                  for p, nr, rc, k in events if p in probes and nr == 0x7f1e).most_common(10))
     statuses = {p: opt for p, nr, _, opt in events if nr == 0x7ff6}
     print("Steam process exits (pid, wait status)", [(p, opt) for p, opt in statuses.items()
           if opt or any(pid == p for pid, _ in stages)][-48:])
@@ -1382,7 +1393,9 @@ if __name__ == "__main__":
                 vm.run("desktopuser /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0")
                 vm.run("if (echo 1 > /sys/devices/system/cpu/online) 2>/dev/null; then echo rw; "
                        "else echo readonly; fi", "readonly")
-                vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
+                report = vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
+                if "guest file mremap, closed descriptor, offset and sparse growth OK" not in report:
+                    raise AssertionError("Guest shared file growth probe did not complete")
                 (MACHINE.parent / "mountns-ok").touch()
         elif sys.argv[1:] == ["capture"]:
             with session() as vm:

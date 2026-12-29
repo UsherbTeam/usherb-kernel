@@ -388,7 +388,8 @@ static int login_title(Display *d, Window w, Atom atom)
 
 #include "../tests/steam_layout.inc"
 
-static void observe_steam_windows(Display *d, const struct desktop_surface *surface)
+static void observe_steam_windows(Display *d, struct desktop_surface *surface,
+                                  const XImage *image)
 {
     static Window previous;
     static unsigned seen;
@@ -406,7 +407,7 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
             XWindowAttributes a;
             if (!XGetWindowAttributes(d, w, &a) || a.map_state != IsViewable ||
                 a.class != InputOutput) continue;
-            window_info(d, w, &a);
+            unsigned ordinal = window_info(d, w, &a);
             if (a.width < 450 || a.height < 270 ||
                 a.x < 0 || a.y < 0 || a.x + a.width + 2 * a.border_width > DESKTOP_W ||
                 a.y + a.height + 2 * a.border_width > DESKTOP_H) continue;
@@ -427,17 +428,29 @@ static void observe_steam_windows(Display *d, const struct desktop_surface *surf
                                       a.width, a.height);
             /* A title alone may be an error dialog. An unidentified
                form is diagnostic evidence only. Neither counts as login. */
-            static unsigned outcomes;
+            static unsigned outcomes[25];
             unsigned key = (named ? 2 : 0) | (layout ? 1 : 0);
-            if (!(outcomes & (1u << key))) {
-                outcomes |= 1u << key;
+            if (!(outcomes[ordinal] & (1u << key))) {
+                outcomes[ordinal] |= 1u << key;
                 fprintf(stderr, "X11 Steam candidate %dx%d title %d geometry %d\n",
                         a.width, a.height, named, layout);
             }
             if (named && layout) {
                 found = w;
                 if (previous != w) seen = 0;
-                if (++seen >= 3)
+                /* A stationary login window may have no further X damage.
+                   Re-present at most three independently sampled frames
+                   from the X server, only while this same uncovered form
+                   is still visible. YDE must actually show each frame. */
+                static unsigned last_sequence;
+                ++seen;
+                if (seen >= 4 && seen <= 6 && surface->sequence == last_sequence) {
+                    desktop_begin(surface);
+                    memcpy(surface->pixels, image->data, sizeof surface->pixels);
+                    desktop_end(surface);
+                }
+                last_sequence = surface->sequence;
+                if (seen >= 3)
                     fprintf(stderr, "X11 Steam sign-in title and painted window %dx%d frame %u\n",
                             a.width, a.height, surface->sequence);
                 break;
@@ -604,10 +617,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
                 XImage *image = capture_frame(d, &capture);
                 if (!image) { result = 1; break; }
                 mirror(d, s, image);
-                if (image != capture.image) XDestroyImage(image);
 #ifdef NATIVE_DIAGNOSTICS
-                if (steam && s->sequence) observe_steam_windows(d, s);
+                if (steam && s->sequence) observe_steam_windows(d, s, image);
 #endif
+                if (image != capture.image) XDestroyImage(image);
             }
         }
         struct pollfd p = {fd, POLLIN, 0};

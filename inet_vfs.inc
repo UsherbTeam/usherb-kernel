@@ -250,6 +250,26 @@ static int ip_timeout(struct file *f, int set, int opt, unsigned long value,
 static int ip_option(struct file *f, int set, int level, int opt, unsigned long value,
                      unsigned long len)
 {
+    if (level == 1 && opt == 13) { /* SO_LINGER, same two ints on i386 */
+        struct inet_linger setting;
+        _Static_assert(sizeof setting == 8, "Linux struct linger");
+        if (set) {
+            if (len < sizeof setting) return -EINVAL;
+            if (!user_ok(value, sizeof setting)) return -EFAULT;
+            memcpy(&setting, (const void *)value, sizeof setting);
+            return inet_linger_option(f->inet.id, 1, &setting);
+        }
+        unsigned cap;
+        if (!user_writable(len, sizeof cap)) return -EFAULT;
+        memcpy(&cap, (const void *)len, sizeof cap);
+        if ((int)cap < 0) return -EINVAL;
+        if (cap > sizeof setting) cap = sizeof setting;
+        if (cap && !user_writable(value, cap)) return -EFAULT;
+        TRY(inet_linger_option(f->inet.id, 0, &setting));
+        if (cap) memcpy((void *)value, &setting, cap);
+        memcpy((void *)len, &cap, sizeof cap);
+        return 0;
+    }
     if (level == 1 && (opt == 20 || opt == 21 || opt == 66 || opt == 67))
         return ip_timeout(f, set, opt, value, len);
     unsigned cap;

@@ -89,7 +89,17 @@ struct volume {
 };
 /* Reconstructed from validated metadata. Use a larger name hash table
    to keep the load factor below 1 even on a full M4 volume. */
+struct path_entry {
+    uint64_t epoch;
+    uint16_t length, basename, inode;
+    char path[512];
+};
+
 struct home_indexes {
+    /* Positive exact paths only. Cache the directory entry, never
+       permissions, the hard-link owner, file sizes or mount lookups. */
+    uint64_t name_epoch;
+    struct path_entry recent[64];
     uint16_t child[FILES + 1], peer[FILES + 1], allocated[FILES + 1];
     uint16_t names[NAME_BUCKETS], sibling[FILES + 1];
     /* Additional names form a doubly linked list headed by their REG. */
@@ -588,7 +598,18 @@ static int resolve(const char *p, unsigned *parent, const char **name)
 {
     if (!home_path(p)) return -18;
     if (mounted < 0) return -5;
-    if (strlen(p) >= 512) return -36;
+    size_t bytes = strlen(p);
+    if (bytes >= 512) return -36;
+    /* home_path guarantees at least "/tmp". A length and tail hash
+       selects a candidate only. Always validate every byte. */
+    unsigned key = bytes * 33u + (uint8_t)p[bytes-1] + (uint8_t)p[bytes-2] * 7u;
+    struct path_entry *hint = &indices->recent[key % 64];
+    if (hint->inode && hint->epoch == indices->name_epoch &&
+        hint->length == bytes && !memcmp(hint->path, p, bytes)) {
+        if (parent) *parent = node(hint->inode)->parent;
+        if (name) *name = p + hint->basename;
+        return hint->inode;
+    }
     unsigned dir = 0;
     const char *s = p + 1;
     for (;;) {
@@ -603,7 +624,13 @@ static int resolve(const char *p, unsigned *parent, const char **name)
         if (!slash) {
             if (parent) *parent = dir;
             if (name) *name = s;
-            return id ? (int)id : -2;
+            if (!id) return -2;
+            hint->epoch = indices->name_epoch;
+            hint->length = bytes;
+            hint->basename = s - p;
+            hint->inode = id;
+            memcpy(hint->path, p, bytes + 1);
+            return (int)id;
         }
         if (!id) return -2;
         if (node(id)->type != DIR) return -20;
@@ -656,6 +683,10 @@ static void link_name(unsigned id, unsigned parent, const char *name)
 
 static void unlink_name(unsigned id)
 {
+    /* Covers renames (including every descendant of a moved directory),
+       replacement, hard-link promotion and deletion before inode reuse.
+       Creation cannot invalidate a positive path. Mount clears the index. */
+    if (!++indices->name_epoch) memset(indices->recent, 0, sizeof indices->recent);
     struct inode *n = node(id);
     *find_child(n->parent, n->name) = indices->sibling[id];
     uint16_t *entry = &indices->child[n->parent];

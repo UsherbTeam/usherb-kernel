@@ -22,6 +22,12 @@ const char *net_error(void);
 int inet_open(int type);
 int inet_open_namespace(int type, unsigned netns);
 void inet_close(int id);
+struct inet_linger { int enabled, seconds; };
+int inet_linger_option(int id, int set, struct inet_linger *value);
+/* Snapshot only immediately before the final close. A task may wait
+   on this generation, never on a reusable fd or socket slot alone. */
+unsigned long inet_linger_key(int id, unsigned long *ms);
+int inet_linger_pending(unsigned long key);
 int inet_bind(int id, const unsigned char ip[4], unsigned port);
 /* Guest-only loopback streams. A wildcard listener is never exposed
    to the virtual NIC. Returned accepted IDs own one open reference. */

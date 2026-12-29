@@ -33,7 +33,7 @@
 typedef unsigned long word;
 /* A leader that exits before its workers keeps ownership of the process
    resources. It cannot run again, nor be reaped until the last thread exits. */
-enum state { FREE, RUN, RETRY, SLEEP, FUTEX, VFORK, LEADER_EXITED, ZOMBIE };
+enum state { FREE, RUN, RETRY, SLEEP, FUTEX, VFORK, LINGER_WAIT, LEADER_EXITED, ZOMBIE };
 struct task {
     struct regs frame;
     unsigned char fx[512] __attribute__((aligned(16)));
@@ -441,6 +441,10 @@ static void publish_fs(void)
     }
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+static unsigned inspector_pid[SLOTS];
+#endif
+
 /* Like de_thread() in Linux fs/exec.c. The new image passed all checks,
  * but the old user mappings are still installed. No task can run during
  * commit. Cancel the workers' blocked calls and run their per-thread
@@ -453,6 +457,7 @@ void process_exec_commit(void)
     /* Fixed numeric classes only. Never log argv, environment or paths. */
     const char *name = executable;
     for (const char *q = name; *q; ++q) if (*q == '/') name = q + 1;
+    inspector_pid[active] = !strcmp(name, "lsof") ? (unsigned)current.pid : 0;
     static const char *const classes[] = {
         "steam", "srt-bwrap", "pv-adverb", "pressure-vessel-wrap", "steamwebhelper",
         "steam-runtime-launcher-service", "ldconfig", "x86_64-linux-gnu-srt-launcher-service",
@@ -832,6 +837,15 @@ static int expired(const struct task *t)
 }
 
 #ifdef NATIVE_DESKTOP
+long task_linger(word key, word ms)
+{
+    if (!inet_linger_pending(key)) return 0;
+    timer(ms);
+    current.key = key;
+    current.state = LINGER_WAIT;
+    return BLOCKED;
+}
+
 int task_socket_expired(word ms)
 {
     /* A timeout is a property of the in-flight call. Changing the option
@@ -1497,6 +1511,16 @@ static int ready(unsigned slot)
         if (group_live(t->held) && !tasks[t->held].execed) return 0;
         t->state = RUN;
     }
+#ifdef NATIVE_DESKTOP
+    if (t->state == LINGER_WAIT) {
+        /* The descriptor has been closed. A signal ends the wait, it
+           must never cause a restart against a reused descriptor. */
+        if (!expired(t) && inet_linger_pending(t->key) &&
+            !runtime_signal_ready(slot)) return 0;
+        t->state = RUN;
+        t->frame.rax = t->wait_file = 0;
+    }
+#endif
     if (t->state == SLEEP || t->state == FUTEX) {
         if (expired(t)) {
             t->frame.rax = t->state == SLEEP ? 0 : (word)-110;
@@ -1822,12 +1846,15 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f1d;
+    int extra = nr >= 0x7c01 && nr <= 0x7f1e;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
     static unsigned reuse, large_views, allocations;
-    if (nr == 0x7f1d) {
+    if (nr == 0x7f1e) {
+        static unsigned reports;
+        if (reports++ >= 384) return;
+    } else if (nr == 0x7f1d) {
         static unsigned limits;
         if (limits++ >= 96) return;
     } else if (nr == 0x7f1c) {
@@ -1969,6 +1996,13 @@ void syscall_dispatch(struct regs *r)
 #ifdef NATIVE_DIAGNOSTICS
 #ifdef NATIVE_DESKTOP
     remember_call(nr, rc, r);
+    /* Result sizes only. A nonempty lsof report can be partial even
+       when the child exits 0. Do not copy any bytes or arguments. */
+    if ((nr == 1 || nr == 20) && (r->rdi == 1 || r->rdi == 2) &&
+        inspector_pid[active] && inspector_pid[active] == (unsigned)current.pid &&
+        rc != VFS_RETRY)
+        diagnostic(current.pid, 0x7f1e, rc < 0 ? rc : 0,
+                   (r->rdi == 2 ? 32768 : 0) | (rc < 0 ? 0 : rc > 32767 ? 32767 : rc));
     if (process_mntns() && (nr == 272 || nr == 161 || nr == 126 || nr == 317 ||
             (nr == 157 && (r->rdi == 22 || r->rdi == 38)) ||
             (nr == 56 && !(r->rdi & 0x10000) &&

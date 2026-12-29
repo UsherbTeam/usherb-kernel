@@ -101,6 +101,7 @@ static int connect_local(struct client *s, const byte ip[4], unsigned port)
     if (id < 0) return id;
     struct client *t = &pool->slots[id];
     t->tcp.accepted = 1;
+    t->linger = listener->linger;
     t->timeout[0] = listener->timeout[0];
     t->timeout[1] = listener->timeout[1];
     t->tcp.rcvbuf = listener->tcp.rcvbuf;
@@ -203,7 +204,7 @@ static void release_local(struct client *s, int reset)
 static void close_local(struct client *s)
 {
     if (s->phase == CONNECTED_LOCAL) {
-        release_local(s, s->tcp.input.size != 0);
+        release_local(s, abort_on_close(s));
         return;
     }
     while (s->tcp.pending) {

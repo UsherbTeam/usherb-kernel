@@ -12,6 +12,7 @@
 static unsigned long ms;
 static unsigned sends;
 static uint32_t last_seq;
+static unsigned last_flags;
 static struct client flow;
 
 unsigned long net_millis(void) { return ms; }
@@ -27,6 +28,7 @@ int nic_send(const void *buf, unsigned n)
     CHECK(total >= IP + 20 && ETH + total <= n);
     CHECK(!checksum(ip + IP, total - IP, pseudo(ip, total - IP)));
     last_seq = read32(ip + IP + 4);
+    last_flags = ip[IP + 13];
     ++sends;
     return 0;
 }
@@ -87,6 +89,52 @@ static void tcp_stats(void)
     tcp_snapshot(&flow, &info);
     CHECK(info.rtt == 25000 && info.rttvar == 11000 && !info.backoff && !info.unacked);
     puts("TCP_INFO MSS, timing, retransmission and ACK accounting OK");
+}
+
+static void linger_transport(void)
+{
+    reset();
+    unsigned long ms_wait;
+    int id = inet_open(STREAM);
+    CHECK(id >= 0);
+    struct client *s = client(id);
+    *s = flow;
+    struct inet_linger option = {1, 0};
+    CHECK(!inet_linger_option(id, 1, &option));
+    CHECK(!inet_linger_key(id, &ms_wait));
+    s->tcp.output.size = 4;
+    inet_close(id);
+    CHECK(sends == 1 && (last_flags & (RST | FIN)) == RST && !clients);
+
+    reset();
+    CHECK(inet_open(STREAM) == id);
+    *s = flow;
+    option.seconds = 2;
+    CHECK(!inet_linger_option(id, 1, &option));
+    unsigned long key = inet_linger_key(id, &ms_wait);
+    CHECK(key && ms_wait == 2000 && !inet_linger_pending(key));
+    inet_close(id);
+    CHECK(!client(id) && inet_linger_pending(key));
+    CHECK(sends == 1 && (last_flags & (RST | FIN)) == FIN);
+    byte pkt[20] = {0};
+    put32(pkt + 4, s->tcp.next);
+    put32(pkt + 8, s->tcp.una + 1);
+    pkt[12] = 5 << 4;
+    pkt[13] = ACK;
+    put16(pkt + 14, 4096);
+    tcp_input(s, pkt, sizeof pkt);
+    CHECK(s->tcp.ack_fin && !inet_linger_pending(key));
+    release_client(s);
+
+    CHECK(inet_open(STREAM) == id);
+    *s = flow;
+    CHECK(!inet_linger_option(id, 1, &option));
+    unsigned long reused = inet_linger_key(id, &ms_wait);
+    inet_close(id);
+    CHECK(reused && reused != key && !inet_linger_pending(key) && inet_linger_pending(reused));
+    broken(s, 104);
+    CHECK(!inet_linger_pending(reused) && !clients);
+    puts("TCP abortive close, FIN ACK, reset and linger slot reuse OK");
 }
 
 static void namespace_transport(void)
@@ -240,6 +288,7 @@ int main(void)
 {
     tcp_stats();
     namespace_transport();
+    linger_transport();
     datagram_transport();
     local_transport();
     reset();

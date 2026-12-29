@@ -63,6 +63,7 @@ int runtime_move_shared(int id, unsigned aliases, unsigned long from,
                         unsigned long to, unsigned long bytes);
 int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
+long task_linger(unsigned long key, unsigned long ms);
 int vfs_enter_desktop(int surface, int input, int console);
 /* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {

@@ -29,6 +29,9 @@ def check():
     query = inspection("/usr/sbin/lsof -P -F upnR -i TCP@127.0.0.1:20123")
     first = inspection("p12", "R11", "u1000", "nlocalhost:4321->localhost:20123")
     second = inspection("p23", "R12", "u1000", "n127.0.0.1:20123->127.0.0.1:4321")
+    assert steam_issue("WaitingForCredentials - OK [redacted]") == "WaitingForCredentials - OK"
+    libexec = inspection("/usr/libexec/lsof -P -F upnR -i TCP@127.0.0.1:20123")
+    assert steam_socket_counts(libexec + first[:3] + inspection("f72") + first[3:] + second) == (1, 1)
     assert steam_socket_counts(query + first + second) == (1, 1)
     assert steam_socket_counts(query + first + first) == (1, 0)
     assert steam_socket_counts(query + first + query + second) == (2, 0)

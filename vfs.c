@@ -2644,6 +2644,14 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
         return transfer(fd, (char *)b, c, nr == 1);
     case 3: /* close */
         if (!file) return -EBADF;
+#ifdef NATIVE_DESKTOP
+        if (file->kind == INET_NODE && file->refs == 1) {
+            unsigned long ms = 0;
+            unsigned long key = inet_linger_key(file->inet.id, &ms);
+            drop(fd);
+            return key ? task_linger(key, ms) : 0;
+        }
+#endif
         drop(fd);
         return 0;
     case 5: /* fstat */

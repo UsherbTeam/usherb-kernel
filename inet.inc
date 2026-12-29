@@ -34,6 +34,8 @@ struct client {
     int error, bound_ip, detached, rd, wr;
     unsigned long until;
     long timeout[2]; /* receive, send */
+    struct inet_linger linger;
+    unsigned long closing;
     union {
         struct {
             struct packets in, out;
@@ -856,6 +858,7 @@ long inet_timeout_ms(int id, int writing, long ms)
     return s->timeout[!!writing];
 }
 
+static int abort_on_close(const struct client *s);
 #include "loopback.inc"
 
 /* Linux TCP states (include/net/tcp_states.h). The local transport
@@ -1253,6 +1256,48 @@ int inet_shutdown(int id, unsigned how)
     return s->error ? -inet_error(id) : 0;
 }
 
+int inet_linger_option(int id, int set, struct inet_linger *value)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (set) {
+        s->linger.enabled = !!value->enabled;
+        if (s->linger.enabled)
+            s->linger.seconds = value->seconds < 0 ? 0x7fffffff : value->seconds;
+    } else *value = s->linger;
+    return 0;
+}
+
+/* Linux close(2) releases the fd before waiting. Loopback writes
+   already reached the remote queue, so only a live external stream
+   with a positive interval can require scheduler time. */
+unsigned long inet_linger_key(int id, unsigned long *ms)
+{
+    struct client *s = client(id);
+    if (!s || s->type != STREAM || s->phase != ESTABLISHED ||
+        !s->linger.enabled || !s->linger.seconds || s->tcp.input.size ||
+        s->tcp.ack_fin) return 0;
+    static unsigned long serial;
+    _Static_assert(CLIENTS <= 256, "linger slot index");
+    do s->closing = (++serial << 8) | (unsigned)id; while (!s->closing);
+    *ms = 1000UL * s->linger.seconds;
+    return s->closing;
+}
+
+int inet_linger_pending(unsigned long key)
+{
+    unsigned id = key & 255;
+    if (!key || id >= CLIENTS) return 0;
+    const struct client *s = &pool->slots[id];
+    return s->type == STREAM && s->detached && s->closing == key &&
+           s->phase == ESTABLISHED && !s->tcp.ack_fin;
+}
+
+static int abort_on_close(const struct client *s)
+{
+    return s->tcp.input.size || (s->linger.enabled && !s->linger.seconds);
+}
+
 void inet_close(int id)
 {
     struct client *s = client(id);
@@ -1265,7 +1310,7 @@ void inet_close(int id)
         if (!s->udp.out.size) { release_client(s); return; }
     } else {
         if (s->phase != ESTABLISHED) { release_client(s); return; }
-        if (s->tcp.input.size) {
+        if (abort_on_close(s)) {
             emit_tcp(s, next_seq(s), RST | ACK, 0, 0);
             release_client(s);
             return;

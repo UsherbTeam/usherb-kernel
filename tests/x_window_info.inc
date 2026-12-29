@@ -67,15 +67,42 @@ static unsigned classify_window(Display *d, Window w, const XWindowAttributes *a
     return (kind << 8) | flags;
 }
 
-static void window_info(Display *d, Window w, const XWindowAttributes *a)
+static unsigned steam_class(Display *d, Window w)
 {
-    static Window windows[24];
+    XClassHint hint = {0};
+    if (!XGetClassHint(d, w, &hint)) return 0;
+    unsigned kind = 3;
+    if (hint.res_class && !strcasecmp(hint.res_class, "steam"))
+        kind = hint.res_name && !strcasecmp(hint.res_name, "steamwebhelper") ? 1 : 2;
+    if (hint.res_name) XFree(hint.res_name);
+    if (hint.res_class) XFree(hint.res_class);
+    return kind;
+}
+
+/* Index instead of exposing an XID. Follow changes on a mapped
+   window, including delayed WM_CLASS and ConfigureNotify resizes. */
+static unsigned window_info(Display *d, Window w, const XWindowAttributes *a)
+{
+    static struct { Window xid; int width, height; unsigned role; } windows[24];
     static unsigned count;
-    if (count == 24 || a->width < 175 || a->height < 80) return;
-    for (unsigned i = 0; i < count; ++i)
-        if (windows[i] == w) return;
-    unsigned kind = classify_window(d, w, a);
-    windows[count++] = w;
-    fprintf(stderr, "X11 Steam metadata %dx%d type %u flags %u owner %u\n",
-            a->width, a->height, kind >> 8, kind & 255, owner_kind(d, w));
+    if (a->width < 175 || a->height < 80) return 0;
+    unsigned i = 0;
+    while (i < count && windows[i].xid != w) ++i;
+    if (i == count) {
+        if (count == 24) return 0;
+        windows[count++].xid = w;
+    }
+    unsigned role = steam_class(d, w);
+    if (windows[i].width != a->width || windows[i].height != a->height ||
+        windows[i].role != role) {
+        windows[i].width = a->width;
+        windows[i].height = a->height;
+        windows[i].role = role;
+        unsigned kind = classify_window(d, w, a);
+        fprintf(stderr, "X11 Steam metadata %dx%d type %u flags %u owner %u\n",
+                a->width, a->height, kind >> 8, kind & 255, owner_kind(d, w));
+        fprintf(stderr, "X11 Steam window %u %dx%d class %u\n",
+                i + 1, a->width, a->height, role);
+    }
+    return i + 1;
 }

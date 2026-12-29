@@ -201,7 +201,8 @@ static void remap_file(int writer)
     unsigned char byte;
     CHECK(pread(writer, &byte, 1, 64 * page) == 1 && byte == 42);
     CHECK(!ftruncate(writer, 128));
-    puts("guest file mremap, closed descriptor, offset and sparse growth OK");
+    static const char message[] = "guest file mremap, closed descriptor, offset and sparse growth OK\n";
+    CHECK(write(1, message, sizeof message - 1) == (ssize_t)sizeof message - 1);
 }
 
 /* Repeated loader mappings must not see an older inode revision, a

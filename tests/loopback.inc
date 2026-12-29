@@ -42,6 +42,36 @@ static void local_udp(void)
     puts("UDP loopback, peer address, edge-triggered packets and truncation OK");
 }
 
+static void local_linger(int listener, const struct sockaddr_in *address)
+{
+    struct linger value = {1, 3}, got = {0, 0};
+    socklen_t len = sizeof got;
+    CHECK(!getsockopt(listener, SOL_SOCKET, SO_LINGER, &got, &len) &&
+          len == sizeof got && !got.l_onoff && !got.l_linger);
+    CHECK(setsockopt(listener, SOL_SOCKET, SO_LINGER, &value, sizeof(int)) == -1 && errno == EINVAL);
+    CHECK(!setsockopt(listener, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+    int a = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(a >= 0 && !connect(a, (const struct sockaddr *)address, sizeof *address));
+    int b = accept(listener, NULL, NULL);
+    CHECK(b >= 0 && !getsockopt(b, SOL_SOCKET, SO_LINGER, &got, &len));
+    CHECK(got.l_onoff == 1 && got.l_linger == 3);
+    value.l_onoff = 0;
+    CHECK(!setsockopt(listener, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+    value = (struct linger){1, 0};
+    int copy = dup(b);
+    CHECK(copy >= 0 && !setsockopt(b, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+    len = sizeof(int);
+    got.l_onoff = 0;
+    CHECK(!getsockopt(copy, SOL_SOCKET, SO_LINGER, &got, &len) &&
+          len == sizeof(int) && got.l_onoff && got.l_linger == 3);
+    CHECK(!close(b) && write(copy, "Q", 1) == 1 && !close(copy));
+    char c = 0;
+    CHECK(read(a, &c, 1) == 1 && c == 'Q');
+    CHECK(read(a, &c, 1) == -1 && errno == ECONNRESET);
+    CHECK(!read(a, &c, 1) && !close(a));
+    puts("Linux SO_LINGER inheritance, dup and reset after data OK");
+}
+
 static void local_tcp(void)
 {
     struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -75,6 +105,7 @@ static void local_tcp(void)
     CHECK(conflict >= 0 && !setsockopt(conflict, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes));
     CHECK(bind(conflict, (struct sockaddr *)&local, sizeof local) == -1 && errno == EADDRINUSE);
     CHECK(!close(conflict));
+    local_linger(listener, &local);
 
     int ep = epoll_create1(EPOLL_CLOEXEC);
     struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u64 = 123};

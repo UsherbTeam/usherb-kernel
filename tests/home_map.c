@@ -33,8 +33,18 @@ static void tree(void)
     assert(home_free_inodes() == before - 1 - MEMBERS);
     assert(!home_list(STAGE, count_entry) && seen == MEMBERS);
     assert(!home_symlink(STAGE "/current", "./14000"));
+    int moved = home_ino(STAGE "/14000");
+    assert(moved > 9216 && home_ino(STAGE "/14000") == moved);
     assert(!home_rename(STAGE, SAVED));
-    assert(home_mount() == 1 && home_ino(SAMPLE) > 9216);
+    assert(home_ino(STAGE "/14000") == -2 && home_ino(SAMPLE) == moved);
+    /* Equal length and equal tail select the same path cache slot. */
+    int second = home_ino(SAVED "/11000");
+    assert(second > 0 && second != moved && home_ino(SAMPLE) == moved);
+    const char *leaf = NULL;
+    unsigned parent = 0;
+    assert(resolve(SAMPLE, &parent, &leaf) == moved);
+    assert(parent == (unsigned)home_ino(SAVED) && !strcmp(leaf, "14000"));
+    assert(home_mount() == 1 && home_ino(SAMPLE) == moved);
     char target[512];
     assert(home_readlink(SAVED "/current", target) > 0 && !strcmp(target, "./14000"));
     for (unsigned i = 0; i < MEMBERS; ++i) {
@@ -45,7 +55,11 @@ static void tree(void)
     }
     assert(!home_unlink(SAVED "/current", 0) && !home_unlink(SAVED "/0", 0));
     assert(!home_create(SAVED "/replacement", 0, 0600));
+    int replacement = home_ino(SAVED "/replacement");
+    assert(replacement > 0 && home_ino(SAVED "/0") == -2);
+    assert(home_ino(SAVED "/1") != replacement);
     assert(!home_rename(SAVED "/replacement", SAVED "/1"));
+    assert(home_ino(SAVED "/replacement") == -2 && home_ino(SAVED "/1") == replacement);
     assert(home_mount() == 1 && home_free_inodes() == before - MEMBERS);
     assert(home_ino(SAVED "/0") == -2 && home_ino(SAVED "/current") == -2);
     unsigned long size;
