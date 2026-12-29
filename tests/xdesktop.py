@@ -22,14 +22,16 @@ def _read_console(vm, data):
 
 FOLDER_ID = 4294967294  # Local regression identifier, synthetic manifest.
 FOLDER_TARGET = "'Board Fixture/bin/board.exe'"
+SINGLE_ID = 4294967293
+SINGLE_TARGET = "'Single Fixture/Board Game.exe'"
 
 
-def _appid_samples(start, cy):
+def _appid_samples(start, cy, app):
     # At 1280x720 the confirmation uses a 7x15 scaled subtitle. Verify all
     # ten digits of the request before the test presses Enter.
     bits, glyphs = font()
     samples = []
-    for letter in f"AppID {FOLDER_ID}":
+    for letter in f"AppID {app}":
         width, offset = glyphs[ord(letter)]
         for row in range(15):
             b, t = divmod(row * 19 * 256 // 14, 256)
@@ -47,22 +49,28 @@ def _appid_samples(start, cy):
     return samples
 
 
-def launch(vm, slot, width=1280, height=720, input_test=False, *, folder=False):
+def launch(vm, slot, width=1280, height=720, input_test=False, *, folder=False, single=False):
     if input_test and slot != 5:
         raise ValueError("The X11 input test may only run on the isolated X test target")
+    if folder and single:
+        raise ValueError("Select exactly one approval format")
+    approved = folder or single
     transport = "wire" if width == 800 else "shared"
     options = f"USHERB_X11_INPUT_TEST={transport} " if input_test else ""
     if slot == "play":
         if (width, height) != (1280, 720):
             raise ValueError("The offline Steam Play sample uses a 1280x720 desktop")
-        action = f"run {FOLDER_ID}" if folder else "demo"
+        if single:
+            action = f"run {SINGLE_ID} {SINGLE_TARGET}"
+        else:
+            action = f"run {FOLDER_ID}" if folder else "demo"
         vm.process.stdin.write(f"steam-game {action}; echo play-window-rc=$?\n".encode())
     else:
         vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
     vm.process.stdin.flush()
     vm.expect(READY, timeout=120 if slot == "play" else 60)
     data = bytearray()
-    descriptor = (b"X11 Steam Play approved descriptor ready" if folder else
+    descriptor = (b"X11 Steam Play approved descriptor ready" if approved else
                   b"X11 Steam Play sample descriptor ready")
     client = {4: b"steam", 5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt",
               "beacon": b"beacon-lights", "play": b"steam-play"}[slot]
@@ -104,9 +112,9 @@ def launch(vm, slot, width=1280, height=720, input_test=False, *, folder=False):
             key(vm, code)
         left, top, _, h = card(0, width, height)
         start, cy = left + h + h // 4 + 13, top + h // 2
-        label = text_samples("steam-play", start, cy - (18 if folder else 10), 0x1b1b1b, 0xdce1f1)
-        if folder:
-            label += _appid_samples(start, cy)
+        label = text_samples("steam-play", start, cy - (18 if approved else 10), 0x1b1b1b, 0xdce1f1)
+        if approved:
+            label += _appid_samples(start, cy, SINGLE_ID if single else FOLDER_ID)
         wait("pending sample", lambda f: selected(f, 0) and
              all(pixel(f, x, y) == color for x, y, color in label))
     elif slot == "beacon":
@@ -285,9 +293,9 @@ def _check_game_display(data, number):
             raise AssertionError(f"Missing game launch check {marker.decode()}")
 
 
-def _play_board(vm, sample, *, folder=False):
+def _play_board(vm, sample, *, folder=False, single=False):
     """Play only the offline Win32 target via desktop input and visible pixels."""
-    data, base, wait = launch(vm, "play" if sample else "beacon", folder=folder)
+    data, base, wait = launch(vm, "play" if sample else "beacon", folder=folder, single=single)
     left, top = 240, 96
     lamps = (208, 400, 592)
     wall = crop(base, 4, 80, 16, 512)
@@ -340,11 +348,11 @@ def run_beacon(vm):
     print("Beacon Lights Win32 GDI, three desktop clicks, focus and exit OK", flush=True)
 
 
-def run_play(vm, *, folder=False):
+def run_play(vm, *, folder=False, single=False):
     """Exercise steam-game demo and its one-shot launch, without a Steam client."""
     old_mode = vm.screenshot()[:2]
-    data = _play_board(vm, True, folder=folder)
-    success = b"Usherb Steam Play local game OK" if folder else b"Usherb Steam Play sample OK"
+    data = _play_board(vm, True, folder=folder, single=single)
+    success = b"Usherb Steam Play local game OK" if folder or single else b"Usherb Steam Play sample OK"
     # Enter returns uShell to the waiting sample launcher. Read status from
     # a separate output line, without assuming the root shell's prompt.
     vm.process.stdin.write(b"\n")
@@ -364,15 +372,55 @@ def run_play(vm, *, folder=False):
     raise AssertionError("Steam Play sample did not return to the console")
 
 
+def _fixture_command(vm, cmd, expect=0):
+    vm.process.stdin.write(f"{cmd}; echo fixture-rc=$?\n".encode("ascii"))
+    vm.process.stdin.flush()
+    out = vm.expect(b"tester@usherb:~$ ", timeout=120).splitlines()
+    if f"fixture-rc={expect}" not in out:
+        raise AssertionError(f"Game fixture expected exit {expect}")
+    return out
+
+
+def run_single(vm):
+    """Offer one exact PE by path on a disposable, offline diagnostic image."""
+    def command(cmd, expect=0):
+        return _fixture_command(vm, cmd, expect)
+
+    def setup(statement):
+        return command("desktopuser --steam /usr/bin/python3.12 -I -S -B -c "
+                       "'from pathlib import Path; "
+                       'src=Path("/usr/lib/usherb/steam-play-tests"); '
+                       'p=Path.home()/".local/share/Steam/steamapps/common/Single Fixture"; '
+                       'exe=p/"Board Game.exe"; ' + statement + "'")
+
+    # The marker is data on the diagnostic image only. No command-line
+    # switch or environment setting reaches the game.
+    lines = setup('print((src/"single.sha256").read_text(encoding="ascii"),end="")')
+    checks = [line[:64] for line in lines if re.fullmatch(r"[a-f0-9]{64}  single\.exe", line)]
+    if lines.count("--single") != 1 or len(checks) != 1:
+        raise AssertionError("Missing the diagnostic single-file fixture")
+    setup('p.mkdir(parents=True,mode=448); (p/"neighbour.bin").write_bytes(b"not offered")')
+    copy = 'exe.write_bytes((src/"single.exe").read_bytes())'
+    setup(copy)
+    inspected = command(f"steam-game inspect {SINGLE_TARGET}")
+    if f"SHA-256 {checks[0]}" not in inspected:
+        raise AssertionError("Single PE changed before approval")
+    command(f"steam-game allow {SINGLE_ID} {checks[0]}")
+    launch_one = f"steam-game run {SINGLE_ID} {SINGLE_TARGET}"
+    command(launch_one + " --single", expect=2)
+    setup('exe.write_bytes(exe.read_bytes()+b"X")')
+    command(launch_one, expect=126)
+    setup(copy)
+    run_play(vm, single=True)
+    command(f"steam-game revoke {SINGLE_ID}")
+    command(launch_one, expect=126)
+    print("Approved single PE64, no arguments, changed image and revoked approval refused OK", flush=True)
+
+
 def run_folder(vm):
     """Synthetic appmanifest. No client or credentials. Use a disposable guest Home."""
     def command(cmd, expect=0):
-        vm.process.stdin.write(f"{cmd}; echo fixture-rc=$?\n".encode("ascii"))
-        vm.process.stdin.flush()
-        out = vm.expect(b"tester@usherb:~$ ", timeout=120).splitlines()
-        if f"fixture-rc={expect}" not in out:
-            raise AssertionError(f"Folder test expected exit {expect}")
-        return out
+        return _fixture_command(vm, cmd, expect)
 
     def setup(statement):
         command("desktopuser --steam /usr/bin/python3.12 -I -S -B -c "

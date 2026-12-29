@@ -585,8 +585,24 @@ void vfs_play_claim(void)
     play_payload = NULL;
 }
 
-int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned app)
+int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned app,
+                      int transfer_fd)
 {
+    /* A runtime transfer inherits a single designated blocking endpoint,
+       never the seat's stdin/out, an open directory, or the opposite end.
+       transfer_fd == 0 is a cache check with no channel. */
+    struct file *transfer = NULL;
+    if (transfer_fd >= 0) {
+        if (console || surface != -1 || input != -1 ||
+            (domain == DOMAIN_STEAM ? (app || !transfer_fd) :
+             (domain != DOMAIN_GAME || !app))) return -EACCES;
+        if (transfer_fd) {
+            transfer = get(transfer_fd);
+            if (transfer_fd < 3 || !transfer || transfer->kind != PIPE_NODE ||
+                fifo_meta(transfer->pipe)->ino || !current.fd[transfer_fd].cloexec ||
+                transfer->flags != (unsigned)(domain == DOMAIN_STEAM)) return -EACCES;
+        }
+    }
     /* Only the launcher may opt into the YDE handoff. No device, named
        FIFO, regular file or inherited stdio crosses this uid transition.
        Never accept a resizable or executable shared surface. */
@@ -609,7 +625,7 @@ int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned 
     const char *visible_home = home, *run = GAME_RUN_STORE;
     char game[40], scratch[40], session[64];
     if (app) {
-        if (domain != DOMAIN_GAME || surface == -1) return -EACCES;
+        if (domain != DOMAIN_GAME || (surface == -1 && transfer_fd < 0)) return -EACCES;
         /* Create and validate the backing trees before changing domain.
            Processes continue to see the standard HOME, TMPDIR and run dir. */
         TRY(home_game_path(game, sizeof game, home, app));
@@ -631,7 +647,7 @@ int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned 
     for (unsigned i = 0; i < COUNT(roots); ++i)
         TRY(home_session_dir(roots[i], 1));
     if (domain == DOMAIN_GAME) TRY(home_session_dir(run, 1));
-    if (domain == DOMAIN_GAME && !frame) {
+    if (domain == DOMAIN_GAME && !frame && transfer_fd < 0) {
         /* Start the Wine tool in a separate filesystem and IPC domain.
            Do not carry cookies, D-Bus, the client's cwd, devices or a
            redirected Home file. Preserve only directional anonymous pipes
@@ -672,13 +688,25 @@ int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned 
     strcpy(in->path, console ? "/dev/console" : "/dev/null");
     strcpy(out->path, "/dev/console");
     if (frame) { ++frame->refs; ++events->refs; }
+    struct file *output = out;
+    if (transfer) {
+        ++transfer->refs;
+        if (domain == DOMAIN_GAME) {
+            in->refs = 0;
+            in = transfer;
+        } else {
+            --out->refs;
+            output = transfer;
+        }
+    }
     vfs_close_all();
     if (frame) {
         current.fd[3] = (struct descriptor){ frame, 0 };
         current.fd[4] = (struct descriptor){ events, 0 };
     }
     current.fd[0] = (struct descriptor){ in, 0 };
-    current.fd[1] = current.fd[2] = (struct descriptor){ out, 0 };
+    current.fd[1] = (struct descriptor){ output, 0 };
+    current.fd[2] = (struct descriptor){ out, 0 };
     strcpy(current.cwd, visible_home);
     current.cwd_tag = 0;
     return 0;

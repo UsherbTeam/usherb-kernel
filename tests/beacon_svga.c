@@ -134,9 +134,32 @@ static void check_result(const char *text, int expected)
     close(p[0]);
 }
 
+static void check_wgl_report(void)
+{
+    char *bad[] = {"winegditest", "--wgl-svga", "extra", NULL};
+    assert(host_launcher_main(3, bad) == 2);
+    char glx[] = "GLX private renderer=Usherb Gallium SVGA (limited)\n"
+                 "Usherb Mesa device submit triangles=1 fence=11\n"
+                 "Usherb Mesa device submit triangles=1 fence=17\n" GLX_OK;
+    char wgl[] = "Usherb Mesa device submit triangles=3 fence=21\n"
+                 "Usherb Mesa device submit triangles=3 fence=27\n"
+                 "Usherb Mesa device submit triangles=3 fence=31\n"
+                 "Wine WGL SVGA3D GLSL three frames OK\r\n";
+    assert(!mesa_result(wgl, sizeof wgl - 1, 1));
+    assert(mesa_result(glx, sizeof glx - 1, 0));
+    assert(mesa_result(wgl, sizeof wgl - 1, 1));
+    *strstr(wgl, "31\n") = '2'; /* Repeated fence 21 */
+    assert(!mesa_result(wgl, sizeof wgl - 1, 1));
+    *strstr(wgl, "21\n") = '1'; /* Already used by the native GLX probe */
+    assert(!mesa_result(wgl, sizeof wgl - 1, 1));
+    *strstr(glx, "device ") = 'X';
+    assert(!mesa_result(glx, sizeof glx - 1, 0));
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    check_wgl_report();
     static struct beacon_frame f;
     assert(!beacon_frame(MOCK_FD, &f, 3));
     assert(beacon_frame(MOCK_FD, &f, 0) && f.fence == 1);

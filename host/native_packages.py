@@ -175,6 +175,8 @@ def collect():
     volume.files["/usr/share/usherb/session.conf"] = (ROOT / "examples/session.conf").read_bytes()
     from proton_runtime import add_proton
     add_proton(volume)
+    from slr4_prepare import add_prepare
+    add_prepare(volume)
     if os.getenv("USHERB_WINE_TEST") == "1" or os.getenv("NATIVE_INSTALL_TARGET") == "build/install.iso":
         if not (BUILD / "valve-wine-source.tar.gz").is_file():
             raise ValueError("Missing corresponding source archive for the Wine component")

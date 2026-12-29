@@ -23,6 +23,8 @@ static DWORD color(int index)
     return index == frame ? teal : index < frame ? gold : blue;
 }
 
+#include "wine_wgl_svga.h"
+
 static void wgl_start(HWND window)
 {
     PIXELFORMATDESCRIPTOR request = {0};
@@ -31,6 +33,7 @@ static void wgl_start(HWND window)
     request.dwFlags = PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER | PFD_SUPPORT_OPENGL;
     request.iPixelType = PFD_TYPE_RGBA;
     request.cColorBits = 24;
+    if (private_wgl) request.cAlphaBits = 8;
     request.iLayerType = PFD_MAIN_PLANE;
     dc = GetDC(window);
     int format = dc ? ChoosePixelFormat(dc, &request) : 0;
@@ -38,6 +41,10 @@ static void wgl_start(HWND window)
     context = wglCreateContext(dc);
     if (!context || !wglMakeCurrent(dc, context)) ExitProcess(111);
     const char *renderer = (const char *)glGetString(GL_RENDERER);
+    if (private_wgl) {
+        board_setup(renderer);
+        return;
+    }
     if (!renderer || !strstr(renderer, "llvmpipe")) ExitProcess(112);
     glDisable(GL_DITHER);
     glViewport(0, 0, WIDTH, HEIGHT);
@@ -138,7 +145,8 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
         if (!BeginPaint(window, &ps)) ExitProcess(121);
         if (frame < 3 && ready) {
             if (use_d3d) d3d_draw();
-            else wgl_draw();
+            else if (!private_wgl) wgl_draw();
+            else if (painted != frame) board_swap();
             painted = frame;
         }
         if (!EndPaint(window, &ps)) ExitProcess(121);
@@ -167,7 +175,9 @@ int wmain(int argc, wchar_t **argv)
 {
     if (argc != 2) return 122;
     use_d3d = !wcscmp(argv[1], L"--d3d9");
-    if (!use_d3d && wcscmp(argv[1], L"--wgl")) return 122;
+    if (!wcscmp(argv[1], L"--wgl-model")) private_wgl = US_MODEL;
+    if (!wcscmp(argv[1], L"--wgl-svga")) private_wgl = US_DEVICE;
+    if (!private_wgl && !use_d3d && wcscmp(argv[1], L"--wgl")) return 122;
     if (!LoadLibraryW(L"winex11.drv")) return 123;
     WNDCLASSW cls = {0};
     cls.hInstance = GetModuleHandleW(NULL);
@@ -199,13 +209,17 @@ int wmain(int argc, wchar_t **argv)
         IDirect3DDevice9_Release(device);
         IDirect3D9_Release(d3d);
     } else {
+        if (private_wgl) board_finish();
         if (!wglMakeCurrent(NULL, NULL) || !wglDeleteContext(context)) return 129;
         ReleaseDC(window, dc);
     }
     DestroyWindow(window);
     const char *text = use_d3d ? "Wine D3D9 three frames OK\r\n" : "Wine WGL three frames OK\r\n";
+    if (private_wgl == US_MODEL) text = "Wine WGL model GLSL three frames OK\r\n";
+    if (private_wgl == US_DEVICE) text = "Wine WGL SVGA3D GLSL three frames OK\r\n";
     DWORD length = (DWORD)strlen(text), count = 0;
     if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, length, &count, NULL) ||
         count != length) return 130;
+    if (private_wgl) return private_wgl == US_MODEL ? 92 : 93;
     return use_d3d ? 91 : 90;
 }

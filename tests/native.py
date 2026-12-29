@@ -1047,6 +1047,15 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     signin = result[2]
     print("Steam sign-in frame presented by desktop:", presented_steam_form(log))
     print("Steam webhelper executed and painted sign-in window observed:", signin)
+    if signin and (download or reconnect):
+        # Record only counts and kernel decisions. A launcher policy by
+        # itself does not establish that the client installed its own.
+        stacked = {pid for pid, nr, status, option in events
+                   if nr == 0x7f24 and status == 0 and option & 1023 in (22, 317)
+                   and option >> 10 >= 2}
+        print("Steam processes adding a second syscall filter", len(stacked))
+        if not stacked:
+            raise AssertionError("Missing application filter above the launcher policy")
     if (download or reconnect) and not signin:
         print("::warning::Steam sign-in window not confirmed by the live guest.")
     if hover is not None:
@@ -1751,18 +1760,27 @@ if __name__ == "__main__":
                     if marker not in out.splitlines():
                         raise AssertionError(f"Missing Valve container result {marker}")
         elif sys.argv[1:] in (["wine-folder"], ["wine-play"], ["wine-session-folder"],
-                              ["wine-session-play"]):
-            from xdesktop import run_folder, run_play
+                              ["wine-session-play"], ["wine-runtime-folder"], ["wine-runtime-single"]):
+            from xdesktop import run_folder, run_play, run_single
             mode = sys.argv[1]
             with session(as_user=True) as vm:
-                method = "session" if mode.startswith("wine-session-") else "runinprefix"
+                method = ("runtime" if mode.startswith("wine-runtime-") else
+                          "session" if mode.startswith("wine-session-") else "runinprefix")
+                # AppID 0 keeps the built-in helper and the only optional
+                # graphics pipes. External games use the installed runtime.
+                game = not mode.endswith("-play")
                 vm.process.stdin.write(
                     b"if test -s /usr/lib/usherb/wineboot/session-play.sha256; then "
-                    b"echo path=session; else echo path=runinprefix; fi\n")
+                    b"echo path=session; " +
+                    (b"elif test -s /usr/lib/usherb/steam-pe64/runtime.sha256 && "
+                     b"test -s /usr/lib/usherb/steam-pe64/runtime/manifest.sha256; then "
+                     b"echo path=runtime; " if game else b"") +
+                    b"else echo path=runinprefix; fi\n")
                 vm.process.stdin.flush()
                 if "path=" + method not in vm.expect(b"tester@usherb:~$ ", timeout=60).splitlines():
                     raise AssertionError("Unexpected Proton launcher selection")
-                (run_folder if mode.endswith("-folder") else run_play)(vm)
+                probe = run_folder if mode.endswith("-folder") else run_single if mode.endswith("-single") else run_play
+                probe(vm)
             (MACHINE.parent / (mode + "-ok")).touch()
             print("Wine visual input and exit verified", mode, method)
         elif sys.argv[1:] == ["wine-approval"]:
@@ -1773,6 +1791,7 @@ if __name__ == "__main__":
                 if not {"Steam volatile IPC reset after exit and SIGKILL, Home preserved OK",
                         "Approved payload survives sender exit, Steam restarts after last close OK",
                         "Game IPC reset, live profile and retained rights OK",
+                        "Approved runtime transfer, one-way pipe, offline AppID check OK",
                         "AppID network consent, loopback and offline child TCP UDP OK",
                         "Distinct AppID Home and temporary storage OK",
                         "Play approval, transfer, sender exit and revoke OK", "approval-rc=0"}.issubset(out):

@@ -198,7 +198,8 @@ jobs:
       USHERB_WINE_GDI: 1
       USHERB_WINE_3D: d3d9
       USHERB_WINE_BOOT: prefix
-      USHERB_WINE_SESSION_PLAY: 1
+      USHERB_WINE_PLAY: 1
+      USHERB_WINE_SVGA: 1
       USHERB_SRT_AUDIT: 1
     timeout-minutes: 65
     steps:
@@ -215,7 +216,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config xauth xvfb
           timeout 24m bash host/valve_wineserver.sh
-          test -s build/valve-wine/session-play.sha256
+          test ! -e build/valve-wine/session-play.sha256
       - name: Verify GDI, WGL and Direct3D 9 in private Linux Xvfb sessions
         run: python3 -I -B -u tests/wine_reference.py --graphics
       - name: Boot the disposable image and verify Wine server IPC as UID 1000
@@ -245,8 +246,12 @@ jobs:
         if: always() && !cancelled()
         run: |
           if [ -f build/native/Usherb-flat.vmdk ]; then
-            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-session-play wine-session-folder wine-wgl wine-d3d9 wine-steamrt wine-prefix wine-helper wine-beacon
+            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-play wine-runtime-folder wine-runtime-single wine-wgl wine-d3d9 wine-steamrt wine-prefix wine-helper wine-beacon
           fi
+
+      - name: Verify the same Windows WGL program with private GLX and the SVGA device model
+        if: ${{ !cancelled() && steps.wine.outcome == 'success' }}
+        run: timeout 18m bash host/mesa_svga.sh
 
   steam-installer-audit:
     runs-on: ubuntu-24.04

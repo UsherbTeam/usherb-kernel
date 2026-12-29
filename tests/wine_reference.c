@@ -17,7 +17,7 @@
 /* xvfb-run is the parent of both the observer and Xvfb. Check its
  * private lock before opening DISPLAY and verify the actual socket peer
  * before reading the tree, starting Wine or injecting any input. */
-static Display *private_display(pid_t xvfb_parent)
+static Display *reference_display(pid_t xvfb_parent)
 {
     const char *name = getenv("DISPLAY"), *auth = getenv("XAUTHORITY");
     char path[80];
@@ -109,7 +109,7 @@ static int model_game(const char *wine, pid_t xvfb_parent)
         guard(owner, 0);
         close(from_pe[1]);
         close(to_pe[0]);
-        Display *d = private_display(xvfb_parent);
+        Display *d = reference_display(xvfb_parent);
         if (!d || signal(SIGPIPE, SIG_IGN) == SIG_ERR) _exit(122);
         previous_error = XSetErrorHandler(stale_window);
         int rc = demo_serve(d, MOCK_FD, from_pe[0], to_pe[1]);
@@ -161,18 +161,35 @@ static int click_model(Display *d, int step)
     return click_board(d, target, x, y);
 }
 
+/* Only the fixed Win64 client sees the staged GLVND vendor. Keep the
+ * X server, observer and regular software controls independent of it. */
+static int model_wgl_environment(void)
+{
+    char vendor[PATH_MAX], lib[PATH_MAX], paths[2 * PATH_MAX + 1];
+    if (!realpath("../provider", vendor) || !realpath("../usr/lib/wine/x86_64-unix", lib)) return 0;
+    int n = snprintf(paths, sizeof paths, "%s:%s", vendor, lib);
+    return n > 0 && (size_t)n < sizeof paths &&
+           !unsetenv("LIBGL_ALWAYS_SOFTWARE") && !unsetenv("GALLIUM_DRIVER") &&
+           !unsetenv("LP_NUM_THREADS") && !unsetenv("PROTON_USE_WINED3D") &&
+           !unsetenv("WINE_D3D_CONFIG") && !setenv("WINE_USE_EGL", "0", 1) &&
+           !setenv("mesa_glthread", "false", 1) && !setenv("LD_LIBRARY_PATH", paths, 1) &&
+           !setenv("__GLX_VENDOR_LIBRARY_NAME", "usherb_svga", 1) &&
+           !setenv("USHERB_MESA_TEST", "valid", 1);
+}
+
 int main(int argc, char **argv)
 {
     if (getuid() == 0 || getuid() != geteuid() || argc != 2) return 2;
     int drive = !strcmp(argv[1], "drive"), wgl = !strcmp(argv[1], "wgl");
-    int d3d9 = !strcmp(argv[1], "d3d9"), graphics = wgl || d3d9;
+    int svga = !strcmp(argv[1], "svga");
+    int d3d9 = !strcmp(argv[1], "d3d9"), graphics = wgl || d3d9 || svga;
     int model = !strcmp(argv[1], "model");
     if (!drive && !model && !graphics && strcmp(argv[1], "direct")) return 2;
-    const char *label = model ? "GDI mock SVGA3D" : d3d9 ? "D3D9" : wgl ? "WGL" :
-                        drive ? "GDI drive" : "GDI direct";
-    const char *verb = d3d9 ? "--d3d9" : wgl ? "--wgl" : "--window";
+    const char *label = svga ? "WGL private GLX" : model ? "GDI mock SVGA3D" :
+                        d3d9 ? "D3D9" : wgl ? "WGL" : drive ? "GDI drive" : "GDI direct";
+    const char *verb = svga ? "--wgl-model" : d3d9 ? "--d3d9" : wgl ? "--wgl" : "--window";
     const char *title = graphics ? "Usherb Beacon Render" : "Usherb Beacon Lights";
-    int expected = d3d9 ? 91 : wgl ? 90 : 89;
+    int expected = svga ? 92 : d3d9 ? 91 : wgl ? 90 : 89;
     static const char device[] = "\\\\?\\unix";
     char wine[PATH_MAX], program[PATH_MAX + sizeof device];
     strcpy(program, device);
@@ -182,9 +199,9 @@ int main(int argc, char **argv)
         !realpath("../usr/lib/wine/x86_64-unix/wine", wine)) return 3;
     for (char *p = file; *p; ++p) if (*p == '/') *p = '\\';
     pid_t xvfb_parent = getppid();
-    Display *d = private_display(xvfb_parent);
+    Display *d = reference_display(xvfb_parent);
     if (!d) return 4;
-    if (graphics && !graphics_display(d)) {
+    if (graphics && !svga && !graphics_display(d)) {
         XCloseDisplay(d);
         return 6;
     }
@@ -193,6 +210,7 @@ int main(int argc, char **argv)
         if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent ||
             close(ConnectionNumber(d))) _exit(125);
         if (model) _exit(model_game(wine, xvfb_parent));
+        if (svga && !model_wgl_environment()) _exit(125);
         int fd = open("probe.out", O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 3 || dup2(fd, STDOUT_FILENO) != STDOUT_FILENO || close(fd) ||
             chdir(drive ? "game" : "pfx/drive_c")) _exit(125);

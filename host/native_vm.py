@@ -160,7 +160,8 @@ ethernet0.present =''', 1)
         if Path(file).is_file():
             shutil.copyfile(file, DEST / Path(file).name)
     (DEST / "docs").mkdir(exist_ok=True)
-    shutil.copyfile("docs/proton-pe64.md", DEST / "docs/proton-pe64.md")
+    for guide in ("proton-pe64.md", "steam-linux-runtime4.md"):
+        shutil.copyfile("docs/" + guide, DEST / "docs" / guide)
     shutil.copyfile("mesa/README.md", DEST / "docs/mesa-svga.md")
     shutil.copyfile(BUILD / "native-versions", DEST / "native-versions.txt")
     if installer.exists():

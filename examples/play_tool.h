@@ -34,6 +34,8 @@ static int play_collect(pid_t child, int options)
     return WIFEXITED(status) ? WEXITSTATUS(status) : 126;
 }
 
+#include "play_runtime.h"
+
 static void play_client(const char *verb, const char *path)
 {
     execl("/usr/bin/desktopuser", "desktopuser", "--steam", PLAY_TOOL, verb, path,
@@ -111,6 +113,10 @@ static int seat_command(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "inspect")) play_client("--inspect", argv[2]);
     if (argc == 3 && !strcmp(argv[1], "inspect-folder")) play_client("--inspect-folder", argv[2]);
     unsigned id;
+    if (argc == 3 && (!strcmp(argv[1], "prepare-runtime") || !strcmp(argv[1], "check-runtime"))) {
+        if (play_id(argv[2], &id) || !id) return 2;
+        return pending ? 126 : runtime_command(id, !strcmp(argv[1], "check-runtime"));
+    }
     int network = argc == 5 && !strcmp(argv[4], "--network");
     int granting = argc == 4 || network;
     int folder = granting && !strcmp(argv[1], "allow-folder");
@@ -144,7 +150,7 @@ static int seat_command(int argc, char **argv)
                !granting ? "" : network ? " (network enabled)" : " (offline, local only)");
         return 0;
     }
-    fputs("usage: steam-game list | demo | inspect[-folder] APPID-or-path | allow[-folder] APPID SHA256 [--network] | run APPID ['directory/file.exe'] | revoke APPID\n", stderr);
+    fputs("usage: steam-game list | demo | prepare-runtime APPID | check-runtime APPID | inspect[-folder] APPID-or-path | allow[-folder] APPID SHA256 [--network] | run APPID ['directory/file.exe'] | revoke APPID\n", stderr);
     return 2;
 }
 

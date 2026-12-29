@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Bounded local SLR4 transfer for the disposable dual-profile test.
+"""Bounded local SLR4 transfer between isolated profiles.
 
 No client handles, paths to user files or execution decisions cross the
 profile transition. The receiver checks the complete tree independently
@@ -132,10 +132,12 @@ def take(source, length):
     return data
 
 
-def write_file(source, parent, name, size, digest, uid):
+def write_file(source, parent, parts, size, digest, uid, created):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    fd = os.open(parts[-1], flags, 0o600, dir_fd=parent)
     try:
+        if created is not None:
+            created(parts, os.fstat(fd))
         remaining = size
         while remaining:
             chunk = take(source, min(remaining, BLOCK))
@@ -154,7 +156,8 @@ def write_file(source, parent, name, size, digest, uid):
         os.close(fd)
 
 
-def unpack(source, root, base, uid, expected, layout):
+def unpack(source, root, base, uid, expected, layout, *, created=None):
+    """Report only objects created exclusively by this transfer to optional rollback."""
     count, budget, checksum = expected
     require(0 < count <= 61440 and 0 <= budget <= 6 << 30 and len(checksum) == len(layout) == 32)
     records, directories, links, programs = {}, {b""}, [], []
@@ -177,6 +180,8 @@ def unpack(source, root, base, uid, expected, layout):
             if kind == 1:
                 require(size == 0)
                 os.mkdir(parts[-1], 0o700, dir_fd=parent)
+                if created is not None:
+                    created(parts, os.stat(parts[-1], dir_fd=parent, follow_symlinks=False))
                 directories.add(raw)
             elif kind == 2:
                 require(0 < size < 512)
@@ -185,7 +190,7 @@ def unpack(source, root, base, uid, expected, layout):
                 digest.update(target)
                 links.append((parts, target.decode("utf-8")))
             else:
-                write_file(source, parent, parts[-1], size, digest, uid)
+                write_file(source, parent, parts, size, digest, uid, created)
                 if kind == 4:
                     programs.append(parts)
         records[raw] = (header, digest.digest())
@@ -198,6 +203,8 @@ def unpack(source, root, base, uid, expected, layout):
     for parts, target in links:
         with directory(root, parts[:-1], uid) as parent:
             os.symlink(target, parts[-1], dir_fd=parent)
+            if created is not None:
+                created(parts, os.stat(parts[-1], dir_fd=parent, follow_symlinks=False))
     for parts in programs:
         with directory(root, parts[:-1], uid) as parent:
             fd = os.open(parts[-1], FLAGS | os.O_RDWR, dir_fd=parent)

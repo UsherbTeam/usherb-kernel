@@ -163,8 +163,8 @@ static int verify(void)
 
 int main(int argc, char **argv)
 {
-    (void)argv;
-    if (argc != 1)
+    int wgl = argc == 2 && !strcmp(argv[1], "--wgl");
+    if (argc != 1 && !wgl)
         return 2;
     int fb = open("/dev/fb0", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fb < 0)
@@ -188,6 +188,25 @@ int main(int argc, char **argv)
         }
         if (graphics < 0 || wait_for(graphics)) result = 12;
     }
+    if (!result && wgl) {
+        pid_t graphics = fork();
+        if (!graphics) {
+            /* The only permitted non-window route into GAME is through
+             * the Steam domain. Do not run client code, open files or
+             * start services in that intermediate profile. */
+            close(fb);
+            if (syscall(USHERB_ENTER_STEAM) || syscall(USHERB_PRIVATE_TMP) ||
+                syscall(USHERB_ENTER_GAME) || syscall(USHERB_PRIVATE_TMP) ||
+                syscall(USHERB_IS_STEAM) || syscall(USHERB_IS_GAME) != 1)
+                _exit(125);
+            char *const env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=" GAME_HOME,
+                                 "TMPDIR=" GAME_TMP, NULL};
+            char *const args[] = {"winegditest", "--wgl-svga", NULL};
+            execve("/usr/bin/winegditest", args, env);
+            _exit(126);
+        }
+        if (graphics < 0 || wait_for(graphics)) result = 13;
+    }
     close(fb);
     int residual = open(USHERB_3D_DEVICE, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (residual >= 0) {
@@ -203,7 +222,7 @@ int main(int argc, char **argv)
     if (result) {
         fprintf(stderr, "Mesa SVGA report failed at %s\n",
                 result == 10 ? "GLES2" : result == 11 ? "OpenGL" :
-                result == 12 ? "GLX X11" : "isolation");
+                result == 12 ? "GLX X11" : result == 13 ? "Wine WGL" : "isolation");
         return 1;
     }
     puts("Mesa SVGA GLX direct window presentation OK");

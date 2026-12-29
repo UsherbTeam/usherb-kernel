@@ -335,8 +335,26 @@ def _play_copy(app, data, demo=None):
             target.write(data)
     # Only retire a completed run. Leave any new saves or modified files
     # untouched. Never re-use a writable staging directory.
-    code = run_game("waitforexitandrun", program, ["--play"] if app == "0" else [],
-                    directory, game_root=inbox, demo=demo)
+    runtime = TOOL / "runtime"
+    stamp = TOOL / "runtime.sha256"
+    if app != "0" and (os.path.lexists(runtime) or os.path.lexists(stamp)):
+        info = runtime.lstat()
+        require(demo is None and stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "Expected an immutable game runtime")
+        manifest, adapter = runtime / "manifest.sha256", runtime / "proton_play.py"
+        for path in (manifest, adapter, stamp):
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222,
+                    "Expected a system Valve component")
+        expected = (f"{hashlib.sha256(read_regular(manifest, 65536)).hexdigest()}  manifest.sha256\n"
+                    f"{hashlib.sha256(read_regular(adapter, 65536)).hexdigest()}  proton_play.py\n")
+        require(read_regular(stamp, 512) == expected.encode("ascii"), "Unexpected Valve runtime")
+        run = runpy.run_path(str(adapter))["run"]
+        prefix = Path(tempfile.mkdtemp(prefix="run-", dir=directory)) / "pfx"
+        code = run(app=app, game_root=inbox, program=program, prefix=prefix, directory=directory, snapshot=data)
+    else:
+        code = run_game("waitforexitandrun", program, ["--play"] if app == "0" else [],
+                        directory, game_root=inbox, demo=demo)
     if folder:
         if not game_bundle.cleanup(data, program, inbox):
             print("Game files retained in private Home", flush=True)

@@ -158,14 +158,15 @@ unsigned process_game_app(void)
     return process_game() ? game_storage : 0;
 }
 
-static long enter_desktop(int surface, int input, int console, int domain, unsigned app)
+static long enter_profile(int surface, int input, int console, int domain, unsigned app,
+                          int transfer_fd)
 {
     /* A vfork child still sees its parent's VM until the first exec. A
      * session may not keep privileged children, shared pages or open files. */
     /* A console session may drop its device rights through the same
        sanitized handoff. No non-root caller may acquire them. */
     if (!active || process_mntns()) return -1;
-    if (domain == DOMAIN_GAME && surface == -1) {
+    if (domain == DOMAIN_GAME && surface == -1 && transfer_fd < 0) {
         if (!process_steam() || !process_private_tmp()) return -1;
     } else if (process_uid() && (console || !process_console_user())) return -1;
     if (active != current.leader || has_siblings() || !runtime_private_vm()) return -16;
@@ -181,7 +182,7 @@ static long enter_desktop(int surface, int input, int console, int domain, unsig
     }
     /* All groups of this profile are gone. Never release a live external pin. */
     if (domain && vfs_clear_profile_ipc(domain) < 0) return -16;
-    int rc = vfs_enter_desktop(surface, input, console, domain, app);
+    int rc = vfs_enter_desktop(surface, input, console, domain, app, transfer_fd);
     if (rc < 0) return rc;
     if (domain == DOMAIN_GAME) game_storage = app;
     runtime_unmap_shared();
@@ -191,6 +192,10 @@ static long enter_desktop(int surface, int input, int console, int domain, unsig
     protection[active].signal = 0;
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
     return 0;
+}
+static long enter_desktop(int surface, int input, int console, int domain, unsigned app)
+{
+    return enter_profile(surface, input, console, domain, app, -1);
 }
 #include "play.inc"
 #endif
@@ -1375,6 +1380,7 @@ static long invoke(struct regs *r)
         return 0;
     case USHERB_IS_STEAM: return process_steam();
     case USHERB_IS_GAME: return process_game();
+    case USHERB_RUNTIME_STAGE: return play_stage(a, b, c);
     case USHERB_PLAY_APPROVE: return play_approve(a, b, 0, 0);
     case USHERB_PLAY_APPROVE_FOLDER: return play_approve(a, b, 1, 0);
     case USHERB_PLAY_APPROVE_NET: return play_approve(a, b, c, 1);

@@ -12,6 +12,8 @@ path. --inventory selects that read-only inspection. --local selects a
 sixth snapshot which verifies and streams the local runtime into GAME.
 USHERB_SLR4_GDI=1 and USHERB_WINE_GDI=1 enable the seventh --window
 snapshot. This uses the same local transfer for a Win32 X11 game.
+--prepare selects the eighth snapshot, which only exercises the local
+owner's preparation and verification commands. No game is launched.
 The VM has no network device. The disk is removed after the final run.
 """
 import argparse
@@ -255,7 +257,61 @@ def local_game(disk, prepared, *, window=False):
         print("SLR4 verified local Steam-to-GAME transfer and PE64 exit 74 OK", flush=True)
 
 
-def inspect_library(disk, original, inventory, local, window):
+def prepare_snapshot(disk, prepared):
+    """Exercise the actual console importer in a fresh offline snapshot.
+
+    No game, account or client needs to exist. The two synthetic approvals
+    and the prepared tree live only in this VM's temporary overlay.
+    """
+    primary, other = 4294967294, 4294967293
+    absent = "SLR4 has not been prepared"
+    denied = "Runtime setup unavailable. Approve this AppID and close Steam and games first."
+    sent = "SLR4 verified source sent"
+    published = "SLR4 verified private copy published"
+    checked = "SLR4 verified prepared copy"
+    unchanged = "SLR4 existing verified copy left untouched"
+    receipt = f"Steam Linux Runtime 4 verified for AppID {primary} in offline game storage."
+
+    def command(args, code, *markers, timeout=540):
+        result = f"SLR4-PREPARE={code}"
+        output = vm.run(f"steam-game {args}; echo SLR4-PREPARE=$?", result, timeout=timeout)
+        lines = output.splitlines()[1:-1]
+        if (lines[-1:] != [result] or sum(line.startswith("SLR4-PREPARE=") for line in lines) != 1
+                or any(lines.count(message) != 1 for message in markers)
+                or any(line not in markers for line in lines
+                       if line.startswith("SLR4 ") or line == denied)):
+            raise AssertionError(f"Unexpected SLR4 console response to {args.split()[0]}")
+
+    print("SLR4 fresh read-only snapshot prepare", flush=True)
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory() as work, chdir(work):
+        with native.session(disk, nat=False, prefer_kvm=True, home_snapshot=True) as vm:
+            command(f"allow {primary} " + "c" * 64, 0)
+            command(f"check-runtime {primary}", 3, absent)
+            command(f"prepare-runtime {primary}", 0, sent, published, receipt, timeout=840)
+            command(f"check-runtime {primary}", 0, checked)
+            command(f"prepare-runtime {primary}", 4, unchanged)
+            command(f"allow {other} " + "d" * 64, 0)
+            command(f"check-runtime {other}", 3, absent)
+            command(f"revoke {primary}", 0)
+            command(f"check-runtime {primary}", 126, denied)
+            command(f"revoke {other}", 0)
+        # Preparation must not enter the Valve runtime. Scan in blocks as
+        # several complete inventories can produce a large guest trace.
+        with Path("trace.bin").open("rb") as trace:
+            if os.fstat(trace.fileno()).st_size < 8:
+                raise AssertionError("Missing SLR4 preparation trace")
+            while block := trace.read(1 << 20):
+                for _, nr, _, kind in struct.iter_unpack("<HHhH", block[:len(block) // 8 * 8]):
+                    if nr == 0x7ff7 and kind in (4, 2, 3):
+                        raise AssertionError("Unexpected pressure-vessel execution during setup")
+    if identity(disk) != prepared:
+        raise AssertionError("The preparation VM changed its input disk")
+    print("SLR4 prepare wall seconds", round(time.monotonic() - start, 1))
+    print("SLR4 offline preparation, repeat refusal, AppID isolation and revocation OK", flush=True)
+
+
+def inspect_library(disk, original, inventory, local, window, prepare):
     """Use the verified, unchanged fixture after every runtime VM has exited."""
     reference = json.loads(metadata.REFERENCE.read_bytes())
     metadata.verify(reference)
@@ -277,12 +333,26 @@ def inspect_library(disk, original, inventory, local, window):
     finally:
         os.close(fd)
     prepared = identity(disk)
-    if inventory:
-        inspect_snapshot(disk, prepared, reference, digest)
-    if local:
-        local_game(disk, prepared)
-    if window:
-        local_game(disk, prepared, window=True)
+    # Keep launch and setup failures independent. A failed X11 probe must
+    # not skip the console setup test, or allow the job to pass.
+    failures = []
+    for enabled, label, check in (
+        (inventory, "inventory", lambda: inspect_snapshot(disk, prepared, reference, digest)),
+        (local, "local", lambda: local_game(disk, prepared)),
+        (window, "window", lambda: local_game(disk, prepared, window=True)),
+        (prepare, "prepare", lambda: prepare_snapshot(disk, prepared)),
+    ):
+        if not enabled:
+            continue
+        try:
+            check()
+        except Exception as error:
+            error.add_note("SLR4 mode " + label)
+            failures.append(error)
+        if identity(disk) != prepared:
+            raise AssertionError("The SLR4 library input changed during " + label)
+    if failures:
+        raise ExceptionGroup("Isolated SLR4 library checks failed", failures)
 
 
 def inspect_snapshot(disk, prepared, reference, digest):
@@ -301,7 +371,7 @@ def inspect_snapshot(disk, prepared, reference, digest):
     print("SLR4 guest verified the exact local Steam library tree without execution")
 
 
-def test(modes, inventory=False, local=False, window=False):
+def test(modes, inventory=False, local=False, window=False, prepare=False):
     disk = runtime.disk_path()
     folder = disk.parent.lstat()
     if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid()
@@ -339,8 +409,8 @@ def test(modes, inventory=False, local=False, window=False):
             raise ExceptionGroup("Isolated SLR4 probe failures", failures)
         if modes:
             print("SLR4 private snapshots left the input disk unchanged")
-        if inventory or local or window:
-            inspect_library(disk, original, inventory, local, window)
+        if inventory or local or window or prepare:
+            inspect_library(disk, original, inventory, local, window, prepare)
     finally:
         disk.unlink()
         disk.parent.rmdir()
@@ -356,6 +426,7 @@ if __name__ == "__main__":
     mode.add_argument("--inventory", action="store_true")
     mode.add_argument("--local", action="store_true")
     mode.add_argument("--window", action="store_true")
+    mode.add_argument("--prepare", action="store_true")
     args = parser.parse_args()
     pe = os.getenv("USHERB_SLR4_PE") == "1"
     if args.launcher and not pe:
@@ -365,7 +436,7 @@ if __name__ == "__main__":
         parser.error("--window requires USHERB_SLR4_GDI=1")
     if gdi and (not runtime.paired() or os.getenv("USHERB_WINE_GDI") != "1"):
         parser.error("Window mode requires the paired private runtime and USHERB_WINE_GDI=1")
-    if (args.client or args.inventory or args.local) and not runtime.paired():
+    if (args.client or args.inventory or args.local or args.prepare) and not runtime.paired():
         parser.error("Client fixtures require USHERB_SLR4_PE=1 and USHERB_SRT_AUDIT=1")
     if args.both:
         modes = ["graphics", "headless"]
@@ -373,7 +444,10 @@ if __name__ == "__main__":
             modes.append("launcher")
         if runtime.paired():
             modes.append("client")
-        test(modes, inventory=runtime.paired(), local=runtime.paired(), window=gdi)
+        test(modes, inventory=runtime.paired(), local=runtime.paired(), window=gdi,
+             prepare=runtime.paired())
+    elif args.prepare:
+        test([], prepare=True)
     elif args.window:
         test([], window=True)
     elif args.local:

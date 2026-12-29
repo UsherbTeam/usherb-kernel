@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import gzip
 import hashlib
 import io
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,13 @@ import struct
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import slr4_metadata as metadata
+import slr4_prepare as packaging
 import slr4_source as source
 import steam_game_runtime as runtime
 import steam_client as steam
@@ -23,6 +26,12 @@ import steam_client as steam
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import slr4_inventory as inventory
 import slr4_stage as stage
+# Host and guest intentionally use the same basename. Load the guest as
+# an ordinary module so its command-line and profile gate are not run.
+spec = importlib.util.spec_from_file_location("guest_slr4_prepare",
+                                              Path(sys.path[0]) / "slr4_prepare.py")
+prepare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prepare)
 sys.path.pop(0)
 
 BASE = source.ROOT + "/"
@@ -344,6 +353,126 @@ class Inventory(unittest.TestCase):
         with patch.object(inventory.os, "read", side_effect=lambda fd, n: read(fd, min(n, 2))):
             fragmented, _ = self.transfer()
         self.assertEqual(fragmented, original)
+
+    def prepare_fixture(self):
+        manifest, data, layout, pin = self.transfer(framed=True)
+        home = self.local_fixture("receiver")
+        space = SimpleNamespace(f_bsize=inventory.BLOCK, f_frsize=inventory.BLOCK,
+                                f_blocks=64512, f_files=61440, f_bfree=13501,
+                                f_bavail=13501, f_ffree=17124)
+        self.enterContext(patch.multiple(prepare, UID=os.getuid(), EXPECTED=self.expected,
+                                         GAME=str(home)))
+        self.enterContext(patch.object(inventory, "HOME", str(self.home)))
+        self.enterContext(patch.object(os, "fstatvfs", return_value=space))
+        return home, manifest + data, layout, pin, space
+
+    def test_prepare_publish_and_check(self):
+        home, payload, layout, pin, space = self.prepare_fixture()
+        output = io.BytesIO()
+        prepare.send(output, layout, pin)
+        self.assertEqual(output.getvalue(), payload)
+        self.assertEqual(prepare.game(None, layout, pin), 3)
+        self.assertEqual(prepare.game(io.BytesIO(payload), layout, pin), 0)
+        dest = home / prepare.INSTALLED
+        self.assertEqual(list(home.iterdir()), [dest])
+        root = dest / prepare.RUNTIME
+        self.assertEqual((root / "r").read_bytes(), b"inert")
+        self.assertEqual(os.readlink(root / "d" / "alias"), "../r")
+        self.leaf.unlink()
+        self.assertEqual(prepare.game(None, layout, pin), 0)
+        before = dest.stat().st_ino
+        repeated = io.BytesIO(payload)
+        space.f_bavail = 0
+        self.assertEqual(prepare.game(repeated, layout, pin), 4)
+        self.assertEqual(repeated.tell(), 0)
+        self.assertEqual(dest.stat().st_ino, before)
+        (root / "r").write_bytes(b"other")
+        for source in (None, io.BytesIO(payload)):
+            with self.assertRaises(inventory.InvalidTree):
+                prepare.game(source, layout, pin)
+        self.assertEqual((root / "r").read_bytes(), b"other")
+
+    def test_prepare_rejects_small_or_wrong_volume(self):
+        home, payload, layout, pin, space = self.prepare_fixture()
+        for field, value in (("f_bavail", 13500), ("f_ffree", 17123),
+                             ("f_files", 24576), ("f_frsize", 4096)):
+            with self.subTest(field=field), patch.object(space, field, value):
+                source = io.BytesIO(payload)
+                with self.assertRaises((OSError, inventory.InvalidTree)):
+                    prepare.game(source, layout, pin)
+                self.assertEqual(source.tell(), 0)
+                self.assertFalse(list(home.iterdir()))
+
+    def test_prepare_unfinished_transfer_rollback(self):
+        home, payload, layout, pin, _ = self.prepare_fixture()
+        unrelated = home / ".slr4-0123456789abcdef"
+        unrelated.mkdir(mode=0o700)
+        for data in (payload[:7], payload[:-1], payload + b"bad",
+                     payload.replace(b"inert", b"other", 1)):
+            with self.assertRaises(inventory.InvalidTree):
+                prepare.game(io.BytesIO(data), layout, pin)
+            self.assertEqual(list(home.iterdir()), [unrelated])
+
+    def test_prepare_no_replace_even_when_destination_appears(self):
+        home, payload, layout, pin, _ = self.prepare_fixture()
+        actual = prepare.publish
+        dest = home / prepare.INSTALLED
+
+        def concurrent_publication(top, leaf):
+            dest.mkdir(mode=0o700)
+            actual(top, leaf)
+
+        with patch.object(prepare, "publish", side_effect=concurrent_publication):
+            with self.assertRaises(FileExistsError):
+                prepare.game(io.BytesIO(payload), layout, pin)
+        self.assertEqual(list(home.iterdir()), [dest])
+        self.assertFalse(list(dest.iterdir()))
+
+    def test_prepare_rollback_does_not_remove_replacement(self):
+        home, payload, layout, pin, _ = self.prepare_fixture()
+        replacement = home / "other"
+        replacement.write_bytes(b"unrelated")
+
+        def replace_inbox(top, leaf):
+            os.replace(replacement, home / leaf / prepare.RUNTIME / "r")
+            raise OSError("simulated publication failure")
+
+        with patch.object(prepare, "publish", side_effect=replace_inbox):
+            with self.assertRaises(inventory.InvalidTree):
+                prepare.game(io.BytesIO(payload), layout, pin)
+        candidate, = home.iterdir()
+        self.assertNotEqual(candidate.name, prepare.INSTALLED)
+        self.assertEqual((candidate / prepare.RUNTIME / "r").read_bytes(), b"unrelated")
+
+    def test_prepare_existing_link_is_not_a_directory(self):
+        home, payload, layout, pin, _ = self.prepare_fixture()
+        dest = home / prepare.INSTALLED
+        dest.symlink_to(self.home)
+        with self.assertRaises((OSError, inventory.InvalidTree)):
+            prepare.game(io.BytesIO(payload), layout, pin)
+        self.assertEqual(os.readlink(dest), str(self.home))
+        self.assertEqual(self.leaf.read_bytes(), b"inert")
+
+    def test_package_preparation_only_adds_policy_and_verifiers(self):
+        previous = {"/usr/bin/python3.12": b"python",
+                    "/usr/lib/python3.12/ctypes/__init__.py": b"ctypes",
+                    "/usr/share/usherb/approved-shell": b"unchanged"}
+        volume = SimpleNamespace(files=previous.copy())
+        packaging.add_prepare(volume)
+        share = "/usr/share/usherb/"
+        additions = {share + name for name in ("slr4-layout.sha256", "slr4-transfer.v1",
+                                                "slr4_inventory.py", "slr4_stage.py", "slr4_prepare.py")}
+        self.assertEqual(set(volume.files) - set(previous), additions)
+        for name, value in previous.items():
+            self.assertEqual(volume.files[name], value)
+        for name in ("slr4-layout.sha256", "slr4-transfer.v1"):
+            (self.home / name).write_bytes(volume.files[share + name])
+        with patch.object(prepare, "SHARE", str(self.home)):
+            self.assertEqual(prepare.policy(), (packaging.LAYOUT, packaging.TRANSFER))
+        volume.files[share + "slr4-layout.sha256"] = bytes(32)
+        with self.assertRaises(ValueError):
+            packaging.add_prepare(volume)
+        self.assertEqual(volume.files[share + "slr4-layout.sha256"], bytes(32))
 
     def test_guest_constants(self):
         ref = json.loads(metadata.REFERENCE.read_bytes())

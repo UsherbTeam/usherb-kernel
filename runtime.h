@@ -99,7 +99,8 @@ int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
 long task_linger(unsigned long key, unsigned long ms);
 int vfs_clear_profile_ipc(int domain);
-int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned app);
+int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned app,
+                      int transfer_fd);
 int vfs_play_image(int fd, const unsigned char **bytes, unsigned long *size);
 int vfs_play_pin(int fd);
 void vfs_play_drop(void);

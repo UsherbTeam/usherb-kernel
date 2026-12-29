@@ -33,9 +33,9 @@ static int slr4_ready(int fd, pid_t pid)
            private_display(SLR4_DISPLAY, pid);
 }
 
-static int slr4_display(const char *entry, const char *binary, int (*observer)(pid_t))
+static int slr4_display(int (*session)(pid_t))
 {
-    CHECK(observer || (entry && binary));
+    CHECK(session);
     CHECK(!setenv("DISPLAY", SLR4_DISPLAY, 1) && !setenv("XDG_SESSION_TYPE", "x11", 1) &&
           !setenv("XMODIFIERS", "@im=local", 1) && !setenv("EGL_PLATFORM", "x11", 1) &&
           !setenv("GALLIUM_DRIVER", "softpipe", 1) &&
@@ -48,11 +48,9 @@ static int slr4_display(const char *entry, const char *binary, int (*observer)(p
         slr4_guard(parent);
         close(ready[0]);
         /* Xvfb must never hold a reference to the runtime transfer pipe. */
-        if (observer) {
-            int sink = open("/dev/null", O_RDONLY | O_CLOEXEC);
-            if (sink < 3 || dup2(sink, STDIN_FILENO) < 0) _exit(125);
-            close(sink);
-        }
+        int sink = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (sink < 3 || dup2(sink, STDIN_FILENO) < 0) _exit(125);
+        close(sink);
         char notify[32];
         snprintf(notify, sizeof notify, "%d", ready[1]);
         if (fcntl(ready[1], F_SETFD, 0)) _exit(125);
@@ -65,24 +63,9 @@ static int slr4_display(const char *entry, const char *binary, int (*observer)(p
     close(ready[1]);
     int ok = slr4_ready(ready[0], server);
     close(ready[0]);
-    if (ok) puts("SLR4 private X11 peer and anonymous setup refusal OK");
-    if (ok && observer) {
-        ok = observer(server);
-    } else if (ok) {
-        pid_t client = fork();
-        if (!client) {
-            slr4_guard(parent);
-            execl(entry, entry, "--", binary, "--graphics", (char *)NULL);
-            perror("SLR4 graphical run");
-            _exit(126);
-        }
-        int status = -1;
-        pid_t done = -1;
-        if (client > 0) {
-            do done = waitpid(client, &status, 0); while (done < 0 && errno == EINTR);
-        }
-        printf("SLR4 graphical runtime wait %d\n", status);
-        ok = client > 0 && done == client && WIFEXITED(status) && !WEXITSTATUS(status);
+    if (ok) {
+        puts("SLR4 private X11 peer and anonymous setup refusal OK");
+        ok = session(server);
     } else {
         fputs("SLR4 X11 readiness or privacy check failed\n", stderr);
     }

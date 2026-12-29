@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Package the selected binaries built from the Proton Wine gitlink."""
 import hashlib
+import os
 import re
 
 
@@ -167,3 +168,14 @@ def add_runtime(volume, root):
                         if not re.fullmatch(r"[a-z0-9_][a-z0-9_.-]*\.dll", name):
                             raise ValueError(f"Bad Wine DLL name: {name}")
                         add_pe(name, dest)
+
+    if os.getenv("USHERB_WINE_PLAY") == "1":
+        if "session-play.sha256" in expected:
+            raise ValueError("Choose only one external game launcher")
+        from proton_play import add_runtime as add_play_runtime
+        add_play_runtime(volume, root)
+        if os.getenv("NATIVE_DIAGNOSTICS") == "1" and os.getenv("USHERB_WINE_TEST") == "1":
+            fixture = "/usr/lib/usherb/steam-play-tests/"
+            add_pe("single.exe", fixture + "single.exe")
+            volume.files[fixture + "single.sha256"] = (
+                f"--single\n{expected['single.exe']}  single.exe\n").encode("ascii")

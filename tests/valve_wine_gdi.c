@@ -19,7 +19,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../desktop.h"
-#include "../examples/x_authority.h"
+#include "../examples/x_private.h"
+#include "../examples/session_filter.h"
 
 #define DISPLAY_NAME ":6"
 #define WINE_DIR "/usr/lib/wine/x86_64-unix"
@@ -28,7 +29,7 @@
 #define GDI_OK "Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n"
 #define WIN_OK "Beacon Lights Win32 three clicks OK\r\n"
 
-enum mode { MEMORY, WINDOW, PLAY, WGL, D3D9, MODE_COUNT };
+enum mode { MEMORY, WINDOW, PLAY, WGL, D3D9, WGL_SVGA, MODE_COUNT };
 static const struct {
     const char *verb, *expected, *success;
     int status;
@@ -37,7 +38,9 @@ static const struct {
     [WINDOW] = {"--window", GDI_OK WIN_OK, "Valve Wine GDI X11 window OK", 89},
     [PLAY] = {"--play", GDI_OK WIN_OK, NULL, 89},
     [WGL] = {"--wgl", "Wine WGL three frames OK\r\n", "Valve Wine WGL X11 window OK", 90},
-    [D3D9] = {"--d3d9", "Wine D3D9 three frames OK\r\n", "Valve Wine D3D9 X11 window OK", 91}
+    [D3D9] = {"--d3d9", "Wine D3D9 three frames OK\r\n", "Valve Wine D3D9 X11 window OK", 91},
+    [WGL_SVGA] = {"--wgl-svga", "Wine WGL SVGA3D GLSL three frames OK\r\n",
+                  "Valve Wine WGL SVGA3D three X11 frames and five device fences OK", 93}
 };
 
 static void guard(pid_t parent, int detached)
@@ -46,7 +49,7 @@ static void guard(pid_t parent, int detached)
         (detached && setsid() < 0)) _exit(125);
 }
 
-static Display *start_display(pid_t *server, int glx)
+static Display *start_display(pid_t *server, int glx, int authenticated)
 {
     int ready[2];
     if (pipe2(ready, O_CLOEXEC)) return NULL;
@@ -58,9 +61,11 @@ static Display *start_display(pid_t *server, int glx)
         char notify[32];
         snprintf(notify, sizeof notify, "%d", ready[1]);
         if (fcntl(ready[1], F_SETFD, 0)) _exit(125);
-        execl("/usr/bin/Xvfb", "Xvfb", DISPLAY_NAME, "-nolisten", "tcp", "-dumbSched",
-              "-displayfd", notify, "-noreset", "-screen", "0", "800x600x24",
-              glx ? "+extension" : "-extension", "GLX", (char *)NULL);
+        char *const args[] = {"Xvfb", DISPLAY_NAME, "-nolisten", "tcp", "-dumbSched",
+                              "-displayfd", notify, "-noreset", "-screen", "0", "800x600x24",
+                              glx ? "+extension" : "-extension", "GLX",
+                              authenticated ? "-auth" : NULL, auth_path, NULL};
+        execv("/usr/bin/Xvfb", args);
         perror("Xvfb");
         _exit(126);
     }
@@ -78,6 +83,7 @@ static Display *start_display(pid_t *server, int glx)
     }
     close(ready[0]);
     if (n != 2 || memcmp(line, "6\n", 2)) return NULL;
+    if (authenticated && !private_display(DISPLAY_NAME, *server)) return NULL;
     Display *d = XOpenDisplay(DISPLAY_NAME);
     if (!d) return NULL;
     int a, b, major, minor, fd = ConnectionNumber(d);
@@ -96,6 +102,7 @@ static Display *start_display(pid_t *server, int glx)
 
 #include "beacon_svga.h"
 #include "beacon_demo.h"
+#include "wine_mesa.h"
 
 /* A fresh prefix has no installed Windows files. win32u opens this
  * service by its full system32 name. Use only our immutable Wine build. */
@@ -135,7 +142,7 @@ done:
 
 static int launch(enum mode mode, Display *display, const char *scratch)
 {
-    const int graphics = mode == WGL || mode == D3D9;
+    const int graphics = mode == WGL || mode == D3D9 || mode == WGL_SVGA;
     const char *title = graphics ? "Usherb Beacon Render" : "Usherb Beacon Lights";
     int output[2], input[2] = {-1, -1};
     if (pipe2(output, O_CLOEXEC)) return 1;
@@ -162,6 +169,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
         close(output[0]);
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(125);
         close(output[1]);
+        if (mode == WGL_SVGA && !mesa_client(1)) _exit(125);
         if (chdir(scratch) || mkdir("pfx", 0700) || chdir("pfx") ||
             /* An explicit DOS device table keeps Wine from creating Z:.
              * The board needs only the new prefix and the packaged PE. */
@@ -171,10 +179,10 @@ static int launch(enum mode mode, Display *display, const char *scratch)
             setenv("STEAM_COMPAT_DATA_PATH", scratch, 1) ||
             setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", GAME_HOME, 1) ||
             setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
-            setenv("LD_LIBRARY_PATH", WINE_DIR, 1) ||
+            (mode != WGL_SVGA && setenv("LD_LIBRARY_PATH", WINE_DIR, 1)) ||
             setenv("WINEPATH", "\\\\?\\unix\\usr\\lib\\wine\\x86_64-windows", 1) ||
             setenv("WINEBOOTSTRAPMODE", "1", 1) ||
-            setenv("WINEDEBUG", mode == PLAY ? "-all" : "-all,err+all,trace+loaddll,warn+winstation,trace+win,warn+class,trace+x11drv,warn+gdi", 1)) _exit(125);
+            setenv("WINEDEBUG", mode == PLAY || mode == WGL_SVGA ? "-all" : "-all,err+all,trace+loaddll,warn+winstation,trace+win,warn+class,trace+x11drv,warn+gdi", 1)) _exit(125);
         /* The absolute script directory contains the pinned filelock.py.
          * Ignore Python environment overrides and all site packages. */
         execl("/usr/bin/python3.12", "python3.12", "-E", "-s", "-B", "-S",
@@ -216,7 +224,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
                 code = 105;
                 expected = BEACON_CLOSED;
             }
-            char buf[192];
+            char buf[WGL_LOG_LIMIT];
             int flags = fcntl(output[0], F_GETFL);
             if (flags < 0 || fcntl(output[0], F_SETFL, flags | O_NONBLOCK)) break;
             size_t n = 0;
@@ -228,9 +236,9 @@ static int launch(enum mode mode, Display *display, const char *scratch)
             }
             if (WIFEXITED(status) && WEXITSTATUS(status) == code &&
                 (!display || step == 3) && (render < 0 || code == 105 || delivered == 3) &&
-                n == strlen(expected) &&
-                !memcmp(buf, expected, n)) {
-                fwrite(buf, 1, n, stdout);
+                (mode == WGL_SVGA ? mesa_result(buf, n, 1) :
+                 (n == strlen(expected) && !memcmp(buf, expected, n)))) {
+                if (mode != WGL_SVGA) fwrite(buf, 1, n, stdout);
                 if (render >= 0)
                     fprintf(stderr, "Beacon Lights SVGA3D IPC to Win32 DIB and X11 OK frames=%d fence=%u\n",
                             delivered, last_fence);
@@ -318,9 +326,13 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], modes[mode].verb)) break;
     if (mode == MODE_COUNT) return 2;
     int window = mode != MEMORY;
-    int graphics = mode == WGL || mode == D3D9;
+    int graphics = mode == WGL || mode == D3D9 || mode == WGL_SVGA;
     char auth_env[X_AUTH_ENV_SIZE];
-    if (mode == PLAY) {
+    if (mode == WGL_SVGA) {
+        if (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0 ||
+            syscall(USHERB_PRIVATE_TMP) || session_filter() ||
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 1;
+    } else if (mode == PLAY) {
         /* xsession owns this authenticated display, its input and its
          * lifetime. Never run the automated observer on an external X. */
         const char *display = getenv("DISPLAY");
@@ -346,7 +358,9 @@ int main(int argc, char **argv)
             fputs("Wine 3D test is absent from this image\n", stderr);
             return 2;
         }
-        if (setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) || setenv("GALLIUM_DRIVER", "llvmpipe", 1) ||
+        if (mode == WGL_SVGA) {
+            if (create_authority(DISPLAY_NAME)) return 1;
+        } else if (setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) || setenv("GALLIUM_DRIVER", "llvmpipe", 1) ||
             setenv("LP_NUM_THREADS", "1", 1) || setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) ||
             setenv("PROTON_USE_WINED3D", "1", 1) ||
             setenv("WINE_D3D_CONFIG", "renderer=gl,csmt=0x0", 1)) return 1;
@@ -355,13 +369,16 @@ int main(int argc, char **argv)
     if (!mkdtemp(scratch)) return 1;
     pid_t server = -1;
     int observe = window && mode != PLAY;
-    Display *display = observe ? start_display(&server, graphics) : NULL;
+    Display *display = observe ? start_display(&server, graphics, mode == WGL_SVGA) : NULL;
     int result = 1;
     if (observe && !display) fputs("Wine failed to start its private X server\n", stderr);
+    else if (mode == WGL_SVGA && !mesa_ready()) fputs("Wine private GLX preflight failed\n", stderr);
     else result = launch(mode, display, scratch);
     if (display) XCloseDisplay(display);
     if (server > 1) kill(server, SIGTERM);
-    if (finish(scratch)) {
+    int retained = finish(scratch);
+    if (mode == WGL_SVGA && remove_authority()) return 1;
+    if (retained) {
         fprintf(stderr, "Wine retained its private prefix in %s\n", scratch);
         return 1;
     }

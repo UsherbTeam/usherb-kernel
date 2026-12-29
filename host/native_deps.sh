@@ -52,8 +52,8 @@ bash host/ci_apt_install.sh \
   libibus-1.0-5 xvfb x11-apps xfonts-base libfreetype-dev libfontconfig-dev libegl-dev libgl-dev libgles-dev libvulkan-dev x11-xkb-utils libx11-dev libxext-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \
   libcups2t64 libxcomposite1 libxdamage1 libatspi2.0-0t64 libatk-bridge2.0-0t64 \
   "${runtime[@]}" "${runtime[@]/%/:i386}"
-# Only the publishing image builds the optional private GLVND vendor.
-if [[ ${GITHUB_JOB:-native} == native ]]; then
+# Build the optional GLVND vendor for the published image and WGL verification.
+if [[ ${GITHUB_JOB:-native} == native || ${USHERB_WINE_SVGA:-0} == 1 ]]; then
   bash host/ci_apt_install.sh build-essential ninja-build pkg-config python3-mako python3-yaml \
     python3-packaging python3-ply glslang-tools libglvnd-dev libdrm-dev libexpat1-dev \
     zlib1g-dev libzstd-dev libudev-dev libunwind-dev xauth libxrandr-dev libxxf86vm-dev libx11-xcb-dev \

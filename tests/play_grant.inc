@@ -187,6 +187,76 @@ static int play_sender_exit(pid_t source, long ticket, unsigned char *data, unsi
     return 0;
 }
 
+/* No Steam files, network access or Windows code needed here. Each child
+ * starts independently on the seat, as in steam-game prepare-runtime. */
+static int test_runtime_stage(ino_t seat)
+{
+    const unsigned long app = TEST_APP - 1; /* even with an online grant */
+    CHECK(DENIED(syscall(USHERB_RUNTIME_STAGE, TEST_APP - 2, USHERB_STAGE_CHECK, 0UL)));
+    CHECK(syscall(USHERB_RUNTIME_STAGE, app, 0UL, 0UL) == -1 && errno == EINVAL);
+    int fds[2];
+    CHECK(!pipe2(fds, O_CLOEXEC | O_NONBLOCK));
+    CHECK(syscall(USHERB_RUNTIME_STAGE, app, USHERB_STAGE_SEND, fds[1]) == -1 && errno == EACCES);
+    CHECK(!close(fds[0]) && !close(fds[1]) && !pipe2(fds, O_CLOEXEC));
+    CHECK(syscall(USHERB_RUNTIME_STAGE, app, USHERB_STAGE_SEND, fds[0]) == -1 && errno == EACCES);
+    CHECK(syscall(USHERB_RUNTIME_STAGE, app, USHERB_STAGE_RECEIVE, fds[1]) == -1 && errno == EACCES);
+    CHECK(syscall(USHERB_RUNTIME_STAGE, app, USHERB_STAGE_CHECK, fds[0]) == -1 && errno == EINVAL);
+    int spare = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(spare >= 3 && syscall(USHERB_RUNTIME_STAGE, app, USHERB_STAGE_RECEIVE, spare) == -1 &&
+          errno == EACCES);
+    pid_t sides[2];
+    for (unsigned send = 0; send < 2; ++send) {
+        sides[send] = fork();
+        CHECK(sides[send] >= 0);
+        if (!sides[send]) {
+            CHECK(!syscall(USHERB_RUNTIME_STAGE, app,
+                           send ? USHERB_STAGE_SEND : USHERB_STAGE_RECEIVE, fds[send]));
+            CHECK(identity() && !syscall(USHERB_PRIVATE_TMP));
+            CHECK(syscall(USHERB_IS_STEAM) == send && syscall(USHERB_IS_GAME) == !send);
+            CHECK(DENIED(syscall(USHERB_RUNTIME_STAGE, app, USHERB_STAGE_CHECK, 0UL)));
+            CHECK(DENIED(syscall(USHERB_ENTER_CONSOLE)));
+            CHECK(fcntl(fds[0], F_GETFD) < 0 && fcntl(fds[1], F_GETFD) < 0 && fcntl(spare, F_GETFD) < 0);
+            struct stat st;
+            CHECK(!fstat(send, &st) && S_ISFIFO(st.st_mode) &&
+                  (fcntl(send, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == (int)send);
+            CHECK(stat(send ? GAME_HOME : STEAM_HOME, &st) < 0 && errno == EACCES);
+            CHECK(!check_play_network(seat, 0));
+            if (send) {
+                CHECK(write(1, "M4", 2) == 2);
+            } else {
+                char data[2];
+                CHECK(read(0, data, sizeof data) == 2 && !memcmp(data, "M4", 2));
+                CHECK(!read(0, data, sizeof data));
+                CHECK(!profile_mark(GAME_HOME "/.install-stage", 'R'));
+            }
+            _exit(0);
+        }
+    }
+    CHECK(!close(spare) && !close(fds[0]) && !close(fds[1]));
+    CHECK(!profile_wait(sides[1]) && !profile_wait(sides[0]));
+    for (unsigned same = 0; same < 2; ++same) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            CHECK(!syscall(USHERB_RUNTIME_STAGE, same ? app : TEST_APP, USHERB_STAGE_CHECK, 0UL));
+            CHECK(identity() && !syscall(USHERB_PRIVATE_TMP) && syscall(USHERB_IS_GAME) == 1);
+            struct stat st;
+            CHECK(!fstat(0, &st) && S_ISCHR(st.st_mode));
+            CHECK(!check_play_network(seat, 0));
+            if (same) {
+                CHECK(!profile_read(GAME_HOME "/.install-stage", 'R') &&
+                      !unlink(GAME_HOME "/.install-stage"));
+            } else {
+                CHECK(stat(GAME_HOME "/.install-stage", &st) < 0 && errno == ENOENT);
+            }
+            _exit(0);
+        }
+        CHECK(!profile_wait(child));
+    }
+    puts("Approved runtime transfer, one-way pipe, offline AppID check OK");
+    return 0;
+}
+
 static int play_test(void)
 {
     CHECK(!game_ipc_test());
@@ -219,6 +289,7 @@ static int play_test(void)
     CHECK(syscall(USHERB_PLAY_APPROVE_NET, TEST_APP, NULL, 0UL) == -1 && errno == EINVAL);
     CHECK(syscall(USHERB_PLAY_APPROVE_NET, TEST_APP, digest.bytes, 2UL) == -1 && errno == EINVAL);
     CHECK(!syscall(USHERB_PLAY_APPROVE_NET, TEST_APP - 1, digest.bytes, 0UL));
+    CHECK(!test_runtime_stage(seat_network.st_ino));
     long previous = 0;
     CHECK(syscall(USHERB_PLAY_PREVIEW) == 0);
     for (unsigned round = 0; round < 7; ++round) {

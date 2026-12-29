@@ -55,6 +55,25 @@ static int storage(const char *phase)
 #define WINDOW_PROGRAM "/usr/lib/wine/x86_64-windows/gdi.exe"
 #define WINDOW_BRIDGE TOOL "/steamrt4/gdi"
 
+static int launch_graphics(pid_t server)
+{
+    (void)server;
+    pid_t parent = getpid(), client = fork();
+    if (!client) {
+        slr4_guard(parent);
+        execl(RUNTIME "/run", RUNTIME "/run", "--", ABI64, "--graphics", (char *)NULL);
+        perror("SLR4 graphical run");
+        _exit(126);
+    }
+    int status = -1;
+    pid_t done = -1;
+    if (client > 0) {
+        do done = waitpid(client, &status, 0); while (done < 0 && errno == EINTR);
+    }
+    printf("SLR4 graphical runtime wait %d\n", status);
+    return client > 0 && done == client && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
 static int launch_approved(void)
 {
     /* Launch the ordinary compatibility tool on the client side. The
@@ -136,7 +155,7 @@ int main(int argc, char **argv)
           !setenv("LP_NUM_THREADS", "1", 1) && !setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1));
     CHECK(isolated() && !storage("source"));
     puts("SLR4 private game profile OK");
-    if (graphics) return slr4_display(RUNTIME "/run", ABI64, NULL);
+    if (graphics) return slr4_display(launch_graphics);
     if (window) {
         /* Only the extra diagnostic image installs this private observer.
          * It starts Xvfb after handoff and never uses an inherited display. */

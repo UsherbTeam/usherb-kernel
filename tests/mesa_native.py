@@ -33,6 +33,10 @@ def test(video, as_user):
             if (lines.count("Mesa SVGA unavailable for OpenGL and GLES2, no device result") != 1
                     or any("readback OK" in line or "model" in line for line in lines)):
                 raise AssertionError(f"Unexpected Mesa report with {video}: {lines!r}")
+        lines = run("mesa-svga-report --wgl; echo mesa-rc=$?", "mesa-rc=77")
+        if "Mesa SVGA unavailable for OpenGL and GLES2, no device result" not in lines or any(
+                "WGL" in line or "readback OK" in line for line in lines):
+            raise AssertionError("Attempted a Windows GPU check without a supported render device")
         lines = run("svga-guest --all; echo all-rc=$?", "all-rc=77")
         if ("Usherb 3D results  SVGA/X11=77  Mesa=77" not in lines or
                 "Mesa SVGA unavailable for OpenGL and GLES2, no device result" not in lines or

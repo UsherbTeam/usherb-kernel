@@ -38,6 +38,29 @@ static const struct play_approval *play_allowed(word app)
     return NULL;
 }
 
+/* The trusted console creates two fresh children and a one-way pipe.
+   This is independent of normal application launch and consumes no
+   window ticket. A game, Steam, or a child of either cannot opt in.
+   Both sides stay offline, including for grants with --network. */
+static long play_stage(word app, word operation, word fd)
+{
+    if (!play_seat() || !play_allowed(app)) return -1;
+    if (play_request.sender) return -16;
+    if (operation == USHERB_STAGE_CHECK) {
+        if (fd) return -22;
+    } else {
+        if (operation != USHERB_STAGE_SEND && operation != USHERB_STAGE_RECEIVE) return -22;
+        if (fd < 3 || fd >= VFS_FD_LIMIT) return -9;
+    }
+    if (next_ns_ino == UINT32_MAX) return -28;
+    int sender = operation == USHERB_STAGE_SEND;
+    long rc = enter_profile(-1, -1, 0, sender ? DOMAIN_STEAM : DOMAIN_GAME,
+                            sender ? 0 : (unsigned)app, (int)fd);
+    if (rc < 0) return rc;
+    install_namespaces(active, &(struct new_namespaces){ .net = 1 });
+    return 0;
+}
+
 /* A hint to the client-side snapshotter. The final submission always
    rechecks the current grant and the SHA-256 of the entire sealed file. */
 static long play_is_folder(word app)

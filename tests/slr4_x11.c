@@ -100,7 +100,7 @@ int main(int argc, char **argv)
           !getenv("DBUS_SESSION_BUS_ADDRESS") && !getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH") &&
           !fstat(0, &input) && S_ISFIFO(input.st_mode) &&
           (fcntl(0, F_GETFL) & O_ACCMODE) == O_RDONLY);
-    if (slr4_display(NULL, NULL, observe)) return 126;
+    if (slr4_display(observe)) return 126;
     puts("SLR4 private X11 three frames, exit 89 and teardown OK");
     return 89;
 }

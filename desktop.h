@@ -42,6 +42,12 @@
    can grant the requested application and digest external connectivity. */
 #define USHERB_PLAY_APPROVE_NET    0x55534469
 #define USHERB_PLAY_NETWORK        0x5553446a
+/* Local seat only. Prepare the approved game's private copy of Valve's
+ * installed runtime. No game may use this call to choose its AppID. */
+#define USHERB_RUNTIME_STAGE      0x5553446b
+#define USHERB_STAGE_SEND          1
+#define USHERB_STAGE_RECEIVE       2
+#define USHERB_STAGE_CHECK         3
 #define USHERB_PLAY_EXE_MAX        (16u * 1024u * 1024u)
 #define USHERB_PLAY_MAX            (64u * 1024u * 1024u)
 #define USHERB_PLAY_PAYLOAD       5

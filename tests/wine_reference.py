@@ -39,7 +39,62 @@ class Volume:
         pass  # The host provides its own ELF dependencies.
 
 
-def prepare(root, graphics):
+def model_submissions(log, triangles, count):
+    calls = re.findall(rb"^Usherb Mesa model submit triangles=(\d+) fence=(\d+)$", log, re.M)
+    expected = [(str(triangles).encode(), str(i + 1).encode()) for i in range(count)]
+    return (len(log) <= 1 << 20 and calls == expected and
+            log.count(b"Usherb Mesa model submit") == count and
+            not any(bad in log.lower() for bad in (b"llvmpipe", b"softpipe", b"swrast",
+                                                    b"mesa device submit", b"rejected")))
+
+
+def private_model(root, build):
+    """Accept only the disposable host model, never a guest GPU library."""
+    if (build != build.resolve(strict=True) or build.name != "out" or
+            build.parent.parent != ROOT / "build" or
+            not re.fullmatch(r"\.mesa-svga\.[a-zA-Z0-9]{8}", build.parent.name) or
+            build.parent.stat().st_uid != os.getuid() or build.parent.stat().st_mode & 0o077):
+        raise ValueError("Expected the private Mesa host build")
+    provider = root / "provider"
+    provider.mkdir()
+    gallium = "libgallium-usherb-26.0.0.so"
+    glx = "libGLX_usherb_svga.so.0"
+    for path, target in ((build / "src/glx" / (glx + ".0.0"), glx),
+                         (build / "src/gallium/targets/dri" / gallium, gallium),
+                         (build.parent / "mesa-svga-glx", "check")):
+        if path != path.resolve(strict=True) or not path.is_file() or path.stat().st_size > 256 << 20:
+            raise ValueError("Unexpected Mesa model object")
+        data = path.read_bytes()
+        if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b">\x00":
+            raise ValueError("Expected an x86-64 ELF object")
+        if target == gallium and (b"Usherb Gallium SVGA (host ioctl model)" not in data or
+                                  b"USHERB_MESA_TEST" not in data or b"/dev/usherb3d" in data):
+            raise ValueError("Refusing to use a device driver on the host")
+        with (provider / target).open("xb") as out:
+            out.write(data)
+        (provider / target).chmod(0o500)
+
+    # Recheck the staged provider in its own server before launching any
+    # PE. Only the GLX client receives the vendor variables.
+    check = root / "check"
+    check.mkdir()
+    auth = check / ".Xauthority"
+    auth.touch(mode=0o600, exist_ok=False)
+    args = ["/usr/bin/xvfb-run", "-a", "-f", auth, "-s",
+            "-screen 0 800x600x24 -noreset +extension GLX +extension RANDR +extension RENDER",
+            "/usr/bin/env", "__GLX_VENDOR_LIBRARY_NAME=usherb_svga", "LD_LIBRARY_PATH=" + str(provider),
+            "MESA_SHADER_CACHE_DISABLE=true", "mesa_glthread=false", "USHERB_MESA_TEST=valid",
+            provider / "check", "--verify"]
+    result = subprocess.run(args, cwd=check, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=40,
+                            env=dict(HOME=str(check), LC_ALL="C", PATH="/usr/bin:/bin"))
+    if (result.returncode or b"Private GLX host model two X11 swaps OK" not in result.stdout or
+            not model_submissions(result.stdout, 1, 2)):
+        raise ValueError("Private GLX preflight failed")
+    print("Linux Wine private GLX preflight passed with two model fences", flush=True)
+
+
+def prepare(root, graphics, *, only_wgl=False):
     boards = ("gdi.exe", "render.exe") if graphics else ("gdi.exe",)
     volume = Volume()
     valve_wine.add_runtime(volume, ROOT / "build/valve-wine")
@@ -63,7 +118,9 @@ def prepare(root, graphics):
     required = [windows / name for name in (*boards, "winex11.drv", "explorer.exe")]
     required.append(windows.parent / "i386-unix/wine64")
     if graphics:
-        required.extend(windows / name for name in ("opengl32.dll", "d3d9.dll", "wined3d.dll"))
+        required.append(windows / "opengl32.dll")
+        if not only_wgl:
+            required.extend(windows / name for name in ("d3d9.dll", "wined3d.dll"))
         required.append(windows.parent / "x86_64-unix/opengl32.so")
     if not all(path.is_file() for path in required):
         raise ValueError("Build the requested Wine graphics components first")
@@ -74,8 +131,11 @@ def prepare(root, graphics):
 
 
 def probe(root, mode):
-    label, expected = CASES[mode]
-    graphics = mode in ("wgl", "d3d9")
+    if mode == "svga":
+        label, expected = "WGL private GLX", b"Wine WGL model GLSL three frames OK\r\n"
+    else:
+        label, expected = CASES[mode]
+    graphics = mode in ("wgl", "d3d9", "svga")
     home = root / mode
     prefix = home / "pfx"
     (prefix / "drive_c/windows/system32").mkdir(parents=True)
@@ -129,7 +189,8 @@ def probe(root, mode):
             subprocess.run([server, "-k"], env=env, cwd=home, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=log, timeout=10)
         log.seek(0)
-        lines = log.read(1 << 20).splitlines()
+        raw = log.read((1 << 20) + 1)
+        lines = raw.splitlines()
     # Report only fixed stages, numeric diagnostics and DLL basenames.
     for line in lines:
         if re.fullmatch(rb"Wine (?:class ready|window ready|painted first board|waiting for first paint|"
@@ -144,6 +205,14 @@ def probe(root, mode):
         # the binary board protocol. No additional output file exists.
         print(f"Linux {label} observer={rc} server_stopped={stopped}", flush=True)
         return rc == 0 and stopped
+    if mode == "svga":
+        confirmed = model_submissions(raw, 3, 3)
+        print(f"Linux Wine private GLX three model fences={confirmed}", flush=True)
+        if not confirmed:
+            for line in lines:
+                if re.fullmatch(rb"Usherb Mesa [A-Za-z0-9 =-]{1,90}", line):
+                    print(line.decode("ascii"))
+            return False
     output = home / "probe.out"
     exact = (output.is_file() and not output.is_symlink() and
              output.stat().st_size == len(expected) and output.read_bytes() == expected)
@@ -152,16 +221,24 @@ def probe(root, mode):
 
 
 def main():
+    svga = len(sys.argv) == 3 and sys.argv[1] == "--mesa-glx"
+    jobs = ("valve-wine", "native") if svga else ("valve-wine",)
     if (os.geteuid() == 0 or os.getuid() != os.geteuid() or
-            os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_JOB") != "valve-wine"):
-        raise SystemExit("This reference is only for the disposable valve-wine runner")
-    if sys.argv[1:] and sys.argv[1:] != ["--graphics"]:
-        raise SystemExit("usage: wine_reference.py [--graphics]")
+            os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_JOB") not in jobs):
+        raise SystemExit("This reference is only for a disposable Wine CI runner")
+    if not svga and sys.argv[1:] and sys.argv[1:] != ["--graphics"]:
+        raise SystemExit("usage: wine_reference.py [--graphics | --mesa-glx OUT]")
     graphics = len(sys.argv) > 1
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="usherb-wine-reference-", dir="/tmp") as work:
         root = Path(work)
-        prepare(root, graphics)
+        prepare(root, graphics, only_wgl=svga)
+        if svga:
+            private_model(root, Path(sys.argv[2]))
+            if not probe(root, "svga"):
+                raise SystemExit("Linux Wine WGL private GLX model failed")
+            print("Linux Wine WGL Mesa model GLSL, three swaps, clicks and exit 92 OK")
+            return
         # No shared display, prefix or save files, even between test cases.
         modes = tuple(CASES) if graphics else ("direct", "drive", "model")
         results = {mode: probe(root, mode) for mode in modes}

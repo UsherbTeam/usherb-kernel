@@ -172,11 +172,11 @@ fi
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
-cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py,wine_pe_deps.py} source/host/
-cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_3d.c,valve_wine_gdi.c,wine_frames.h,wine_reference.py,wine_reference.c,proton_tool.py} source/tests/
+cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py,proton_play.py,wine_pe_deps.py} source/host/
+cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_single.c,xdesktop.py,wine_3d.c,wine_wgl_svga.h,wine_mesa.h,valve_wine_gdi.c,wine_frames.h,wine_reference.py,wine_reference.c,proton_tool.py,proton_play_policy.py} source/tests/
 cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c,beacon_demo.h,beacon_mock.h,beacon_demo.py} source/tests/
 cp "$here/fb3d.h" source/
-cp "$here/examples/"{proton_entry.c,session_filter.h,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h,game_window.h,beacon_demo.py} source/examples/
+cp "$here/examples/"{proton_entry.c,session_filter.h,proton_steam.py,proton_play.py,play_runtime.h,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,x_private.h,play_tool.h,game_window.h,beacon_demo.py} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 if [[ $boot != 0 ]]; then
     cp "$here/tests/"{valve_wine_boot.c,wine_boot.py,wine_prefix.c,wine_prefix.inf,wine_child.c} source/tests/
@@ -299,6 +299,9 @@ if [[ $gdi == 1 ]]; then
     x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
         -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
         "$here/tests/wine_folder.c" -lgdi32 -luser32 -o ../result/folder.exe
+    x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
+        -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
+        "$here/tests/wine_single.c" -lgdi32 -luser32 -o ../result/single.exe
     x86_64-w64-mingw32-objdump -p ../result/gdi.exe > ../gdi.imports
     test "$(awk '/DLL Name:/ {print toupper($3)}' ../gdi.imports | sort -u)" = \
         $'GDI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL\nUSER32.DLL'
@@ -407,3 +410,4 @@ cd "$here"
 python3 -I -B tests/steam_library.py
 python3 -I -B tests/beacon_demo.py
 python3 -B tests/proton_tool.py
+if [[ $boot == prefix ]]; then python3 -I -B tests/proton_play_policy.py; fi

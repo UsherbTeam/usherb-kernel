@@ -93,6 +93,9 @@ if [[ $mode == check ]]; then
     build_vendor
     compile_clients -DUS_HOST_MODEL
     python3 "$root/tests/mesa_svga.py" "$work/out" "$work/mesa-svga-check" "$work/mesa-svga-gl"
+    if [[ ${USHERB_WINE_SVGA:-0} == 1 ]]; then
+        python3 -I -B -u "$root/tests/wine_reference.py" --mesa-glx "$work/out"
+    fi
 fi
 target="$root/build/mesa-svga"
 mkdir -p "$target/licenses"
