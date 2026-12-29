@@ -148,6 +148,39 @@ jobs:
       - name: Check first boot, session bus and namespace isolation
         run: python3 tests/native_batch.py install accounts home-integrity wine-preloader wine-game wine-approval hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
 
+  steam-runtime4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Check official Steam Linux Runtime 4 snapshot and guest capacity
+        run: python3 -I -B host/slr4_source.py --inventory
+
+  mesa-svga:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Fetch kernel sources at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
+          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
+      - name: Install Mesa build dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential git meson ninja-build pkg-config python3-mako python3-yaml \
+            python3-packaging python3-ply bison flex glslang-tools libglvnd-dev libdrm-dev \
+            libexpat1-dev zlib1g-dev libzstd-dev libudev-dev libunwind-dev
+      - name: Compile the upstream Mesa Gallium SVGA EGL provider in isolation
+        run: bash host/mesa_svga.sh --upstream
+
   valve-wine:
     runs-on: ubuntu-24.04
     env:

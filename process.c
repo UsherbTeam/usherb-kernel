@@ -148,7 +148,16 @@ static int has_siblings(void)
 #include "pidns.inc"
 #include "priority.inc"
 
-static long enter_desktop(int surface, int input, int console, int domain)
+/* There can be only one live game domain, including disowned children.
+   Set its storage key only on successful entry. In particular, killing a
+   sender or revoking a request must never retarget an existing game's I/O. */
+static unsigned game_storage;
+unsigned process_game_app(void)
+{
+    return process_game() ? game_storage : 0;
+}
+
+static long enter_desktop(int surface, int input, int console, int domain, unsigned app)
 {
     /* A vfork child still sees its parent's VM until the first exec. A
      * session may not keep privileged children, shared pages or open files. */
@@ -169,8 +178,12 @@ static long enter_desktop(int surface, int input, int console, int domain)
         for (unsigned i = 1; i < task_end; ++i)
             if (group_live(i) && domain_at(i) == domain) return -16;
     }
-    int rc = vfs_enter_desktop(surface, input, console, domain);
+    /* No running GAME group or inherited channel can cross sessions.
+       Abort the handoff if an object still has a live external reference. */
+    if (domain == DOMAIN_GAME && vfs_clear_game_ipc() < 0) return -16;
+    int rc = vfs_enter_desktop(surface, input, console, domain, app);
     if (rc < 0) return rc;
+    if (domain == DOMAIN_GAME) game_storage = app;
     runtime_unmap_shared();
     if (!process_uid() || domain) runtime_set_dumpable(0);
     desktop_user[active] = domain == DOMAIN_GAME ? PRIVATE_GAME : domain == DOMAIN_STEAM ?
@@ -1368,7 +1381,7 @@ static long invoke(struct regs *r)
     case USHERB_PLAY_PREVIEW: return play_preview();
     case USHERB_ENTER_PLAY_WINDOW: return play_claim(a, b, c);
     case USHERB_PLAY_STATUS: return play_status();
-    case USHERB_ENTER_GAME: return enter_desktop(-1, -1, 0, DOMAIN_GAME);
+    case USHERB_ENTER_GAME: return enter_desktop(-1, -1, 0, DOMAIN_GAME, 0);
     case USHERB_STEAMRT_INSTALLED: {
         /* One bit for the F3 menu. No dirfd, arbitrary path or contents. */
         if (process_uid() && !process_console_user()) return -1;
@@ -1377,16 +1390,16 @@ static long invoke(struct regs *r)
         return id > 0 && !home_is_link(id) && (home_mode(id) & 0100) &&
                home_stat(STEAM_PROFILE_TOOL, NULL) == 0;
     }
-    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0, 0);
-    case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1, 0);
-    case USHERB_ENTER_STEAM: return enter_desktop(-1, -1, 0, DOMAIN_STEAM);
+    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0, 0, 0);
+    case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1, 0, 0);
+    case USHERB_ENTER_STEAM: return enter_desktop(-1, -1, 0, DOMAIN_STEAM, 0);
     case USHERB_ENTER_GAME_WINDOW:
     case USHERB_ENTER_STEAM_WINDOW:
     case USHERB_ENTER_WINDOW:
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
         return enter_desktop((int)a, (int)b, 0,
                              nr == USHERB_ENTER_GAME_WINDOW ? DOMAIN_GAME :
-                             nr == USHERB_ENTER_STEAM_WINDOW ? DOMAIN_STEAM : DOMAIN_USER);
+                             nr == USHERB_ENTER_STEAM_WINDOW ? DOMAIN_STEAM : DOMAIN_USER, 0);
 #endif
     case SYS_ONLINE:
 #ifdef NATIVE_DESKTOP

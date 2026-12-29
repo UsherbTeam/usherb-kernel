@@ -40,7 +40,8 @@ static int fifo_create(const char *p, unsigned mode)
     struct fifo *fifo = &table->fifos[slot];
     ipc->pipes[slot].head = ipc->pipes[slot].length = 0;
     ipc->chunks[slot] = (struct pipe_chunks){ .limit = PIPE_SLOTS };
-    *fifo = (struct fifo){ .ino = ++next_generation, .mode = mode & ~runtime_umask() & 0777 };
+    *fifo = (struct fifo){ .ino = ++next_generation, .ipc_uid = process_ipc_owner(),
+                           .mode = mode & ~runtime_umask() & 0777 };
     strcpy(fifo->path, p);
     return 0;
 }
@@ -51,7 +52,7 @@ static void fifo_idle(struct channel *q)
     struct fifo *fifo = fifo_meta(q);
     queue_discard(q);
     ipc->chunks[q - ipc->pipes] = (struct pipe_chunks){ .limit = PIPE_SLOTS };
-    if (!fifo->path[0]) fifo->ino = 0;
+    if (fifo->ino && !fifo->path[0]) memset(fifo, 0, sizeof *fifo);
 }
 
 static void fifo_cancel(unsigned slot)
@@ -69,7 +70,7 @@ static int fifo_open(struct channel *q, unsigned flags, unsigned direct, unsigne
     struct fifo *fifo = fifo_meta(q);
     if (flags & 010000000u) return -EOPNOTSUPP; /* O_PATH */
     unsigned access = flags & 3;
-    if (process_uid() != DESKTOP_UID || access == 3 ||
+    if (process_uid() != DESKTOP_UID || fifo->ipc_uid != process_ipc_owner() || access == 3 ||
         (access != 1 && !(fifo->mode & 0400)) || (access && !(fifo->mode & 0200)))
         return -EACCES;
     if (access == 1 && !q->readers && (flags & NONBLOCK)) return -6; /* ENXIO */

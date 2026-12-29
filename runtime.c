@@ -712,8 +712,15 @@ static int populate(volatile word *p)
 
 int runtime_fault(word addr, word error)
 {
-    /* Never fix up a protection violation or a reserved-bit fault. */
-    if (!initialized || (error & (1 | 8))) return 0;
+    if (!initialized || (error & 8)) return 0;
+    if (error & 1) {
+        /* Only a user write to a present copy-on-write page is recoverable.
+           An execute or reserved-bit fault is never a write fault. */
+        if ((error & 31) != 7 || !wide_address(addr)) return 0;
+        word unit;
+        word *p = wide_find(addr, &unit);
+        return unit == PAGE && wide_detach(p, addr);
+    }
     unsigned mask = (error & 2) ? WRITE : (error & 16) ? EXEC : (READ | WRITE | EXEC);
     volatile word *p = wide_address(addr) ? wide_touch(addr, mask) : leaf(addr);
     if (!p || (*p & 1)) return 0;
@@ -737,6 +744,9 @@ static int native_access(word addr, word size, unsigned mask)
     for (word a = addr & ~(word)(PAGE - 1); a < addr + size; a += PAGE) {
         volatile word *p = wide ? wide_touch(a, mask) : leaf(a);
         if (!p || !(MODE(*p) & mask) || !populate(p)) return 0;
+        /* Supervisor stores bypass CR0.WP, so detach before copying any
+           bytes into a destination supplied to a system call. */
+        if (wide && mask == WRITE && (*p & WIDE_PRIVATE) && !wide_detach(p, a)) return 0;
     }
     return 1;
 }
@@ -2124,6 +2134,27 @@ static long map_private(word hint, word length, word prot, word flags,
         if ((prot & EXEC) || !runtime_has_nx()) return -13;
         mode |= DENY_EXEC;
     }
+    if (file && (wide_address(addr)
+#ifdef NATIVE_DIAGNOSTICS
+                 || process_game()
+#endif
+        )) {
+        word physical, total;
+        int id = vfs_shm_get(fd, &physical, &total);
+#ifdef NATIVE_DIAGNOSTICS
+        if (id >= 0 && process_game()) {
+            static unsigned char reported[4];
+            unsigned kind = 2 * !!wide_address(addr) + (bytes == span);
+            if (!reported[kind]) {
+                reported[kind] = 1;
+                console_write(wide_address(addr) ? "Game private memfd wide " : "Game private memfd ordinary ");
+                console_write(bytes == span ? "full\n" : "partial\n");
+            }
+        }
+#endif
+        if (wide_address(addr) && bytes == span && id >= 0 && offset < total && span <= total - offset)
+            return wide_private_memfd(addr, span, mode, id, physical + offset);
+    }
     long mapped = native_map(addr, span, mode, file, bytes, flags);
     if (mapped >= 0) maps.private_data = maps.private_data - old_data + new_data;
 #ifdef NATIVE_DIAGNOSTICS
@@ -3076,7 +3107,7 @@ static word futex_key(word addr, int private)
 #ifdef NATIVE_DESKTOP
     if (!private && maps.wide_aliases && wide_address(addr)) {
         word unit, entry = *wide_find(addr, &unit);
-        if (unit == PAGE && wide_alias(entry)) {
+        if (unit == PAGE && wide_alias(entry) && !(entry & WIDE_PRIVATE)) {
             word frame = entry & PHYSICAL;
             int id = vfs_shm_page_owner(frame);
             if (id >= 0) return vfs_shm_key(id, frame + addr % PAGE);

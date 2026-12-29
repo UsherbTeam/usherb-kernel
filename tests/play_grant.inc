@@ -3,6 +3,7 @@
    signed-off PE fixture. No account, title, library database or network. */
 #include <stdlib.h>
 #include "../sha256.h"
+#include "game_ipc.inc"
 
 #define TEST_APP 0xfffffffeUL
 enum { PLAY_OK = 63 };
@@ -18,12 +19,12 @@ static int test_pe(unsigned char **data, unsigned *size)
     return 0;
 }
 
-static int test_offer(int expected)
+static int test_offer(int expected, unsigned long app)
 {
     CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
-    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL)));
-    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE_FOLDER, TEST_APP, NULL)));
-    CHECK(syscall(USHERB_PLAY_IS_FOLDER, TEST_APP) == 0);
+    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, app, NULL)));
+    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE_FOLDER, app, NULL)));
+    CHECK(syscall(USHERB_PLAY_IS_FOLDER, app) == 0);
     CHECK(DENIED(syscall(USHERB_PLAY_PENDING)));
     CHECK(DENIED(syscall(USHERB_PLAY_PREVIEW)));
     CHECK(DENIED(syscall(USHERB_ENTER_PLAY_WINDOW, 3, 4, 0UL)));
@@ -34,16 +35,16 @@ static int test_offer(int expected)
         int fd = memfd_create("play-fixture", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
         if (bad) data[size - 1] ^= 1;
         CHECK(fd >= 0 && write(fd, data, size) == (ssize_t)size);
-        CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == EACCES);
+        CHECK(syscall(USHERB_PLAY_OFFER, app, fd) < 0 && errno == EACCES);
         CHECK(!fcntl(fd, F_ADD_SEALS,
                      F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE));
-        CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP - 1, fd) < 0 && errno == EACCES);
+        CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP - 2, fd) < 0 && errno == EACCES);
         if (bad || expected < 0) {
-            CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == EACCES);
+            CHECK(syscall(USHERB_PLAY_OFFER, app, fd) < 0 && errno == EACCES);
             if (bad) data[size - 1] ^= 1;
         } else {
-            CHECK(!syscall(USHERB_PLAY_OFFER, TEST_APP, fd));
-            CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == EBUSY);
+            CHECK(!syscall(USHERB_PLAY_OFFER, app, fd));
+            CHECK(syscall(USHERB_PLAY_OFFER, app, fd) < 0 && errno == EBUSY);
         }
         CHECK(!close(fd));
     }
@@ -58,8 +59,33 @@ static int test_offer(int expected)
     return failed(__LINE__);
 }
 
+static int check_game_view(unsigned round)
+{
+    static const char *names[] = {GAME_HOME "/.private-approval-test", GAME_TMP "/.private-approval-test"};
+    CHECK(open(GAME_HOME "-fffffffe", O_RDONLY | O_DIRECTORY) < 0);
+    CHECK(open(GAME_HOME "-fffffffd", O_RDONLY | O_DIRECTORY) < 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        char c = 0;
+        if (round == 1) {
+            int fd = open(names[i], O_WRONLY | O_CREAT | O_EXCL, 0600);
+            CHECK(fd >= 0 && write(fd, "G", 1) == 1 && !close(fd));
+        } else if (round == 2) {
+            CHECK(open(names[i], O_RDONLY) < 0 && errno == ENOENT);
+            int fd = open(names[i], O_WRONLY | O_CREAT | O_EXCL, 0600);
+            CHECK(fd >= 0 && write(fd, "F", 1) == 1 && !close(fd));
+            CHECK(!unlink(names[i]));
+        } else {
+            int fd = open(names[i], O_RDONLY);
+            CHECK(fd >= 0 && read(fd, &c, 1) == 1 && c == 'G' && !close(fd));
+            CHECK(!unlink(names[i]));
+        }
+    }
+    return 0;
+}
+
 static int play_test(void)
 {
+    CHECK(!game_ipc_test());
     CHECK(syscall(USHERB_PLAY_PENDING) == 0);
     unsigned char *data;
     unsigned size;
@@ -84,26 +110,28 @@ static int play_test(void)
     CHECK(!profile_wait(check) && !syscall(USHERB_PLAY_PENDING));
     CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, digest.bytes));
     CHECK(DENIED(syscall(USHERB_PLAY_OFFER, TEST_APP, 5)));
+    CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP - 1, digest.bytes));
     long previous = 0;
     CHECK(syscall(USHERB_PLAY_PREVIEW) == 0);
-    for (unsigned round = 0; round < 4; ++round) {
-        int code = round < 2 ? PLAY_OK : round == 2 ? 126 : -1;
+    for (unsigned round = 0; round < 6; ++round) {
+        unsigned long app = round == 2 ? TEST_APP - 1 : TEST_APP;
+        int code = round < 4 ? PLAY_OK : round == 4 ? 126 : -1;
         pid_t source = fork();
         CHECK(source >= 0);
-        if (!source) _exit(test_offer(code));
-        if (round == 3) {
+        if (!source) _exit(test_offer(code, app));
+        if (round == 5) {
             CHECK(!profile_wait(source));
             break;
         }
         for (int i = 0; i < 1000 && !syscall(USHERB_PLAY_PENDING); ++i) usleep(10000);
         CHECK(syscall(USHERB_PLAY_PENDING) == 1);
         long shown = syscall(USHERB_PLAY_PREVIEW);
-        CHECK(shown > 0 && (unsigned)shown == TEST_APP && shown != previous);
+        CHECK(shown > 0 && (unsigned)shown == app && shown != previous);
         if (!round) {
             int status;
             CHECK(!kill(source, SIGKILL) && waitpid(source, &status, 0) == source &&
                   WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-        } else if (round == 1) {
+        } else if (round <= 3) {
             pid_t view = fork();
             CHECK(view >= 0);
             if (!view) {
@@ -115,7 +143,7 @@ static int play_test(void)
                 CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
                 CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0], previous) < 0 && errno == ENOENT);
                 CHECK(syscall(USHERB_PLAY_PREVIEW) == shown);
-                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0], shown) == (long)TEST_APP);
+                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0], shown) == (long)app);
                 CHECK(syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
                 CHECK(open(STEAM_HOME, O_RDONLY) < 0 && open(DESKTOP_HOME, O_RDONLY) < 0);
                 CHECK(DENIED(syscall(USHERB_PLAY_STATUS)));
@@ -126,6 +154,8 @@ static int play_test(void)
                 SHA256_HASH actual;
                 Sha256Calculate(data, size, &actual);
                 CHECK(!memcmp(&actual, &digest, sizeof actual));
+                CHECK(!check_game_view(round));
+                CHECK(!game_ipc_view(round));
                 _exit(PLAY_OK);
             }
             int status;
@@ -138,7 +168,9 @@ static int play_test(void)
         CHECK(!syscall(USHERB_PLAY_PENDING) && !syscall(USHERB_PLAY_PREVIEW));
         previous = shown;
     }
+    CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP - 1, NULL));
     free(data);
+    puts("Distinct AppID Home and temporary storage OK");
     puts("Play approval, transfer, sender exit and revoke OK");
     return 0;
 }

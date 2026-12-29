@@ -84,7 +84,7 @@ static long segment_get(int key, unsigned long bytes, unsigned flags)
     if (!bytes || bytes > SHM_MAX) return -EINVAL;
     if (slot < 0) return -ENOSPC;
     struct shared_file *m = &ipc->shared[slot];
-    *m = (struct shared_file){.open = 1};
+    *m = (struct shared_file){ .open = 1, .ipc_uid = process_ipc_owner() };
     struct file f = {.kind = SHM_NODE, .shm = slot, .flags = 2};
     int rc = shm_resize(&f, bytes);
     if (rc) { m->open = 0; return rc; }
@@ -286,6 +286,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
         if ((!op.delta && next[j]) || next[j] + op.delta < 0) {
             if (op.flags & IPC_NOWAIT) return -EAGAIN;
             wait->blocker = i;
+            wait->ipc_uid = s->uid;
             wait->id = id;
             return VFS_RETRY;
         }

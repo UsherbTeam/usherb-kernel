@@ -251,7 +251,7 @@ int tty_ready(void) {
             return 1;
         }
         if (c == 3 || c == 21) {
-            if (!tty_echo) memset(tty.line, 0, sizeof tty.line);
+            memset(tty.line, 0, tty.end);
             tty.end = 0;
             console_write(c == 3 ? "^C\n" : "^U\n");
             tty.line[tty.end++] = '\n';
@@ -261,7 +261,7 @@ int tty_ready(void) {
         if (c == '\n' || c == 4) {
             console_putc('\n');
             if (tty.full) {
-                if (!tty_echo) memset(tty.line, 0, sizeof tty.line);
+                memset(tty.line, 0, tty.end);
                 console_write("Input too long. Line discarded.\n");
                 tty.end = 0;
             }
@@ -292,8 +292,11 @@ int tty_read(char *dst, unsigned long count) {
     while (!tty_ready()) __asm__ volatile ("sti; hlt; cli" ::: "memory");
     unsigned n = tty.end - tty.pos;
     if (count < n) n = count;
-    if (n) memcpy(dst, tty.line + tty.pos, n);
-    if (!tty_echo) memset(tty.line + tty.pos, 0, n);
+    if (n) {
+        memcpy(dst, tty.line + tty.pos, n);
+        /* ECHO can change between input and a partial read. */
+        memset(tty.line + tty.pos, 0, n);
+    }
     tty.pos += n;
     if (tty.pos == tty.end) {
         tty.pos = tty.end = 0;

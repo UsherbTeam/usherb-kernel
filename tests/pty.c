@@ -58,6 +58,41 @@ static int inspect_child(int pid, dev_t slave)
     return 0;
 }
 
+/* Synthetic input only. Exercise a wrapped line, short reads, cancellation,
+ * multiple EOF markers and both directions of TCFLSH. Leave echo disabled. */
+static int check_queues(int m, int s, const struct termios *raw, const struct termios *line)
+{
+    char bytes[4095], copy[sizeof bytes];
+    CHECK(!tcsetattr(m, TCSAFLUSH, raw));
+    memset(bytes, 'b', sizeof bytes);
+    for (unsigned i = 0; i < 8; ++i) {
+        CHECK(write(m, bytes, sizeof bytes) == (ssize_t)sizeof bytes);
+        CHECK(read(s, copy, sizeof copy) == (ssize_t)sizeof copy && !memcmp(copy, bytes, sizeof bytes));
+    }
+    CHECK(!tcsetattr(s, TCSANOW, line));
+    CHECK(write(m, "ok\nabcxyz\025de\177\n", 14) == 14);
+    CHECK(read(s, copy, 1) == 1 && copy[0] == 'o');
+    CHECK(read(s, copy, 8) == 2 && !memcmp(copy, "k\n", 2));
+    CHECK(read(s, copy, 8) == 2 && !memcmp(copy, "d\n", 2));
+
+    CHECK(write(m, "wxyz\004\004x\n", 8) == 8);
+    CHECK(read(s, copy, 1) == 1 && copy[0] == 'w');
+    CHECK(read(s, copy, 3) == 3 && !memcmp(copy, "xyz", 3));
+    CHECK(!read(s, copy, 0) && !read(s, copy, 1));
+    CHECK(read(s, copy, 8) == 2 && !memcmp(copy, "x\n", 2));
+
+    CHECK(write(m, "ab\004cd\004ef", 8) == 8 && !tcsetattr(s, TCSANOW, raw));
+    CHECK(read(s, copy, 8) == 6 && !memcmp(copy, "abcdef", 6));
+    CHECK(write(m, "in", 2) == 2 && write(s, "out", 3) == 3);
+    CHECK(!tcflush(s, TCIFLUSH) && read(s, copy, 1) < 0 && errno == EAGAIN);
+    CHECK(read(m, copy, 1) == 1 && copy[0] == 'o');
+    CHECK(write(m, "a", 1) == 1 && !tcflush(m, TCIFLUSH));
+    CHECK(read(m, copy, 1) < 0 && errno == EAGAIN);
+    CHECK(read(s, copy, 1) == 1 && copy[0] == 'a');
+    CHECK(!tcsetattr(m, TCSAFLUSH, line));
+    return 0;
+}
+
 int main(void)
 {
     const int flags = O_RDWR | O_NOCTTY | O_CLOEXEC;
@@ -128,7 +163,7 @@ int main(void)
     CHECK(read(m, buf, sizeof buf) == sizeof data && !memcmp(buf, data, sizeof data));
 
     saved.c_lflag &= ~ECHO;
-    CHECK(tcsetattr(m, TCSAFLUSH, &saved) == 0);
+    CHECK(!check_queues(m, s, &raw, &saved));
     CHECK(fcntl(s, F_SETFL, 0) == 0);
     int pid = fork(), status;
     CHECK(pid >= 0);
@@ -151,7 +186,9 @@ int main(void)
         CHECK(m >= 0 && unlockpt(m) == 0);
         s = ioctl(m, TIOCGPTPEER, flags | O_NONBLOCK);
         CHECK(s >= 0 && fstat(s, &st) == 0 && (st.st_mode & 0777) == 0620);
+        CHECK(write(m, "queued\n", 7) == 7 && write(s, "output", 6) == 6);
         CHECK(close(m) == 0);
+        CHECK(!ioctl(s, FIONREAD, &available) && !available);
         CHECK(read(s, buf, sizeof buf) == 0 && close(s) == 0);
     }
     puts("PTY guest ABI passed");

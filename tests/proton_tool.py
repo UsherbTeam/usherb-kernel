@@ -130,11 +130,35 @@ class CompatibilityTool(unittest.TestCase):
         os.environ["STEAM_COMPAT_DATA_PATH"] = str(tool.COMPAT / "1")
         os.environ["SteamAppId"] = "1"
         with patch.object(tool, "offer") as submit:
+            verb = "waitforexitandrun"
+            for bad_id in (None, "0", "2"):
+                if bad_id is not None:
+                    os.environ["STEAM_COMPAT_APP_ID"] = bad_id
+                with self.assertRaises(ValueError):
+                    tool.launch(verb, sample, [])
+            os.environ["STEAM_COMPAT_APP_ID"] = "1"
             with self.assertRaises(ValueError):
-                tool.launch("run", sample, ["unsupported"])
+                tool.launch("run", sample, [])
+            with self.assertRaises(ValueError):
+                tool.launch(verb, sample, ["unsupported"])
+            with patch.dict(os.environ, SteamAppId=""):
+                with self.assertRaises(ValueError):
+                    tool.launch(verb, sample, [])
+            with patch.dict(os.environ, STEAM_COMPAT_INSTALL_PATH=str(tool.COMMON / "Other")):
+                with self.assertRaises(ValueError):
+                    tool.launch(verb, sample, [])
             submit.assert_not_called()
-            tool.launch("waitforexitandrun", sample, [])
+            os.environ["STEAM_COMPAT_INSTALL_PATH"] = str(folder)
+            tool.launch(verb, sample, [])
             submit.assert_called_once_with("1", image)
+            submit.reset_mock()
+            os.environ["USHERB_PLAY_FOLDER"] = "1"
+            (folder / "asset.bin").write_bytes(b"fixture")
+            expected = tool.read_library_folder(sample)
+            tool.launch(verb, sample, [])
+            submit.assert_called_once_with("1", expected)
+            (folder / "asset.bin").write_bytes(b"changed")
+            self.assertNotEqual(tool.read_library_folder(sample), expected)
 
     def test_compatdata(self):
         self.assertEqual(tool.compat_path(), tool.COMPAT / "0/usherb-pe64")

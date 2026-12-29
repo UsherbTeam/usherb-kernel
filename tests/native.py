@@ -1736,8 +1736,10 @@ if __name__ == "__main__":
             with session(as_user=True) as vm:
                 vm.process.stdin.write(b"desktopuser --play-test; echo approval-rc=$?\n")
                 vm.process.stdin.flush()
-                out = vm.expect(b"tester@usherb:~$ ", timeout=130).splitlines()
-                if "Play approval, transfer, sender exit and revoke OK" not in out or "approval-rc=0" not in out:
+                out = vm.expect(b"tester@usherb:~$ ", timeout=190).splitlines()
+                if not {"Game IPC reset, live profile and retained rights OK",
+                        "Distinct AppID Home and temporary storage OK",
+                        "Play approval, transfer, sender exit and revoke OK", "approval-rc=0"}.issubset(out):
                     raise AssertionError("Play approval check failed")
                 (MACHINE.parent / "wine-approval-ok").touch()
         elif sys.argv[1:] == ["wine-desktop"]:

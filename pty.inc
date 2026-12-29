@@ -169,16 +169,50 @@ static int pt_signal(struct pt_pair *p, unsigned sig)
     return rc == -ENOSYS ? -EOPNOTSUPP : rc;
 }
 
+/* Erase only the discarded suffix of a ring, including a wrapped line.
+ * Ordinary reads clear each byte immediately after copying it out. */
+static void pt_trim(struct pt_queue *q, unsigned char *ends, unsigned keep)
+{
+    unsigned n = q->size - keep;
+    if (!n) return;
+    unsigned start = (q->head + keep) & PT_MASK;
+    unsigned first = PT_SIZE - start;
+    if (first > n) first = n;
+    memset(q->bytes + start, 0, first);
+    if (ends) memset(ends + start, 0, first);
+    if (n > first) {
+        memset(q->bytes, 0, n - first);
+        if (ends) memset(ends, 0, n - first);
+    }
+    q->size = keep;
+}
+
+static void pt_flush_input(struct pt_pair *p)
+{
+    pt_trim(&p->input, p->ends, 0);
+    p->input.head = p->ready = p->eof = p->quoted = 0;
+}
+
+static void pt_flush_output(struct pt_pair *p)
+{
+    pt_trim(&p->output, NULL, 0);
+    p->output.head = 0;
+}
+
 static void pt_close(const struct file *f)
 {
     struct pt_pair *p = pt_get(f);
     if (f->device < 0) {
         if (!--p->slaves) {
-            p->input.head = p->input.size = p->ready = p->eof = p->quoted = 0;
+            /* The master can still drain output written before close. */
+            pt_flush_input(p);
             p->sid = p->group = 0;
         }
     } else {
         p->master = 0;
+        /* Slave reads return EOF after hangup, even with queued input. */
+        pt_flush_input(p);
+        pt_flush_output(p);
         (void)pt_signal(p, 1); /* SIGHUP */
         p->sid = p->group = 0;
     }
@@ -209,11 +243,6 @@ static short pt_poll(struct file *f, short events)
                    !p->stopped && p->output.size + 2 <= PT_SIZE;
     if ((f->flags & 3) && writable) result |= events & (OUT | WRNORM);
     return result;
-}
-
-static void pt_flush_input(struct pt_pair *p)
-{
-    p->input.head = p->input.size = p->ready = p->eof = p->quoted = 0;
 }
 
 static void pt_put(struct pt_queue *q, unsigned char c)
@@ -268,7 +297,7 @@ static int pt_input(struct pt_pair *p, unsigned char c)
                 TRY(pt_signal(p, sig));
                 if (!(mode & PT_NOFLSH)) {
                     pt_flush_input(p);
-                    p->output.head = p->output.size = 0;
+                    pt_flush_output(p);
                 }
                 p->stopped = 0;
                 pt_echo(p, c);
@@ -282,7 +311,7 @@ static int pt_input(struct pt_pair *p, unsigned char c)
             }
             if (pt_match(p, PT_ERASE, c)) {
                 if (q->size > p->ready) {
-                    --q->size;
+                    pt_trim(q, p->ends, q->size - 1);
                     if ((mode & PT_ECHO) && (mode & PT_ECHOE)) {
                         pt_output(p, '\b'); pt_output(p, ' '); pt_output(p, '\b');
                     } else pt_echo(p, c);
@@ -290,7 +319,7 @@ static int pt_input(struct pt_pair *p, unsigned char c)
                 return 1;
             }
             if (pt_match(p, PT_KILL, c)) {
-                q->size = p->ready;
+                pt_trim(q, p->ends, p->ready);
                 pt_echo(p, c);
                 if (mode & PT_ECHOK) pt_echo(p, '\n');
                 return 1;
@@ -356,6 +385,7 @@ static long pt_io(struct file *f, char *buf, size_t count, int writing)
         if (!q->size) return pt_hung(f, p) ? -EIO : would_block(f, 0);
         while (n < count && q->size) {
             buf[n++] = q->bytes[q->head];
+            q->bytes[q->head] = 0;
             q->head = (q->head + 1) & PT_MASK;
             --q->size;
         }
@@ -374,6 +404,7 @@ static long pt_io(struct file *f, char *buf, size_t count, int writing)
         if (n == count && end != 2) break;
         if (end == 2) --p->eof;
         else buf[n++] = q->bytes[q->head];
+        q->bytes[q->head] = p->ends[q->head] = 0;
         q->head = (q->head + 1) & PT_MASK;
         --q->size;
         --p->ready;
@@ -399,7 +430,8 @@ static int pt_set_term(struct pt_pair *p, unsigned long arg, size_t size, int fl
             if (p->ends[k] != 2) q->bytes[(q->head+n++) & PT_MASK] = q->bytes[k];
             p->ends[k] = 0;
         }
-        p->ready = q->size = n;
+        pt_trim(q, p->ends, n);
+        p->ready = n;
         p->eof = p->quoted = 0;
         if (n && (next.local & PT_CANON)) p->ends[(q->head+n-1) & PT_MASK] = 1;
     }
@@ -487,7 +519,7 @@ static long pt_ioctl(struct file *f, unsigned request, unsigned long arg)
     case 0x540b: /* TCFLSH */
         if (arg > 2) return -EINVAL;
         if (arg == 2 || arg == (unsigned)master) pt_flush_input(p);
-        if (arg == 2 || arg != (unsigned)master) p->output.head = p->output.size = 0;
+        if (arg == 2 || arg != (unsigned)master) pt_flush_output(p);
         return 0;
     case 0x540a: /* TCXONC */
         if (arg > 1) return -EOPNOTSUPP;

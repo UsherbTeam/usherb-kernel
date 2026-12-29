@@ -18,6 +18,8 @@ int process_private_tmp(void);
 int process_console_user(void);
 enum desktop_domain { DOMAIN_USER, DOMAIN_STEAM, DOMAIN_GAME };
 int process_domain(void);
+/* Nonzero only within a confirmed, app-specific game session. */
+unsigned process_game_app(void);
 static inline int process_steam(void) { return process_domain() == DOMAIN_STEAM; }
 static inline int process_game(void) { return process_domain() == DOMAIN_GAME; }
 int process_permits(unsigned slot);
@@ -95,7 +97,8 @@ int runtime_move_shared(int id, unsigned aliases, unsigned long from,
 int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
 long task_linger(unsigned long key, unsigned long ms);
-int vfs_enter_desktop(int surface, int input, int console, int domain);
+int vfs_clear_game_ipc(void);
+int vfs_enter_desktop(int surface, int input, int console, int domain, unsigned app);
 int vfs_play_image(int fd, const unsigned char **bytes, unsigned long *size);
 int vfs_play_pin(int fd);
 void vfs_play_drop(void);

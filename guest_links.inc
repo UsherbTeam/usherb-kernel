@@ -96,6 +96,7 @@ static int guest_link_create(const char *path, unsigned long src, int at_dir, co
         if (link->path[0]) continue;
         strcpy(link->path, path);
         strcpy(link->target, target);
+        link->ipc_uid = process_ipc_owner();
         link->ino = 0x10000000u | (++next_generation & 0x0fffffffu);
         return 0;
     }

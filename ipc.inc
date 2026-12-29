@@ -80,7 +80,7 @@ _Static_assert(MAX_RIGHTS * sizeof(int) + sizeof(struct control_header) <= 4096,
                "one complete native SCM_RIGHTS message fits the control limit");
 /* Blocking sendmsg holds one immutable ancillary batch per thread,
  * including an empty one. A sibling may reuse the original fd numbers. */
-struct pending_send { int saved; struct rights batch; };
+struct pending_send { int saved, ipc_uid; struct rights batch; };
 
 /* Wake counters live on the object, not the descriptor number. A complete
  * drain and refill can occur between two scans, including via another fd. */
@@ -90,6 +90,7 @@ struct endpoint {
     struct ep_wakes wakes;
     enum { UNUSED, FRESH, LISTENER, CONNECTED, CLOSING } state;
     unsigned type, netns;
+    int ipc_uid; /* includes unnamed pairs and unaccepted endpoints */
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
     int no_read, no_write, peer_pid, listener_pid, peer_uid;
@@ -106,6 +107,7 @@ struct binding { char path[PATH]; unsigned char abstract_len; int uid; struct en
 struct shared_file {
     unsigned open, maps, seals, first;
     size_t length;
+    int ipc_uid; /* allocation owner, independent of recycled name slots */
 #ifdef NATIVE_DESKTOP
     unsigned long sequence;
     uint64_t xauth_owner; /* generation of the X server supervisor, or zero */
@@ -125,7 +127,7 @@ _Static_assert(sizeof(struct sem_step) == 6, "Linux sembuf");
 /* One frozen operation list per blocked thread, independent of the file
    table or SEM_UNDO context shared with its siblings. */
 struct sem_wait {
-    int id;
+    int id, ipc_uid;
     unsigned count, blocker;
     struct sem_step steps[SEM_BATCH];
 };
@@ -456,7 +458,7 @@ static int memfd_create(unsigned long name, unsigned flags)
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->open || m->maps) continue;
-        *m = (struct shared_file){ .open = 1, .seals = seals };
+        *m = (struct shared_file){ .open = 1, .seals = seals, .ipc_uid = process_ipc_owner() };
         *f = (struct file){ .kind = SHM_NODE, .refs = 1, .flags = 2, .shm = id };
         /* Keep the original two-digit names and extend them past 99. */
         char *digits = f->path + 7;
@@ -590,7 +592,7 @@ int vfs_shm_anonymous(unsigned long length, unsigned long *physical)
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->maps || m->open) continue;
-        *m = (struct shared_file){0};
+        *m = (struct shared_file){ .ipc_uid = process_ipc_owner() };
         struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
         TRY(shm_resize(&temp, length));
         *physical = shm_address(id);
@@ -885,7 +887,7 @@ static int home_image(const char *path, const unsigned char **image, unsigned lo
     for (unsigned id = 0; id < SHM_COUNT; ++id) {
         struct shared_file *m = &ipc->shared[id];
         if (m->open || m->maps) continue;
-        *m = (struct shared_file){0};
+        *m = (struct shared_file){ .ipc_uid = process_ipc_owner() };
         struct file temp = { .kind = SHM_NODE, .flags = 2, .shm = id };
         TRY(shm_resize_bounded(&temp, *bytes, HOME_SNAPSHOT_MAX));
         unsigned char *copy = (void *)shm_address(id);
@@ -1048,6 +1050,7 @@ static struct endpoint *new_endpoint(void)
             memset(s, 0, sizeof *s);
             s->state = FRESH;
             s->netns = process_netns();
+            s->ipc_uid = process_ipc_owner();
             s->type = SOCK_STREAM;
             return s;
         }
@@ -1653,6 +1656,7 @@ static long stream_io(struct file *f, const struct vector *iov, size_t iovlen, s
             if (rc == VFS_RETRY && pending && !pending->saved) {
                 retain_rights(&outgoing);
                 pending->batch = outgoing;
+                pending->ipc_uid = process_ipc_owner();
                 pending->saved = 1;
             }
             return rc;

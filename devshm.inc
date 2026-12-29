@@ -102,7 +102,8 @@ static int posix_open(const char *p, unsigned flags, unsigned mode, int fd, stru
         n->mode = mode & ~runtime_umask() & 0666;
         n->ino = ++next_generation;
         strcpy(n->name, leaf);
-        ipc->shared[id] = (struct shared_file){ .open = 1, .seals = 1 | F_SEAL_EXEC };
+        ipc->shared[id] = (struct shared_file){ .open = 1, .seals = 1 | F_SEAL_EXEC,
+                                              .ipc_uid = n->uid };
         if (*p == XAUTH_NODE) {
             ipc->shared[id].xauth_owner = generation[active_slot];
             current.xauth = n->ino;

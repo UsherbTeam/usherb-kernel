@@ -594,7 +594,7 @@ int home_path(const char *p)
 
 /* Resolve an existing inode, or provide the parent ID and basename of
    a final missing component for create/rename. */
-static int resolve(const char *p, unsigned *parent, const char **name)
+static int resolve_stored(const char *p, unsigned *parent, const char **name)
 {
     if (!home_path(p)) return -18;
     if (mounted < 0) return -5;
@@ -637,6 +637,59 @@ static int resolve(const char *p, unsigned *parent, const char **name)
         dir = id;
         s = slash + 1;
     }
+}
+
+/* Distinct on-disk roots with an unchanged guest view. Do the translation
+   before the name cache so a hit never belongs to another AppID. The lookup
+   returns a basename in the original caller-owned string, never on our stack. */
+enum { GAME_TAG = 9 }; /* '-' and the eight hex digits of a 32-bit AppID */
+static unsigned game_prefix(const char *p)
+{
+    if (!strncmp(p, GAME_HOME, sizeof GAME_HOME - 1) &&
+        (!p[sizeof GAME_HOME - 1] || p[sizeof GAME_HOME - 1] == '/')) return sizeof GAME_HOME - 1;
+    if (!strncmp(p, GAME_TMP, sizeof GAME_TMP - 1) &&
+        (!p[sizeof GAME_TMP - 1] || p[sizeof GAME_TMP - 1] == '/')) return sizeof GAME_TMP - 1;
+    return 0;
+}
+
+int home_game_path(char *dest, unsigned cap, const char *path, unsigned app)
+{
+    unsigned n = game_prefix(path);
+    if (!n || !app) return -22;
+    size_t len = strlen(path);
+    if (len + GAME_TAG >= cap) return -36;
+    memcpy(dest, path, n);
+    dest[n++] = '-';
+    for (unsigned i = 0; i < 8; ++i)
+        dest[n++] = "0123456789abcdef"[(app >> (28 - i * 4)) & 15];
+    memcpy(dest + n, path + n - GAME_TAG, len + GAME_TAG - n + 1);
+    return 0;
+}
+
+static __attribute__((noinline)) int resolve_game(const char *p, unsigned *parent,
+                                                 const char **name, unsigned app)
+{
+    char stored[512];
+    int rc = home_game_path(stored, sizeof stored, p, app);
+    if (rc < 0) return rc;
+    const char *leaf = NULL;
+    rc = resolve_stored(stored, parent, name ? &leaf : NULL);
+    if (name && leaf) {
+        /* The marked view root cannot be replaced or created from inside.
+           For children the last component is identical in both views. */
+        if (leaf - stored < (int)game_prefix(p) + GAME_TAG) {
+            if (parent) *parent = 0;
+            *name = NULL;
+        } else *name = p + (leaf - stored - GAME_TAG);
+    }
+    return rc;
+}
+
+static int resolve(const char *p, unsigned *parent, const char **name)
+{
+    unsigned app = process_game_app();
+    return app && game_prefix(p) ? resolve_game(p, parent, name, app) :
+                                   resolve_stored(p, parent, name);
 }
 
 int home_ino(const char *p)
@@ -928,6 +981,7 @@ int home_rename(const char *old, const char *to)
     if (directory) {
         if (suffix(parent, id) >= 0) return -22;
         unsigned len = strlen(to);
+        if (process_game_app() && game_prefix(to)) len += GAME_TAG;
         /* A larger empty volume must not slow every directory rename. */
         for (unsigned i = 3; i <= vol->last_used; ++i) {
             if (!node(i)->type) continue;

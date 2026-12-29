@@ -136,7 +136,7 @@ static long play_claim(word surface, word events, word ticket)
     if (shown < 0) return shown;
     if (!shown || (word)shown != ticket) return -2;
     if (surface < 3 || surface >= VFS_FD_LIMIT || events < 3 || events >= VFS_FD_LIMIT) return -9;
-    int rc = enter_desktop((int)surface, (int)events, 0, DOMAIN_GAME);
+    int rc = enter_desktop((int)surface, (int)events, 0, DOMAIN_GAME, play_request.app);
     if (rc < 0) return rc;
     vfs_play_claim();
     play_request.viewer = active;

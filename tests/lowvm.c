@@ -209,6 +209,57 @@ static void reduced_data(const char *program)
     puts("guest RLIMIT_DATA, sparse reservations, fork and exec OK");
 }
 
+static void private_overlay(unsigned char *base)
+{
+    /* The server adds a class *after* mapping a client-side session view.
+       This is observable on Linux until each page becomes private. */
+    const size_t size = 4 * PAGE;
+    int fd = memfd_create("private-cow", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    CHECK(fd >= 0 && !ftruncate(fd, size));
+    int obstacle = object();
+    unsigned char *ordinary = mmap(NULL, size, RW, MAP_SHARED, fd, 0);
+    CHECK(ordinary != MAP_FAILED);
+    volatile unsigned char *view = base;
+    int fixed = MAP_PRIVATE | MAP_FIXED;
+    CHECK(mmap(base, 3 * PAGE, RW, fixed, fd, PAGE) == base);
+    CHECK(!mprotect(base, 3 * PAGE, PROT_READ));
+    ordinary[PAGE] = 37;
+    ordinary[2 * PAGE] = 41;
+    CHECK(view[0] == 37 && view[PAGE] == 41);
+    CHECK(!mprotect(base, 3 * PAGE, PROT_NONE));
+    CHECK(!mprotect(base, 3 * PAGE, RW));
+    /* Moving the pinned backing must retain the private-write barrier. */
+    CHECK(!ftruncate(fd, 7 * PAGE));
+    ordinary[PAGE] = 42;
+    CHECK(view[0] == 42);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        view[0] = 63;
+        CHECK(view[0] == 63 && ordinary[PAGE] == 42);
+        ordinary[2 * PAGE] = 67;
+        CHECK(view[PAGE] == 67);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(view[0] == 42 && view[PAGE] == 67);
+    view[0] = 70;
+    CHECK(ordinary[PAGE] == 42);
+    ordinary[PAGE] = 123;
+    CHECK(view[0] == 70);
+    int input[2];
+    CHECK(!pipe(input) && write(input[1], "M", 1) == 1);
+    CHECK(read(input[0], base + PAGE, 1) == 1);
+    CHECK(view[PAGE] == 'M' && ordinary[2 * PAGE] == 67);
+    CHECK(!close(input[0]) && !close(input[1]) && !close(obstacle) && !close(fd));
+    ordinary[3 * PAGE] = 91;
+    CHECK(view[2 * PAGE] == 91);
+    CHECK(!munmap(ordinary, size) && view[2 * PAGE] == 91);
+    CHECK(mmap(base, 3 * PAGE, PROT_NONE, FIXED, -1, 0) == base);
+    puts("guest private memfd live reads, COW on fork, user and kernel writes OK");
+}
+
 static void shared_overlay(unsigned char *base)
 {
     /* A large IPC object may have an incomplete final physical page.
@@ -368,6 +419,7 @@ static void wide_browser_mapping(const char *program)
     CHECK(mprotect(section, PAGE, PROT_READ | PROT_EXEC) == -1 && errno == EACCES);
     CHECK(mid[0] == 17 && mid[2 * PAGE] == 42);
     puts("guest high file overlays and permission preservation OK");
+    private_overlay(mid);
     shared_overlay(mid);
     CHECK(!mprotect(mid + PAGE, PAGE, PROT_NONE));
     CHECK(!madvise(mid - PAGE, PAGE * 5, MADV_DONTNEED));

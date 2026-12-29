@@ -4,6 +4,7 @@
  * when testing a volume made with its --m3 option. The source is opened
  * read-only. All simulated writes are private COW mappings. */
 #include "home_ide.h"
+#include <sys/wait.h>
 
 static unsigned seen;
 
@@ -340,6 +341,54 @@ static void tail(void)
     assert(home_mount() == -1);
 }
 
+/* This child runs on a private copy of the test image, so the exact
+   free-inode and commit-count assertions in the parent stay meaningful. */
+static void game_views(void)
+{
+    char backing[512], long_path[512], value;
+    const unsigned apps[] = {1, 0xfffffffeu};
+    const char *roots[] = {GAME_HOME, GAME_TMP};
+    const char *files[] = {GAME_HOME "/data", GAME_TMP "/data"};
+    for (unsigned i = 0; i < 2; ++i) {
+        test_game_app = 0;
+        for (unsigned j = 0; j < 2; ++j) {
+            assert(!home_game_path(backing, sizeof backing, roots[j], apps[i]));
+            assert(!home_session_dir(backing, 1));
+        }
+        test_game_app = apps[i];
+        for (unsigned j = 0; j < 2; ++j) {
+            assert(!home_session_dir(roots[j], 0));
+            assert(home_ino(files[j]) == -2);
+            assert(!home_create(files[j], 0, 0600));
+            value = (char)(i * 2 + j);
+            assert(home_write(files[j], 0, &value, 1) == 1);
+            assert(!home_rename(files[j], j ? GAME_TMP "/saved" : GAME_HOME "/saved"));
+            assert(!home_rename(j ? GAME_TMP "/saved" : GAME_HOME "/saved", files[j]));
+        }
+    }
+    assert(!home_game_path(backing, sizeof backing, GAME_HOME, test_game_app));
+    assert(!strcmp(backing, GAME_HOME "-fffffffe"));
+    assert(home_game_path(backing, 10, GAME_TMP, test_game_app) == -36);
+    assert(home_game_path(backing, sizeof backing, GAME_HOME "other", 1) == -22);
+    memset(long_path, 'a', sizeof long_path);
+    memcpy(long_path, GAME_HOME "/", sizeof GAME_HOME);
+    long_path[sizeof long_path - 1] = 0;
+    assert(home_ino(long_path) == -36);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < 6; ++i) {
+            test_game_app = apps[i & 1];
+            for (unsigned j = 0; j < 2; ++j) {
+                assert(home_read(files[j], 0, &value, 1) == 1);
+                assert(value == (char)((i & 1) * 2 + j));
+            }
+        }
+        test_game_app = 0;
+        assert(home_ino(GAME_HOME "/data") == -2);
+        assert(home_link(GAME_HOME "-00000001/data", GAME_HOME "-fffffffe/cross") == -18);
+        assert(home_mount() == 1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 && (argc != 3 || strcmp(argv[2], "--m3"))) return 2;
@@ -354,6 +403,12 @@ int main(int argc, char **argv)
     scratch(extended, (EXTRA + TAIL) * sizeof *extended);
     scratch(indices, sizeof *indices);
     assert(home_mount() == 1 && home_extended());
+    pid_t games = fork();
+    assert(games >= 0);
+    if (!games) { game_views(); _exit(0); }
+    int status;
+    assert(waitpid(games, &status, 0) == games && WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("Private AppID storage, warm cache, rename, links and remount OK");
     tree();
     allocation();
     extraction();

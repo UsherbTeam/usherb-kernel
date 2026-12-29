@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include "../home.c"
 
+static unsigned test_game_app;
+unsigned process_game_app(void) { return test_game_app; }
+
 static unsigned char *image;
 static unsigned data_sectors, read_sectors, expected;
 static int stop_before_selector;

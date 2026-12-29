@@ -79,6 +79,35 @@ static int wide_alias(word entry)
     return frame >= SHM_BASE && frame < SHM_END;
 }
 
+/* MAP_PRIVATE memfd pages start as read-only aliases. Linux clients
+   including Wine's user32 shared session rely on observing backing
+   writes until a particular page is dirtied by this process. Bit 9 is
+   software-only on x86. MODE retains the requested write permission. */
+#define WIDE_PRIVATE (1UL << 9)
+
+static word wide_entry(word old, unsigned mode)
+{
+    word entry = native_entry(old & PHYSICAL, mode);
+    return old & WIDE_PRIVATE ? (entry & ~2UL) | WIDE_PRIVATE : entry;
+}
+
+static int wide_detach(volatile word *p, word address)
+{
+    word old = *p;
+    if (!(old & WIDE_PRIVATE) || !(MODE(old) & WRITE) || !wide_alias(old) || !available)
+        return 0;
+    int id = vfs_shm_page_owner(old & PHYSICAL);
+    if (id < 0) return 0;
+    word frame = take_frame();
+    copy_bytes(frame_alias(frame), old & PHYSICAL, PAGE);
+    *p = native_entry(frame, MODE(old));
+    __asm__ volatile ("invlpg (%0)" :: "r"(address) : "memory");
+    --maps.wide_aliases;
+    ++maps.resident;
+    vfs_shm_put(id);
+    return 1;
+}
+
 static void wide_free(word entry, word unit)
 {
     if (!(entry & PHYSICAL)) return;
@@ -109,6 +138,7 @@ static void wide_drop_aliases(word *table, unsigned n, word unit)
         if (unit > PAGE) {
             wide_drop_aliases(wide_table(e), 512, unit / 512);
         } else if (wide_alias(e)) {
+            if ((e & WIDE_PRIVATE) && (MODE(e) & WRITE)) maps.private_data -= PAGE;
             wide_free(e, PAGE);
             table[i] = 0;
         }
@@ -122,7 +152,7 @@ static word wide_copy(word entry, word unit)
     if (!(entry & PHYSICAL)) return entry;
     if (unit == PAGE && wide_alias(entry)) {
         vfs_shm_ref(vfs_shm_page_owner(entry & PHYSICAL));
-        return native_entry(entry & PHYSICAL, MODE(entry));
+        return wide_entry(entry, MODE(entry));
     }
     word frame = take_frame();
     if (unit == PAGE) {
@@ -159,7 +189,7 @@ static int wide_edit(word *p, word unit, word from, word to, enum wide_op op,
     if (!from && to == unit && (uniform || op == WIDE_SET)) {
         if (need) return 0;
         if (op == WIDE_PROTECT) {
-            *p = native_entry(e & PHYSICAL, (MODE(e) & ~7u) | (MODE(value) & 7));
+            *p = wide_entry(e, (MODE(e) & ~7u) | (MODE(value) & 7));
         } else {
             wide_free(e, unit);
             *p = op == WIDE_DISCARD ? META(MODE(e)) : value;
@@ -209,7 +239,7 @@ static long wide_change(word addr, word length, enum wide_op op, word value)
             word entry = *wide_find(a, &unit);
             word next = a - a % unit + unit;
             if (next > end) next = end;
-            if (unit == PAGE && wide_alias(entry)) {
+            if (unit == PAGE && wide_alias(entry) && !(entry & WIDE_PRIVATE)) {
                 if (op == WIDE_PROTECT) keep_shared += next - a;
             } else if (MODE(entry) & WRITE) old_data += next - a;
             a = next;
@@ -357,6 +387,29 @@ static long wide_shared(word addr, word length, word prot, word flags, int fd, w
     for (word i = 0; i < span; i += PAGE) {
         vfs_shm_ref(id);
         *wide_leaf(addr + i) = native_entry(physical + offset + i, mode | prot);
+    }
+    maps.wide_aliases += span / PAGE;
+    wide_install();
+    flush();
+    return addr;
+}
+
+/* A private view never upgrades the memfd to a shared writer. The first
+   user store or kernel copy-out makes an ordinary process-owned page.
+   Only entire pages are aliased. The existing bounded copy path handles
+   partial tails and ranges beyond EOF. */
+static long wide_private_memfd(word addr, word span, unsigned mode, int id, word from)
+{
+    if (from % PAGE || from < SHM_BASE || span > SHM_END - SHM_BASE ||
+        from > SHM_END - span) return -EINVAL;
+    if (wide_table_bound(addr, span) > available) return -ENOMEM;
+    /* Hold the underlying fd through replacement, including an alias
+       at the target. Charge writable private data just like wide_file. */
+    long rc = wide_change(addr, span, WIDE_SET, META(mode));
+    if (rc < 0) return rc;
+    for (word i = 0; i < span; i += PAGE) {
+        vfs_shm_ref(id);
+        *wide_leaf(addr + i) = wide_entry((from + i) | WIDE_PRIVATE, mode);
     }
     maps.wide_aliases += span / PAGE;
     wide_install();

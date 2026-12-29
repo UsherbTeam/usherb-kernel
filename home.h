@@ -18,6 +18,8 @@ int home_utimes(const char *p, const unsigned long times[4], unsigned mask);
 /* Linux st_blocks counts allocated 512-byte sectors, excluding sparse holes. */
 unsigned home_sectors(unsigned id);
 int home_path(const char *p);
+/* Physical paths for the trusted session setup, never supplied by a game. */
+int home_game_path(char *dest, unsigned cap, const char *path, unsigned app);
 /* All other operations return negative Linux errno on failure.
    stat returns 1 for directories, 0 for regular files. */
 int home_stat(const char *p, unsigned long *size);
