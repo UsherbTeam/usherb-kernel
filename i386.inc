@@ -125,6 +125,17 @@ static long timeout64_32(word addr, word *ms)
     return 0;
 }
 
+static long timeout32(word addr, word *ms)
+{
+    if (!addr) { *ms = FOREVER; return 0; }
+    int32_t ts[2];
+    if (!user_ok(addr, sizeof ts)) return -14;
+    memcpy(ts, (const void *)addr, sizeof ts);
+    if (ts[0] < 0 || (uint32_t)ts[1] >= 1000000000u) return -22;
+    *ms = (word)ts[0] * 1000 + ((word)ts[1] + 999999) / 1000000;
+    return 0;
+}
+
 /* IPC multiplexer uses a 32-bit pointer to union semun, unlike direct
  * semctl which passes the union in a register. sembuf is six bytes on
  * both ABIs. Timeouts are relative and never restart on a retry. */
@@ -132,16 +143,8 @@ static long sem_wait32(word id, word ops, word count, word timeout, int wide)
 {
     if (timeout && !current.timed) {
         word ms;
-        if (wide) {
-            long rc = timeout64_32(timeout, &ms);
-            if (rc) return rc;
-        } else {
-            int32_t ts[2];
-            if (!user_ok(timeout, sizeof ts)) return -14;
-            memcpy(ts, (const void *)timeout, sizeof ts);
-            if (ts[0] < 0 || (uint32_t)ts[1] >= 1000000000u) return -22;
-            ms = (word)ts[0] * 1000 + ((word)ts[1] + 999999) / 1000000;
-        }
+        long rc = wide ? timeout64_32(timeout, &ms) : timeout32(timeout, &ms);
+        if (rc) return rc;
         timer(ms);
     }
     long rc = vfs_call(65, id, ops, count, 0, 0, 0);
@@ -246,6 +249,14 @@ static long invoke32(struct regs *r)
     case 122: return runtime_call(63, a, 0, 0, 0, 0, 0);
     case 158: return 0; /* int80_dispatch yields below */
     case 168: return poll_read(a, b, (int)c < 0 ? FOREVER : c);
+    case 309: case 414: { /* ppoll, ppoll_time64 */
+        if (current.timed) return poll_read(a, b, current.timeout);
+        word ms;
+        long rc = nr == 414 ? timeout64_32(c, &ms) : timeout32(c, &ms);
+        if (rc) return rc;
+        rc = runtime_wait_mask(d, e, 0);
+        return rc ? rc : poll_read(a, b, ms);
+    }
     case 116: return runtime_sysinfo32(a);
     case 96: case 97: return priority_call(nr == 97, a, b, c);
     case 117: return ipc32(a, b, c, d, e, f);
@@ -261,9 +272,12 @@ static long invoke32(struct regs *r)
     case 256: case 319: case 441: {
         /* epoll_event is 12 bytes on both ABIs. The scheduler retries
            with the original epoll open description and deadline. */
-        if (nr != 256 && e) return f != 8 ? -22 : !user_ok(e, 8) ? -14 : -38;
-        word timeout = (int32_t)d < 0 ? FOREVER : d;
-        if (nr == 441) {
+        if (nr != 256) {
+            long rc = runtime_wait_mask(e, f, 0);
+            if (rc) return rc;
+        }
+        word timeout = current.timed ? current.timeout : ((int32_t)d < 0 ? FOREVER : d);
+        if (nr == 441 && !current.timed) {
             long rc = timeout64_32(d, &timeout);
             if (rc) return rc;
         }

@@ -909,18 +909,41 @@ static long poll_result(int ready, word timeout)
     return expired(&current) ? 0 : BLOCKED;
 }
 
+struct poll_fd { int fd; short events, revents; };
+#ifdef NATIVE_DESKTOP
+/* The small poll vectors used by X11 and GLib fit here. As in Linux
+ * fs/select.c:do_sys_poll, copy interests on entry and write only the
+ * revents members on return. A sibling cannot replace the wait vector
+ * by modifying the original user memory while this thread sleeps. */
+enum { SHORT_POLL = 16 };
+static struct poll_fd poll_entries[SLOTS][SHORT_POLL];
+#endif
+
 static long poll_read(word addr, word n, word timeout)
 {
-    struct poll_fd { int fd; short events, revents; } *fds = (void *)addr;
+    struct poll_fd *fds = (void *)addr;
     if (n > VFS_FD_LIMIT) return -22;
     if (n && !user_writable(addr, n * sizeof(*fds))) return -14;
+#ifdef NATIVE_DESKTOP
+    if (n && n <= SHORT_POLL) {
+        if (!current.timed) memcpy(poll_entries[active], fds, n * sizeof *fds);
+        fds = poll_entries[active];
+    }
+#endif
     int ready = 0;
     for (unsigned i = 0; i < n; ++i) {
         struct poll_fd *p = &fds[i];
         p->revents = p->fd < 0 ? 0 : vfs_poll(p->fd, p->events);
         if (p->revents) ++ready;
     }
-    return poll_result(ready, timeout);
+    long rc = poll_result(ready, timeout);
+#ifdef NATIVE_DESKTOP
+    if (rc != BLOCKED && n && n <= SHORT_POLL) {
+        struct poll_fd *out = (void *)addr;
+        for (unsigned i = 0; i < n; ++i) out[i].revents = fds[i].revents;
+    }
+#endif
+    return rc;
 }
 
 static long read_timeout(word addr, word units, word *ms)
@@ -1352,6 +1375,7 @@ static long invoke(struct regs *r)
 #else
         if (d) return e != 8 ? -22 : !user_ok(d, 8) ? -14 : -38;
 #endif
+        if (current.timed) return poll_read(a, b, current.timeout);
         word timeout;
         rc = read_timeout(c, 1000000000, &timeout);
         return rc ? rc : poll_read(a, b, timeout);
@@ -1362,8 +1386,8 @@ static long invoke(struct regs *r)
 #else
         if (nr != 232 && e) return f != 8 ? -22 : !user_ok(e, 8) ? -14 : -38;
 #endif
-        word timeout = (int)d < 0 ? FOREVER : (unsigned)d;
-        if (nr == 441 && (rc = read_timeout(d, 1000000000, &timeout))) return rc;
+        word timeout = current.timed ? current.timeout : ((int)d < 0 ? FOREVER : (unsigned)d);
+        if (nr == 441 && !current.timed && (rc = read_timeout(d, 1000000000, &timeout))) return rc;
         rc = poll_result(vfs_epoll((int)a, b, (int)c), timeout);
         if (rc == BLOCKED) current.wait_file = vfs_fd_token((int)a);
         return rc;
@@ -1508,6 +1532,41 @@ static void interrupt_call(struct task *t, int restart)
 /* Only side-effect-free would-block results are retried. A short transfer
  * or delivered descriptor completes a syscall even if more data is due.
  * The saved frame belongs to the task, not to the scheduler's C stack. */
+#ifdef NATIVE_DESKTOP
+/* A short poll request and a registered epoll descriptor can both be
+ * checked from kernel memory. Keep the syscall authoritative on any
+ * activity, timeout or signal. PID 1 also checks child_event on poll. */
+static int sleeping_poll(unsigned slot)
+{
+    const struct task *t = &tasks[slot];
+    if (!t->leader || !t->timed) return 0;
+    unsigned nr = (unsigned)t->frame.rax;
+    int compat = t->frame.cs == USER32_CS;
+    int ep = nr == 441 || nr == (compat ? 256u : 232u) || nr == (compat ? 319u : 281u);
+    int poll = compat ? nr == 168 || nr == 309 || nr == 414 : nr == 7 || nr == 271;
+    if ((!ep && !poll) || expired(t) || runtime_signal_ready(slot)) return 0;
+    if (ep) {
+        int fd = (int)(compat ? t->frame.rbx : t->frame.rdi);
+        if (!vfs_epoll_idle(t->leader, fd, t->wait_file)) return 0;
+    } else {
+        word n = compat ? (uint32_t)t->frame.rcx : t->frame.rsi;
+        if (n > SHORT_POLL) return 0;
+        for (unsigned i = 0; i < n; ++i) {
+            struct poll_fd *p = &poll_entries[slot][i];
+            if (!vfs_poll_idle(t->leader, p->fd, p->events)) return 0;
+        }
+    }
+#ifdef NATIVE_DIAGNOSTICS
+    /* Log geometric milestones, not one I/O operation per scan. */
+    static unsigned avoided[2];
+    unsigned count = ++avoided[ep];
+    if (count && !(count & (count - 1)))
+        diagnostic(t->pid, 0x7f21, -ep, __builtin_ctz(count));
+#endif
+    return 1;
+}
+#endif
+
 static int ready(unsigned slot)
 {
     struct task *t = &tasks[slot];
@@ -1524,6 +1583,7 @@ static int ready(unsigned slot)
         t->state = RUN;
     }
 #ifdef NATIVE_DESKTOP
+    if (t->state == RETRY && sleeping_poll(slot)) return 0;
     if (t->state == LINGER_WAIT) {
         /* The descriptor has been closed. A signal ends the wait, it
            must never cause a restart against a reused descriptor. */
@@ -1880,7 +1940,7 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f20;
+    int extra = nr >= 0x7c01 && nr <= 0x7f21;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
@@ -1999,6 +2059,15 @@ void int80_dispatch(struct regs *r)
     if (current.state != RUN || owner.stopped || owner.fatal || nr == 158 || nr == 37 ||
         (nr == 175 && runtime_signal_ready(active)))
         schedule(r);
+    else if (nr == 309 || nr == 414 || nr == 319 || nr == 441) {
+        /* Blocked waits pass through schedule. Restore a temporary mask
+         * on immediate readiness, timeout and validation errors too. */
+        int delivered = runtime_deliver_signal(r);
+        if (delivered < 0) {
+            finish(-delivered);
+            schedule(r);
+        }
+    }
 }
 #endif
 

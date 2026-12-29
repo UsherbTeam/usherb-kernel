@@ -12,6 +12,10 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
+#include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(struct epoll_event) == 12 &&
@@ -176,9 +180,97 @@ static int sockets(void)
     return 0;
 }
 
+/* The producer lives in another address space. A readiness check by the
+ * scheduler must neither consume the event nor disarm this one-shot. */
+static int sleeping(void)
+{
+    int ep = epoll_create1(EPOLL_CLOEXEC), fd = eventfd(0, EFD_NONBLOCK);
+    CHECK(ep >= 0 && fd >= 0);
+    uint32_t mask = EPOLLIN | EPOLLET | EPOLLONESHOT;
+    CHECK(!subscribe(ep, EPOLL_CTL_ADD, fd, mask, A));
+    struct epoll_event event;
+    CHECK(!epoll_wait(ep, &event, 1, 25));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        uint64_t delta = 13;
+        close(ep);
+        usleep(40000);
+        _exit(write(fd, &delta, sizeof delta) != (ssize_t)sizeof delta);
+    }
+    int n;
+    do n = epoll_pwait(ep, &event, 1, 3000, NULL); while (n < 0 && errno == EINTR);
+    CHECK(n == 1 && event.events == EPOLLIN && event.data.u64 == A);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    CHECK(!epoll_wait(ep, &event, 1, 25));
+    CHECK(!subscribe(ep, EPOLL_CTL_MOD, fd, mask, B));
+    CHECK(one(ep, EPOLLIN, B) && idle(ep));
+    uint64_t value;
+    CHECK(read(fd, &value, sizeof value) == (ssize_t)sizeof value && value == 13);
+    CHECK(!close(fd) && !close(ep));
+    printf("epoll%u delayed cross-process wake, deadline and rearm OK\n",
+           (unsigned)sizeof(void *) * 8);
+    return 0;
+}
+
+static int same_mask(void)
+{
+    sigset_t current;
+    return !sigprocmask(SIG_SETMASK, NULL, &current) &&
+           sigismember(&current, SIGUSR1) && !sigismember(&current, SIGUSR2);
+}
+
+/* Check small ppoll snapshots, including a negative fd, zero timeout,
+ * cross-process wakeup and mask restoration on error and on success. */
+static int masked(void)
+{
+    sigset_t old, caller, waiting;
+    sigemptyset(&caller);
+    sigaddset(&caller, SIGUSR1);
+    sigemptyset(&waiting);
+    sigaddset(&waiting, SIGUSR2);
+    CHECK(!sigprocmask(SIG_SETMASK, &caller, &old));
+    int ep = epoll_create1(0), pair[2];
+    CHECK(ep >= 0 && !pipe2(pair, O_CLOEXEC));
+    CHECK(!subscribe(ep, EPOLL_CTL_ADD, pair[0], EPOLLIN | EPOLLET, C));
+    struct pollfd fds[] = {{-1, POLLIN, -1}, {pair[0], POLLIN, -1}};
+    const struct timespec zero = {0, 0}, pause = {0, 20000000}, limit = {3, 0};
+    CHECK(!ppoll(fds, 2, &zero, &waiting) && same_mask());
+    CHECK(!fds[0].revents && !fds[1].revents);
+    CHECK(!ppoll(fds, 2, &pause, &waiting) && same_mask());
+    struct epoll_event event;
+    CHECK(epoll_pwait(-1, &event, 1, 0, &waiting) == -1 && errno == EBADF && same_mask());
+    CHECK(!epoll_pwait2(ep, &event, 1, &pause, &waiting) && same_mask());
+#ifdef __i386__
+    struct { int64_t seconds; int32_t nsec, padding; } timeout = {0, 10000000, -1};
+    CHECK(!syscall(SYS_ppoll_time64, fds, 2, &timeout, &waiting, 8) && same_mask());
+    timeout.nsec = 1000000000;
+    CHECK(syscall(SYS_ppoll_time64, fds, 2, &timeout, &waiting, 8) == -1 &&
+          errno == EINVAL && same_mask());
+#endif
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        usleep(30000);
+        _exit(write(pair[1], "x", 1) != 1);
+    }
+    int n;
+    do n = ppoll(fds, 2, &limit, &waiting); while (n < 0 && errno == EINTR);
+    CHECK(n == 1 && same_mask() && !fds[0].revents && fds[1].revents == POLLIN);
+    CHECK(epoll_pwait2(ep, &event, 1, &zero, &waiting) == 1 && same_mask());
+    CHECK(event.data.u64 == C && event.events == EPOLLIN && idle(ep));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    CHECK(!close(pair[0]) && !close(pair[1]) && !close(ep));
+    CHECK(!sigprocmask(SIG_SETMASK, &old, NULL));
+    printf("ppoll%u, epoll_pwait2 and signal masks OK\n", (unsigned)sizeof(void *) * 8);
+    return 0;
+}
+
 int main(void)
 {
-    if (pipes() || counters() || aliases() || sockets()) return 1;
+    if (pipes() || counters() || aliases() || sockets() || sleeping() || masked()) return 1;
     printf("epollet%u OK\n", (unsigned)sizeof(void *) * 8);
     return 0;
 }

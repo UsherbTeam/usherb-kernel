@@ -361,6 +361,10 @@ def runtime_abi(events):
         if event == 0x7f18:
             reused[pid] += units * 64
     print("SteamRT private mmap reads avoided (pid, KiB)", reused.most_common(16))
+    print("Guest idle retries skipped, minimum per wait type", {
+        name: max((1 << bit for _, event, status, bit in events
+                   if event == 0x7f21 and status == -kind and bit < 32), default=0)
+        for kind, name in enumerate(("poll", "epoll"))})
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
           [(p, opt, -rc & 127, int(bool(-rc & 128))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])

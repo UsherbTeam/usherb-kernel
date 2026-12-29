@@ -2006,6 +2006,46 @@ static int epoll_scan(struct pollset *set, unsigned long dst, int limit)
     return count;
 }
 
+#ifdef NATIVE_DESKTOP
+/* The scheduler can check a sleeping epoll instance without installing
+ * another process's page tables or copying anything to a user pointer.
+ * All open descriptions are stable during this single-CPU kernel call.
+ * A signal descriptor depends on the waiting thread, and console and
+ * device polling may have side effects. Leave those on the full path. */
+static int independent_poll(struct file *f)
+{
+    switch (f->kind) {
+    case SOCKET_NODE: case INET_NODE: case PIPE_NODE:
+    case EVENT_NODE: case INOTIFY_NODE:
+        return 1;
+    default: return 0;
+    }
+}
+
+int vfs_poll_idle(unsigned leader, int fd, short events)
+{
+    if (fd < 0) return 1;
+    if (leader >= VFS_SLOTS || fd >= NFD) return 0;
+    struct file *f = contexts[leader].fd[fd].file;
+    return f && independent_poll(f) && !file_poll(f, events);
+}
+
+int vfs_epoll_idle(unsigned leader, int fd, unsigned long token)
+{
+    if (leader >= VFS_SLOTS || (unsigned)fd >= NFD || !token) return 0;
+    struct file *f = contexts[leader].fd[fd].file;
+    if (!f || f->kind != EPOLL_NODE || f->token != token) return 0;
+    struct pollset *set = f->set;
+    for (unsigned i = 0; i < set->count; ++i) {
+        struct watch *w = &set->watch[i];
+        if (w->delivered == WATCH_DISARMED) continue;
+        if (!independent_poll(w->file)) return 0;
+    }
+    /* limit=0 preserves edge/oneshot notifications for the real wait. */
+    return epoll_scan(set, 0, 0) == 0;
+}
+#endif
+
 int vfs_epoll(int fd, unsigned long dst, int maxevents)
 {
     struct file *f = get(fd);
