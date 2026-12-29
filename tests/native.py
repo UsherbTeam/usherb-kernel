@@ -458,11 +458,32 @@ def runtime_abi(events):
         for p, nr, rc, opt in events if nr in (0x7f01, 0x7f02)][-32:])
 
 
+def browser_shutdown_issue(line):
+    """Classify a few CEF/Chromium sites. Never return free-form details."""
+    import re
+    # Chromium writes both base/file.cc(123) and base/file.cc:123.
+    site = re.search(r"\[(?:[^\[\]\r\n]{0,80}:)?(FATAL|ERROR):(?:[A-Za-z0-9_./-]{0,160}/)?"
+                     r"([a-z0-9_]{1,48})\.cc(?:\(([0-9]{1,6})\)|:([0-9]{1,6}))\]", line)
+    if not site:
+        return None
+    severity, source = site[1], site[2]
+    for level, file, phrase, reason in (
+            ("FATAL", "bus", "D-Bus connection was disconnected. Aborting.", "D-Bus disconnected"),
+            ("FATAL", "shutdown_checker", "!IsCefShutdown()", "late CEF reference"),
+            ("FATAL", "frame_impl", "connection retry failed", "renderer connection"),
+            ("ERROR", "connection", "X connection error received.", "X connection lost")):
+        if level == severity and source == file and phrase in line[site.end():]:
+            return f"Chromium {level} {reason} at {file}.cc line {int(site[3] or site[4])}"
+    return None
+
+
 def steam_issue(line):
     """Emit bounded diagnostics from the empty account test only.
     Reject arbitrary URLs, command lines and possible credential material."""
     import re
     line = re.sub(r"^\[[0-9+:\- ]+\]\s*", "", line)
+    if issue := browser_shutdown_issue(line):
+        return issue
     # Distinguish Chromium's system bus probe from failures of the app's
     # private session bus. Do not copy its endpoint, GUID or error details.
     if "Failed to connect to the bus" in line:
@@ -590,7 +611,47 @@ def steam_socket_counts(lines):
     return requests, matched
 
 
-def steam_disk_logs(disk):
+class SteamCM:
+    """Observe Valve's connection manager, separately from local UI sockets.
+
+    Only the disposable installer disk is inspected. Remember a prefix length
+    and digest, not lines, endpoints, ticket material or account identifiers.
+    Never attribute a previous boot's events to a reconnect or an offline VM.
+    """
+    def __init__(self):
+        self.prefix = None
+
+    def observe(self, lines):
+        from collections import Counter
+        from hashlib import sha256
+        if not lines or any("cannot open" in line for line in lines):
+            return None
+        raw = "\n".join(lines).encode()
+        old = self.prefix
+        self.prefix = len(raw), sha256(raw).digest()
+        if old is not None:
+            size, digest = old
+            if len(raw) < size or sha256(raw[:size]).digest() != digest:
+                return None  # log rotated or its retained tail moved
+            raw = raw[size:]
+        events = Counter()
+        for line in raw.splitlines():
+            if b"GetCMListForConnect -- got" in line and b"WebSocket CMs" in line:
+                events["directory"] += 1
+            elif b"GetCMListForConnect -- web API call failed" in line:
+                events["directory-failed"] += 1
+            elif b"PingWebSocketCM()" in line:
+                events["probe"] += 1
+            elif b"ConnectionDisconnected(" in line:
+                events["disconnected"] += 1
+            elif b"ConnectFailed(" in line:
+                events["failed"] += 1
+            elif b"ConnectionCompleted()" in line and b" WebSocket)" in line:
+                events["completed"] += 1
+        return dict(events)
+
+
+def steam_disk_logs(disk, cm=None):
     """Inspect only the private, freshly generated test Home, using its guest VFS.
     SteamRT may move all output to its own files after starting srt-logger.
     Do not include an old startup record in the evidence for the next boot.
@@ -641,6 +702,11 @@ def steam_disk_logs(disk):
                 vm.process.stdin.flush()
                 out = vm.expect(timeout=60, sensitive=True)
             lines = out.splitlines()[1:-1]
+            if cm is not None and name == "connection_log.txt":
+                events = cm.observe(lines)
+                print("Steam CM events this boot", events if events is not None else "unavailable")
+                if events and "completed" in events:
+                    print("Steam CM WebSocket completed during this boot. Account login untested.")
             records[name] = steam_start_count("\n".join(lines).encode())
             print("Steam log", name, "amd64 launches", records[name], "lines", len(lines))
             # Only fixed subsystem names and a source line number may
@@ -1010,7 +1076,14 @@ def close_steam(vm):
                b"Steam control FIFO available", b"Steam session shutdown queued",
                b"desktopbus: session lost", b"D-Bus session stopped", b"Stopping X11 display",
                b"X11 application tree stopped", b"X11 descendants still active")
-    print("Steam close markers", [name.decode() for name in markers if name in tail])
+    # The order matters: a CEF trap before launcher exit differs from a
+    # disconnect after X or D-Bus teardown. Never copy untrusted log lines.
+    stages = (*markers, b"User fault vector=", b"CPU fault vector=", b"native exit /usr/bin/steam ",
+              b"Steam launcher stopped", b"Steam helper tree stopped", b"Steam helper timeout")
+    print("Steam close markers", [name.decode() for name in sorted(
+        (tag for tag in stages if tag in tail), key=tail.index)])
+    issues = {browser_shutdown_issue(line) for line in tail.decode(errors="replace").splitlines()}
+    print("Steam shutdown browser markers", sorted(issues - {None})[:6])
     with Path("trace.bin").open("rb") as stream:
         stream.seek(offset - offset % 8)
         trace = stream.read()
@@ -1663,6 +1736,8 @@ if __name__ == "__main__":
                 report = vm.run("desktopuser /usr/bin/mountns", "guest mountns OK", timeout=70)
                 if "guest file mremap, closed descriptor, offset and sparse growth OK" not in report:
                     raise AssertionError("Guest shared file growth probe did not complete")
+                if "guest private image overlay, sparse disk tail and short page OK" not in report:
+                    raise AssertionError("Guest private image overlay check did not run")
                 if "guest nested mount views, shared tmpfs and inherited restrictions OK" not in report:
                     raise AssertionError("Guest nested mount probe did not complete")
                 (MACHINE.parent / "mountns-ok").touch()
@@ -1845,6 +1920,7 @@ if __name__ == "__main__":
             print("Steam test accelerator policy:", os.getenv("USHERB_TEST_ACCEL", "auto"))
             failures = []
             baseline = {}
+            cm = SteamCM()
             retry = False
             for phase in ("install", "offline restart", "online restart"):
                 reconnect = phase == "online restart"
@@ -1881,8 +1957,10 @@ if __name__ == "__main__":
                 steam_table(phase, result, responses)
                 if phase != "offline restart" and not result[2]:
                     failures.append(AssertionError(f"Sign-in form not displayed on {phase}"))
+                elif phase != "offline restart" and responses != 5:
+                    failures.append(AssertionError(f"Missing field response on {phase}: {responses}/5"))
                 home_summary(disk)
-                current = steam_disk_logs(disk)
+                current = steam_disk_logs(disk, cm)
                 if not started and not any(count > baseline.get(name, 0)
                                            for name, count in current.items()):
                     failures.append(AssertionError(f"No new amd64 startup record on {phase}"))

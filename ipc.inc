@@ -661,17 +661,37 @@ static int home_refresh(const char *path, size_t offset, size_t length)
 /* Read dirtied pages directly, including for private copies and the
  * release-digest check. An unsynced mapping must never let a loader
  * validate one image and copy different bytes. */
-static long home_read_view(const char *path, size_t off, void *target, size_t len)
+static int open_home_view(const char *path, struct home_view *view)
 {
-    int id = home_mapped ? home_mapping(home_ino(path)) : -1;
-    if (id < 0 || !ipc->shared[id].home_writers || off >= ipc->shared[id].home_valid)
-        return home_read(path, off, target, len);
+    int ino = home_ino(path);
+    if (ino < 0) return ino;
+    if (!ino) return -EIO;
+    int id = home_mapping(ino);
+    view->inode = ino;
+    view->writer = id >= 0 && ipc->shared[id].home_writers ? id : -1;
+    view->key = 0;
+    return 0;
+}
+
+long vfs_read_view(const struct home_view *view, size_t off, void *target, size_t len)
+{
+    int id = view->writer;
+    if (id < 0 || off >= ipc->shared[id].home_valid)
+        return home_pinned_read(view->inode, off, target, len);
     size_t n = ipc->shared[id].home_valid - off;
     if (n > len) n = len;
     memmove(target, (const void *)(shm_address(id) + off), n);
     if (n == len) return (long)n;
-    long rest = home_read(path, off + n, (unsigned char *)target + n, len - n);
+    long rest = home_pinned_read(view->inode, off + n, (unsigned char *)target + n, len - n);
     return rest < 0 ? (long)n : (long)n + rest;
+}
+
+static long home_read_view(const char *path, size_t off, void *target, size_t len)
+{
+    if (!home_mapped) return home_read(path, off, target, len);
+    struct home_view view;
+    TRY(open_home_view(path, &view));
+    return vfs_read_view(&view, off, target, len);
 }
 
 /* Called after all page-table allocations. An object-wide writer never

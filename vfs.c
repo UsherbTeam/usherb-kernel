@@ -1593,22 +1593,16 @@ int vfs_is_home(int fd)
     return f && f->kind == FILE_NODE && !(f->flags & PATH_ONLY) && (f->flags & 3) != 1 && home_path(f->path);
 }
 
-unsigned long vfs_home_image_key(int fd)
-{
-    if (!vfs_is_home(fd)) return 0;
-    int id = home_ino(get(fd)->path);
-    if (id <= 0) return 0;
-    /* A writable shared VMA can change the bytes without a syscall.
-       In that case the coherent view is the sole source of truth. */
-    int map = home_mapped ? home_mapping(id) : -1;
-    if (map >= 0 && ipc->shared[map].home_writers) return 0;
-    return home_image_key(id);
-}
-
-long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset)
+/* A multi-megabyte ELF segment used to resolve the full Home pathname and
+   search every shared object on each 4 KiB read. Keep the resolved inode
+   and writer together for this mapping, never across syscalls. */
+int vfs_home_view(int fd, int reuse, struct home_view *view)
 {
     if (!vfs_is_home(fd)) return -EBADF;
-    return home_read_view(get(fd)->path, offset, target, bytes);
+    TRY(open_home_view(get(fd)->path, view));
+    /* Writable aliases can change bytes without a syscall. */
+    if (reuse && view->writer < 0) view->key = home_image_key(view->inode);
+    return 0;
 }
 #endif
 

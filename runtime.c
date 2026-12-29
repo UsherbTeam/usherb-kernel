@@ -1644,8 +1644,12 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
     if (offset > ~0UL - span) return -EOVERFLOW;
     /* Keep this confined to the amd64 arena covered by exclusive_frame.
        A private RW mapping always takes its own fresh copy. */
-    word key = !maps.compat && addr >= HIGH && addr < TOP && !(offset % PAGE) &&
-               (mode & (READ | WRITE)) == READ ? vfs_home_image_key(fd) : 0;
+    int reuse = !maps.compat && addr >= HIGH && addr < TOP && !(offset % PAGE) &&
+                (mode & (READ | WRITE)) == READ;
+    struct home_view view;
+    int rc = vfs_home_view(fd, reuse, &view);
+    if (rc < 0) return rc;
+    word key = view.key;
 #ifdef NATIVE_DIAGNOSTICS
     word reused = 0;
 #endif
@@ -1663,8 +1667,8 @@ static long map_home(word addr, word span, unsigned mode, int fd, word offset, w
         page = take_frame();
         word used = 0;
         while (used < PAGE) {
-            long n = vfs_read_at(fd, (void *)(frame_alias(page) + used),
-                                 PAGE - used, offset + count * PAGE + used);
+            long n = vfs_read_view(&view, at + used, (void *)(frame_alias(page) + used),
+                                   PAGE - used);
             if (n < 0 || (word)n > PAGE - used) {
                 give_frame(page);
                 err = n < 0 ? n : -EIO;

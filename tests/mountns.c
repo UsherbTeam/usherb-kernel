@@ -250,6 +250,37 @@ static void image_reuse(void)
     CHECK(!close(fd) && !unlink(path));
 }
 
+/* Cross the end of a shared writer's view, a sparse hole, the Home
+   block boundary and a short last page in a single private mmap. */
+static void image_prefix(void)
+{
+    enum { page = 4096, last = 64 * page, length = last + 19, extent = last + page };
+    const char *path = "/state/sub/partial-image";
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && !ftruncate(fd, length));
+    CHECK(pwrite(fd, "AB", 2, page - 1) == 2 && pwrite(fd, "C", 1, length - 1) == 1);
+    int ro = open("/freeze/sub/partial-image", O_RDONLY);
+    CHECK(ro >= 0);
+    volatile unsigned char *live = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(live != MAP_FAILED && live[page - 1] == 'A');
+    live[page - 1] = 'D';
+    unsigned char *view = mmap(NULL, extent, PROT_READ, MAP_PRIVATE, ro, 0);
+    CHECK(view != MAP_FAILED && view[page - 1] == 'D' && view[page] == 'B' &&
+          view[2 * page] == 0 && view[length - 1] == 'C' && view[length] == 0);
+    unsigned char bytes[2];
+    CHECK(pread(ro, bytes, 2, page - 1) == 2 && !memcmp(bytes, "DB", 2));
+    live[page - 1] = 'E';
+    unsigned char *after = mmap(NULL, extent, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0);
+    CHECK(after != MAP_FAILED && after[page - 1] == 'E' && view[page - 1] == 'D');
+    after[page] = 'F';
+    CHECK(live[page - 1] == 'E' && view[page] == 'B');
+    CHECK(!munmap((void *)live, page) && !munmap(view, extent) && !munmap(after, extent));
+    CHECK(pread(ro, bytes, 2, page - 1) == 2 && !memcmp(bytes, "EB", 2));
+    CHECK(!close(ro) && !close(fd) && !unlink(path));
+    static const char message[] = "guest private image overlay, sparse disk tail and short page OK\n";
+    CHECK(write(1, message, sizeof message - 1) == (ssize_t)sizeof message - 1);
+}
+
 static void starts_with(const char *path, const char *s)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -647,6 +678,7 @@ static void private_tree(int proc, int syncfd)
     shared_writes();
     remap_file(handle);
     image_reuse();
+    image_prefix();
     CHECK(!fchmod(handle, 0640) && !futimens(handle, NULL) && !close(handle));
     CHECK(!chmod("/state/sub/new", 0600) && !utimensat(AT_FDCWD, "/state/sub/new", NULL, 0));
     CHECK(chmod("/freeze/data", 0600) == -1 && utimensat(AT_FDCWD, "/freeze/data", NULL, 0) == -1);

@@ -44,8 +44,16 @@ int vfs_interp_snapshot(const char *requested, unsigned elf_class, int *slot,
                         const unsigned char **image, unsigned long *bytes);
 int vfs_runtime_shell(const char *path, const char *requested);
 int vfs_snapshot32(const char *path, const unsigned char **image, unsigned long *bytes);
-long vfs_read_at(int fd, void *target, unsigned long bytes, unsigned long offset);
-unsigned long vfs_home_image_key(int fd);
+/* Borrowed during one non-preemptible syscall only. No scheduling,
+   unmapping or resizing of the overlay until the last read completes. */
+struct home_view {
+    unsigned inode;
+    int writer;
+    unsigned long key;
+};
+int vfs_home_view(int fd, int reuse, struct home_view *view);
+long vfs_read_view(const struct home_view *view, unsigned long offset,
+                   void *target, unsigned long length);
 #else
 #define VFS_SLOTS 8
 #define VFS_FD_LIMIT 256

@@ -5,7 +5,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from unittest.mock import patch
-from native import steam_outcome, steam_issue, steam_socket_counts, shutdown_faults, exhausted_webhelper
+from native import (SteamCM, browser_shutdown_issue, exhausted_webhelper, shutdown_faults,
+                    steam_issue, steam_outcome, steam_socket_counts)
 from steam_hover import SteamHover
 
 
@@ -78,6 +79,24 @@ def check_motion():
 
 def check():
     check_motion()
+    cm = SteamCM()
+    records = ["GetCMListForConnect -- got 2 WebSocket CMs", "PingWebSocketCM()",
+               "Websocket connection from: local", "ConnectionCompleted() (local UI)"]
+    assert cm.observe(records) == {"directory": 1, "probe": 1}
+    records.append("ConnectionCompleted() (private, WebSocket)")
+    assert cm.observe(records) == {"completed": 1}
+    assert cm.observe(records) == {}
+    records.extend(["ConnectFailed('Connection Failed')", "ConnectionDisconnected() 'OK'"])
+    assert cm.observe(records) == {"failed": 1, "disconnected": 1}
+    assert cm.observe(records[4:]) is None
+    fatal = "D-Bus connection was disconnected. Aborting."
+    assert browser_shutdown_issue(f"[12:65:FATAL:bus.cc(1246)] {fatal} user-data") == (
+        "Chromium FATAL D-Bus disconnected at bus.cc line 1246")
+    assert browser_shutdown_issue(f"[FATAL:dbus/bus.cc:1248] {fatal}") == (
+        "Chromium FATAL D-Bus disconnected at bus.cc line 1248")
+    assert not browser_shutdown_issue(f"[ERROR:bus.cc(1246)] {fatal}")
+    assert not browser_shutdown_issue("[FATAL:bus.cc:1246] unclassified")
+    assert not browser_shutdown_issue(f"[FATAL:private.cc:1246] {fatal}")
     helper = (70, 0x7ff7, 0, 5)
     size = (4 << 12) | (26 << 6) | 46
     exhausted = (70, 0x7f1c, -28, size)
