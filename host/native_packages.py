@@ -393,3 +393,16 @@ if __name__ == "__main__":
         from native_disk import write_image
         size = write_image(Path(sys.argv[1]), files)
         print("Native disk", size >> 20, "MiB")
+        if os.getenv("USHERB_VERIFY_STEAM_LAUNCHER") == "1":
+            # Use the same signed distribution files and X11 observers
+            # with an untouched production launcher on a separate disk.
+            if os.getenv("NATIVE_DIAGNOSTICS") != "1":
+                raise ValueError("Expected a disposable diagnostic image")
+            release = (BUILD / "steam-probe-release").read_bytes()
+            diagnostic = files["/usr/bin/steam-probe"]
+            if (not release.startswith(b"\x7fELF\x02") or release == diagnostic
+                    or diagnostic != files["/usr/bin/steam"]):
+                raise ValueError("Expected two distinct Steam launchers")
+            files["/usr/bin/steam-probe"] = files["/usr/bin/steam"] = release
+            write_image(BUILD / "desktop-release.img", files)
+            print("Steam release launcher SHA256", hashlib.sha256(release).hexdigest())

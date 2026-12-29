@@ -48,16 +48,17 @@ if [[ $mode != upstream ]]; then
     python3 "$root/host/mesa_svga_prepare.py" mesa
 fi
 
-# No GLX, Vulkan, X server, software pipe or software fallback.
+# GLX uses X11 for presentation only. No software pipe or Vulkan.
 python3 meson/meson.py setup out mesa --wrap-mode=nofallback \
     -Dbuildtype=plain -Doptimization=1 -Ddebug=false -Db_ndebug=true \
-    -Dc_args=-g1 -Dcpp_args=-g1 -Dplatforms= -Degl=enabled -Degl-native-platform=surfaceless \
-    -Dglx=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled \
+    -Dc_args=-g1 -Dcpp_args=-g1 -Dplatforms=x11 -Degl=enabled -Degl-native-platform=surfaceless \
+    -Dglx=dri -Dglx-direct=true -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled \
     -Dopengl=true -Dglvnd=enabled -Dglvnd-vendor-name=usherb_svga \
     -Dgallium-drivers=svga -Dgallium-va=disabled -Dvulkan-drivers= \
     -Dllvm=disabled -Dlibunwind=disabled -Dbuild-tests=false
 build_vendor() {
-    ninja -C out -j3 src/egl/libEGL_usherb_svga.so.0.0.0 >ninja.log 2>&1 || {
+    ninja -C out -j3 src/egl/libEGL_usherb_svga.so.0.0.0 \
+        src/glx/libGLX_usherb_svga.so.0.0.0 >ninja.log 2>&1 || {
         tail -n 140 ninja.log >&2
         exit 1
     }
@@ -72,10 +73,13 @@ fi
 # in only after copying the release objects and corresponding source.
 mkdir guest
 install -m 755 out/src/egl/libEGL_usherb_svga.so.0.0.0 guest/libEGL_usherb_svga.so.0
+install -m 755 out/src/glx/libGLX_usherb_svga.so.0.0.0 guest/libGLX_usherb_svga.so.0
 install -m 755 out/src/gallium/targets/dri/libgallium-usherb-26.0.0.so guest/
 strip --strip-debug guest/*.so*
 readelf -Wd guest/libEGL_usherb_svga.so.0 | grep 'NEEDED.*libgallium-usherb-26.0.0.so'
 compile_clients() {
+    gcc -O2 -std=gnu11 -fno-pie -no-pie -Wall -Wextra -Werror "$root/tests/mesa_glx.c" \
+        "$@" -lGL -lX11 -o mesa-svga-glx
     local -a opts=(-O2 -fno-pie -no-pie -std=gnu11 -Wall -Wextra -Werror "$root/tests/mesa_es2.c" -lEGL -lm)
     gcc "${opts[@]}" "$@" -lGLESv2 -o mesa-svga-check
     gcc "${opts[@]}" "$@" -DUS_DESKTOP_GL -lOpenGL -o mesa-svga-gl
@@ -117,7 +121,7 @@ mkdir -p local/{mesa,host,tests}
 cp "$root/fb3d.h" "$root/LICENSE" local/
 cp "$root/mesa/"* local/mesa/
 cp "$root/host/"{mesa_svga.sh,mesa_svga_prepare.py,mesa_svga_package.py,native_packages.py} local/host/
-cp "$root/tests/"{mesa_es2.c,mesa_guest.c,mesa_ioctl.h,mesa_svga.py} local/tests/
+cp "$root/tests/"{mesa_es2.c,mesa_glx.c,mesa_guest.c,mesa_ioctl.h,mesa_svga.py} local/tests/
 cp "$root/desktop.h" local/
 git -C mesa archive --prefix=mesa/ "$mesa" >source.tar
 git -C meson archive --prefix=meson/ "$meson" >tool.tar

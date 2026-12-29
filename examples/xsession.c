@@ -947,6 +947,9 @@ static int runtime_window(int client)
 }
 #endif
 
+#define PRIVATE_MESA "/usr/lib/usherb/mesa-svga"
+#define PRIVATE_GLX PRIVATE_MESA "/mesa-svga-glx"
+
 static int graphics_probe(const char *path, const char *option, int i386)
 {
     pid_t parent = getpid(), pid = fork();
@@ -954,6 +957,12 @@ static int graphics_probe(const char *path, const char *option, int i386)
     if (!pid) {
         child_guard(parent, NULL, -1, NULL);
         if (i386 && setenv("LD_LIBRARY_PATH", "/lib32", 1)) _exit(126);
+        if (!strcmp(path, PRIVATE_GLX) &&
+            (unsetenv("GALLIUM_DRIVER") || unsetenv("LIBGL_ALWAYS_SOFTWARE") ||
+             setenv("LD_LIBRARY_PATH", PRIVATE_MESA, 1) ||
+             setenv("__GLX_VENDOR_LIBRARY_NAME", "usherb_svga", 1) ||
+             setenv("mesa_glthread", "false", 1) ||
+             setenv("MESA_SHADER_CACHE_DISABLE", "true", 1))) _exit(126);
         execl(path, path, option, (char *)NULL);
         perror(path);
         _exit(126);
@@ -977,6 +986,7 @@ int main(int argc, char **argv)
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
     int vkinfo = argc == 2 && !strcmp(argv[1], "--vkinfo");
+    int mesa_glx = argc == 2 && !strcmp(argv[1], "--mesa-glx");
     int es2tri = argc == 2 && !strcmp(argv[1], "--es2tri");
 #ifdef USHERB_SRT_AUDIT
     /* Keep only the test mode across clearenv(). The display server
@@ -991,7 +1001,7 @@ int main(int argc, char **argv)
         steam = 1; /* Use the client's :0 display with GLX enabled. */
     }
 #endif
-    if (argc != 1 && !glinfo && !vkinfo && !es2tri && !game && !steam &&
+    if (argc != 1 && !glinfo && !vkinfo && !mesa_glx && !es2tri && !game && !steam &&
         !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
@@ -1044,7 +1054,7 @@ int main(int argc, char **argv)
                   "--steam", (char *)NULL);
         else
             execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
-                  glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : es2tri ? "--es2tri" : (char *)NULL,
+                  mesa_glx ? "--mesa-glx" : glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : es2tri ? "--es2tri" : (char *)NULL,
                   (char *)NULL);
         perror("desktopuser");
         return 1;
@@ -1054,9 +1064,9 @@ int main(int argc, char **argv)
         (game_session && (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0))) return 1;
     const char *display = game == PLAY_GAME ? ":7" : game == WIN32_GAME ? ":6" :
                           game == RUNTIME_GAME ? ":5" : game == LOCAL_GAME ? ":4" : steam ? ":0" :
-                          glinfo ? ":2" : vkinfo ? ":3" : ":1";
+                          mesa_glx ? ":8" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
     int supervise = window && (steam_session || game_session);
-    int glx = steam_session || game == LOCAL_GAME || game == PLAY_GAME || glinfo || vkinfo;
+    int glx = steam_session || game == LOCAL_GAME || game == PLAY_GAME || glinfo || vkinfo || mesa_glx;
     if (glx && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                 setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
     if (supervise && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
@@ -1134,6 +1144,7 @@ int main(int argc, char **argv)
         fputs("X11 local peer verified\n", stderr);
         result = check(d);
         if (!result && glinfo) result = graphics_probe("/usr/bin/glxinfo", "-B", 0);
+        if (!result && mesa_glx) result = graphics_probe(PRIVATE_GLX, "--verify", 0);
         if (!result && es2tri) result = graphics_probe("/usr/bin/svga-es2check", "--verify", 0);
         if (!result && vkinfo) {
             result = graphics_probe("/usr/bin/vkcheck", "--x11", 0);

@@ -19,6 +19,7 @@ import time
 sys.path.insert(0, "/usr/share/usherb")
 import game_bundle
 import steam_library
+import beacon_demo
 sys.path.pop(0)
 
 UID = 1000
@@ -295,14 +296,30 @@ def play_window(app):
             os.environ.get("DISPLAY") == ":7" and not os.path.lexists("/home/steam") and
             not os.path.lexists("/home/guest"), "Isolated game window required")
     with os.fdopen(5, "rb") as stream:
+        os.set_inheritable(5, False)
         info = os.fstat(5)
         require(stat.S_ISREG(info.st_mode) and not info.st_nlink and 256 <= info.st_size <= game_bundle.MAX_BYTES
                 and fcntl.fcntl(5, fcntl.F_GET_SEALS) & 47 == 47, "Unsealed game payload")
         data = stream.read(info.st_size)
         require(len(data) == info.st_size, "Incomplete game image")
-    if app == "0":
-        require(data == (WINDOWS / "gdi.exe").read_bytes(), "Unexpected test program")
-    else:
+        # Only the diagnostic boot image carries this immutable, exact policy.
+        probe = Path("/usr/lib/usherb/wineboot/test.py")
+        marker = probe.parent / "session-play.sha256"
+        if app in ("0", "4294967294") and os.path.lexists(marker):
+            for path in (probe, marker):
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222,
+                        "Expected an immutable Session.run diagnostic")
+            stream.close()
+            return runpy.run_path(str(probe))["lights_session"](data)
+        if app == "0":
+            require(data == (WINDOWS / "gdi.exe").read_bytes(), "Unexpected test program")
+            return _play_copy(app, data, stream)
+    return _play_copy(app, data)
+
+
+def _play_copy(app, data, demo=None):
+    if app != "0":
         os.environ["SteamAppId"] = app
     directory = owned_dir(COMPAT / app / "usherb-pe64", create=True)
     # Never run in a directory next to DLLs supplied by the Steam profile.
@@ -319,7 +336,7 @@ def play_window(app):
     # Only retire a completed run. Leave any new saves or modified files
     # untouched. Never re-use a writable staging directory.
     code = run_game("waitforexitandrun", program, ["--play"] if app == "0" else [],
-                    directory, game_root=inbox)
+                    directory, game_root=inbox, demo=demo)
     if folder:
         if not game_bundle.cleanup(data, program, inbox):
             print("Game files retained in private Home", flush=True)
@@ -398,7 +415,7 @@ def prepare_display(prefix):
             == hashlib.sha256(data).digest(), "Wine desktop service copy failed")
 
 
-def run_game(verb, program, args, directory, game_root=None):
+def run_game(verb, program, args, directory, game_root=None, demo=None):
     display = game_root is not None
     require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
     wait = verb == "waitforexitandrun"
@@ -459,7 +476,8 @@ def run_game(verb, program, args, directory, game_root=None):
         sys.path.insert(0, str(VALVE))
         sys.argv = [str(VALVE / "proton"), "runinprefix", program_nt, *args]
         try:
-            runpy.run_path(sys.argv[0], run_name="__main__")
+            with beacon_demo.channel(demo):
+                runpy.run_path(sys.argv[0], run_name="__main__")
         except SystemExit as result:
             code = result.code
         else:

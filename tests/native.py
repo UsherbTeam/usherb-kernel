@@ -19,7 +19,7 @@ MACHINE = ROOT / "build/native"
 @contextmanager
 def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False,
             system=None, credentials=None, first=True, as_user=False, negative=False, unplugged=False,
-            home_snapshot=False):
+            home_snapshot=False, desktop=None):
     # An explicit disk, registration or negative-login test must still
     # exercise its own original state. Never write the enrolled base.
     seed = os.getenv("USHERB_TEST_SEED")
@@ -44,6 +44,8 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
             path = base / "system.raw"
         if system and name == "Usherb":
             path, mode = system, "cache=writeback"
+        if desktop and name == "Desktop":
+            path = desktop
         if home and name == "Home":
             path, mode = home, "snapshot=on" if home_snapshot else "cache=writeback"
         args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
@@ -1748,16 +1750,21 @@ if __name__ == "__main__":
                                "D-Bus session stopped"):
                     if marker not in out.splitlines():
                         raise AssertionError(f"Missing Valve container result {marker}")
-        elif sys.argv[1:] == ["wine-folder"]:
-            from xdesktop import run_folder
+        elif sys.argv[1:] in (["wine-folder"], ["wine-play"], ["wine-session-folder"],
+                              ["wine-session-play"]):
+            from xdesktop import run_folder, run_play
+            mode = sys.argv[1]
             with session(as_user=True) as vm:
-                run_folder(vm)
-            (MACHINE.parent / "wine-folder-ok").touch()
-        elif sys.argv[1:] == ["wine-play"]:
-            from xdesktop import run_play
-            with session(as_user=True) as vm:
-                run_play(vm)
-            (MACHINE.parent / "wine-play-ok").touch()
+                method = "session" if mode.startswith("wine-session-") else "runinprefix"
+                vm.process.stdin.write(
+                    b"if test -s /usr/lib/usherb/wineboot/session-play.sha256; then "
+                    b"echo path=session; else echo path=runinprefix; fi\n")
+                vm.process.stdin.flush()
+                if "path=" + method not in vm.expect(b"tester@usherb:~$ ", timeout=60).splitlines():
+                    raise AssertionError("Unexpected Proton launcher selection")
+                (run_folder if mode.endswith("-folder") else run_play)(vm)
+            (MACHINE.parent / (mode + "-ok")).touch()
+            print("Wine visual input and exit verified", mode, method)
         elif sys.argv[1:] == ["wine-approval"]:
             with session(as_user=True) as vm:
                 vm.process.stdin.write(b"desktopuser --play-test; echo approval-rc=$?\n")

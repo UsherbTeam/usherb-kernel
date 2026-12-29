@@ -175,6 +175,19 @@ int main(int argc, char **argv)
         _exit(verify());
     }
     int result = child > 0 ? wait_for(child) : 1;
+    if (!result) {
+        /* Retain scanout exclusively in this parent. Start Xvfb via the
+         * ordinary desktop profile, with private GLVND only on its client. */
+        pid_t graphics = fork();
+        if (!graphics) {
+            close(fb);
+            char *const env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/", NULL};
+            char *const args[] = {"xsession", "--mesa-glx", NULL};
+            execve("/usr/bin/xsession", args, env);
+            _exit(126);
+        }
+        if (graphics < 0 || wait_for(graphics)) result = 12;
+    }
     close(fb);
     int residual = open(USHERB_3D_DEVICE, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (residual >= 0) {
@@ -189,9 +202,11 @@ int main(int argc, char **argv)
     }
     if (result) {
         fprintf(stderr, "Mesa SVGA report failed at %s\n",
-                result == 10 ? "GLES2" : result == 11 ? "OpenGL" : "isolation");
+                result == 10 ? "GLES2" : result == 11 ? "OpenGL" :
+                result == 12 ? "GLX X11" : "isolation");
         return 1;
     }
+    puts("Mesa SVGA GLX direct window presentation OK");
     puts("Mesa SVGA OpenGL and GLES2 readback OK, twelve distinct device fences");
     return 0;
 }

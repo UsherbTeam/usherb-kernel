@@ -31,7 +31,17 @@ gcc -O2 -Wall -Wextra tests/svga_gl.c -lm -o build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest --icon build/steam.png
 xflags=()
 if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 ]]; then xflags+=(-DNATIVE_DIAGNOSTICS); fi
-gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/steam-probe.c -o build/steam-probe -lssl -lcrypto -larchive
+build_steam_launcher() {
+    local output=$1
+    shift
+    gcc -O2 -Wall -Wextra -fno-pie -no-pie "$@" examples/steam-probe.c -o "$output" -lssl -lcrypto -larchive
+    sha256sum "$output"
+}
+build_steam_launcher build/steam-probe "${xflags[@]}"
+if [[ ${USHERB_VERIFY_STEAM_LAUNCHER:-0} == 1 ]]; then
+    [[ ${NATIVE_DIAGNOSTICS:-0} == 1 ]]
+    build_steam_launcher build/steam-probe-release
+fi
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 if [[ ${USHERB_SLR4_TEST:-0} == 1 ]]; then
   gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_game_home.c -o build/slr4-home
@@ -124,12 +134,18 @@ g++ -std=c++17 -fPIC -no-pie -O2 tests/kpty.cpp -o build/kptytest \
 mkdir -p build/en_US.utf8
 localedef --no-archive -i en_US -f UTF-8 build/en_US.utf8
 if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
+    # Ship the same graphics stack that exercises Win32 input and X11
+    # presentation in CI. The optional prefix diagnostics stay separate.
+    export USHERB_WINE_GDI=${USHERB_WINE_GDI:-1}
+    if [[ $USHERB_WINE_GDI == 1 ]]; then
+        export USHERB_WINE_3D=${USHERB_WINE_3D:-d3d9}
+    fi
     export USHERB_MESA_SVGA=${USHERB_MESA_SVGA:-1}
     if [[ $USHERB_MESA_SVGA == 1 ]]; then
         # Always build this revision. A model binary must never reach the VM.
         timeout 15m bash host/mesa_svga.sh
     fi
-    timeout 18m bash host/valve_wineserver.sh
+    timeout 24m bash host/valve_wineserver.sh
 fi
 python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img

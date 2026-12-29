@@ -95,6 +95,7 @@ static Display *start_display(pid_t *server, int glx)
 #include "wine_frames.h"
 
 #include "beacon_svga.h"
+#include "beacon_demo.h"
 
 /* A fresh prefix has no installed Windows files. win32u opens this
  * service by its full system32 name. Use only our immutable Wine build. */
@@ -213,7 +214,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
             const char *expected = modes[mode].expected;
             if (mode == PLAY && WIFEXITED(status) && WEXITSTATUS(status) == 105) {
                 code = 105;
-                expected = GDI_OK "Beacon Lights Win32 closed\r\n";
+                expected = BEACON_CLOSED;
             }
             char buf[192];
             int flags = fcntl(output[0], F_GETFL);
@@ -309,14 +310,15 @@ static int finish(const char *scratch)
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
+    if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
+        getgid() != DESKTOP_UID || getegid() != DESKTOP_UID) return 1;
+    if (!strcmp(argv[1], "--serve-demo")) return demo_service();
     enum mode mode;
     for (mode = MEMORY; mode < MODE_COUNT; ++mode)
         if (!strcmp(argv[1], modes[mode].verb)) break;
     if (mode == MODE_COUNT) return 2;
     int window = mode != MEMORY;
     int graphics = mode == WGL || mode == D3D9;
-    if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
-        getgid() != DESKTOP_UID || getegid() != DESKTOP_UID) return 1;
     char auth_env[X_AUTH_ENV_SIZE];
     if (mode == PLAY) {
         /* xsession owns this authenticated display, its input and its

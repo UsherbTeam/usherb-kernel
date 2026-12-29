@@ -92,8 +92,15 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
     return 0;
 }
 
-static void client(void)
+enum exchange_case { DIRECT, SAMPLE, ESCAPE, EARLY_WIN };
+
+static void client(enum exchange_case scenario)
 {
+    if (scenario != DIRECT) {
+        char ready;
+        beacon_read(&ready, 1);
+        assert(ready == 'R');
+    }
     Display *d = XOpenDisplay(NULL);
     assert(d && !device_frames);
     int screen = DefaultScreen(d);
@@ -107,7 +114,8 @@ static void client(void)
                                  ZPixmap, 0, calloc(640 * 384, 4), 640, 384, 32, 0);
     assert(image && image->data && image->bytes_per_line == 640 * 4);
     static DWORD dib[BEACON_WIDTH * BEACON_HEIGHT];
-    for (unsigned turn = 0; turn < 3; ++turn) {
+    unsigned turns = scenario == ESCAPE ? 1 : scenario == EARLY_WIN ? 2 : 3;
+    for (unsigned turn = 0; turn < turns; ++turn) {
         beacon_receive(turn, dib);
         assert(last_fence == turn + 1);
         for (int y = 0; y < 384; ++y)
@@ -119,9 +127,9 @@ static void client(void)
         beacon_event(turn * 2 + 1);
     }
     beacon_event(BEACON_END);
-    const char transcript[] = GDI_OK WIN_OK;
-    assert(write(handles[STD_OUTPUT_HANDLE], transcript, sizeof transcript - 1) ==
-           (ssize_t)sizeof transcript - 1);
+    const char *transcript = scenario == ESCAPE ? BEACON_CLOSED : GDI_OK WIN_OK;
+    assert(write(handles[STD_OUTPUT_HANDLE], transcript, strlen(transcript)) ==
+           (ssize_t)strlen(transcript));
     XDestroyImage(image);
     XCloseDisplay(d);
     _exit(0);
@@ -142,6 +150,54 @@ static void bad_request(int tag, int phase, int length)
     close(in[0]);
 }
 
+static void exchange(enum exchange_case scenario)
+{
+    sequence = 0;
+    int input[2], output[2];
+    assert(!pipe(input) && !pipe(output));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(input[1]);
+        close(output[0]);
+        handles[STD_INPUT_HANDLE] = input[0];
+        handles[STD_OUTPUT_HANDLE] = output[1];
+        client(scenario);
+    }
+    close(input[0]);
+    close(output[1]);
+    Display *d = XOpenDisplay(NULL);
+    assert(d);
+    if (scenario == DIRECT) {
+        uint32_t fence = 0;
+        assert(beacon_serve(d, MOCK_FD, output[0], input[1], &fence) == 3 && fence == 3);
+    } else {
+        int expected = scenario == ESCAPE ? 105 : scenario == EARLY_WIN ? 1 : 0;
+        assert(demo_serve(d, MOCK_FD, output[0], input[1]) == expected);
+    }
+    close(input[1]);
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    char transcript[192] = {0};
+    if (scenario == DIRECT) {
+        assert(read(output[0], transcript, sizeof transcript) == (ssize_t)strlen(GDI_OK WIN_OK));
+        assert(!strcmp(transcript, GDI_OK WIN_OK));
+    }
+    assert(read(output[0], transcript, sizeof transcript) == 0);
+    close(output[0]);
+    XCloseDisplay(d);
+}
+
+static void check_result(const char *text, int expected)
+{
+    int p[2];
+    assert(!pipe(p));
+    assert(write(p[1], text, strlen(text)) == (ssize_t)strlen(text));
+    close(p[1]);
+    assert(demo_result(p[0], 3) == expected);
+    close(p[0]);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -157,31 +213,16 @@ int main(void)
     bad_request(0x1e, 1, 4);
     bad_request(0x1e, BEACON_END, 4);
 
-    int input[2], output[2];
-    assert(!pipe(input) && !pipe(output));
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (!pid) {
-        close(input[1]);
-        close(output[0]);
-        handles[STD_INPUT_HANDLE] = input[0];
-        handles[STD_OUTPUT_HANDLE] = output[1];
-        client();
-    }
-    close(input[0]);
-    close(output[1]);
-    Display *d = XOpenDisplay(NULL);
-    assert(d);
-    uint32_t fence = 0;
-    assert(beacon_serve(d, MOCK_FD, output[0], input[1], &fence) == 3 && fence == 3);
-    close(input[1]);
-    int status;
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    char transcript[192] = {0};
-    assert(read(output[0], transcript, sizeof transcript) == (ssize_t)strlen(GDI_OK WIN_OK));
-    assert(!strcmp(transcript, GDI_OK WIN_OK));
-    close(output[0]);
-    XCloseDisplay(d);
+    exchange(DIRECT);
+    exchange(SAMPLE);
+    exchange(ESCAPE);
+    exchange(EARLY_WIN);
+    check_result("", 1);
+    check_result(GDI_OK, 1);
+    check_result(GDI_OK WIN_OK "x", 1);
+    check_result(BEACON_CLOSED "x", 1);
+    check_result(BEACON_CLOSED, 105);
+    check_result(GDI_OK WIN_OK, 0);
     puts("Beacon Lights mock ioctl, IPC and X11 checks OK");
     return 0;
 }

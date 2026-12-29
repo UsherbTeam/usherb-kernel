@@ -32,7 +32,7 @@ def release_image(work):
     if elf.read_bytes() == (ROOT / "build/usherb.elf").read_bytes():
         raise AssertionError("Expected distinct diagnostic and production kernels")
     print("Steam release kernel SHA256", hashlib.sha256(elf.read_bytes()).hexdigest(), flush=True)
-    # Reuse the exact test packages (YDE) and Desktop disk (xsession).
+    # Keep the two guest display observers in YDE and xsession.
     # All disk writes including the local account are private to the test.
     iso = work / "iso"
     shutil.copytree(ROOT / "build/iso", iso)
@@ -53,7 +53,13 @@ def release_image(work):
 def check(session, home, presented, close_client):
     from xdesktop import launch
     system = release_image(Path.cwd() / "release-test")
-    with session(home, system=system, nat=True, video="vmware", as_user=True, prefer_kvm=True) as vm:
+    desktop = None
+    if os.getenv("USHERB_VERIFY_STEAM_LAUNCHER") == "1":
+        desktop = ROOT / "build/desktop-release.img"
+        if not desktop.is_file():
+            raise AssertionError("Missing second Desktop disk with production launcher")
+    with session(home, system=system, desktop=desktop, nat=True, video="vmware",
+                 as_user=True, prefer_kvm=True) as vm:
         log, _, _ = launch(vm, 4)
         start = time.monotonic()
         limit = start + 420
@@ -77,6 +83,14 @@ def check(session, home, presented, close_client):
                 log.extend(data)
         if Path("trace.bin").stat().st_size:
             raise AssertionError("Unexpected kernel diagnostics on release boot")
+        if b"Steam unprivileged dual-ABI filter active" not in log:
+            raise AssertionError("Missing Steam syscall policy confirmation on release kernel")
+        if desktop is not None:
+            if (b"Steam production launcher: private client streams" not in log or
+                    any(marker in log for marker in (b"Steam PE64 diagnostic", b"Steam Client launched with:",
+                                                     b"WaitingForCredentials", b"steamwebhelper.sh["))):
+                raise AssertionError("Unexpected client diagnostics with the production launcher")
+            print("Steam production launcher, syscall filter and private client streams OK", flush=True)
         if os.environ.get("USHERB_WINE_TEST") == "1" and b"Steam PE64 descriptor verified" not in log:
             raise AssertionError("Compatibility tool registration missing on the release kernel")
         if not (b"Steam updated client reused from Home, SHA256 OK" in log and

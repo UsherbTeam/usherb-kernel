@@ -4,6 +4,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -80,10 +81,10 @@ def wait_server(env, identity):
         time.sleep(0.02)
 
 
-def copy_program(source, system32):
+def copy_program(source, directory, *, name=None):
     # The read-only source was SHA-256 checked when packaging the image.
     # Check the copy before handing the prefix to any Wine process.
-    target = system32 / source.name
+    target = directory / (name or source.name)
     data = source.read_bytes()
     with target.open("xb") as f:
         f.write(data)
@@ -111,21 +112,23 @@ def prepare_prefix(scratch, mode):
     (devices / "c:").symlink_to("../drive_c")
     if mode != "--preloader":
         # Wine always starts wineboot --init, even for Session.run.
-        # Both tests need a complete private loader for Win64 children.
+        # The bootstrap and helper tests use a private loader for Win64 children.
         for name in ("wine64", "wine64-preloader"):
             require((BOOT / "i386-unix" / name).is_file(), f"Missing Win64 child loader {name}")
         (system32.parent / "temp").mkdir(mode=0o700)
         for name in ("wineboot.exe", "rundll32.exe", "services.exe"):
             copy_program(BOOT / WINDOWS / name, system32)
-        if mode in ("--helper", "--session-beacon"):
+        if mode in ("--helper", "--session-beacon", "--session-lights"):
             copy_program(BOOT / WINDOWS / "steam.exe", system32)
+        if mode == "--session-lights":
+            copy_program(SYSTEM / WINDOWS / "explorer.exe", system32)
         if mode == "--helper":
             copy_program(BASE / "apps/child.exe", system32)
     check_layout(prefix)
     return prefix
 
 
-def run_helper(scratch, prefix, beacon):
+def run_helper(scratch, prefix, mode, lights=None):
     """Run Session.run, its preloader, Valve steam.exe and one fixed child.
 
     No SteamAppId, account, Steam client data, launch arguments from outside
@@ -135,25 +138,40 @@ def run_helper(scratch, prefix, beacon):
     proton = environment(scratch, True)
     env = proton.g_session.env
     env.update(WINEBOOTSTRAPMODE="1", WINEDEBUG=env["WINEDEBUG"] + ",trace+steam")
+    cwd = prefix / "drive_c"
+    if mode == "--session-lights":
+        # No paths, launch arguments or environment settings come from the
+        # payload. The board and save drive were verified before this call.
+        folder, auth, profile = lights
+        env.update(profile)
+        env.update(DISPLAY=":7", XAUTHORITY=auth, XMODIFIERS="@im=local",
+                   GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="1", LIBGL_ALWAYS_SOFTWARE="1",
+                   MESA_SHADER_CACHE_DISABLE="true", WINEDEBUG="-all")
+        cwd = scratch / "game"
+        args = [r"G:\bin\board.exe"] if folder else [r"G:\game.exe", "--play"]
+        require(proton.g_proton.host_pe_arch == WINDOWS and not proton.g_session.cmdlineappend
+                and not proton.g_session.remote_debug_cmd, "Unexpected Valve launch options")
+    elif mode == "--session-beacon":
+        args = [nt(SYSTEM / WINDOWS / "beacon.exe")]
+    else:
+        require(mode == "--helper", "Unknown Valve helper test")
+        args = [r"C:\windows\system32\child.exe", "board one", "", "Маяк"]
     # Use the private distribution tree instead of modifying the system
     # layout or invoking the customer's client. Preserve Session.run itself.
     proton.g_proton.lib_dir = str(BOOT.parent)
     old_cwd, argv = os.getcwd(), sys.argv
     try:
-        os.chdir(prefix / "drive_c")
-        # The tool already verified Beacon Run against its SHA-256 allowlist.
-        # Always open that immutable executable, never an app in the prefix.
-        args = ([nt(SYSTEM / WINDOWS / "beacon.exe")] if beacon else
-                [r"C:\windows\system32\child.exe", "board one", "", "Маяк"])
+        os.chdir(cwd)
         sys.argv = [str(PROTON / "proton"), "waitforexitandrun", *args]
         wait_server(env, identity)
         rc = proton.g_session.run()
-        print("Valve Proton Session.run child status", rc, file=sys.stderr, flush=True)
+        if lights is None:
+            print("Valve Proton Session.run child status", rc, file=sys.stderr, flush=True)
         wait_server(env, identity)
     finally:
         sys.argv = argv
         os.chdir(old_cwd)
-    if beacon:
+    if mode != "--helper":
         require(isinstance(rc, int) and 0 <= rc <= 255, "Unexpected Valve helper status")
         return rc
     result = prefix / "drive_c/child-result.dat"
@@ -206,7 +224,7 @@ def check(scratch, prefix, boot):
     sys.stdout.flush()
 
 
-def run_private(mode):
+def run_private(mode, lights=None):
     require(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1000 and
             TMP.samefile("/tmp") and HOME.is_dir() and not os.path.lexists("/home/steam") and
             not os.path.lexists("/home/guest"), "Expected the private game profile")
@@ -217,8 +235,10 @@ def run_private(mode):
             "Unexpected scratch directory")
     try:
         prefix = prepare_prefix(scratch, mode)
-        if mode in ("--helper", "--session-beacon"):
-            code = run_helper(scratch, prefix, mode == "--session-beacon")
+        if mode == "--session-lights":
+            code = run_lights(scratch, prefix, *lights)
+        elif mode in ("--helper", "--session-beacon"):
+            code = run_helper(scratch, prefix, mode)
         else:
             check(scratch, prefix, mode == "--prefix")
             code = 0
@@ -246,6 +266,11 @@ def beacon_session():
             "Expected the packaged compatibility tool")
     require(all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1)),
             "Expected private Beacon Run pipes")
+    verify_valve()
+    return run_private("--session-beacon")
+
+
+def verify_valve():
     # git hash-object identities from ValveSoftware/Proton at e78e1232.
     for name, expected in (("proton", "268d6e0039278633fc4aaee3c230643743203fcb"),
                            ("filelock.py", "4c981672bc5b97bfff0ddb8aad9402c61c39d1bf")):
@@ -256,7 +281,102 @@ def beacon_session():
         data = path.read_bytes()
         header = f"blob {len(data)}\0".encode("ascii")
         require(hashlib.sha1(header + data).hexdigest() == expected, f"Unexpected Valve {name}")
-    return run_private("--session-beacon")
+
+
+def run_lights(scratch, prefix, directory, board, auth):
+    """Run exactly one of the packaged graphical fixtures on xsession's :7."""
+    tool = sys.modules["__main__"]
+    game = scratch / "game"
+    game.mkdir(mode=0o700)
+    devices = prefix / "dosdevices"
+    (devices / "g:").symlink_to(game)
+    profile = {}
+    folder = board is not None
+    if folder:
+        binary = game / "bin"
+        binary.mkdir(mode=0o700)
+        copy_program(SYSTEM / WINDOWS / "folder.exe", binary, name="board.exe")
+        with (binary / "board.bin").open("xb") as stream:
+            stream.write(board)
+        profile = tool.save_drive(directory, devices)
+        saved = directory / "saves/Player/Saved Games"
+        path = saved / "board.sav"
+        if board == b"LOAD v1":
+            require(tool.read_regular(path, 6, private=True) == b"WIN3/3", "Missing prior save")
+        else:
+            require(not os.path.lexists(path), "Refusing to overwrite an existing save")
+    else:
+        copy_program(SYSTEM / WINDOWS / "gdi.exe", game, name="game.exe")
+
+    # The viewer deliberately discards game output. Verify the PE's own
+    # completion records here, without forwarding text to the desktop.
+    expected = (b"Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n"
+                b"Beacon Lights Win32 three clicks OK\r\n")
+    with (scratch / "stdout").open("x+b", buffering=0) as capture:
+        previous = os.dup(1)
+        try:
+            os.dup2(capture.fileno(), 1)
+            rc = run_helper(scratch, prefix, "--session-lights", (folder, auth, profile))
+        finally:
+            os.dup2(previous, 1)
+            os.close(previous)
+        capture.seek(0)
+        require(rc == (0 if folder else 89) and capture.read(len(expected) + 1) == expected,
+                "Valve graphical child did not complete")
+    require((devices / "g:").readlink() == game, "Unexpected game drive")
+    if folder:
+        require((devices / "s:").readlink() == directory / "saves" and
+                tool.owned_dir(saved) == saved and tool.read_regular(path, 6, private=True) == b"WIN3/3",
+                "The Win32 board did not preserve its private save")
+    return 0
+
+
+def lights_session(data):
+    """Entry only from the tool's verified, sealed, offline play-window handoff."""
+    tool = sys.modules["__main__"]
+    launcher = "/usr/share/usherb/proton_steam.py"
+    require(Path(__file__) == BASE / "test.py" and tool.__file__ == launcher and
+            sys.flags.isolated and sys.flags.no_site and tool.GAME and
+            sys.argv in ([launcher, "--play-window", "0"], [launcher, "--play-window", "4294967294"]),
+            "Expected the diagnostic Steam Play viewer")
+    auth = os.environ.get("XAUTHORITY", "")
+    require(os.environ.get("DISPLAY") == ":7" and
+            re.fullmatch(r"/run/user/1000/\.Xauthority-[0-9a-f]{32}", auth) and
+            not any(key in os.environ for key in ("SteamAppId", "SteamGameId", "DBUS_SESSION_BUS_ADDRESS")),
+            "Missing private game display")
+    verify_valve()
+    # This file is present only on images explicitly built for the GUI
+    # diagnostic. The authenticated X server and sealed fd were checked by
+    # the static tool before starting the isolated Python interpreter.
+    manifest = BASE / "session-play.sha256"
+    files = (SYSTEM / WINDOWS / "gdi.exe", SYSTEM / WINDOWS / "folder.exe",
+             BOOT / WINDOWS / "steam.exe", SYSTEM / WINDOWS / "explorer.exe")
+    for path in (manifest, *files):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o222,
+                "Expected read-only diagnostic files")
+    hashes = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in files)
+    require(manifest.read_bytes() == hashes.encode("ascii"), "Unexpected Wine diagnostic binary")
+
+    # Never extract caller-controlled names. Only one fixed PE and the two
+    # seven-byte states of the synthetic board are admitted. Copy the
+    # executable from the verified system volume even after an exact match.
+    app = sys.argv[2]
+    board = None
+    if app == "0":
+        require(data == files[0].read_bytes(), "Unexpected Beacon Lights image")
+    else:
+        require(len(data) <= files[1].stat().st_size + 4096, "Unexpected board bundle size")
+        records = tool.game_bundle._inspect(data)
+        require([(parts, folder) for parts, folder, _ in records] ==
+                [(("bin", "board.exe"), False), (("bin",), True), (("bin", "board.bin"), False)]
+                and records[0][2] == files[1].read_bytes()
+                and records[2][2] in (b"L R L 3", b"LOAD v1"), "Unexpected bundled board")
+        board = bytes(records[2][2])
+    directory = tool.owned_dir(tool.COMPAT / app / "usherb-pe64", create=True)
+    require(not directory.lstat().st_mode & 0o077, "Expected private diagnostic compatdata")
+    with tool.session_lock(directory, True):
+        return run_private("--session-lights", (directory, board, auth))
 
 
 def main():

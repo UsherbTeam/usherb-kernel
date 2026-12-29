@@ -323,6 +323,8 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
     };
 #ifdef NATIVE_DIAGNOSTICS
     struct steam_tool_watch tool_watch = steam_tool_watch_start(!bootstrap);
+#else
+    puts("Steam production launcher: private client streams");
 #endif
     pid_t parent = getpid(), pid = fork();
     CHECK(pid >= 0);

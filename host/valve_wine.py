@@ -159,6 +159,8 @@ def add_runtime(volume, root):
                 # Never add an alternate steam.exe to a game or the client.
                 add_pe("steam.exe", private + "x86_64-windows/steam.exe")
                 add_pe("child.exe", probe + "apps/child.exe")
+                if "session-play.sha256" in expected:
+                    add("session-play.sha256", probe + "session-play.sha256")
                 for name in sorted(expected):
                     dest = private + "x86_64-windows/" + name
                     if name.endswith(".dll") and name not in windows and dest not in files:

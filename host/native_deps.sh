@@ -56,7 +56,9 @@ bash host/ci_apt_install.sh \
 if [[ ${GITHUB_JOB:-native} == native ]]; then
   bash host/ci_apt_install.sh build-essential ninja-build pkg-config python3-mako python3-yaml \
     python3-packaging python3-ply glslang-tools libglvnd-dev libdrm-dev libexpat1-dev \
-    zlib1g-dev libzstd-dev libudev-dev libunwind-dev
+    zlib1g-dev libzstd-dev libudev-dev libunwind-dev xauth libxxf86vm-dev libx11-xcb-dev \
+    libxcb-glx0-dev libxcb-shm0-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-present-dev \
+    libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev libxcb-randr0-dev
 fi
 test -x /usr/lib/firefox/firefox
 dpkg-query -W firefox kate dolphin konsole

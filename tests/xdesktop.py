@@ -294,10 +294,11 @@ def _play_board(vm, sample, *, folder=False):
 
     def board(frame, step):
         # The PE draws a 640x384 board centered on an 800x600 private screen.
-        # Sample left of each diamond center to avoid the pointer hotspot.
+        # Six logical pixels left is inside both the GDI diamond and the
+        # SVGA flat center, and outside the pointer hotspot.
         return (controls(frame, (left, top), True) and crop(frame, 4, 80, 16, 512) == wall
                 and pixel(frame, left + 118, top + 156) == 0x0d1b32 and
-                all(pixel(frame, left + x - 24, top + 300) ==
+                all(pixel(frame, left + x - 12, top + 300) ==
                     (0xffb938 if i < step else 0x49dcca if i == step else 0x243756)
                     for i, x in enumerate(lamps)))
 

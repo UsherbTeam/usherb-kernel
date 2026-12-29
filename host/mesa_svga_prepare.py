@@ -72,6 +72,35 @@ def main(source):
       break;
    }
    case DRI_SCREEN_DRI3:""")
+    # Reuse Mesa's XImage GLX transport. The loader name SWRAST here
+    # chooses XPutImage. The only pipe screen remains Gallium SVGA.
+    glx = source / "src/glx"
+    edit(dri / "dri_util.c", "   case DRI_SCREEN_SWRAST:\n"
+         "      pscreen = drisw_init_screen(screen, driver_name_is_inferred);\n      break;", "")
+    edit(dri / "dri_util.c", "   case DRI_SCREEN_USHERB: {",
+         "   case DRI_SCREEN_SWRAST:\n   case DRI_SCREEN_USHERB: {")
+    replace_block(glx / "glxext.c", "   if (glx_direct && glx_accel)\n"
+                  "      dpyPriv->has_multibuffer", "#endif /* GLX_USE_DRM */\n   if (glx_direct)", """
+   /* Explicit private vendor. No selection of host DRM, Zink, indirect
+    * rendering, or a software rasterizer when the device is absent. */
+   (void)kopper;
+   if (!glx_direct || !glx_accel || env)
+      goto init_fail;
+""")
+    edit(glx / "glxext.c", "         psc = indirect_create_screen(i, priv);",
+         "         /* No indirect fallback for this private transport. */")
+    edit(glx / "glxext.c", "   if (zink && !screen_count)", "   if (!screen_count)")
+    edit(glx / "drisw_glx.c", 'glx_driver && !kopper_disable ? "zink" : "swrast";',
+         'glx_driver && !kopper_disable ? "zink" : "usherb_svga";')
+    edit(glx / "drisw_glx.c", "   ximage = pdp->ximage;\n   ximage->bytes_per_line = stride ?",
+         """   ximage = pdp->ximage;
+   if (ximage->bits_per_pixel != 32 || ximage->byte_order != LSBFirst ||
+       (pdp->xDepth != 24 && pdp->xDepth != 32))
+      return;
+   ximage->bytes_per_line = stride ?""")
+    edit(dri / "drisw.c",
+         "   screen->base.screen->flush_frontbuffer(screen->base.screen, pipe, ptex, 0, 0, drawable, nrects, sub_box);",
+         (root / "mesa/usherb_ximage.inc").read_text(encoding="utf-8").rstrip())
     edit(svga / "meson.build", "  'svga_cmd.c',",
          "  'usherb_winsys.c',\n  'svga_cmd.c',")
     # Initialize both shader output and framebuffer limits before the

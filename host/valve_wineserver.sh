@@ -16,6 +16,8 @@ readonly render=${USHERB_WINE_3D:-0}
 [[ $render == 0 || ( $gdi == 1 && ( $render == wgl || $render == d3d9 ) ) ]]
 readonly boot=${USHERB_WINE_BOOT:-0}
 [[ $boot == 0 || $boot == preloader || ( $boot == prefix && $gdi == 1 ) ]]
+readonly session_play=${USHERB_WINE_SESSION_PLAY:-0}
+[[ $session_play == 0 || ( $session_play == 1 && $boot == prefix ) ]]
 readonly here="$PWD"
 readonly target="$here/build/valve-wine"
 readonly sources="$here/build/valve-wine-source.tar.gz"
@@ -116,7 +118,7 @@ Build script: host/valve_wineserver.sh
 EOF
 
 if [[ $gdi == 1 ]]; then
-    echo 'Diagnostic build: USHERB_WINE_GDI=1, Wine GDI and X11 components for Beacon Lights.' >>result/SOURCE
+    echo 'USHERB_WINE_GDI=1, Wine GDI and X11 for isolated Windows games.' >>result/SOURCE
     echo "Graphics: USHERB_WINE_3D=$render (0, wgl, or d3d9 with WineD3D)" >>result/SOURCE
 fi
 
@@ -172,9 +174,9 @@ fi
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
 cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py,wine_pe_deps.py} source/host/
 cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_3d.c,valve_wine_gdi.c,wine_frames.h,wine_reference.py,wine_reference.c,proton_tool.py} source/tests/
-cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c} source/tests/
+cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c,beacon_demo.h,beacon_demo.py} source/tests/
 cp "$here/fb3d.h" source/
-cp "$here/examples/"{proton_entry.c,session_filter.h,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h} source/examples/
+cp "$here/examples/"{proton_entry.c,session_filter.h,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h,game_window.h,beacon_demo.py} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 if [[ $boot != 0 ]]; then
     cp "$here/tests/"{valve_wine_boot.c,wine_boot.py,wine_prefix.c,wine_prefix.inf,wine_child.c} source/tests/
@@ -375,6 +377,10 @@ gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -fno-pie -no-pie -Wl,--build-id=none \
     "$here/examples/proton_entry.c" -o ../result/steamproton
 cd ../result
+if [[ $session_play == 1 ]]; then
+    sha256sum gdi.exe folder.exe steam.exe explorer.exe > session-play.sha256
+    extra+=(session-play.sha256)
+fi
 sha256sum wine wineserver winepetest wineservertest steamproton ntdll.so *.dll *.nls *.exe "${extra[@]}" >> SOURCE
 cat SOURCE
 mkdir -p "$target"
@@ -395,7 +401,9 @@ if [[ $boot == prefix ]]; then
     for name in "${boot_unix[@]}"; do install -m 0755 "$name.so" "$target/"; done
     install -m 0644 wine.inf "$target/"
 fi
+if [[ $session_play == 1 ]]; then install -m 0644 session-play.sha256 "$target/"; fi
 install -m 0644 ../source.tar.gz "$sources"
 cd "$here"
 python3 -I -B tests/steam_library.py
+python3 -I -B tests/beacon_demo.py
 python3 -B tests/proton_tool.py

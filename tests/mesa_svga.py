@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Load only this vendor through GLVND. Headless, no DRM, X11 or swrast."""
+"""Load only this vendor through GLVND. Test EGL and GLX separately. No DRM."""
 from pathlib import Path
 import json
 import os
@@ -63,6 +63,33 @@ def main(build, tests):
             check(exe, mode, 1, "rejected submission or fence", int(mode == "stale"))
         check(exe, "corrupt", 1, "rejected incomplete readback")
         check(exe, "wrong-color", 1, "bad pixel", 1)
+
+    # Xvfb supplies a regular X11 GLX extension for the client. Never set
+    # private client vendor variables on Xvfb itself or on any system path.
+    private = build / "private-glx"
+    private.mkdir()
+    (private / "libGLX_usherb_svga.so.0").symlink_to(
+        build / "src/glx/libGLX_usherb_svga.so.0.0.0")
+    for mode in ("valid", "absent", "software"):
+        opts = ["LIBGL_ALWAYS_SOFTWARE=1"] if mode == "software" else []
+        cmd = ["xvfb-run", "-a", "-s",
+               "-screen 0 800x600x24 -noreset +extension GLX +extension RANDR +extension RENDER",
+               "/usr/bin/env", "__GLX_VENDOR_LIBRARY_NAME=usherb_svga",
+               "LD_LIBRARY_PATH=" + str(private) + ":" + base["LD_LIBRARY_PATH"],
+               "MESA_SHADER_CACHE_DISABLE=true", "mesa_glthread=false",
+               "USHERB_MESA_TEST=" + mode, *opts, str(build.parent / "mesa-svga-glx"), "--verify"]
+        p = sp.run(cmd, env={k: base[k] for k in ("PATH", "LC_ALL", "HOME")},
+                   stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=40)
+        print(f"Testing private GLX {mode} exited {p.returncode}\n{p.stdout}", flush=True)
+        valid = mode == "valid"
+        fences = re.findall(r"Usherb Mesa model submit triangles=(\d+) fence=(\d+)", p.stdout)
+        if (p.returncode != (0 if valid else 1) or
+                ("Private GLX host model two X11 swaps OK" in p.stdout) != valid or
+                (not valid and "Private GLX check failed at " not in p.stdout) or
+                fences != ([("1", "1"), ("1", "2")] if valid else []) or
+                any(s in p.stdout.lower() for s in ("llvmpipe", "softpipe", "swrast",
+                                                      "mesa device submit"))):
+            raise RuntimeError(f"Unexpected private GLX {mode} result")
 
     # Exercise the actual guest binaries with no device, including
     # dynamic SONAME resolution, without ever touching host hardware.
