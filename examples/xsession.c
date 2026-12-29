@@ -29,6 +29,7 @@
 #include "steam_status.h"
 #include "x_authority.h"
 #include "game_window.h"
+#include "session_filter.h"
 
 /* A bridged display owns one desktop. Describe its usable client area
  * in EWMH coordinates so clients can place transient windows even without
@@ -707,6 +708,8 @@ static void isolated_game(enum game_mode game, int input_fd, int x_fd, long appi
         getenv(PLAY_TICKET_ENV) || getenv("DBUS_SESSION_BUS_ADDRESS") || !access(STEAM_HOME, F_OK) ||
         !access(DESKTOP_HOME, F_OK) || x_authority_environment(env) ||
         strcmp(env + sizeof X_AUTH_KEY - 1, auth_path)) _exit(125);
+    /* PLAY_GAME applies the same filter in its static PE64 launcher. */
+    if (game != PLAY_GAME && session_filter()) _exit(125);
     fputs("X11 isolated game handoff OK\n", stderr);
     if (game == PLAY_GAME) {
         char number[32];

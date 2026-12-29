@@ -21,6 +21,7 @@
 #include "guest_network.h"
 #include "steam_status.h"
 #include "steam_install.h"
+#include "session_filter.h"
 #include "../desktop.h"
 #include "session_bus.h"
 #include "x_authority.h"
@@ -426,6 +427,8 @@ int main(int argc, char **argv)
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
           getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
     CHECK(syscall(USHERB_IS_STEAM) == 1);
+    CHECK(!session_filter());
+    puts("Steam unprivileged dual-ABI filter active");
     umask(0077);
     char path[1024], digest[65], elf_digest[65];
     size_t size, elf_size;

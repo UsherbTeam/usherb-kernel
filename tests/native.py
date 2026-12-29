@@ -91,6 +91,7 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
                           if ev[1] in (56, 59, 322, 435)][-30:])
                     print("Late resource failures", [ev for ev in later if ev[2] < 0][-30:])
                 from collections import Counter
+                filter_summary(events)
                 if hasattr(vm, "fault_pid"):
                     print("Faulting thread tail", [e[1:] for e in events if e[0] == vm.fault_pid][-60:])
                 print("mmap ENOMEM (pid, requested MiB, low 16 bits)",
@@ -286,9 +287,20 @@ def steam_start_count(data):
     return len(re.findall(rb"Steam Client launched with:[^\r\n]*/steamrt64/steam(?:['\"\s]|$)", data))
 
 
+def filter_summary(events):
+    from collections import Counter
+    installs = [(pid, opt & 1023, rc, opt >> 10) for pid, nr, rc, opt in events if nr == 0x7f24]
+    if installs:
+        print("Guest filter setup (pid, operation, status, depth)", installs[-36:])
+        print("Guest filter results (syscall, action class)", Counter(
+            (opt, rc & 0xffff) for _, nr, rc, opt in events if nr == 0x7f23).most_common(20))
+
+
 def runtime_abi(events):
+
     """Only numeric kernel ABI fields. Do not print paths, pointers or argv."""
     from collections import Counter
+    filter_summary(events)
     print("SteamRT sandbox (pid, syscall, user/pid/net/fs/vfork bits or option, errno, child)",
           [(p, opt & 1023, opt >> 10, -rc,
             events[i+1][3] if i+1 < len(events) and events[i+1][:2] == (p, 0x7f09) else 0)
@@ -932,6 +944,9 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
                 print("Steam stage X11 failed request opcode", int(m[1]))
             elif msg := steam_issue(line.decode("ascii", "replace")):
                 print("Steam stage", msg)
+        if b"Steam unprivileged dual-ABI filter active" not in log:
+            raise AssertionError("Steam launched without confirming its syscall policy")
+        print("Steam no-new-privileges and dual-ABI seccomp policy confirmed")
         if os.environ.get("USHERB_WINE_TEST") == "1":
             if b"Steam PE64 descriptor verified" not in log:
                 raise AssertionError("Steam did not verify the installed compatibility tool")
@@ -1886,8 +1901,11 @@ if __name__ == "__main__":
                     raise AssertionError("Steam bootstrap recovery was not exercised")
                 vm.run("desktopuser /usr/bin/ptytest", "PTY guest ABI passed", timeout=40)
                 vm.run("desktopuser /usr/bin/kptytest --no-utmp", "kptytest OK", timeout=75)
-                vm.run("desktopuser /usr/bin/filter64", "guest seccomp 64 fork exec args TSYNC SIGSYS OK", timeout=60)
+                probe = vm.run("desktopuser /usr/bin/filter64", "guest seccomp 64 fork exec args TSYNC SIGSYS OK", timeout=60)
+                if "guest seccomp Linux libseccomp and SIGSYS context OK" not in probe.splitlines():
+                    raise AssertionError("Missing signal and libseccomp checks")
                 vm.run("desktopuser --lib32 /usr/bin/filter32", "guest seccomp 32 fork exec args TSYNC SIGSYS OK", timeout=60)
+                (MACHINE.parent / "filters-ok").touch()
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)
                 vm.run("desktopuser --lib32 /usr/bin/userns32", "guest userns 32 OK", timeout=70)
                 vm.run("desktopuser /usr/bin/unshare --user --map-root-user /usr/bin/userns64 --mapped",

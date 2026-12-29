@@ -153,6 +153,19 @@ class Reference(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 metadata.tree_hash(self.records | patch)
 
+    def test_pinned_reference(self):
+        ref = json.loads(metadata.REFERENCE.read_bytes())
+        self.assertEqual(ref["archive_sha256"], source.SHA256)
+        self.assertEqual(ref["release"], source.RELEASE)
+        metadata.verify(ref)
+        for path, (role, digest) in ref["roles"].items():
+            self.assertEqual(runtime.candidate(path)[0], role)
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        for changed in ({"tree_sha256": "0" * 64}, {"roles": {}},
+                        {"roles": ref["roles"] | {"extra": ["shell", "0" * 64]}}):
+            with self.assertRaisesRegex(ValueError, "reviewed reference"):
+                metadata.verify(ref | changed)
+
     def test_typed_roles_and_report(self):
         roles = {"d/x": ("shell", self.payload)}
         ref = metadata.reference(self.records, roles, "r")

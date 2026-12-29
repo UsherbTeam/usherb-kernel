@@ -41,11 +41,13 @@ int main(int argc, char **argv)
         strcmp(exe, DIST "/files/bin/wine") ||
         access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK))
         return 125;
-    if (!strcmp(argv[1], "--probe")) {
+    int approved = !strcmp(argv[1], "--approved");
+    if (approved || !strcmp(argv[1], "--probe")) {
         /* No client, display cookie, user Python paths or inherited loader overrides. */
         char *const env[] = {"HOME=" GAME_HOME, "PATH=/usr/bin:/bin", "TMPDIR=/tmp",
                              "LC_ALL=C.UTF-8", "LD_LIBRARY_PATH=" DIST "/python-libs", NULL};
-        char *const args[] = {ROOT "/bin/python3.12", "-I", "-B", "-S", DIST "/beacon.py", NULL};
+        char *const args[] = {ROOT "/bin/python3.12", "-I", "-B", "-S", DIST "/beacon.py",
+                              approved ? "--approved" : NULL, NULL};
         execve(args[0], args, env);
         perror("SLR4 Python");
     } else {

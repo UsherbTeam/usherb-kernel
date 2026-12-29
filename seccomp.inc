@@ -6,7 +6,7 @@
  * branches, or silent acceptance of actions that we cannot enforce. */
 enum {
     SC_MAX = 4096, SC_POOL = 65536, SC_NODES = 1024, SC_PATH = 32768,
-    SC_THREAD = 0, SC_ERRNO = 0x50000, SC_ALLOW = 0x7fff0000,
+    SC_THREAD = 0, SC_TRAP = 0x30000, SC_ERRNO = 0x50000, SC_ALLOW = 0x7fff0000,
     SC_TSYNC = 1, SC_ESRCH = 16, SC_REACHED = 0x10000
 };
 #define SC_PROCESS UINT32_C(0x80000000)
@@ -23,9 +23,9 @@ static uint16_t sc_head[SLOTS], sc_remap[SC_NODES + 1];
 static unsigned sc_top, sc_used;
 static uint32_t sc_init[SC_MAX];
 
-static int sc_supported(uint32_t action)
+static int sc_supported(uint32_t action, int compat)
 {
-    return action == SC_ALLOW || action == SC_ERRNO ||
+    return action == SC_ALLOW || action == SC_ERRNO || (!compat && action == SC_TRAP) ||
            action == SC_THREAD || action == SC_PROCESS;
 }
 
@@ -38,7 +38,7 @@ static void sc_edge(unsigned dest, uint32_t mask)
     else sc_init[dest] &= mask;
 }
 
-static int sc_valid(const struct sc_insn *ins, unsigned len)
+static int sc_valid(const struct sc_insn *ins, unsigned len, int compat)
 {
     if (!len || len > SC_MAX || ins[len - 1].code != 6) return 0;
     memset(sc_init, 0, len * sizeof *sc_init);
@@ -84,7 +84,7 @@ static int sc_valid(const struct sc_insn *ins, unsigned len)
             sc_edge(next + i.no, mask);
             continue;
         case 6: /* RET K */
-            if (!sc_supported(i.k & SC_ACTION)) return 0;
+            if (!sc_supported(i.k & SC_ACTION, compat)) return 0;
             continue;
         default: return 0;
         }
@@ -185,7 +185,7 @@ static long sc_install(unsigned flags, word addr, int compat)
     unsigned cost = len + sc_nodes[parent].cost + (parent ? 4 : 0);
     if (cost > SC_PATH) return -12;
     memcpy(sc_code + sc_used, (const void *)code, len * sizeof *sc_code);
-    if (!sc_valid(sc_code + sc_used, len)) return -22;
+    if (!sc_valid(sc_code + sc_used, len, compat)) return -22;
     if (flags & SC_TSYNC) {
         for (unsigned s = 0; s < task_end; ++s) {
             if (!live(s) || tasks[s].leader != current.leader) continue;
@@ -218,7 +218,7 @@ static long sc_call(unsigned op, unsigned flags, word addr, int compat)
         uint32_t action;
         if (!user_ok(addr, sizeof action)) return -14;
         memcpy(&action, (const void *)addr, sizeof action);
-        return sc_supported(action) ? 0 : -95;
+        return sc_supported(action, compat) ? 0 : -95;
     }
     return -22;
 }

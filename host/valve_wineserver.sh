@@ -158,10 +158,10 @@ fi
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
 cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py,wine_pe_deps.py} source/host/
-cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_3d.c,valve_wine_gdi.c,proton_tool.py} source/tests/
+cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_3d.c,valve_wine_gdi.c,wine_frames.h,wine_reference.py,wine_reference.c,proton_tool.py} source/tests/
 cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c} source/tests/
 cp "$here/fb3d.h" source/
-cp "$here/examples/"{proton_entry.c,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h} source/examples/
+cp "$here/examples/"{proton_entry.c,session_filter.h,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 if [[ $boot != 0 ]]; then
     cp "$here/tests/"{valve_wine_boot.c,wine_boot.py,wine_prefix.c,wine_prefix.inf,wine_child.c} source/tests/

@@ -18,7 +18,7 @@ env:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 48
+    timeout-minutes: 58
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -45,6 +45,11 @@ jobs:
             case "$drive" in *-flat.vmdk) continue ;; esac
             qemu-img info -f vmdk "$drive"
           done
+      - name: Verify the packaged private Mesa provider in two offline guest displays
+        run: |
+          test -s build/native/mesa-svga-source.tar.gz
+          cmp build/native{,-setup}/mesa-svga-notices/verified.json
+          python3 -I -B -u tests/mesa_native.py
       - name: Install from CD, verify refusal cases and test first login on separate disks
         id: installation
         run: python3 tests/native_batch.py install accounts prepare-seed
@@ -179,32 +184,6 @@ jobs:
           rm -f -- "$RUNNER_TEMP/usherb-slr4/data.raw"
           rmdir --ignore-fail-on-non-empty "$RUNNER_TEMP/usherb-slr4" 2>/dev/null || true
 
-  mesa-svga:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - name: Fetch kernel sources at the triggering commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > "$RUNNER_TEMP/usherb.tar.gz"
-          tar -xzf "$RUNNER_TEMP/usherb.tar.gz" --strip-components=1
-      - name: Install Mesa build dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            build-essential git gdb meson ninja-build pkg-config python3-mako python3-yaml \
-            python3-packaging python3-ply bison flex glslang-tools libglvnd-dev libdrm-dev \
-            libexpat1-dev zlib1g-dev libzstd-dev libudev-dev libunwind-dev
-      - name: Build Mesa Gallium SVGA and exercise desktop GL and GLES2 through GLVND
-        run: bash host/mesa_svga.sh
-      - name: Install independent guest image dependencies
-        run: bash host/native_deps.sh
-      - name: Package the verified guest driver in an unpublished VM
-        run: USHERB_MESA_SVGA=1 bash host/build_native.sh
-      - name: Check both GLVND clients without 3D hardware in QEMU
-        run: python3 -I -B -u tests/mesa_native.py
-
   valve-wine:
     runs-on: ubuntu-24.04
     env:
@@ -224,13 +203,15 @@ jobs:
         run: bash host/native_deps.sh
       - name: Build the Wine server pinned by Valve Proton 11
         run: |
-          sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config
+          sudo apt-get install -y --no-install-recommends git autoconf flex bison perl pkg-config xauth xvfb
           timeout 24m bash host/valve_wineserver.sh
       - name: Boot the disposable image and verify Wine server IPC as UID 1000
         run: |
           NATIVE_DIAGNOSTICS=1 USHERB_WINE_TEST=1 bash host/build_native.sh
           python3 -u tests/native.py prepare-seed
           python3 -u tests/native.py valve-wine
+      - name: Compare both Win32 launch paths on Linux in a private Xvfb session
+        run: python3 -I -B -u tests/wine_reference.py
       - name: Diagnose Windows console PE startup in a separate guest
         if: always() && !cancelled()
         run: |

@@ -2590,6 +2590,14 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
         sf->info.code = fault->code;
         /* _sigfault.si_addr shares the 16-byte preamble with _sigchld. */
         memcpy((char *)&sf->info + 16, &fault->address, sizeof(word));
+        if (sig == 31) {
+            /* Linux _sigsys after the preamble: si_call_addr, si_syscall,
+             * si_arch. Leave original registers and the post-SYSCALL RIP
+             * in ucontext. The filter's data goes in si_errno. */
+            sf->info.error = (int)fault->error;
+            uint32_t fields[] = {(uint32_t)r->rax, 0xc000003eU};
+            memcpy((char *)&sf->info + 24, fields, sizeof fields);
+        }
     } else if (sig == 32) {
         sf->info = (struct child_info){
             .signo = 32, .code = -6, /* SI_TKILL */
@@ -2616,7 +2624,7 @@ static int deliver_one(struct regs *r, unsigned sig, const struct trap_detail *f
         .oldmask = save->mask, .mask = save->mask
     };
     if (fault) {
-        sf->context.error = fault->error;
+        sf->context.error = sig == 31 ? 0 : fault->error;
         sf->context.trap = fault->vector;
         if (fault->vector == 14) sf->context.cr2 = fault->address;
     }
@@ -2721,6 +2729,18 @@ int runtime_trap(word *stack, word cr2)
     memcpy(stack, &r, offsetof(struct regs, rip));
     memcpy(stack + 17, &r.rip, 5 * sizeof(word));
     return 1;
+}
+
+int runtime_seccomp_trap(struct regs *r, unsigned data)
+{
+    /* SIGSYS cannot be ignored or queued indefinitely. Failed delivery,
+     * a masked or recursive signal, or a switch to an unsupported signal
+     * ABI terminates the task group. The syscall itself never runs. */
+    if (!initialized || maps.compat || saved_signals[running].stack ||
+        (local.mask & (1UL << 30)) || current.actions[30].handler <= 1)
+        return 0;
+    struct trap_detail detail = {0, data, r->rip, 1}; /* SYS_SECCOMP */
+    return deliver_one(r, 31, &detail) == 1;
 }
 
 int runtime_sigreturn(struct regs *r)

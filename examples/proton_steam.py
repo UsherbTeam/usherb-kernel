@@ -350,6 +350,15 @@ def launch(verb, path, args):
         os.execv(command, [command, "--isolated-game", data.parent.name,
                            verb, str(program), *args])
         raise AssertionError("execv returned")
+    # Optional runtime adapters must live on the read-only system volume.
+    # No Home or user-supplied executable selects an adapter. Both passes
+    # have already checked the bundled PE against the approved manifest.
+    bridge = TOOL / "steamrt4" / program.stem
+    if (verb == "waitforexitandrun" and not args and data.parent.name == "0" and
+            program.parent == WINDOWS and os.access(bridge, os.X_OK)):
+        print("SteamRT4 approved PE64 handoff OK", flush=True)
+        os.execv(bridge, [str(bridge), verb, str(program)])
+        raise AssertionError("execv returned")
     return run_game(verb, program, args, owned_dir(data, create=True))
 
 

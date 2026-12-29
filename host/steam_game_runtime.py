@@ -331,6 +331,7 @@ def add_runtime(volume):
                         approvals, release_hash, reference = populate(archive, proc.stdin)
                     if proc.wait():
                         raise RuntimeError("Could not write SLR4 test volume")
+        metadata.verify(reference)
         append_policy(volume.files, approvals)
         volume.files[steam.SHARE + "slr4-release.sha256"] = release_hash
         metadata.report(reference)

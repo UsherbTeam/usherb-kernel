@@ -49,18 +49,55 @@ static int storage(const char *phase)
 #ifdef SLR4_SUPERVISOR
 #include "slr4_display.h"
 
+#define TOOL "/usr/lib/usherb/steam-pe64"
+#define BRIDGE TOOL "/steamrt4/beacon"
+#define PROGRAM "/usr/lib/wine/x86_64-windows/beacon.exe"
+
+static int launch_approved(void)
+{
+    /* Launch the ordinary compatibility tool on the client side. The
+     * only runtime selection is a per-program mediator on the system disk.
+     * AppID 0 is reserved for the bundled program, without an account. */
+    CHECK(!access(BRIDGE, X_OK) && !access(TOOL "/proton", X_OK) &&
+          !access(PROGRAM, R_OK) && !clearenv() &&
+          !setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", STEAM_PROFILE_ROOT, 1) &&
+          !setenv("STEAM_COMPAT_DATA_PATH", STEAM_PROFILE_ROOT "/steamapps/compatdata/0", 1) &&
+          !setenv("STEAM_COMPAT_APP_ID", "0", 1));
+    puts("SLR4 invoking the installed PE64 compatibility tool");
+    execl(TOOL "/proton", TOOL "/proton", "waitforexitandrun", PROGRAM, (char *)NULL);
+    perror("SLR4 compatibility tool");
+    return 126;
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
-    CHECK((argc == 1 || graphics) && getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
-          getgid() == DESKTOP_UID && getegid() == DESKTOP_UID &&
-          syscall(USHERB_IS_STEAM) == 1 && syscall(USHERB_IS_GAME) == 0);
-    CHECK(!syscall(USHERB_PRIVATE_TMP) && !syscall(USHERB_ENTER_GAME) &&
-          syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_PRIVATE_TMP));
+    int launcher = argc == 2 && !strcmp(argv[1], "--launcher");
+    int approved = argc == 3 && !strcmp(argv[1], "waitforexitandrun") &&
+                   !strcmp(argv[2], PROGRAM);
+    CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
+          getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
+    if (approved) {
+        char exe[512] = {0};
+        const char *compat = getenv("STEAM_COMPAT_DATA_PATH");
+        CHECK(readlink("/proc/self/exe", exe, sizeof exe - 1) > 0 &&
+              !strcmp(exe, BRIDGE) && isolated() && compat &&
+              !strcmp(compat, GAME_HOME "/.local/share/Steam/steamapps/compatdata/0") &&
+              !getenv("DBUS_SESSION_BUS_ADDRESS") && !getenv("DISPLAY") &&
+              !getenv("XAUTHORITY") && !access(PROGRAM, R_OK));
+        puts("SLR4 approved game mediator in private GAME profile OK");
+    } else {
+        CHECK((argc == 1 || graphics || launcher) && syscall(USHERB_IS_STEAM) == 1 &&
+              syscall(USHERB_IS_GAME) == 0 && !syscall(USHERB_PRIVATE_TMP));
+        if (launcher) return launch_approved();
+        CHECK(!syscall(USHERB_ENTER_GAME) && syscall(USHERB_IS_GAME) == 1 &&
+              !syscall(USHERB_PRIVATE_TMP));
+    }
     umask(0077);
     CHECK(!chdir(RUNTIME) && !access("run", X_OK));
-    const char *user = getenv("USER");
+    /* The compatibility tool clears client-provided names on handoff. */
+    const char *user = approved ? "games" : getenv("USER");
     CHECK(user && *user && strlen(user) <= 24 &&
           !user[strspn(user, "abcdefghijklmnopqrstuvwxyz0123456789_-")]);
     char name[25];
@@ -90,7 +127,8 @@ int main(int argc, char **argv)
           S_ISDIR(mountpoint.st_mode) && mountpoint.st_uid == DESKTOP_UID &&
           (mountpoint.st_mode & 07777) == 0700);
     puts("SLR4 private headless X11 mountpoint OK");
-    execl(RUNTIME "/run", RUNTIME "/run", "--", ABI64, "--inside", (char *)NULL);
+    execl(RUNTIME "/run", RUNTIME "/run", "--", ABI64,
+          approved ? "--approved" : "--inside", (char *)NULL);
     perror("SLR4 run");
     return 126;
 }
@@ -174,12 +212,25 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
-    CHECK(argc == 2 && (graphics || !strcmp(argv[1], "--inside")));
+    int approved = 0;
+#ifdef USHERB_SLR4_PE
+    approved = argc == 2 && !strcmp(argv[1], "--approved");
+#endif
+    CHECK(argc == 2 && (graphics || approved || !strcmp(argv[1], "--inside")));
     CHECK(isolated() && !platform() && !graphics_abi());
     puts("Steam Linux Runtime 4 " ARCH " ABI OK");
 #ifdef __x86_64__
     CHECK(!storage("pivot"));
     if (!graphics) CHECK(!getenv("DISPLAY") && !getenv("XAUTHORITY") && !getenv("WAYLAND_DISPLAY"));
+#ifdef USHERB_SLR4_PE
+    if (approved) {
+        /* Preserve the real exit status through pv-adverb and run. */
+        const char *program = "/run/host/usr/lib/usherb/slr4-proton11/files/bin/wine";
+        execl(program, program, "--approved", (char *)NULL);
+        perror("SLR4 approved program");
+        return 126;
+    }
+#endif
     CHECK(!child(ABI32, "--inside"));
     const char *option = graphics ? "--x11" : NULL;
     int failures = child(GUEST "vkcheck", option);

@@ -29,6 +29,13 @@ def add_probe(volume):
     record = f"{hashlib.sha256(pe).hexdigest()} {len(pe)} beacon.exe".encode("ascii")
     if record not in files["/usr/lib/usherb/steam-pe64/approved-pe64"].splitlines():
         raise ValueError("Unapproved diagnostic PE")
+    # Select a system mediator for this specific approved offline PE only.
+    # The compatibility tool, original Proton tree and Wine remain unchanged.
+    bridge = "/usr/lib/usherb/steam-pe64/steamrt4/beacon"
+    if (bridge in files or b"SteamRT4 approved PE64 handoff OK" not in
+            files["/usr/share/usherb/proton_steam.py"]):
+        raise ValueError("Missing or ambiguous approved game handoff")
+    files[bridge] = files["/usr/bin/slr4-test"]
     for name in ("proton", "filelock.py", "LICENSE", "LICENSE.proton", "ORIGIN",
                  "files/bin/wineserver", "files/share/default_pfx/drive_c/windows/system32/README"):
         files[probe + name] = files[normal + name]

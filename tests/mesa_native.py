@@ -41,3 +41,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work, chdir(work):
         test("vmware", True)
         test("std", False)
+        (native.MACHINE.parent / "mesa-nodevice-ok").touch()

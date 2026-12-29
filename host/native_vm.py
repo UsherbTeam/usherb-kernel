@@ -149,6 +149,7 @@ def build(memory=DEFAULT_RAM):
             shutil.copyfile(file, DEST / Path(file).name)
     (DEST / "docs").mkdir(exist_ok=True)
     shutil.copyfile("docs/proton-pe64.md", DEST / "docs/proton-pe64.md")
+    shutil.copyfile("mesa/README.md", DEST / "docs/mesa-svga.md")
     shutil.copyfile(BUILD / "native-versions", DEST / "native-versions.txt")
     if installer.exists():
         build_setup()

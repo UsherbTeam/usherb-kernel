@@ -18,6 +18,11 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../examples/session_filter.h"
+#ifdef __x86_64__
+#include <seccomp.h>
+#include <ucontext.h>
+#endif
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "seccomp check at %d failed, errno %d\n", __LINE__, errno); \
@@ -136,6 +141,44 @@ static void check_args(void)
     CHECK(syscall(SYS_getpid, 0L, 0L, 0L, fourth, 0L, 0x54321L) == -1 && errno == ERANGE);
 }
 
+#ifdef __x86_64__
+static volatile sig_atomic_t traps;
+static void handle_sys(int sig, siginfo_t *si, void *u)
+{
+    ucontext_t *ctx = u;
+    if (sig != SIGSYS || si->si_signo != SIGSYS || si->si_code != 1 ||
+        si->si_syscall != SYS_getppid || si->si_arch != AUDIT_ARCH_X86_64 ||
+        si->si_errno != 42 || si->si_call_addr != (void *)ctx->uc_mcontext.gregs[REG_RIP] ||
+        ctx->uc_mcontext.gregs[REG_RAX] != SYS_getppid) _exit(83);
+    ctx->uc_mcontext.gregs[REG_RAX] = -ENOTCONN;
+    ++traps;
+}
+
+static void check_trap(void)
+{
+    struct sigaction action = {.sa_sigaction = handle_sys, .sa_flags = SA_SIGINFO};
+    CHECK(!sigemptyset(&action.sa_mask));
+    CHECK(!sigaction(SIGSYS, &action, NULL));
+    CHECK(!restrict_parent(SECCOMP_RET_TRAP | 42u, 0));
+    denied(ENOTCONN);
+    denied(ENOTCONN);
+    CHECK(traps == 2);
+}
+
+static void check_library(void)
+{
+    /* Use the distribution's real BPF generator and load operation. */
+    scmp_filter_ctx filter = seccomp_init(SCMP_ACT_ALLOW);
+    CHECK(filter);
+    CHECK(!seccomp_attr_set(filter, SCMP_FLTATR_CTL_TSYNC, 1));
+    CHECK(!seccomp_rule_add(filter, SCMP_ACT_ERRNO(ENETDOWN), SCMP_SYS(getppid), 0));
+    CHECK(!seccomp_load(filter));
+    seccomp_release(filter);
+    denied(ENETDOWN);
+    report(1);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--child")) {
@@ -166,6 +209,19 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < LENGTH(bad); ++i)
         CHECK(attach(bad[i], LENGTH(bad[i]), 0) == -1 && errno == EINVAL);
     CHECK(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0);
+#ifdef __x86_64__
+    void (*checks[])(void) = {check_trap, check_library};
+    for (unsigned i = 0; i < LENGTH(checks); ++i) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            checks[i]();
+            _exit(0);
+        }
+        CHECK(reap(child) == 0);
+    }
+    puts("guest seccomp Linux libseccomp and SIGSYS context OK");
+#endif
     sync_threads(1);
     sync_threads(0);
     report(1);
@@ -190,6 +246,11 @@ int main(int argc, char **argv)
     int status = reap(pid);
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS);
     denied(EPERM);
+    CHECK(!session_filter());
+    report(4);
+    denied(EPERM);
+    CHECK(syscall(SYS_getpid, 0L, 0L, 0L, 0L, 0L, 0L) > 0);
+    puts("guest session filter stacked with application rules OK");
     printf("guest seccomp %zu fork exec args TSYNC SIGSYS OK\n", sizeof(long)*8);
     return 0;
 }

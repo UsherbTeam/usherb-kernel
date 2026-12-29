@@ -3,7 +3,9 @@
 
 Use --graphics for the private Xvfb, Vulkan swapchains and Shift Lane.
 Use --both to boot both modes from independent QEMU snapshots of the same
-read-only M4 fixture. The input disk is removed after the final run.
+read-only M4 fixture. With USHERB_SLR4_PE=1 this also tests the installed
+compatibility tool in a third snapshot. --launcher selects only this check.
+The input disk is removed after the final run.
 """
 import argparse
 from contextlib import chdir
@@ -23,13 +25,39 @@ import native
 import steam_game_runtime as runtime
 
 
-def run_one(disk, graphics):
+def check_handoff(output):
+    markers = (
+        "SLR4 invoking the installed PE64 compatibility tool",
+        "SteamRT4 approved PE64 handoff OK",
+        "SLR4 approved game mediator in private GAME profile OK",
+        "SLR4 private game profile OK",
+        "SLR4 private headless X11 mountpoint OK",
+        "Steam Linux Runtime 4 amd64 ABI OK",
+        "SLR4 approved PE64 after pivot SHA256 OK",
+        "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
+        "SLR4-RC=74",
+    )
+    lines = output.splitlines()[1:]
+    if (any(lines.count(m) != 1 for m in markers)
+            or [line for line in lines if line in markers] != list(markers)
+            or not any(line.startswith("SLR4 amd64 pivot OK, glibc ") for line in lines)):
+        raise AssertionError("Incomplete SLR4 approved compatibility tool handoff")
+    print("Steam compatibility command, GAME transition, SLR4 and Beacon Run exit 74 OK")
+
+
+def run_one(disk, mode):
+    graphics = mode == "graphics"
+    launcher = mode == "launcher"
     with native.session(disk, nat=False, prefer_kvm=True, home_snapshot=True) as vm:
         command = "desktopuser --steam /usr/bin/slr4-test"
         if graphics:
             command += " --graphics"
+        if launcher:
+            command += " --launcher"
+        result = "SLR4-RC=74" if launcher else "SLR4-RC=0"
         try:
-            output = vm.run(command + "; echo SLR4-RC=$?", "SLR4-RC=0", timeout=420)
+            output = vm.run(command + "; echo SLR4-RC=$?", result, timeout=420)
         finally:
             raw = Path("trace.bin").read_bytes()
             events = list(struct.iter_unpack("<HHhH", raw[:len(raw) // 8 * 8]))
@@ -41,6 +69,9 @@ def run_one(disk, graphics):
         sequence = iter(stages)
         if not all(want in sequence for want in (4, 2, 3)):
             raise AssertionError("Expected pressure-vessel-wrap, srt-bwrap, pv-adverb")
+        if launcher:
+            check_handoff(output)
+            return storage_sample(output, "source")
         lines = set(output.splitlines()[1:-1])
         expected = {"SLR4 private game profile OK", "SLR4 slr4-abi32 spawn 0 wait 0"}
         for arch in ("amd64", "i386"):
@@ -61,17 +92,13 @@ def run_one(disk, graphics):
         else:
             expected.update(("SLR4 private headless X11 mountpoint OK", "SLR4 Vulkan offscreen OK"))
         if os.getenv("USHERB_SLR4_PE") == "1":
-            expected.update(("SLR4 isolated Proton 11 runinprefix starting",
+            expected.update(("SLR4 approved PE64 after pivot SHA256 OK",
+                             "SLR4 isolated Proton 11 runinprefix starting",
                              "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
                              "SLR4 wine spawn 0 wait 0"))
         if expected - lines:
             raise AssertionError(f"Missing SLR4 guest checks {sorted(expected - lines)}")
-        samples = {}
-        for phase in ("source", "pivot", "done"):
-            numbers = re.findall(rf"^SLR4 M4 {phase} free blocks (\d+) inodes (\d+)\r?$", output, re.M)
-            if len(numbers) != 1:
-                raise AssertionError(f"Missing unique SLR4 storage sample {phase}")
-            samples[phase] = tuple(map(int, numbers[0]))
+        samples = {phase: storage_sample(output, phase) for phase in ("source", "pivot", "done")}
         blocks, inodes = samples["source"]
         for phase in ("pivot", "done"):
             left, available = samples[phase]
@@ -79,6 +106,13 @@ def run_one(disk, graphics):
                   inodes - available, "inodes")
         print("Official SLR4 isolated amd64 and i386 guest checks passed")
         return samples["source"]
+
+
+def storage_sample(output, phase):
+    numbers = re.findall(rf"^SLR4 M4 {phase} free blocks (\d+) inodes (\d+)\r?$", output, re.M)
+    if len(numbers) != 1:
+        raise AssertionError(f"Missing unique SLR4 storage sample {phase}")
+    return tuple(map(int, numbers[0]))
 
 
 def identity(path):
@@ -102,13 +136,12 @@ def test(modes):
         original = identity(disk)
         baseline = None
         failures = []
-        for graphics in modes:
-            label = "graphics" if graphics else "headless"
+        for label in modes:
             print("SLR4 fresh read-only snapshot", label, flush=True)
             start = time.monotonic()
             try:
                 with tempfile.TemporaryDirectory() as work, chdir(work):
-                    source = run_one(disk, graphics)
+                    source = run_one(disk, label)
                 if baseline is not None and source != baseline:
                     raise AssertionError("Different initial M4 free space across clean boots")
                 baseline = source
@@ -134,5 +167,12 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--graphics", action="store_true")
     mode.add_argument("--both", action="store_true")
+    mode.add_argument("--launcher", action="store_true")
     args = parser.parse_args()
-    test((True, False) if args.both else (args.graphics,))
+    pe = os.getenv("USHERB_SLR4_PE") == "1"
+    if args.launcher and not pe:
+        parser.error("--launcher requires USHERB_SLR4_PE=1")
+    if args.both:
+        test(["graphics", "headless"] + (["launcher"] if pe else []))
+    else:
+        test(["launcher" if args.launcher else "graphics" if args.graphics else "headless"])

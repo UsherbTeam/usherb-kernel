@@ -1,0 +1,112 @@
+{
+  "archive_sha256": "44ac1a893aab6d8b602e08f36e857c1aaae268a7842731683b09db83dc627f24",
+  "counts": {
+    "data": 6423,
+    "directories": 1053,
+    "programs": 546,
+    "symlinks": 6
+  },
+  "format": 1,
+  "logical_bytes": 712047257,
+  "os_release_sha256": "ee14d84d9a5cdcc8d1d5720b9c80bf73f3ff4adf520781552e7baa053d474eca",
+  "release": "4.0.20261110.268882",
+  "roles": {
+    "_v2-entry-point": [
+      "shell",
+      "ab9beb61c7c614caeb53e70ea0f4a1736d18b71eacb907ab09832db53cf6e46d"
+    ],
+    "pressure-vessel/bin/pressure-vessel-unruntime": [
+      "shell",
+      "ef58e1e009e636f84f8cd9808fa762210ea6b471f4ede3cc7579fa6ed433ab7e"
+    ],
+    "pressure-vessel/bin/pressure-vessel-wrap": [
+      "amd64",
+      "9b1d3020261eb8b67fff56d004edbf1924644239457d74d605481ca75f817083"
+    ],
+    "pressure-vessel/bin/pv-verify": [
+      "amd64",
+      "974154fb432e23e2bee1f1742326416e7de11d508bbb13a9718a9135e27c4e6e"
+    ],
+    "pressure-vessel/bin/steam-runtime-check-requirements": [
+      "amd64",
+      "47bcb355ae98d7aae491071acbce2aef2a713e41bd0475d6d1e29832d8404bca"
+    ],
+    "pressure-vessel/bin/steam-runtime-supervisor": [
+      "amd64",
+      "208101de2114c26523ef80aea9b29be58a10c51bfdff0231f90862b7aa72c6a6"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/i386-linux-gnu-capsule-capture-libs": [
+      "i386",
+      "b56c20613e2c21a5a0f459bae53fdee564fa4495aaf860a3f4f59eba98c1f3fd"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/i386-linux-gnu-detect-lib": [
+      "i386",
+      "a1a53649676cafe7a395ac169e20505cb021712e145e86a19af789159c82bb39"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/i386-linux-gnu-detect-platform": [
+      "i386",
+      "a970b84ea5c4a618a179cd52ebacf3ab38d13abbdda77cbe724713a3895b21d2"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/pv-adverb": [
+      "amd64",
+      "b74d686623a8040ebc9ef5fbcf585a02c2576b8a83dc126bd052c8e39b4f28dc"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/srt-bwrap": [
+      "amd64",
+      "074982c35d1f9a9a74271ea299f65d570574b89e07622dd187d584a565a7b769"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/srt-logger": [
+      "amd64",
+      "25a72a023b48eb7db2dc8c782934ef1e3b53625792202ce52c4546e838895763"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/x86_64-linux-gnu-capsule-capture-libs": [
+      "amd64",
+      "13c9426e865c714dc57e76d61192610e1d54933eb2b6b0b8cdbcd7d53e712b43"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/x86_64-linux-gnu-detect-lib": [
+      "amd64",
+      "9d38d0b40badd570fd0165842ef7be09296007e0cdedf1798078a3c4920f6273"
+    ],
+    "pressure-vessel/libexec/steam-runtime-tools-0/x86_64-linux-gnu-detect-platform": [
+      "amd64",
+      "3a6eca85c21a8fb352416a739be8feee5b6d1433a26146db87015aa7d7c6fa14"
+    ],
+    "run": [
+      "shell",
+      "09d22d27fb71b1f183011d3310062afea0eff3f7d4aaca6a2e389a05803d5fda"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/bin/bash": [
+      "rt-bash",
+      "01fb4cd9f86f1b00e6597b6ed5af40bff12ad25399fd96ebf9bfa10b995706f9"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/bin/dash": [
+      "rt-dash",
+      "a6f559e00b69a4aa4d8cb607be18d9386c5aee55c509e2c075549dcf00e00fc7"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/bin/dirname": [
+      "rt-dirname",
+      "088e052097e35176c2714238a7cea6240c82ae3873f02ab77234b30263566768"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/bin/env": [
+      "rt-env",
+      "eb1c64bbc9908afcdf8cb48524f17112d8dd76a249f80dee2f01da14747b3b6e"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/bin/readlink": [
+      "rt-readlink",
+      "1dcaf494f4dec175292b1684b3e978d18a4c3c703c52f81606d9e8eea30eb6db"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/bin/steam-runtime-launch-client": [
+      "rt-steam-runtime-launch-client",
+      "870ad38df2e59a46cfe33b7c3e6bba58cdf932a480c436c91819d0c183bd8f9c"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/lib/i386-linux-gnu/ld-linux.so.2": [
+      "ld-i386",
+      "140f0e12b338962e0fca518bdb399e7ca8654a9166b96929eb57b77d475c9434"
+    ],
+    "steamrt4_platform_4.0.20261110.268882/files/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": [
+      "ld-amd64",
+      "c8438e4fde1934e61c88311633f00949ff645d5c04cdb8671fa3d78164d2f307"
+    ]
+  },
+  "tree_sha256": "cd056d9cbec06f8e01203f0411ad1f0ca144b71f7cb40501776c1d7982cffdf2"
+}

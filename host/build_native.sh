@@ -68,7 +68,7 @@ gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/mountns.c -o build/mountns
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/lowvm.c -o build/lowvm
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/traps.c -o build/traps
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -pthread tests/devshm.c -o build/devshm
-gcc -O2 -Wall -Wextra -Werror -pthread -fno-pie -no-pie tests/seccomp.c -o build/filter64
+gcc -O2 -Wall -Wextra -Werror -pthread -fno-pie -no-pie tests/seccomp.c -lseccomp -o build/filter64
 gcc -O2 -Wall -Wextra -Werror -pthread -m32 -fPIE -pie tests/seccomp.c -o build/filter32
 gcc -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/userns.c -o build/userns64
 gcc -O2 -Wall -Wextra -pthread -m32 -fPIE -pie tests/userns.c -o build/userns32
@@ -124,7 +124,12 @@ g++ -std=c++17 -fPIC -no-pie -O2 tests/kpty.cpp -o build/kptytest \
 mkdir -p build/en_US.utf8
 localedef --no-archive -i en_US -f UTF-8 build/en_US.utf8
 if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
-    timeout 15m bash host/valve_wineserver.sh
+    export USHERB_MESA_SVGA=${USHERB_MESA_SVGA:-1}
+    if [[ $USHERB_MESA_SVGA == 1 ]]; then
+        # Always build this revision. A model binary must never reach the VM.
+        timeout 15m bash host/mesa_svga.sh
+    fi
+    timeout 18m bash host/valve_wineserver.sh
 fi
 python3 host/native_packages.py build/desktop.img
 python3 host/home_disk.py build/home.img
@@ -135,6 +140,11 @@ python3 host/home_disk.py --m3 build/home-m3.img
 python3 host/native_vm.py "${NATIVE_RAM_MIB:-8192}"
 if [[ ${NATIVE_INSTALL_TARGET:-} == build/install.iso ]]; then
     for vm in build/native build/native-setup; do
+        if [[ $USHERB_MESA_SVGA == 1 ]]; then
+            cp build/mesa-svga-source.tar.gz "$vm/"
+            mkdir "$vm/mesa-svga-notices"
+            cp -r build/mesa-svga/{README.md,license.rst,licenses,verified.json,LICENSE} "$vm/mesa-svga-notices/"
+        fi
         cp build/valve-wine-source.tar.gz "$vm/"
         mkdir "$vm/valve-wine-notices"
         cp build/valve-wine/{AUTHORS,SOURCE,LICENSE,COPYING.LIB} "$vm/valve-wine-notices/"

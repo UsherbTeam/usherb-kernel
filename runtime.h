@@ -119,6 +119,7 @@ int runtime_signal_ready(unsigned slot);
 int runtime_wait_mask(unsigned long set, unsigned long bytes, int packed);
 int runtime_deliver_signal(struct regs *frame);
 int runtime_sigreturn(struct regs *frame);
+int runtime_seccomp_trap(struct regs *frame, unsigned data);
 /* Called from the page-fault gate. Return 1 only for a valid demand page. */
 int runtime_fault(unsigned long addr, unsigned long error);
 int runtime_exec_room(unsigned long bytes);

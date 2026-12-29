@@ -9,10 +9,13 @@ bytes and exclude external aliases. Reopening paths after hashing is unsafe.
 """
 import hashlib
 import json
+from pathlib import Path
 import struct
 
 import slr4_source as source
 
+REFERENCE = Path(__file__).resolve().parents[1] / "tests/slr4-reference.json"
+REFERENCE_SHA256 = "af4d297dac18bf04572c0e41e47b9412ccd84378c89969209083ab0cf999c075"
 MAGIC = b"Usherb SLR4 tree v1\0"
 EMPTY = hashlib.sha256(b"").digest()
 DIRECTORY = (1, 0, EMPTY)
@@ -63,9 +66,27 @@ def reference(records, roles, os_release):
     }
 
 
+def compact(reference):
+    return json.dumps(reference, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def verify(reference):
+    """Require the reviewed diagnostic tree and role table as one unit.
+
+    Compare the complete canonical bytes, including names. A list of only
+    the launcher digests could silently ignore a changed library or an extra
+    symlink. Never load code, newly approved roles or paths from the JSON.
+    """
+    raw = json.dumps(reference, ensure_ascii=True, sort_keys=True, indent=2) + "\n"
+    if (hashlib.sha256(compact(reference).encode("ascii")).hexdigest() != REFERENCE_SHA256
+            or raw.encode("ascii") != REFERENCE.read_bytes()):
+        raise ValueError("SLR4 tree or role table differs from the reviewed reference")
+    print("SLR4 verified pinned reference and typed roles", REFERENCE_SHA256, flush=True)
+
+
 def report(reference):
     """Print only reproducible policy metadata after both tree walks agree."""
-    data = json.dumps(reference, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    data = compact(reference)
     checksum = hashlib.sha256(data.encode("ascii")).hexdigest()
     lines = [data[i:i + 320] for i in range(0, len(data), 320)]
     print("SLR4-METADATA SHA256", checksum, "bytes", len(data))

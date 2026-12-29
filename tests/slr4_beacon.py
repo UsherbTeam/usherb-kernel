@@ -4,6 +4,7 @@
 Only the isolated, offline diagnostic image installs this file, under
 /run/host inside the guest's Valve game runtime. The host never runs it.
 """
+import hashlib
 import os
 from pathlib import Path
 import runpy
@@ -35,6 +36,25 @@ def inside():
     for key in ("SteamAppId", "STEAM_COMPAT_APP_ID", "STEAM_COMPAT_CLIENT_INSTALL_PATH",
                 "DBUS_SESSION_BUS_ADDRESS", "LD_PRELOAD", "PYTHONPATH", "DISPLAY", "XAUTHORITY"):
         require(key not in os.environ, "Unexpected inherited environment")
+
+
+def verify_program():
+    # The same immutable guest volume is visible through /run/host after
+    # pivot_root. No client filenames, directory handles or payload FDs are
+    # passed through the container. Check the exact approved bytes again.
+    base = Path("/run/host/usr/lib")
+    pe = base / "wine/x86_64-windows/beacon.exe"
+    approval = base / "usherb/steam-pe64/approved-pe64"
+    require(pe.is_file() and not pe.is_symlink() and 256 <= pe.stat().st_size <= 16 << 20
+            and approval.is_file() and not approval.is_symlink()
+            and 0 < approval.stat().st_size <= 4096,
+            "Missing SLR4 immutable PE64 input")
+    data = pe.read_bytes()
+    record = f"{hashlib.sha256(data).hexdigest()} {len(data)} beacon.exe"
+    matches = [line for line in approval.read_text(encoding="ascii").splitlines()
+               if line.endswith(" beacon.exe")]
+    require(matches == [record], "SLR4 approved PE64 changed after pivot")
+    print("SLR4 approved PE64 after pivot SHA256 OK", flush=True)
 
 
 def child():
@@ -75,6 +95,7 @@ def play(proc):
             and b"Gate 5/5    Beacons 2/3\r\n" in transcript
             and transcript.count(b"Beacon collected!\r\n") == 3
             and transcript.endswith(b"BEACON RUN WIN 3/3\r\n"), "Incomplete PE64 game")
+    return code
 
 
 def probe():
@@ -94,7 +115,7 @@ def probe():
     with subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           bufsize=0, close_fds=True) as proc:
         try:
-            play(proc)
+            code = play(proc)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -108,11 +129,16 @@ def probe():
         require(time.monotonic() < deadline, "Wine server busy")
         time.sleep(0.02)
     print("SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK", flush=True)
+    return code
 
 
 if __name__ == "__main__":
     inside()
     if sys.argv[1:] == ["--child"]:
         child()
-    require(len(sys.argv) == 1, "Unexpected arguments")
-    probe()
+    approved = sys.argv[1:] == ["--approved"]
+    require(approved or len(sys.argv) == 1, "Unexpected arguments")
+    verify_program()
+    status = probe()
+    if approved:
+        sys.exit(status)

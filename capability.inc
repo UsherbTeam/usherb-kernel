@@ -109,6 +109,17 @@ static long desktop_prctl(unsigned op, word b, word c, word d, word e)
         memcpy((void *)b, &value, sizeof value);
         return 0;
     }
+    /* No exec path raises the caller's credentials. The monotonic bit
+     * is equally available before and after the desktop UID handoff. */
+    if (op == 38) { /* PR_SET_NO_NEW_PRIVS */
+        if (b != 1 || c || d || e) return -22;
+        protection[active].no_new_privs = 1;
+        return 0;
+    }
+    if (op == 39) { /* PR_GET_NO_NEW_PRIVS */
+        if (b || c || d || e) return -22;
+        return protection[active].no_new_privs;
+    }
     if (op == 23 || op == 24) return cap_bound(op, b);
     if (process_uid() != DESKTOP_UID)
         return vfs_call(157, op, b, c, d, e, 0);
@@ -125,15 +136,6 @@ static long desktop_prctl(unsigned op, word b, word c, word d, word e)
         memcpy((void *)b, &signal, sizeof signal);
         return 0;
     }
-    /* A desktop task has no path to elevated credentials on exec.
-     * Track the monotonic request per thread and inherit it at clone. */
-    case 38: /* PR_SET_NO_NEW_PRIVS */
-        if (b != 1 || c || d || e) return -22;
-        protection[active].no_new_privs = 1;
-        return 0;
-    case 39: /* PR_GET_NO_NEW_PRIVS */
-        if (b || c || d || e) return -22;
-        return protection[active].no_new_privs;
     default:
         return vfs_call(157, op, b, c, d, e, 0);
     }

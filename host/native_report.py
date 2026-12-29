@@ -87,6 +87,11 @@ def report():
               + ("PASS" if (BUILD / "qt-window-ok").is_file() else "UNCONFIRMED"),
               "Early close and unsaved editor data     "
               + ("PASS" if (BUILD / "window-exit-ok").is_file() else "UNCONFIRMED"),
+              "Seccomp i386/amd64, TSYNC, x64 SIGSYS "
+              + ("PASS" if (BUILD / "filters-ok").is_file() else "UNCONFIRMED"),
+              "Mesa SVGA, no-device handling in QEMU  "
+              + ("PASS" if (BUILD / "mesa-nodevice-ok").is_file() else "UNCONFIRMED"),
+              "VMware hardware rendering              UNCONFIRMED (run mesa-svga-report on Workstation)",
               "Software Mesa GLX context (CPU)        "
               + ("PASS" if (BUILD / "glx-ok").is_file() else "UNCONFIRMED"),
               "Mesa CPU Vulkan amd64 render + readback "
@@ -105,6 +110,8 @@ def report():
               + ("PASS" if (BUILD / "wine-desktop-ok").is_file() else "UNCONFIRMED"),
               "Steam Play tool, offline Win32 sample  "
               + ("PASS" if (BUILD / "wine-play-ok").is_file() else "UNCONFIRMED"),
+              "Approved folder, changed file and save "
+              + ("PASS" if (BUILD / "wine-folder-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
               + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
               "Steam is not bundled. The optional steam-probe does not test login or gameplay.",

@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include "../desktop.h"
 #include "play_tool.h"
+#include "session_filter.h"
 
 int main(int argc, char **argv)
 {
@@ -43,6 +44,10 @@ int main(int argc, char **argv)
             fputs("Usherb PE64 unexpected home access\n", stderr);
             return 126;
         }
+    }
+    if (game && session_filter()) {
+        fputs("Usherb PE64 game filter unavailable\n", stderr);
+        return 126;
     }
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("Usherb PE64 subreaper");

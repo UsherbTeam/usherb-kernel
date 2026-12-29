@@ -2075,12 +2075,15 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f22;
+    int extra = nr >= 0x7c01 && nr <= 0x7f24;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
     static unsigned reuse, large_views, allocations;
-    if (nr == 0x7f22) {
+    if (nr == 0x7f23 || nr == 0x7f24) {
+        static unsigned actions, installs;
+        if (nr == 0x7f23 ? actions++ >= 160 : installs++ >= 128) return;
+    } else if (nr == 0x7f22) {
         /* Already bounded in process_cpu_sample. */
     } else if (nr == 0x7f1e) {
         static unsigned reports;
@@ -2167,6 +2170,12 @@ static int filtered(struct regs *r)
 {
     if (!sc_head[active]) return 0;
     uint32_t v = sc_result(r);
+#ifdef NATIVE_DIAGNOSTICS
+    /* Only the ABI, action class and syscall number. No user arguments. */
+    if ((v & SC_ACTION) != SC_ALLOW)
+        diagnostic(current.pid, 0x7f23, (int16_t)(v >> 16),
+                   (r->cs == USER32_CS ? 32768u : 0u) | (r->rax & 32767));
+#endif
     switch (v & SC_ACTION) {
     case SC_ALLOW: return 0;
     case SC_ERRNO: {
@@ -2183,6 +2192,12 @@ static int filtered(struct regs *r)
         }
         return 1;
     }
+    case SC_TRAP:
+        if (!runtime_seccomp_trap(r, v & 0xffff)) {
+            finish(31);
+            schedule(r);
+        }
+        return 1;
     case SC_THREAD: exit_thread(31); break;  /* SIGSYS */
     default: finish(31); break;
     }
@@ -2202,6 +2217,9 @@ void int80_dispatch(struct regs *r)
     unsigned nr = (unsigned)r->rax;
     long rc = invoke32(r);
 #ifdef NATIVE_DIAGNOSTICS
+    if ((nr == 172 && (r->rbx == 22 || r->rbx == 38)) || (nr == 354 && r->rbx == 1))
+        diagnostic(current.pid, 0x7f24, rc, (nr == 172 ? r->rbx : 354) |
+                   ((sc_nodes[sc_head[active]].depth & 63) << 10));
     /* High bit distinguishes int 0x80 records from native syscall numbers. */
     unsigned option = nr == 192 ? r->rsi : nr == 240 || nr == 422 ? r->rcx : 0;
     if (nr == 366 || nr == 365) option = ((r->rcx & 255) << 8) | (r->rdx & 255);
@@ -2267,6 +2285,9 @@ void syscall_dispatch(struct regs *r)
 #ifdef NATIVE_DIAGNOSTICS
 #ifdef NATIVE_DESKTOP
     remember_call(nr, rc, r);
+    if ((nr == 157 && (r->rdi == 22 || r->rdi == 38)) || (nr == 317 && r->rdi == 1))
+        diagnostic(current.pid, 0x7f24, rc, (nr == 157 ? r->rdi : 317) |
+                   ((sc_nodes[sc_head[active]].depth & 63) << 10));
     /* Result sizes only. A nonempty lsof report can be partial even
        when the child exits 0. Do not copy any bytes or arguments. */
     if ((nr == 1 || nr == 20) && (r->rdi == 1 || r->rdi == 2) &&
