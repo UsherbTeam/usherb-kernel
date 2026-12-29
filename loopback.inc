@@ -110,6 +110,7 @@ static int connect_local(struct client *s, const byte ip[4], unsigned port)
     t->tcp.reuse = listener->tcp.reuse;
     t->tcp.nodelay = listener->tcp.nodelay;
     t->mtu_mode = listener->mtu_mode;
+    t->priority = listener->priority;
     t->tcp.keepalive = listener->tcp.keepalive;
     t->tcp.keepidle = listener->tcp.keepidle;
     t->tcp.keepintvl = listener->tcp.keepintvl;

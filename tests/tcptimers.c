@@ -14,6 +14,7 @@ static unsigned sends;
 static uint32_t last_seq;
 static unsigned last_flags, last_df;
 static byte last_udp[IP + 8];
+static unsigned udp_cost_ms, udp_ports[4];
 static struct client flow;
 
 unsigned long net_millis(void) { return ms; }
@@ -30,6 +31,8 @@ int nic_send(const void *buf, unsigned n)
     CHECK(!checksum(ip, IP, 0) && !checksum(ip + IP, total - IP, pseudo(ip, total - IP)));
     last_df = read16(ip + 6) & 0x4000;
     if (ip[9] == UDP) {
+        if (sends < 4) udp_ports[sends] = read16(ip + IP + 2);
+        ms += udp_cost_ms;
         memcpy(last_udp, ip, sizeof last_udp);
         ++sends;
         return 0;
@@ -233,6 +236,8 @@ static void local_transport(void)
     const byte external[] = {192,0,2,9};
     int listener = inet_open(STREAM);
     CHECK(listener >= 0 && !inet_bind(listener, wildcard, 30120) && !inet_listen(listener, 1));
+    int pri = 6;
+    CHECK(!inet_priority(listener, 1, &pri));
     CHECK(!find_client(STREAM, 30120, external, 23100));
     int a = inet_open(STREAM), b = inet_open(STREAM);
     CHECK(a >= 0 && b >= 0 && !inet_bind(a, other, 23100));
@@ -251,6 +256,9 @@ static void local_transport(void)
     CHECK(inet_events(listener) & IN);
     int end = inet_accept(listener, remote, &port);
     CHECK(end >= 0 && port == 23100 && !memcmp(remote, other, 4));
+    pri = 0;
+    CHECK(!inet_priority(end, 0, &pri) && pri == 6);
+    CHECK(!inet_priority(a, 0, &pri) && !pri);
     CHECK(!inet_name(end, 0, remote, &port) && port == 30120 && !memcmp(remote, loop, 4));
     CHECK(!inet_connect(b, loop, 30120));
     CHECK(inet_recv(end, copy, sizeof copy, NULL, NULL, 0) == 4096);
@@ -361,9 +369,51 @@ static void path_discovery(void)
     puts("IPv4 DF, queued UDP, path MTU bounds, expiry and peer isolation OK");
 }
 
+/* Hold all senders behind one unresolved neighbor to force contention.
+   A 3 ms mock NIC then exhausts the 2 ms budget after a single send. */
+static void priority_transport(void)
+{
+    reset();
+    const byte peer[] = {192, 0, 2, 8};
+    put32(local, 0xc0000202);
+    mask = 0xffffff00;
+    online = 1;
+    int id[4], priority[] = {2, 6, 0, 6};
+    for (unsigned i = 0; i < 4; ++i) {
+        id[i] = inet_open(DGRAM);
+        CHECK(id[i] >= 0 && !inet_priority(id[i], 1, &priority[i]));
+    }
+    for (unsigned slow = 0; slow < 2; ++slow) {
+        sends = 0;
+        udp_cost_ms = slow * 3;
+        struct neighbor *arp = &pool->arp[0];
+        *arp = (struct neighbor){.ip = read32(peer), .expires = 900000, .attempts = 1};
+        for (unsigned i = 0; i < 4; ++i)
+            CHECK(inet_send(id[i], "x", 1, peer, 3000 + i) == 1 && !sends);
+        arp->attempts = 0;
+        inet_pump();
+        if (slow) {
+            CHECK(sends == 1);
+            inet_pump();
+            inet_pump();
+            inet_pump();
+        }
+        CHECK(sends == 4 && udp_ports[0] == 3001);
+        CHECK(udp_ports[1] == (slow ? 3002u : 3003u));
+        CHECK(udp_ports[2] == (slow ? 3000u : 3002u));
+        CHECK(udp_ports[3] == (slow ? 3003u : 3000u));
+    }
+    for (unsigned i = 0; i < 4; ++i) inet_close(id[i]);
+    pool->arp[0] = (struct neighbor){0};
+    udp_cost_ms = online = mask = 0;
+    put32(local, 0);
+    puts("SO_PRIORITY transmit order and round-robin under NIC pressure OK");
+}
+
 int main(void)
 {
     path_discovery();
+    priority_transport();
     tcp_stats();
     namespace_transport();
     linger_transport();

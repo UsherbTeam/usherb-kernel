@@ -93,7 +93,7 @@ struct endpoint {
     struct endpoint *peer, *pending[BACKLOG];
     unsigned waiting, backlog, batches;
     int no_read, no_write, peer_pid, listener_pid, peer_uid;
-    int passcred;
+    int passcred, priority;
     struct unix_key name, peer_name;
     struct rights rights[MAX_BATCH];
     struct channel rx;
@@ -1369,11 +1369,16 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
 {
     if (level != 1) return -ENOPROTOOPT;
     if (set) {
-        if (opt != 7 && opt != 8 && opt != 16) return -ENOPROTOOPT;
+        if (opt != 7 && opt != 8 && opt != 12 && opt != 16) return -ENOPROTOOPT;
         unsigned request;
         if (length < sizeof request) return -EINVAL;
         if (!user_ok(val, sizeof request)) return -EFAULT;
         memcpy(&request, (const void *)val, sizeof request);
+        if (opt == 12) { /* SO_PRIORITY. Local sockets never enter the NIC queue. */
+            if (request > 6 && process_uid()) return -EPERM;
+            s->priority = (int)request;
+            return 0;
+        }
         if (opt == 16) { /* SO_PASSCRED */
             s->passcred = !!request;
             return 0;
@@ -1386,6 +1391,7 @@ static int socket_option(struct endpoint *s, int level, int opt, unsigned long v
     case 3: out[0] = s->type; break; /* SO_TYPE */
     case 4: case 38: break; /* SO_ERROR, SO_PROTOCOL */
     case 7: case 8: out[0] = PIPE_SIZE; break;
+    case 12: out[0] = s->priority; break;
     case 16: out[0] = s->passcred; break; /* SO_PASSCRED */
     case 17: /* SO_PEERCRED */
         if (s->state != CONNECTED) return -ENOTCONN;

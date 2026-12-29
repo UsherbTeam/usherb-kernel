@@ -244,6 +244,9 @@ static void shared_overlay(unsigned char *base)
     CHECK(mmap(base, size, RW, SHARED, fd, PAGE) == MAP_FAILED && base[0] == 19);
     CHECK(mprotect(base, PAGE, PROT_EXEC | PROT_READ) == -1 && errno == EACCES);
     CHECK(!mprotect(base + PAGE, PAGE, PROT_NONE));
+    unsigned char backing[4];
+    CHECK(!mincore(ordinary, size, backing) && backing[0] && backing[3]);
+    CHECK(!mincore(base, 3 * PAGE, backing) && backing[0] && backing[1] && backing[2]);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
@@ -307,16 +310,21 @@ static void wide_browser_mapping(const char *program)
     /* Touch adjacent pages straddling a PML4 boundary. Check syscall
      * pre-fault and hardware page faults against the same permissions. */
     unsigned char *mid = (unsigned char *)(1536 * gib - PAGE);
+    unsigned char resident[3];
+    CHECK(!mincore(mid, 3 * PAGE, resident) && !resident[0] && !resident[1] && !resident[2]);
     CHECK(!mprotect(mid, 3 * PAGE, RW));
     CHECK(syscall(SYS_write, sink, mid, 2 * PAGE) == 2 * PAGE);
     mid[0] = 17;
     mid[PAGE] = 23;
     mid[2 * PAGE] = 42;
     CHECK(!mprotect(mid, 3 * PAGE, PROT_NONE));
+    CHECK(!mincore(mid, 3 * PAGE, resident) && resident[0] && resident[1] && resident[2]);
     inaccessible((uintptr_t)mid + PAGE);
     CHECK(!mprotect(mid, 3 * PAGE, RW));
     CHECK(mid[0] == 17 && mid[PAGE] == 23 && mid[2 * PAGE] == 42);
     CHECK(!madvise(mid + PAGE, PAGE, MADV_DONTNEED));
+    CHECK(!mincore(mid, 3 * PAGE, resident) && resident[0] && !resident[1] && resident[2]);
+    puts("guest mincore pinned, sparse and discarded pages OK");
     CHECK(mid[0] == 17 && !mid[PAGE] && mid[2 * PAGE] == 42);
     mid[PAGE] = 81;
     CHECK(mmap(mid + PAGE, PAGE, RW, FIXED, -1, 0) == mid + PAGE);

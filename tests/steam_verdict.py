@@ -81,6 +81,11 @@ def check():
         assert steam_outcome(stages, {}, incomplete) == (True, True, False)
     assert steam_issue("steamwebhelper[5]: https://invalid.example/account") is None
     assert steam_issue("Timed out waiting for webhelper init, secret") == "Timed out waiting for webhelper init"
+    err = "Failed to connect to the bus"
+    assert steam_issue(err + ": /var/run/dbus/system_bus_socket: private") == err + " (system)"
+    assert steam_issue(err + ": unix:abstract=usherb-secret") == err + " (desktop session)"
+    assert steam_issue(err + ": missing credentials") == err + " (unknown)"
+
     def inspection(*parts):
         return ["GetIPCConnectionDetails: " + p for p in parts]
 

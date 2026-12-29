@@ -307,6 +307,7 @@ static long invoke32(struct regs *r)
     case 125: return runtime_call(10, a, b, c, 0, 0, 0);
     case 163: return runtime_call(25, a, b, c, d, e, 0);
     case 192: return runtime_call(9, a, b, c, d, (int)e, f << 12); /* mmap2 */
+    case 218: return runtime_call(27, a, b, c, 0, 0, 0); /* mincore */
     case 219: return runtime_call(28, a, b, c, 0, 0, 0);
 
     case 102: return socketcall32(a, b);

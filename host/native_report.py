@@ -97,6 +97,8 @@ def report():
               + ("PASS" if (BUILD / "vk-x11-ok").is_file() else "UNCONFIRMED"),
               "Ubuntu X clock in a desktop window     "
               + ("PASS" if (BUILD / "xwindow-ok").is_file() else "UNCONFIRMED"),
+              "Shift Lane X11, steering, pause, exit   "
+              + ("PASS" if (BUILD / "shift-lane-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
               + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
               "Steam is not bundled. The optional steam-probe does not test login or gameplay.",

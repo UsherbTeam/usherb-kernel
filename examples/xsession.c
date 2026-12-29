@@ -11,6 +11,7 @@
 #include <time.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/prctl.h>
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -93,6 +94,10 @@ _Static_assert(sizeof(struct desktop_xwindow) == USHERB_XWINDOW_BYTES, "X11 wire
 static void stop(pid_t pid)
 {
     if (pid <= 0) return;
+    /* A subreaper may already have collected the display server. */
+    pid_t state;
+    do state = waitpid(pid, NULL, WNOHANG); while (state < 0 && errno == EINTR);
+    if (state) return;
     if (kill(pid, SIGTERM) && errno == ESRCH) { waitpid(pid, NULL, WNOHANG); return; }
     for (int i = 0; i < 50; i++) {
         int rc = waitpid(pid, NULL, WNOHANG);
@@ -560,6 +565,30 @@ static void close_windows(Display *d)
     XSetErrorHandler(old_x_error);
 }
 
+/* This supervisor owns a single X server and its client. Pressure Vessel
+ * and its descendants may change their process group. Adopt orphaned
+ * processes instead of leaving their wait records behind in init. Only
+ * reap here after both the launcher and the display have been stopped. */
+static int finish_helpers(void)
+{
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) return 1;
+    for (;;) {
+        pid_t pid = waitpid(-1, NULL, WNOHANG);
+        if (pid < 0 && errno == ECHILD) {
+            fputs("X11 application tree stopped\n", stderr);
+            return 0;
+        }
+        if (pid < 0 && errno != EINTR) return 1;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) return 1;
+        if (now.tv_sec - start.tv_sec >= 9) {
+            fputs("X11 descendants still active after display close\n", stderr);
+            return 1;
+        }
+        if (!pid) usleep(30000);
+    }
+}
+
 static void stop_group(pid_t leader)
 {
     if (leader <= 1 || getpgrp() == leader) return;
@@ -667,7 +696,11 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
     unsigned idle = 18;
     for (;;) {
         int status;
-        pid_t rc = waitpid(pid, &status, WNOHANG);
+        pid_t rc;
+        /* Collect any orphaned helpers while Steam is still running.
+           Only the original launcher's status controls the window. */
+        do rc = waitpid(s && steam ? -1 : pid, &status, WNOHANG);
+        while (rc > 0 && rc != pid);
         if (rc == pid) {
 #ifdef NATIVE_DIAGNOSTICS
             if (steam) fprintf(stderr, "X11 launcher wait status %d\n", status);
@@ -832,6 +865,10 @@ int main(int argc, char **argv)
     const char *display = game ? ":4" : steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
     if ((steam || game || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
+    if (window && steam && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
+        perror("X11 child supervision");
+        return 1;
+    }
     if (game && setenv("EGL_PLATFORM", "x11", 1)) return 1;
     if (setenv("DISPLAY", display, 1) || setenv("XMODIFIERS", "@im=local", 0)) return 1;
     int ready[2];
@@ -917,5 +954,6 @@ int main(int argc, char **argv)
     close(ready[0]);
     fputs("Stopping X11 display\n", stderr);
     stop(pid);
+    if (window && steam && finish_helpers() && !result) result = 1;
     return result;
 }

@@ -141,6 +141,9 @@ def collect():
                    "sockopts", "sockopts32",
                    "elf32check", "elf32bad", "elf32interp", "elf32bounds", "elf32short"):
         volume.add(BUILD / binary, "/usr/bin/" + binary)
+    # The pressure-vessel C.UTF-8 fallback uses the provider's locale data
+    # when it selects the provider's libc. It is installed with libc-bin.
+    volume.tree("/usr/lib/locale/C.utf8")
     loc = BUILD / "en_US.utf8"
     for entry in loc.rglob("*"):
         if entry.is_file():

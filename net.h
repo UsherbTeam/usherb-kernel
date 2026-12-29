@@ -47,6 +47,7 @@ struct inet_report {
 };
 int inet_recverr(int id, int value);
 int inet_ip_mtu(int id, int name, int set, int value);
+int inet_priority(int id, int set, int *value);
 int inet_report(int id, struct inet_report *report);
 /* Milliseconds for blocking I/O, -1 reads the current value. */
 long inet_timeout_ms(int id, int writing, long ms);

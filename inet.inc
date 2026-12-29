@@ -37,6 +37,7 @@ struct packets {
 
 struct client {
     unsigned type, phase, port, remote, netns, mtu_mode;
+    int priority;
     struct peer peer;
     int error, bound_ip, detached, rd, wr;
     unsigned long until;
@@ -104,7 +105,7 @@ static struct inet_pool *const pool = &unit_pool;
 #else
 static struct inet_pool *const pool = (void *)(NATIVE_NET_MIB * (1UL << 20));
 #endif
-static unsigned clients, cursor, retired;
+static unsigned clients, retired;
 
 static unsigned smaller(unsigned a, unsigned b) { return a < b ? a : b; }
 
@@ -810,6 +811,23 @@ static void inet_input(unsigned n)
     }
 }
 
+int inet_priority(int id, int set, int *value)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (set) s->priority = *value;
+    else *value = s->priority;
+    return 0;
+}
+
+/* Linux v6.12, net/sched/sch_generic.c, sch_default_prio2band.
+   Priority is local to the send queue and never sets IP TOS. */
+static unsigned send_band(int priority)
+{
+    static const byte band[16] = {1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1};
+    return band[(unsigned)priority & 15];
+}
+
 void inet_pump(void)
 {
     if (!online) {
@@ -847,22 +865,42 @@ void inet_pump(void)
     if (!online) { inet_invalidate(); return; }
     if (!clients) return;
     now = net_millis();
-    /* Bound the amount of output work per pass. Rotate the first client
-       even under continuous input or a saturated sender. */
-    unsigned start = cursor;
-    for (unsigned i = 0; i < CLIENTS && online; ++i) {
-        unsigned id = (start + i) % CLIENTS;
+    /* Group ready sockets in one pass. Each band has a round-robin cursor.
+       When the output budget expires, start in the next band so a busy
+       interactive socket cannot starve retransmissions and close timers. */
+    static unsigned cursor[3], resume;
+    _Static_assert(CLIENTS <= 256, "client index must fit in a byte");
+    byte order[3][CLIENTS];
+    unsigned count[3] = {0}, start[3] = {0};
+    for (unsigned id = 0; id < CLIENTS; ++id) {
         struct client *s = &pool->slots[id];
         if (!s->type || s->phase == LISTEN_LOCAL || s->phase == CONNECTED_LOCAL ||
             (s->type == STREAM && s->tcp.loop_ip[0])) continue;
-        if (s->detached && now >= s->until) release_client(s);
-        else if (s->type == DGRAM) {
-            drive_udp(s, now);
-            if (s->type && s->detached && !s->udp.out.size) release_client(s);
-        } else drive_tcp(s, now);
-        cursor = (id + 1) % CLIENTS;
-        if (net_millis() - now >= 2) break;
+        unsigned b = send_band(s->priority);
+        if (id < cursor[b]) ++start[b];
+        order[b][count[b]++] = id;
     }
+    unsigned first = resume;
+    resume = 0;
+    for (unsigned i = 0; i < 3 && online; ++i) {
+        unsigned b = (first + i) % 3, at = start[b];
+        for (unsigned j = 0; j < count[b] && online; ++j) {
+            if (at == count[b]) at = 0;
+            unsigned id = order[b][at++];
+            struct client *s = &pool->slots[id];
+            if (s->detached && now >= s->until) release_client(s);
+            else if (s->type == DGRAM) {
+                drive_udp(s, now);
+                if (s->type && s->detached && !s->udp.out.size) release_client(s);
+            } else drive_tcp(s, now);
+            cursor[b] = (id + 1) % CLIENTS;
+            if (net_millis() - now >= 2) {
+                resume = (b + 1) % 3;
+                goto done;
+            }
+        }
+    }
+done:
     if (!online) inet_invalidate();
 }
 

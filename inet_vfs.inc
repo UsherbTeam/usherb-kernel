@@ -285,6 +285,11 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
         if (len < sizeof result) return -EINVAL;
         if (!user_ok(value, sizeof result)) return -EFAULT;
         memcpy(&result, (const void *)value, sizeof result);
+        if (level == 1 && opt == 12) { /* SO_PRIORITY, Linux v6.12 net/core/sock.c */
+            /* Namespace root never acquires privileges over the global NIC. */
+            if ((unsigned)result > 6 && process_uid()) return -EPERM;
+            return inet_priority(f->inet.id, 1, &result);
+        }
         if (!level && opt == 11) { /* IP_RECVERR, requested by glibc's DNS resolver */
             TRY(inet_recverr(f->inet.id, !!result));
             return 0;
@@ -327,6 +332,7 @@ static int ip_option(struct file *f, int set, int level, int opt, unsigned long 
         case 4: result = inet_error(f->inet.id); break;
         case 7: case 8: result = 65536; break;
         case 9: case 30: break; /* SO_KEEPALIVE, SO_ACCEPTCONN */
+        case 12: TRY(inet_priority(f->inet.id, 0, &result)); break;
         case 38: result = f->inet.type == SOCK_STREAM ? 6 : 17; break;
         case 39: result = 2; break;
         default: return -ENOPROTOOPT;

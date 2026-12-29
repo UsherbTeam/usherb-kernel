@@ -8,6 +8,7 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static int press(int key)
 {
@@ -155,6 +156,18 @@ int main(int argc, char **argv)
     if (!XInitThreads()) return 1;
     Display *d = XOpenDisplay(NULL);
     if (!d) { fputs("Shift Lane requires an X11 display.\n", stderr); return 1; }
+    if (probe) {
+        /* libglvnd probes this address before treating a native EGL
+         * display as Xlib. Only report the result, never the address. */
+        uintptr_t slot = (uintptr_t)&((_XPrivDisplay)d)->resource_alloc;
+        unsigned char resident;
+        if (mincore((void *)(slot & ~(uintptr_t)4095), 4096, &resident) || !(resident & 1)) {
+            fputs("Shift Lane X11 display page unavailable\n", stderr);
+            XCloseDisplay(d);
+            return 1;
+        }
+        puts("Shift Lane X11 display page resident");
+    }
     EGLDisplay display = eglGetDisplay((EGLNativeDisplayType)d);
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
@@ -164,9 +177,10 @@ int main(int argc, char **argv)
     Colormap palette = None;
     const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     int result = 1;
-    const char *stage = "EGL initialization";
-    if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL) ||
-        !eglBindAPI(EGL_OPENGL_ES_API)) goto out;
+    const char *stage = "EGL display detection";
+    if (display == EGL_NO_DISPLAY) goto out;
+    stage = "EGL initialization";
+    if (!eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) goto out;
     stage = "visual selection";
     w = open_window(d, display, &config, &palette, &close);
     if (!w) goto out;

@@ -38,6 +38,27 @@ static void scalar(int fd, int level, int name, int value)
     CHECK(len == sizeof got && got == value);
 }
 
+static void priority(int fd)
+{
+    int alias = dup(fd), got = -1;
+    socklen_t len = sizeof got;
+    CHECK(alias >= 0 && !getsockopt(fd, SOL_SOCKET, SO_PRIORITY, &got, &len) && got == 0);
+    scalar(fd, SOL_SOCKET, SO_PRIORITY, 6);
+    CHECK(!getsockopt(alias, SOL_SOCKET, SO_PRIORITY, &got, &len) && got == 6);
+    int above = 7;
+    CHECK(setsockopt(alias, SOL_SOCKET, SO_PRIORITY, &above, 1) == -1 && errno == EINVAL);
+    if (getuid()) {
+        CHECK(setsockopt(alias, SOL_SOCKET, SO_PRIORITY, &above, sizeof above) == -1 && errno == EPERM);
+        above = -1;
+        CHECK(setsockopt(alias, SOL_SOCKET, SO_PRIORITY, &above, sizeof above) == -1 && errno == EPERM);
+        CHECK(!getsockopt(fd, SOL_SOCKET, SO_PRIORITY, &got, &len) && got == 6);
+    } else {
+        scalar(alias, SOL_SOCKET, SO_PRIORITY, 7);
+    }
+    CHECK(!close(alias));
+    scalar(fd, SOL_SOCKET, SO_PRIORITY, 0);
+}
+
 static atomic_int receiving;
 
 static void *disable_timeout(void *arg)
@@ -108,6 +129,7 @@ static void abstract_unix(void)
     int srv = socket(AF_UNIX, SOCK_STREAM, 0), alt = socket(AF_UNIX, SOCK_STREAM, 0);
     int cl = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(srv >= 0 && alt >= 0 && cl >= 0);
+    priority(srv);
     CHECK(!bind(srv, (struct sockaddr *)&a, len));
     CHECK(bind(alt, (struct sockaddr *)&a, len) < 0 && errno == EADDRINUSE);
     CHECK(!bind(alt, (struct sockaddr *)&a, len + 1));
@@ -136,6 +158,9 @@ int main(void)
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(udp >= 0 && tcp >= 0);
+    priority(udp);
+    priority(tcp);
+    puts("TCP, UDP and AF_UNIX SO_PRIORITY OK");
     timeouts(udp);
     int mtu = 0;
     socklen_t size = sizeof mtu;

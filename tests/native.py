@@ -441,6 +441,14 @@ def steam_issue(line):
     Reject arbitrary URLs, command lines and possible credential material."""
     import re
     line = re.sub(r"^\[[0-9+:\- ]+\]\s*", "", line)
+    # Distinguish Chromium's system bus probe from failures of the app's
+    # private session bus. Do not copy its endpoint, GUID or error details.
+    if "Failed to connect to the bus" in line:
+        if "/run/dbus/system_bus_socket" in line:
+            return "Failed to connect to the bus (system)"
+        if "unix:abstract=usherb-" in line:
+            return "Failed to connect to the bus (desktop session)"
+        return "Failed to connect to the bus (unknown)"
     for phrase in ("Steam is already running", "command line was forwarded",
                    "No more messages are expected", "CProcessEnvironmentManager is ready",
                    "Steam needs to be online to update", "ProcessNextMessage: socket disconnected",
@@ -511,7 +519,7 @@ def steam_issue(line):
                    "Failed to load steamui.so", "Failed to load steamui", "Failed to launch", "Fatal Assertion Failed", "assertion failed",
                    "X Error of failed request", "undefined symbol", "cannot open shared object file",
                    "error while loading shared libraries", "child terminated by signal",
-                   "Failed to load module", "Failed to connect to the bus"):
+                   "Failed to load module"):
         if phrase in line:
             return phrase
     if re.fullmatch(r"X11 launcher wait status [0-9]+", line):
@@ -901,6 +909,32 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
         if b"The futex facility returned an unexpected error code" in log:
             raise AssertionError("i386 glibc aborted a futex wait")
         return launches, result, hover.responses.bit_count() if hover else None
+
+
+def close_steam(vm):
+    """Use the desktop shortcut after collecting evidence. Never type
+    text or click on the sign-in form. Do not copy the screen or logs."""
+    import re
+    key(vm, "f4", "alt")
+    limit = time.monotonic() + 70
+    tail = bytearray()
+    while time.monotonic() < limit and len(tail) <= 1024 * 1024:
+        if not select.select([vm.process.stdout], [], [], .25)[0]:
+            continue
+        chunk = os.read(vm.process.stdout.fileno(), 8192)
+        if not chunk:
+            break
+        tail.extend(chunk)
+        if b"CPU fault" in tail or b"User fault" in tail:
+            raise AssertionError("Guest fault during Steam shutdown")
+        status = re.search(rb"^native exit /usr/bin/steam status=([0-9]{1,5})\r?\n", tail, re.M)
+        if status:
+            stopped = b"X11 application tree stopped" in tail[:status.start()]
+            print("Steam supervisor exit", int(status[1]), "descendants gone", stopped)
+            if int(status[1]) or not stopped:
+                raise AssertionError("Steam shutdown did not finish normally")
+            return
+    raise AssertionError("No desktop acknowledgement of Steam close")
 
 
 def check_valve_libraries():
@@ -1621,9 +1655,10 @@ if __name__ == "__main__":
             from xdesktop import run_xclock, run_shift_lane
             with session() as vm:
                 run_xclock(vm)
+            (MACHINE.parent / "xwindow-ok").touch()
             with session(as_user=True) as vm:
                 run_shift_lane(vm)
-            (MACHINE.parent / "xwindow-ok").touch()
+            (MACHINE.parent / "shift-lane-ok").touch()
         elif sys.argv[1:] == ["glinfo"]:
             with session() as vm:
                 out = vm.run("xsession --glinfo; echo glx-rc=$?", "glx-rc=0", timeout=175)
@@ -1673,6 +1708,10 @@ if __name__ == "__main__":
                         started, result, responses = observe_steam(
                             vm, download=phase == "install", reuse=phase != "install",
                             reconnect=reconnect, observed=result)
+                        if reconnect and result[2]:
+                            # Exercise closing the live client after the last
+                            # boot, not during installation or the update.
+                            close_steam(vm)
                 except AssertionError as error:
                     print("Steam", phase, "assertion", error)
                     failures.append(error)

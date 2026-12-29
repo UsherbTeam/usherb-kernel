@@ -169,6 +169,34 @@ static void helpers(void)
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }
 
+/* This child already lives in Valve's mount namespace. Verify session
+ * bus discovery and EXTERNAL authentication from that side of Bubblewrap.
+ * Never print the abstract address, GUID, environment or reply. */
+static void session_ping(void)
+{
+    const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
+    static const char prefix[] = "unix:abstract=usherb-";
+    CHECK(address && !strncmp(address, prefix, sizeof prefix - 1));
+    char *args[] = { "/run/host/usr/bin/dbus-send", "--session", "--print-reply=literal",
+        "--reply-timeout=5000", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.Peer.Ping", NULL };
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        int sink = open("/dev/null", O_WRONLY);
+        if (sink < 0 || dup2(sink, 1) < 0 || dup2(sink, 2) < 0) _exit(125);
+        if (sink > 2) close(sink);
+        execv(args[0], args);
+        _exit(126);
+    }
+    pid_t done;
+    int status = -1;
+    do done = waitpid(pid, &status, 0); while (done < 0 && errno == EINTR);
+    CHECK(done == pid && !status);
+    static const char msg[] = "SteamRT private D-Bus Peer.Ping OK\n";
+    CHECK(write(1, msg, sizeof msg - 1) == (long)sizeof msg - 1);
+}
+
 /* Xlib caches locale and input methods the first time they are used.
  * Compare clean starts before and after each piece of initialization,
  * without touching the actual Steam client's focus or sending input. */
@@ -281,6 +309,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
           write(1, kind, strlen(kind)) > 0 && write(1, " errno ", 7) > 0 &&
           write(1, digits, sizeof digits) == (long)sizeof digits);
     CHECK(write_test("/tmp/steam-window-write"));
+    session_ping();
     input_methods();
     CHECK(setlocale(LC_CTYPE, "") && XSupportsLocale() && XSetLocaleModifiers(""));
     Display *d = XOpenDisplay(NULL);

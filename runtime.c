@@ -1877,6 +1877,52 @@ static long remap_private(word addr, word old, word length, word flags)
 
 /* Private anonymous memory may be reclaimed immediately on MADV_FREE.
    Like MADV_DONTNEED, it keeps the mapping and zero-fills the next fault. */
+/* Linux v6.12 mm/mincore.c ABI. Look only at the caller's mappings.
+ * Unlike a read probe this must not fault memory in, split huge sparse
+ * reservations or reject a mapped PROT_NONE page. Shared buffers and
+ * the active framebuffer have pinned backing. Leave RAM addresses and
+ * all bits except the Linux residency bit private. */
+static long page_residency(word addr, word length, word vec)
+{
+    word limit = maps.compat ? 1UL << 32 : FAR_END;
+    if (addr % PAGE) return -EINVAL;
+    if (addr > limit || length > limit - addr) return -ENOMEM;
+    word pages = (length + PAGE - 1) / PAGE;
+    if (vec > limit || pages > limit - vec) return -EFAULT;
+    unsigned char state[256];
+    while (pages) {
+        word n = pages < sizeof state ? pages : sizeof state;
+        for (word i = 0; i < n;) {
+            word run = 1, entry;
+            if (wide_address(addr)) {
+                word unit;
+                entry = *wide_find(addr, &unit);
+                if (!(MODE(entry) & ALLOCATED)) return -ENOMEM;
+                run = (unit - (addr & (unit - 1))) / PAGE;
+                if (run > n - i) run = n - i;
+            } else if ((addr >= FB_USER && addr - FB_USER < maps.fb_length) ||
+                       (addr >= SHM_USER && shared_range(addr, 1))) {
+                state[i++] = 1;
+                addr += PAGE;
+                continue;
+            } else {
+                volatile word *pte = leaf(addr);
+                entry = pte ? *pte : 0;
+                if (!(MODE(entry) & ALLOCATED)) return -ENOMEM;
+            }
+            memset(state + i, !!(entry & PHYSICAL), run);
+            i += run;
+            addr += run * PAGE;
+        }
+        /* Snapshot the result before touching a possibly overlapping vec. */
+        if (!user_writable(vec, n)) return -EFAULT;
+        memcpy((void *)vec, state, n);
+        vec += n;
+        pages -= n;
+    }
+    return 0;
+}
+
 static long advise(word addr, word length, word how)
 {
     if (wide_address(addr)) {
@@ -3806,6 +3852,7 @@ long runtime_call(long nr, word a, word b, word c, word d, word e, word f)
         if (off >= mapped || b > mapped - off) return -ENOMEM;
         return vfs_home_flush(m->id);
     }
+    case 27: return page_residency(a, b, c);
     case 28: return advise(a, b, c);
 #endif
     case 10:
