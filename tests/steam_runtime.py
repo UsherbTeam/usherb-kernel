@@ -152,6 +152,7 @@ def test(session, runtime_abi):
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
                     "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
                     "SteamRT X11 input context OK",
+                    "SteamRT libdbus unique name and Peer.Ping OK",
                     "SteamRT private D-Bus ListNames OK", "SteamRT private D-Bus Peer.Ping OK",
                     "Vulkan 64-bit CPU render pass and 1024 pixels OK",
                     "Vulkan 32-bit CPU render pass and 1024 pixels OK",

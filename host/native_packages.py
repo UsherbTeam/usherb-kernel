@@ -227,6 +227,10 @@ def collect():
         if not blob.startswith(b"\x7fELF\x02\x01"):
             raise ValueError(f"Expected a native Ubuntu program at {path}")
         volume.dependencies(path)
+    # dbus-send depends on its distribution's private libdbus symbols.
+    # A caller inside a different runtime can select just this one DSO
+    # without overriding that runtime's libc or graphical libraries.
+    volume.add(LIB / "libdbus-1.so.3", "/usr/lib/usherb-runtime/dbus/libdbus-1.so.3")
     # These shell scripts and the static cache tool do not need ldd.
     volume.add("/usr/bin/which")
     volume.add("/usr/bin/ldd")

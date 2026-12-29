@@ -28,7 +28,14 @@ if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then
   xflags+=(-DUSHERB_SRT_AUDIT)
   gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_home.c -o build/steam-home
   gcc -O2 -Wall -Wextra -Werror -shared -fPIC -nostdlib -Wl,-z,relro,-z,now tests/steam_dso.c -o build/steam-test.so
-  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -nostartfiles tests/steam_window.c -o build/steam-window -lX11 -Wl,--no-as-needed -l:libdl.so.2
+  gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -nostartfiles tests/steam_window.c -o build/steam-window \
+    -lX11 $(pkg-config --cflags --libs dbus-1) -Wl,--no-as-needed -l:libdl.so.2
+  # The guest test must link to the public libdbus ABI. dbus-send itself
+  # uses release-specific private symbols and must keep its matching library.
+  if readelf -W --version-info build/steam-window | grep -q LIBDBUS_PRIVATE; then
+    echo 'Unexpected private libdbus dependency in steam-window' >&2
+    exit 1
+  fi
 fi
 gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/xsession.c -o build/xsession -lX11 -lXtst -lXdamage -lXfixes -lXext
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/guest_interp.c -o build/guest_interp

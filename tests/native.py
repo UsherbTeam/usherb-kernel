@@ -340,21 +340,22 @@ def runtime_abi(events):
          scopes[opt & 31] if opt & 31 else "-", -rc)
         for _, nr, rc, opt in events if nr == 0x7f15 and opt >> 10 < 6
         and ((opt >> 5) & 31) < len(scopes) and (opt & 31) < len(scopes)).most_common(36))
-    stopping = {}
-    recent = {}
-    for tid, event, rc, opt in events:
-        if event == 0x7f19:
-            stopping[tid] = (opt, -rc // 16, -rc % 16)
-            recent[tid] = []
-        elif event == 0x7f1a and tid in recent:
-            recent[tid].append((opt & 1023, opt >> 10, -rc))
-    if stopping:
-        print("SteamRT shutdown task summary (tgid, class, state, last syscall)", Counter(
-            (*info, recent[tid][-1][0] if recent[tid] else None)
-            for tid, info in stopping.items()).most_common(36))
-        for tid, (tgid, cls, state) in list(stopping.items()):
-            if tid == tgid:
-                print("SteamRT live leader at shutdown", tgid, cls, state, recent[tid])
+    for base, reason in ((0x7f19, "shutdown"), (0x7f1f, "IPC retry")):
+        stopping = {}
+        recent = {}
+        for tid, event, rc, opt in events:
+            if event == base:
+                stopping[tid] = (opt, -rc // 16, -rc % 16)
+                recent[tid] = []
+            elif event == base + 1 and tid in recent:
+                recent[tid].append((opt & 1023, opt >> 10, -rc))
+        if stopping:
+            print(f"SteamRT {reason} task summary (tgid, class, state, last syscall)", Counter(
+                (*info, recent[tid][-1][0] if recent[tid] else None)
+                for tid, info in stopping.items()).most_common(36))
+            for tid, (tgid, cls, state) in list(stopping.items()):
+                if tid == tgid:
+                    print(f"SteamRT live leader at {reason}", tgid, cls, state, recent[tid])
     reused = Counter()
     for pid, event, _, units in events:
         if event == 0x7f18:
@@ -690,7 +691,8 @@ def steam_table(phase, result, responses=None):
         if phase == "install":
             print("### Steam on Usherb\n", file=output)
             print("Installation and a second online boot must display the sign-in form."
-                  " The mouse probe moves over the two empty inputs without clicking."
+                  " The mouse probe moves over the two empty inputs without clicking,"
+                  " using PS/2 at 1280×720 and VMMouse at 2560×1440."
                   " Account access and library games are untested.\n", file=output)
             print("| Guest boot | Client under Bubblewrap | Webhelper executed |"
                   " Stable sign-in form displayed | Pointer responses |", file=output)
@@ -708,7 +710,8 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
         # Both boots need a live X server and the same desktop environment.
         # No account data or simulated keyboard input inside the client.
         from xdesktop import launch
-        log, _, _ = launch(vm, 4)
+        width, height = (2560, 1440) if reconnect else (1280, 720)
+        log, _, _ = launch(vm, 4, width, height)
     else:
         cmd = "desktopuser --lib32 /opt/audit/steam"
         vm.process.stdin.write((cmd + "; echo bootstrap-rc=$?\n").encode())
@@ -732,7 +735,7 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
                 break
             if hover is None:
                 from steam_hover import SteamHover
-                hover = SteamHover()
+                hover = SteamHover(qhd=reconnect)
                 deadline = max(deadline, time.monotonic() + 55)
             if hover.observe(vm, log):
                 break
@@ -963,9 +966,12 @@ def scheduler_snapshot(vm):
     # states and syscall numbers, never saved user buffers, paths or keys.
     path = Path("state.tmp")
     slots = 384
-    vm.qmp("pmemsave", val=504 << 20, size=slots * 1280, filename=str(path))
-    data = path.read_bytes()
-    path.unlink()
+    try:
+        vm.qmp("pmemsave", val=504 << 20, size=slots * 1280, filename=str(path))
+        data = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    names = ("free", "run", "retry", "sleep", "futex", "vfork", "linger", "exited", "zombie")
     rows = []
     joins = []
     for offset in range(0, len(data), 1280):
@@ -973,13 +979,12 @@ def scheduler_snapshot(vm):
             struct.unpack_from("<11i", data, offset + 1184)
         if not state:
             continue
-        if not (0 < state < 8 and 0 < pid < 32768 and 0 <= leader < slots):
+        if not (0 < state < len(names) and 0 < pid < 32768 and 0 <= leader < slots):
             print("Scheduler layout changed, skipping diagnostic")
             return
         nr, arg, op = struct.unpack_from("<3Q", data, offset)
         if state == 4 and nr == 202 and op == 265:
             joins.append((pid, leader, struct.unpack_from("<Q", data, offset + 24)[0]))
-        names = ("free", "run", "retry", "sleep", "futex", "vfork", "exited", "zombie")
         rows.append((pid, leader, names[state], nr if state in (2, 4) else None,
                      op if state == 4 else None))
     from collections import Counter
@@ -1703,7 +1708,10 @@ if __name__ == "__main__":
                 try:
                     # Match the published instructions: log in to the local
                     # test account before opening the desktop, even offline.
+                    # QEMU's emulated SVGA II cannot display QHD. Keep the
+                    # actual VMware pointer protocol on the high-res boot.
                     with session(disk, nat=phase != "offline restart",
+                                 video="std" if reconnect else "vmware", vmport=reconnect,
                                  prefer_kvm=True, as_user=True) as vm:
                         started, result, responses = observe_steam(
                             vm, download=phase == "install", reuse=phase != "install",

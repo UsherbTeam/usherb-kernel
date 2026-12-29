@@ -296,6 +296,9 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
         account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0",
         /* The guest has Compose tables but no external input-method server. */
         "XMODIFIERS=@im=local",
+        /* Both UTF-8 locales already ship on Desktop. Use the supported
+         * pressure-vessel option instead of an extra script in Home. */
+        "PRESSURE_VESSEL_GENERATE_LOCALES=0",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
         /* Pressure Vessel sets XDG_RUNTIME_DIR to /run/user/<uid>.
            Export exactly this desktop's 0700 directory into its tree. */

@@ -55,6 +55,12 @@ _Static_assert(SLOTS == VFS_SLOTS, "one file table per address space");
 #define TASK_BYTES (SLOTS * sizeof(struct task))
 #define tasks ((struct task *)TASK_BASE)
 _Static_assert(sizeof(struct task) == 1280, "scheduler snapshot stride");
+#ifdef NATIVE_DIAGNOSTICS
+_Static_assert(SLOTS == 384 && __builtin_offsetof(struct task, pid) == 1184 &&
+               __builtin_offsetof(struct task, state) == 1224 &&
+               LINGER_WAIT == 6 && LEADER_EXITED == 7 && ZOMBIE == 8,
+               "update tests/native.py scheduler snapshot layout");
+#endif
 _Static_assert(TASK_BYTES <= MIB / 2, "task reserve");
 void process_init(void)
 {
@@ -1707,9 +1713,26 @@ static void launch_outcome(unsigned nr, word arg, long rc)
     if (nr == 59) diagnostic(current.pid, 0x7f03, rc, op << 8);
 }
 
+static void record_clients(unsigned event);
+
 void process_vm_large(unsigned ordinal, unsigned view)
 {
-    if (process_mntns()) diagnostic(current.pid, 0x7f1b, -(long)view, ordinal);
+    if (!process_mntns()) return;
+    diagnostic(current.pid, 0x7f1b, -(long)view, ordinal);
+    /* If the same producer allocates two pairs of large IPC regions
+       before its peer attaches, examine the waiting tasks once, before
+       the user-space timeout. No snapshots of the shared bytes. */
+    static unsigned producer, streak;
+    static int recorded;
+    if (recorded || view != (128 | 13)) return;
+    if (producer != (unsigned)owner.pid) {
+        producer = owner.pid;
+        streak = 0;
+    }
+    if (++streak == 4) {
+        recorded = 1;
+        record_clients(0x7f1f);
+    }
 }
 
 void process_vm_reuse(unsigned units)
@@ -1800,6 +1823,11 @@ static void record_shutdown(void)
     for (const char *q = name; *q; ++q) if (*q == '/') name = q + 1;
     if (strcmp(name, "steam")) return;
     recorded = 1;
+    record_clients(0x7f19);
+}
+
+static void record_clients(unsigned event)
+{
     for (unsigned i = 1; i < task_end; ++i) {
         const struct task *t = &tasks[i];
         const struct call_tail *h = &call_tails[i];
@@ -1809,11 +1837,11 @@ static void record_shutdown(void)
         for (const char *q = base; *q; ++q) if (*q == '/') base = q + 1;
         if (strcmp(base, "steamwebhelper") && strcmp(base, "steam")) continue;
         unsigned cls = !strcmp(base, "steam") ? 1 : 5;
-        diagnostic(t->pid, 0x7f19, -(long)(cls * 16 + t->state), group->pid);
+        diagnostic(t->pid, event, -(long)(cls * 16 + t->state), group->pid);
         unsigned begin = h->count > 8 ? h->count - 8 : 0;
         for (unsigned j = begin; j < h->count; ++j) {
             struct call_sample s = h->ring[j % RECENT_CALLS];
-            diagnostic(t->pid, 0x7f1a, -(long)s.error, s.nr);
+            diagnostic(t->pid, event + 1, -(long)s.error, s.nr);
         }
     }
 }
@@ -1852,7 +1880,7 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f1e;
+    int extra = nr >= 0x7c01 && nr <= 0x7f20;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
@@ -1867,8 +1895,8 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
         if (allocations++ >= 512) return;
     } else if (nr == 0x7f1b) {
         if (large_views++ >= 256) return;
-    } else if (nr == 0x7f19 || nr == 0x7f1a) {
-        /* record_shutdown runs once and emits at most 9 * SLOTS. */
+    } else if (nr == 0x7f19 || nr == 0x7f1a || nr == 0x7f1f || nr == 0x7f20) {
+        /* Two record_clients calls at most, each bounded by 9 * SLOTS. */
     } else if (nr == 0x7f18) {
         if (reuse++ >= 2048) return;
     } else if (nr == 0x7f17) {

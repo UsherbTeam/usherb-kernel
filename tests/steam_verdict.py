@@ -40,6 +40,27 @@ def check_motion():
         assert not feed(2, 2, 14)
         assert feed(3, 0, 16)
         assert state.responses == state.routes == 31
+        class AbsoluteMouse:
+            def __init__(self):
+                self.coords = []
+
+            def qmp(self, command, *, events=None):
+                if command == "query-mice":
+                    return [{"current": True, "absolute": True}]
+                assert command == "input-send-event" and len(events) == 2
+                assert [e["type"] for e in events] == ["abs", "abs"]
+                assert [e["data"]["axis"] for e in events] == ["x", "y"]
+                self.coords.append(tuple(round(e["data"]["value"] * n / 32767)
+                                         for e, n in zip(events, (2559, 1439))))
+
+        log.clear()
+        vm, state = AbsoluteMouse(), SteamHover(qhd=True)
+        assert not feed(0, 0, 2)
+        for i, t in enumerate(state.order):
+            assert feed(t, 0 if t == 3 else t, 4 + 2*i) == (i == 4)
+        assert state.responses == state.routes == 31
+        assert vm.coords == [(1120, 584), (1120, 636), (1120, 584), (1120, 706), (1120, 584)]
+        vm = Mouse()
         # A persistent highlight must never count as a reversible change.
         with patch("steam_hover.time.monotonic", return_value=0) as clock:
             log.clear()

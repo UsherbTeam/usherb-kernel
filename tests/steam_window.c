@@ -4,6 +4,7 @@
    inside Valve's pinned SteamRT 3c (glibc 2.31) container. */
 #define _GNU_SOURCE
 #include <gnu/libc-version.h>
+#include <dbus/dbus.h>
 #include <locale.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -169,6 +170,44 @@ static void helpers(void)
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }
 
+/* Exercise the runtime's own libdbus, using only the public ABI. Verify
+ * the daemon sees this specific connection, not just a well-known name. */
+static void bus_client(void)
+{
+    DBusConnection *bus = dbus_bus_get_private(DBUS_BUS_SESSION, NULL);
+    CHECK(bus);
+    dbus_connection_set_exit_on_disconnect(bus, FALSE);
+    const char *self = dbus_bus_get_unique_name(bus);
+    CHECK(self && self[0] == ':');
+    for (int ping = 0; ping < 2; ++ping) {
+        DBusMessage *call = dbus_message_new_method_call(
+            DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+            ping ? DBUS_INTERFACE_PEER : DBUS_INTERFACE_DBUS, ping ? "Ping" : "ListNames");
+        CHECK(call);
+        DBusMessage *reply = dbus_connection_send_with_reply_and_block(bus, call, 5000, NULL);
+        dbus_message_unref(call);
+        CHECK(reply && dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+        CHECK(dbus_message_has_signature(reply, ping ? "" : "as"));
+        if (!ping) {
+            char **names = NULL;
+            int count = 0, found = 0, daemon = 0;
+            CHECK(dbus_message_get_args(reply, NULL, DBUS_TYPE_ARRAY, DBUS_TYPE_STRING,
+                                        &names, &count, DBUS_TYPE_INVALID));
+            for (int i = 0; i < count; ++i) {
+                if (!strcmp(names[i], self)) found = 1;
+                if (!strcmp(names[i], DBUS_SERVICE_DBUS)) daemon = 1;
+            }
+            dbus_free_string_array(names);
+            CHECK(found && daemon);
+        }
+        dbus_message_unref(reply);
+    }
+    dbus_connection_close(bus);
+    dbus_connection_unref(bus);
+    static const char ok[] = "SteamRT libdbus unique name and Peer.Ping OK\n";
+    CHECK(write(1, ok, sizeof ok - 1) == (ssize_t)sizeof ok - 1);
+}
+
 /* This child already lives in Valve's mount namespace. Verify session
  * bus discovery and EXTERNAL authentication from that side of Bubblewrap.
  * Never print the abstract address, GUID, environment or reply. */
@@ -186,7 +225,10 @@ static int bus_method(int ping)
     CHECK(pid >= 0);
     if (!pid) {
         close(p[0]);
-        if (dup2(p[1], 1) < 0 || dup2(p[1], 2) < 0) _exit(125);
+        /* Only the provider's CLI needs the matching private ABI.
+         * Do not change the library search path for games or Steam. */
+        if (setenv("LD_LIBRARY_PATH", "/run/host/usr/lib/usherb-runtime/dbus", 1) ||
+            dup2(p[1], 1) < 0 || dup2(p[1], 2) < 0) _exit(125);
         close(p[1]);
         execv(args[0], args);
         _exit(126);
@@ -224,7 +266,7 @@ static int bus_method(int ping)
             "org.freedesktop.DBus.Error.AccessDenied", "UnknownMethod", "UnknownObject", "UnknownInterface",
             "authentication", "credentials", "machine-id", "Failed to read", "Could not parse",
             "Failed to parse", "Too many open files", "error while loading shared libraries",
-            "undefined symbol", "not found", "Usage:", "method return"
+            "undefined symbol", "LIBDBUS_PRIVATE_", "not found", "Usage:", "method return"
         };
         n = snprintf(line, sizeof line, "SteamRT D-Bus wait %d response length %zu\n", status, used);
         CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
@@ -247,7 +289,7 @@ static void input_methods(void)
         pid_t child = fork();
         CHECK(child >= 0);
         if (!child) {
-            int lang = setlocale(LC_CTYPE, names[i]) != NULL;
+            int lang = setlocale(LC_ALL, names[i]) != NULL;
             int supported = XSupportsLocale() != 0;
             Display *d = XOpenDisplay(NULL);
             CHECK(d);
@@ -263,6 +305,7 @@ static void input_methods(void)
             int n = snprintf(line, sizeof line, "SteamRT XIM %s locale %d support %d raw %d modifiers %d open %d\n",
                              names[i], lang, supported, raw, local, configured);
             CHECK(n > 0 && (size_t)n < sizeof line && write(1, line, n) == n);
+            CHECK(lang && supported && raw && local && configured);
             _exit(0);
         }
         int status = -1;
@@ -403,6 +446,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     static const char ok[] = "SteamRT private XDG runtime directory OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
     graphics();
+    bus_client();
     int listed = bus_method(0);
     int replied = bus_method(1);
     CHECK(listed && replied);

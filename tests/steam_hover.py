@@ -3,15 +3,21 @@
 import re
 import time
 
-# X11 uses an 800x600 surface. The desktop is explicitly launched at
-# 1280x720, with the pointer at (1200, 660) and content at (240, 96).
+# The launcher puts an unscaled X11 surface below the window controls.
+# A cold online restart also checks QHD with VMMouse absolute coordinates.
 _REPORT = re.compile(rb"^X11 Steam interaction ([0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,3}) "
                      rb"([0-3]) ([0-3]) ([01]) ([0-9]{1,10}) ([0-9]{1,20})\r?$", re.M)
 _SHOWN = re.compile(rb"^YDE Steam frame ([0-9]{1,10})\r?$", re.M)
 
 
-def move(vm, pos, destination):
+def move(vm, pos, destination, bounds=None):
     """Only PS/2 relative motion, never a button, key or clipboard event."""
+    if bounds is not None:
+        from ushell2 import absolute_axes
+        if not all(0 <= n < size for n, size in zip(destination, bounds)):
+            raise ValueError("Pointer outside the test desktop")
+        vm.qmp("input-send-event", events=absolute_axes(*destination, *bounds))
+        return destination
     x, y = pos
     while (x, y) != destination:
         dx = max(-94, min(94, destination[0] - x))
@@ -31,8 +37,11 @@ class SteamHover:
     # itself be part of a control. 1 and 2 are the empty fields.
     order = (3, 1, 3, 2, 3)
 
-    def __init__(self):
-        self.pos = (1200, 660)
+    def __init__(self, *, qhd=False):
+        self.bounds = (2560, 1440) if qhd else None
+        width, height = self.bounds or (1280, 720)
+        self.origin = (width - 800) // 2, (height - 600) // 2 + 36
+        self.pos = (width - 80, height - 60)
         self.field = None
         self.step = self.offset = self.routes = self.responses = 0
         self.last = None
@@ -47,6 +56,8 @@ class SteamHover:
     def observe(self, vm, log):
         now = time.monotonic()
         if self.until is None:
+            if self.bounds and not any(m["current"] and m["absolute"] for m in vm.qmp("query-mice")):
+                raise AssertionError("VMMouse is not active during the Steam QHD test")
             self.until = now + 50
         if now >= self.until or self.step == len(self.order):
             return True
@@ -87,7 +98,7 @@ class SteamHover:
                     # process a separate motion after an EnterNotify.
                     self.nudged = True
                     self.offset = len(log)
-                    self.pos = move(vm, self.pos, (self.pos[0] + 4, self.pos[1]))
+                    self.pos = move(vm, self.pos, (self.pos[0] + 4, self.pos[1]), self.bounds)
                     return False
                 if now - self.arrived < 7:
                     return False
@@ -102,10 +113,12 @@ class SteamHover:
         y = (y1, y2, neutral)[self.order[self.step] - 1]
         self.reason = "waiting for pointer feedback"
         self.offset = len(log)
-        self.pos = move(vm, self.pos, (240 + x, 96 + y))
+        left, top = self.origin
+        self.pos = move(vm, self.pos, (left + x, top + y), self.bounds)
         return False
 
     def summary(self):
+        print("Steam mouse device", "VMMouse 2560x1440" if self.bounds else "PS/2 1280x720")
         print("Steam focused mouse targets seen", self.routes.bit_count(),
               "matching field states presented", self.responses.bit_count(),
               "of", len(self.order))
