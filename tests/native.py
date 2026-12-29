@@ -374,6 +374,23 @@ def runtime_abi(events):
              for i, (pid, nr, rc, obj) in enumerate(events)
              if nr == 0x7f1b and i and events[i-1][:2] == (pid, 0x7f13)]
     print("SteamRT shared startup (deciseconds, pid, ordinal, 2 MiB chunks)", views[:28])
+    # Keep launch timings even if later network events fill the startup tail.
+    stamps = [(events[i-1][3], pid, nr, value)
+              for i, (pid, nr, _, value) in enumerate(events)
+              if nr in (0x7ff7, 0x7f22) and i and events[i-1][:2] == (pid, 0x7f13)]
+    executables = [(at, pid, kind) for at, pid, event, kind in stamps if event == 0x7ff7]
+    print("SteamRT launch (deciseconds, pid, class)", executables[-54:])
+    first_pair = next((stamp for stamp, _, _, chunks in views if chunks == 13), 65536)
+    helpers = [at for at, _, kind in executables if kind == 5 and at <= first_pair]
+    if helpers:
+        helper = helpers[0]
+        client = max((at for at, _, kind in executables if kind == 1 and at <= helper), default=0)
+        # Each sample is a crossing of one process CPU second, so short
+        # operations can fall between samples. PID 0 is the dispatch loop.
+        for stage, start, end in (("prepare", client, helper), ("CEF", helper, first_pair)):
+            samples = Counter(pid for at, pid, event, _ in stamps
+                              if event == 0x7f22 and start <= at < end)
+            print("SteamRT CPU samples", stage, "(pid, whole seconds)", samples.most_common(16))
     stores = ("missing", "posix", "memfd", "mount-tmpfs", "home", "other")
     print("SteamRT ftruncate limits (pid, storage, errno, MiB rounded)", Counter(
         (p, stores[opt >> 12], -rc, opt & 4095) for p, nr, rc, opt in events
@@ -706,6 +723,20 @@ def steam_table(phase, result, responses=None):
         print("|", phase, "|", " | ".join(cells), "|", file=output)
 
 
+def exhausted_webhelper(events):
+    """Repeated large POSIX shm ENOSPC in one running CEF process."""
+    helpers = {}
+    for pid, event, status, arg in events:
+        if event == 0x7ff6 or event == 0x7ff7:
+            helpers.pop(pid, None)
+            if event == 0x7ff7 and arg == 5:
+                helpers[pid] = 0
+        elif (pid in helpers and event == 0x7f1c and arg >> 12 == 4 and
+              ((arg >> 6) & 63) >= 24):
+            helpers[pid] = helpers[pid] + 1 if status == -28 else 0
+    return any(count >= 8 for count in helpers.values())
+
+
 def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=None):
     """No personal profile, account or stored client files in this VM."""
     import struct
@@ -729,9 +760,22 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     monitor = HomeProgress(Path("data.raw"), vm) if download else None
     hover = None
     layout_deadline = None
+    next_ipc_check = 0
     while time.monotonic() < deadline:
         if monitor is not None:
             monitor.sample(log)
+            # Do not spend the updater's 20-minute download budget on a
+            # stalled CEF after installation. Keep two minutes for recovery
+            # and the full form check. A missing form still fails the job.
+            if (client_started and hover is None and layout_deadline is None and
+                    time.monotonic() >= next_ipc_check):
+                next_ipc_check = time.monotonic() + 15
+                raw = Path("trace.bin").read_bytes()
+                if exhausted_webhelper(struct.iter_unpack("<HHhH", raw[:len(raw)//8*8])):
+                    print("Steam webhelper repeated shared memory ENOSPC, observing recovery",
+                          flush=True)
+                    layout_deadline = time.monotonic() + 120
+                    deadline = min(deadline, layout_deadline)
         if (download or reuse) and b"X11 mapped window" in log:
             captured = True
         if presented_steam_form(log):
@@ -1313,7 +1357,11 @@ def check_firefox_page(vm, direct, online=False):
                 raise AssertionError("Firefox did not draw the tab bar")
             # The toolbar is painted before the content processes finish
             # starting on TCG. Allow startup notifications to take focus.
-            time.sleep(30)
+            ready_at = time.monotonic() + 30
+            if online:
+                from internet import desktop_lease
+                desktop_lease(vm, tail)
+            time.sleep(max(.5, ready_at - time.monotonic()))
             if not online:
                 save_frame(vm, "native-firefox-before")
             enter_location(vm, "https" if online else "file",
@@ -1381,24 +1429,32 @@ def check_firefox_page(vm, direct, online=False):
 
 
 def application(name, direct=False, online=False):
-    with session(nat=online) as vm:
+    registered = name == "firefox" and online and not direct
+    with session(nat=online, as_user=registered) as vm:
+        run = vm.run
+        if registered:
+            from functools import partial
+            from internet import user_command
+            run = partial(user_command, vm)
+            run("id -u", "1000")
         print("Opening", name, "via URL" if direct else "from YDE", flush=True)
         if name != "firefox":
             from kde import prepare, exercise
             prepare(vm, name)
         else:
             if online:
-                vm.run("export USHERB_WEB_TEST=1")
-                vm.run("cat /etc/resolv.conf")
+                run("export USHERB_WEB_TEST=1")
+                run("cat /etc/resolv.conf")
             elif direct:
-                vm.run("cat /usr/share/usherb/check.html > /home/desktop/colour.html && echo seeded",
+                run("cat /usr/share/usherb/check.html > /home/desktop/colour.html && echo seeded",
                        "seeded")
             # Mozilla testing/profiles/common/user.js and Firefox 162's
             # remote/shared/RecommendedPreferences.sys.mjs (422-430).
             # Only on temporary test snapshots. No consent state is set.
             # Do not change sandbox prefs or the distributed user profile.
-            profile = "/home/desktop/" + ("test-profile" if direct else ".mozilla-usherb")
-            vm.run(f"mkdir {profile} && echo created", "created")
+            home = "/home/guest/" if registered else "/home/desktop/"
+            profile = home + ("test-profile" if direct else ".mozilla-usherb")
+            run(f"mkdir {profile} && echo created", "created")
             # Keep the offline keyboard probe independent of Mozilla's
             # first-run background HTTPS tab. Only touch this disposable
             # profile. Hosted navigation and the shipped defaults are unchanged.
@@ -1411,13 +1467,13 @@ def application(name, direct=False, online=False):
                          '"startup.homepage_welcome_url", "about:blank"',
                          '"startup.homepage_welcome_url.additional", ""',
                          '"browser.startup.page", 0'):
-                vm.run(f"echo 'user_pref({pref});' >> {profile}/user.js && echo configured",
+                run(f"echo 'user_pref({pref});' >> {profile}/user.js && echo configured",
                        "configured")
             if os.environ.get("WAYLAND_TEST_TRACE"):
-                vm.run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5,SharedMemory:2")
-                vm.run("export MOZ_SANDBOX_LOGGING=1")
+                run("export MOZ_LOG=sync,ChildProcessLifecycle:5,ForkService:5,Process:5,SharedMemory:2")
+                run("export MOZ_SANDBOX_LOGGING=1")
                 if not direct and not online:
-                    vm.run("export WAYLAND_DEBUG=server")
+                    run("export WAYLAND_DEBUG=server")
         if direct:
             launched = time.monotonic()
             target = b"https://example.com/" if online else b"file:///home/desktop/colour.html"

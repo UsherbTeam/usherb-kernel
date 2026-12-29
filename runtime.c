@@ -2931,7 +2931,15 @@ void runtime_cpu_pause(void)
     word elapsed = net_millis() - cpu_since;
     if (t->tid) {
         t->cpu_ms += elapsed;
-        spaces[t->owner].state.self.cpu_ms += elapsed;
+        struct runtime *group = &spaces[t->owner].state;
+        group->self.cpu_ms += elapsed;
+#ifdef NATIVE_DIAGNOSTICS
+        /* One numeric aggregate per CPU second, no per-syscall timing. */
+        if (group->self.cpu_ms / 1000 != (group->self.cpu_ms - elapsed) / 1000) {
+            extern void process_cpu_sample(unsigned, unsigned);
+            process_cpu_sample(group->pid, group->self.cpu_ms / 1000);
+        }
+#endif
     }
     cpu_slot = RUNTIME_SLOTS;
 }

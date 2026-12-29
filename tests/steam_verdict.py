@@ -5,7 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from unittest.mock import patch
-from native import steam_outcome, steam_issue, steam_socket_counts, shutdown_faults
+from native import steam_outcome, steam_issue, steam_socket_counts, shutdown_faults, exhausted_webhelper
 from steam_hover import SteamHover
 
 
@@ -78,6 +78,15 @@ def check_motion():
 
 def check():
     check_motion()
+    helper = (70, 0x7ff7, 0, 5)
+    size = (4 << 12) | (26 << 6) | 46
+    exhausted = (70, 0x7f1c, -28, size)
+    stalled = [helper] + [exhausted] * 8
+    assert exhausted_webhelper(stalled) and not exhausted_webhelper(stalled[:-1])
+    assert not exhausted_webhelper(stalled[1:])  # unrelated process
+    assert not exhausted_webhelper(stalled + [(70, 0x7ff6, 0, 0)])
+    assert not exhausted_webhelper(stalled + [(70, 0x7f1c, 0, size)])
+    assert not exhausted_webhelper([helper] + [(70, 0x7f1c, -28, 4 << 12)] * 8)
     assert shutdown_faults(bytearray(
         b"User fault vector=0x0000000000000003 pid=0x000000000000006c "
         b"program=/private/steamwebhelper error=0x0000000000000000 rip=0x1234\r\n"

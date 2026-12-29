@@ -117,6 +117,21 @@ static void tls_wait(SSL *ssl, int rc)
     }
 }
 
+static int resolve(const char *name, struct sockaddr_in *address)
+{
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
+    int rc = getaddrinfo(name, "443", &hints, &list);
+    if (rc) {
+        fprintf(stderr, "DNS lookup failed: %s\n", gai_strerror(rc));
+        return 0;
+    }
+    int ok = list && list->ai_addr && list->ai_addrlen == sizeof *address;
+    if (ok) *address = *(struct sockaddr_in *)list->ai_addr;
+    else fputs("DNS lookup returned no IPv4 address\n", stderr);
+    if (list) freeaddrinfo(list);
+    return ok;
+}
+
 static void https(void)
 {
     int udp = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
@@ -128,12 +143,9 @@ static void https(void)
     CHECK(recvmsg(udp, &m, MSG_ERRQUEUE | MSG_DONTWAIT) < 0 && errno == EAGAIN);
     close(udp);
     const char *name = "example.com";
-    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
-    int rc = getaddrinfo(name, "443", &hints, &list);
-    if (rc) fprintf(stderr, "getaddrinfo failed %d errno=%d\n", rc, errno);
-    CHECK(!rc && list && list->ai_addrlen == sizeof(struct sockaddr_in));
-    struct sockaddr_in addr = *(struct sockaddr_in *)list->ai_addr;
-    freeaddrinfo(list);
+    struct sockaddr_in addr;
+    int rc;
+    CHECK(resolve(name, &addr));
     puts("guest DNS OK");
     int fd = dial(addr);
     wait_ready(fd, POLLOUT);
@@ -167,9 +179,20 @@ static void https(void)
     puts("guest HTTPS OK");
 }
 
+static int lookup(const char *name)
+{
+    struct sockaddr_in addr;
+    char ip[INET_ADDRSTRLEN];
+    if (!guest_network_ready() || !resolve(name, &addr)) return 1;
+    CHECK(inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof ip));
+    puts(ip);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
+    if (argc == 3 && !strcmp(argv[1], "--dns")) return lookup(argv[2]);
     if (argc == 1) {
         if (!guest_network_ready()) return 1;
         https();

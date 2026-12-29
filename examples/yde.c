@@ -2080,7 +2080,10 @@ int main(int argc, char **argv)
 #endif
     ui_init();
 #ifdef NATIVE_DESKTOP
-    if (!access("/home/desktop", F_OK)) strcpy(cwd, "/home/desktop");
+    if (getuid() == DESKTOP_UID) {
+        strcpy(cwd, DESKTOP_HOME);
+        strcpy(dir, DESKTOP_HOME);
+    } else if (!access("/home/desktop", F_OK)) strcpy(cwd, "/home/desktop");
 #endif
     signal(SIGPIPE, SIG_IGN);
     wmemset(scroll[0], 0, COLS + 1);

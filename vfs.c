@@ -767,7 +767,7 @@ static int control(int fd, int cmd, int arg)
 
 static const char *const commands[] = {
     "bash", "sh", "ls", "uname", "cat", "mkdir", "touch", "rm", "write",
-    "clear", "reboot", "halt", "pkg", "apt", "pacman", "net", "fbtest"
+    "clear", "reboot", "halt", "pkg", "apt", "pacman", "net", "netstatus", "fbtest"
 };
 
 static int bin(const char *p) { return EQ(p, "/bin") || EQ(p, "/usr/bin"); }

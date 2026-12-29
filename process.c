@@ -1175,7 +1175,7 @@ static long exec_tool(struct regs *r)
 #endif
     static const char *const names[] = {
         "ls", "cat", "uname", "mkdir", "touch", "rm", "write", "clear",
-        "reboot", "halt", "pkg", "apt", "pacman", "net", "fbtest", NULL
+        "reboot", "halt", "pkg", "apt", "pacman", "net", "netstatus", "fbtest", NULL
     };
     char path[512];
     if (!user_str(r->rdi, sizeof path)) return -14;
@@ -1668,6 +1668,24 @@ static int ready(unsigned slot)
     return 1;
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+void process_cpu_sample(unsigned pid, unsigned seconds)
+{
+    static unsigned samples;
+    if (samples++ < 2048) diagnostic(pid, 0x7f22, 0, seconds);
+}
+
+/* Separate scheduler work, including display and network pumps, from idle
+   HLT and billed execution. PID zero here is never an application. */
+static void scheduler_sample(word start)
+{
+    static word ms;
+    word previous = ms;
+    ms += net_millis() - start;
+    if (ms / 1000 != previous / 1000) process_cpu_sample(0, ms / 1000);
+}
+#endif
+
 static void schedule(struct regs *r)
 {
     runtime_cpu_pause();
@@ -1677,6 +1695,9 @@ static void schedule(struct regs *r)
         save_fx(&current);
     }
     for (;;) {
+#ifdef NATIVE_DIAGNOSTICS
+        word dispatch = net_millis();
+#endif
         /* Publish mmap writes on timer ticks even while every client sleeps. */
         display_refresh();
 #ifdef NATIVE_DESKTOP
@@ -1711,6 +1732,9 @@ more_credit:;
                 continue;
             }
 #endif
+#ifdef NATIVE_DIAGNOSTICS
+            scheduler_sample(dispatch);
+#endif
             runtime_cpu_resume();
             return;
         }
@@ -1721,6 +1745,9 @@ more_credit:;
             retry_credit = 1;
             goto more_credit;
         }
+#endif
+#ifdef NATIVE_DIAGNOSTICS
+        scheduler_sample(dispatch);
 #endif
         /* Every process is blocked. An IRQ only wakes this loop in ring 0. */
         __asm__ volatile ("sti; hlt; cli" ::: "memory");
@@ -1973,12 +2000,14 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
     if (nr == 0x7ff7 && stages++ >= 512) return;
     if (nr == 0x7ff6 && exits++ >= 1024) return;
     if (nr == 0x7ff5 && private_errors++ >= 1024) return;
-    int extra = nr >= 0x7c01 && nr <= 0x7f21;
+    int extra = nr >= 0x7c01 && nr <= 0x7f22;
     static unsigned controls, libraries, sockets, sandbox, waits, reserves, packets;
     static unsigned shares, recent, failed_calls, failures, peers;
     static unsigned paths, remaps, options;
     static unsigned reuse, large_views, allocations;
-    if (nr == 0x7f1e) {
+    if (nr == 0x7f22) {
+        /* Already bounded in process_cpu_sample. */
+    } else if (nr == 0x7f1e) {
         static unsigned reports;
         if (reports++ >= 384) return;
     } else if (nr == 0x7f1d) {
@@ -2050,7 +2079,7 @@ static void diagnostic(unsigned pid, unsigned nr, long status, unsigned option)
         if (!event && nr != 0x7ff8 && nr != 0x7ff9 && nr != 157) option = 0;
     }
     if (nr == 0x7ff7 || nr == 0x7ff6 || nr == 0x7f07 || nr == 0x7f10 ||
-        nr == 0x7f0b || nr == 0x7f04 || nr == 0x7f1b)
+        nr == 0x7f0b || nr == 0x7f04 || nr == 0x7f1b || nr == 0x7f22)
         emit_diagnostic(pid, 0x7f13, 0, (net_millis() / 100) & 65535);
     emit_diagnostic(pid, nr, status, option);
 }

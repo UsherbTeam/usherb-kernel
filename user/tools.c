@@ -125,6 +125,23 @@ static int network(int argc, char **argv)
 {
     if (argc == 1 || (argc == 2 && equal(argv[1], "status")))
         return call(SYS_ONLINE, NET_STATUS, 0, 0) < 0;
+#ifdef NATIVE_DESKTOP
+    /* The synchronous DNS and HTTP helpers touch the adapter directly.
+       A desktop account uses the same resolver and sockets as Firefox. */
+    if (call(102, 0, 0, 0)) {
+        if (argc == 3 && equal(argv[1], "dns")) {
+            char *args[] = { "webcheck", "--dns", argv[2], NULL };
+            char *env[] = { NULL };
+            call(59, (long)"/usr/bin/webcheck", (long)args, (long)env);
+            send(2, "net: cannot start /usr/bin/webcheck\n");
+            return 1;
+        }
+        if ((argc == 3 || argc == 4) && equal(argv[1], "get")) {
+            send(2, "net get requires root. Use webcheck to test HTTPS.\n");
+            return 1;
+        }
+    }
+#endif
     if (argc == 3 && equal(argv[1], "dns"))
         return call(SYS_ONLINE, NET_DNS, (long)argv[2], 0) < 0;
     if ((argc == 3 || argc == 4) && equal(argv[1], "get"))
@@ -140,6 +157,11 @@ static int utility(int argc, char **argv)
 {
     const char *cmd = argv[0];
     if (equal(cmd, "fbtest")) return fbtest(argc, argv);
+    if (equal(cmd, "netstatus")) {
+        if (argc == 1) return network(argc, argv);
+        send(2, "Usage: netstatus\n");
+        return 2;
+    }
     if (equal(cmd, "net")) return network(argc, argv);
     if (equal(cmd, "pkg") || equal(cmd, "apt") || equal(cmd, "pacman"))
         return package(argc, argv);

@@ -92,6 +92,8 @@ def test(session, machine):
         for cmd, expected in (
                 (b"id -u", "1000"),
                 (b"net status", "Network offline"),
+                (b"netstatus", "Network offline"),
+                (b"net get example.com", "net get requires root. Use webcheck to test HTTPS."),
                 (b"echo $USER", USER),
                 (b"cat /etc/machine-id", identity),
                 (b"dbus-send --session --print-reply --reply-timeout=5000 --dest=org.freedesktop.DBus "

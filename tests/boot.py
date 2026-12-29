@@ -381,6 +381,7 @@ def test():
         vm.run("printf '[user]\\nname = Usherb\\n' > /tmp/test.gitconfig")
         vm.run("git config --file /tmp/test.gitconfig --get user.name", "Usherb")
         vm.run("net status", "Network offline")
+        vm.run("netstatus", "Network offline")
         vm.run("type -P hello", "/usr/bin/hello")
         vm.run("busybox echo static-ok", "static-ok")
         vm.run("readlink /proc/1/exe", "/sbin/runit")
