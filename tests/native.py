@@ -327,7 +327,7 @@ def runtime_abi(events):
             reused[pid] += units * 64
     print("SteamRT private mmap reads avoided (pid, KiB)", reused.most_common(16))
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
-          [(p, opt, -rc & 31, int(bool(-rc & 32))) for p, nr, rc, opt in events
+          [(p, opt, -rc & 127, int(bool(-rc & 128))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])
     stores = ("missing", "posix", "memfd", "mount-tmpfs", "home", "other")
     print("SteamRT ftruncate limits (pid, storage, errno, MiB rounded)", Counter(
@@ -335,7 +335,7 @@ def runtime_abi(events):
         if nr == 0x7f1d).most_common(20))
     allocations = ("?", "shmget", "shmat", "semget", "truncate", "allocate",
                    "memfd", "remap", "shared")
-    requests = [(p, allocations[opt >> 12], -rc, (opt >> 6) & 63, (opt & 63)*4)
+    requests = [(p, allocations[opt >> 12], -rc, (opt >> 6) & 63, (opt & 63)*8)
                 for p, nr, rc, opt in events if nr == 0x7f1c]
     print("SteamRT IPC allocation errors (pid, operation, errno, MiB, pool MiB)",
           Counter(item for item in requests if item[2]).most_common(24))

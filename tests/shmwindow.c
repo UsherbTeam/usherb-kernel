@@ -135,8 +135,64 @@ static void grow_mapped(void)
     CHECK(!close(fd) && !close(neighbor));
 }
 
+/* Two 128 MiB objects and a 4 KiB guard leave less than a third
+   object free. An unsuccessful growth must not publish the new length
+   or break the existing mapping. The retry has to move its backing. */
+static void pressure(void)
+{
+    size_t max = 8 * WINDOW;
+    int a = create(max, 0), b = create(max, 0);
+    int guard = create(PAGE, 0), fd = create(PAGE, 0);
+    unsigned char *p = map(fd, PAGE), *q = map(guard, PAGE);
+    p[23] = 45;
+    q[9] = 87;
+    CHECK(ftruncate(fd, max) == -1 && errno == ENOSPC);
+    CHECK(lseek(fd, 0, SEEK_END) == PAGE && p[23] == 45 && q[9] == 87);
+    CHECK(!close(b) && !ftruncate(fd, max));
+    CHECK(p[23] == 45 && q[9] == 87);
+    unsigned char *alias = mmap(NULL, max, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(alias != MAP_FAILED && alias[23] == 45 && !alias[max-1]);
+    p[23] = 46;
+    CHECK(alias[23] == 46);
+    CHECK(!munmap(alias, max) && !munmap(p, PAGE) && !munmap(q, PAGE));
+    CHECK(!close(fd) && !close(guard) && !close(a));
+    puts("shared memory exhaustion, rollback and relocation OK");
+}
+
+/* Fill the end of the i386 bank with a three-slot mapping, then force
+   two different relocations. Slot 64 follows a 44 GiB virtual gap. */
+static void grow_across_banks(void)
+{
+    unsigned char *held[61];
+    int small = create(PAGE, 0), fd = create(8 * WINDOW, F_SEAL_SHRINK);
+    for (unsigned i = 0; i < 61; ++i) held[i] = map(small, PAGE);
+    unsigned char *p = map(fd, 3 * WINDOW);
+    CHECK((uintptr_t)p == (4UL << 30) - 3 * WINDOW);
+    p[3 * WINDOW - 1] = 77;
+    CHECK(mremap(p, 3 * WINDOW, 4 * WINDOW, 0) == MAP_FAILED && errno == ENOMEM);
+    CHECK(p[3 * WINDOW - 1] == 77);
+    p = mremap(p, 3 * WINDOW, 4 * WINDOW, MREMAP_MAYMOVE);
+    CHECK((uintptr_t)p == (48UL << 30) && p[3 * WINDOW - 1] == 77);
+    unsigned char *neighbor = map(small, PAGE);
+    CHECK((uintptr_t)neighbor == (48UL << 30) + 4 * WINDOW);
+    neighbor[11] = 91;
+    CHECK(mremap(p, 4 * WINDOW, 8 * WINDOW, 0) == MAP_FAILED && errno == ENOMEM);
+    p = mremap(p, 4 * WINDOW, 8 * WINDOW, MREMAP_MAYMOVE);
+    CHECK(p != MAP_FAILED && p[3 * WINDOW - 1] == 77 && neighbor[11] == 91);
+    p[8 * WINDOW - 1] = 53;
+    CHECK(pwrite(fd, p + 8 * WINDOW - 1, 1, 0) == 1 && p[0] == 53);
+    CHECK(!mprotect(p, 8 * WINDOW, PROT_READ));
+    CHECK(pread(fd, p + 7 * WINDOW, 1, 0) == -1 && errno == EFAULT);
+    CHECK(!munmap(p, 8 * WINDOW) && !munmap(neighbor, PAGE));
+    for (unsigned i = 0; i < 61; ++i) CHECK(!munmap(held[i], PAGE));
+    CHECK(!close(fd) && !close(small));
+    puts("shared memory growth across 4 GiB gap and occupied slots OK");
+}
+
 int main(void)
 {
+    pressure();
+    grow_across_banks();
     grow_mapped();
     unsigned char *p[SLOTS];
     /* Exercise the same growth and shared futex path across the 4 GiB

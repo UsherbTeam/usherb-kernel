@@ -2150,7 +2150,7 @@ void syscall_dispatch(struct regs *r)
         if (rc < 0 || bytes >= (1UL << 20) || nr == 29 || nr == 30 || nr == 64) {
             unsigned mb = bytes > (62UL << 20) ? 63 :
                           (unsigned)((bytes + (1UL << 20) - 1) >> 20);
-            unsigned used = (vfs_shm_used_bytes() + (4u << 20) - 1) >> 22;
+            unsigned used = (vfs_shm_used_bytes() + (8u << 20) - 1) >> 23;
             diagnostic(current.pid, 0x7f1c, rc, (kind << 12) | (mb << 6) | (used > 63 ? 63 : used));
         }
     }

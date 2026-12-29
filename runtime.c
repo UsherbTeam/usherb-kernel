@@ -325,7 +325,9 @@ _Static_assert(FRAME_FIRST % PAGE == 0 && SHM_END <= FORK_REFS, "private frame m
 /* Keep the original one-GiB bank for both ABIs. Additional x86-64
    directories follow the private area without moving any existing mmap. */
 #define SHM_TOP (TOP + (word)(SHM_SLOTS - SHM_BANK) * WINDOW)
-_Static_assert(MAX_SHARED == 2 * WINDOW, "at most two adjacent shared slots");
+enum { MAX_SHARED_SLOTS = MAX_SHARED / WINDOW };
+_Static_assert(MAX_SHARED % WINDOW == 0 && MAX_SHARED_SLOTS <= (unsigned)SHM_BANK,
+               "a shared object fits in a single i386 bank");
 _Static_assert(SHM_USER + SHM_BANK * WINDOW == HIGH && TOP % (1UL << 30) == 0 &&
                SHM_SLOTS % SHM_BANK == 0 && SHM_SLOTS >= SHM_BANK &&
                sizeof(spaces[0].shared) == PAGE * (SHM_SLOTS / SHM_BANK),
@@ -915,29 +917,52 @@ static unsigned shm_leaf_count(word bytes)
     return (bytes + BLOCK - 1) / BLOCK;
 }
 
-/* A mapping over 16 MiB occupies two complete, adjacent slots. The
- * second slot has no metadata of its own. Never cross the 4-48 GiB gap.
- * Preserve all 64 i386 and 256 amd64 slots for small mappings. */
-static int shm_pair_available(unsigned i)
+/* A multi-slot view retains one descriptor and one reference. Its
+ * continuation slots have page tables but no independent metadata.
+ * Slots 63 and 64 are NOT adjacent in the user's address space. */
+static unsigned shm_slots_for(word bytes)
 {
-    return i + 1 < SHM_LIMIT && i + 1 != SHM_BANK && !maps.shared[i + 1].length;
+    return (bytes + WINDOW - 1) / WINDOW;
+}
+
+static int shm_room(unsigned i, unsigned slots)
+{
+    unsigned end = i < SHM_BANK ? SHM_BANK : SHM_LIMIT;
+    return i < SHM_LIMIT && slots <= end - i;
+}
+
+static int can_grow_shared(unsigned i, word old, word length)
+{
+    unsigned slots = shm_slots_for(length);
+    if (!shm_room(i, slots)) return 0;
+    for (unsigned j = shm_slots_for(old); j < slots; ++j)
+        if (maps.shared[i+j].length) return 0;
+    return 1;
 }
 
 static unsigned free_shared_slots(word bytes)
 {
-    for (unsigned i = 0; i < SHM_LIMIT; ++i) {
-        if (maps.shared[i].length > WINDOW) { ++i; continue; }
-        if (!maps.shared[i].length && (bytes <= WINDOW || shm_pair_available(i)))
-            return i;
+    unsigned need = shm_slots_for(bytes), run = 0;
+    for (unsigned i = 0; i < SHM_LIMIT;) {
+        if (i == SHM_BANK) run = 0;
+        if (maps.shared[i].length) {
+            i += shm_slots_for(maps.shared[i].length);
+            run = 0;
+            continue;
+        }
+        ++i;
+        if (++run == need) return i - run;
     }
     return SHM_LIMIT;
 }
 
 static int resize_shm_tables(unsigned i, word old, word length)
 {
+    if (length > MAX_SHARED || old > MAX_SHARED ||
+        !shm_room(i, shm_slots_for(old > length ? old : length))) return -ENOMEM;
     word *dir = &spaces[VM_SLOT].shared[i * SHM_TABLES];
     unsigned need = shm_leaf_count(length), have = shm_leaf_count(old);
-    if (need > 2 * SHM_TABLES || (need > have && need - have > available)) return -ENOMEM;
+    if (need > have && need - have > available) return -ENOMEM;
     while (have > need) {
         word frame = dir[--have] & PHYSICAL;
         dir[have] = 0;
@@ -1187,13 +1212,20 @@ static word shm_user_base(unsigned i)
     return SHM_USER + (word)i * WINDOW;
 }
 
-/* Resolve a byte lookup into the trailing slot to its original view.
+/* Resolve a byte lookup in any continuation slot to its original view.
  * Operations requiring a mapping base continue to use shm_slot(). */
 static word shm_covering_slot(word addr)
 {
     word i = shm_slot(addr);
 #ifdef NATIVE_DESKTOP
-    if (i && i < SHM_SLOTS && maps.shared[i - 1].length > WINDOW) --i;
+    if (i < SHM_LIMIT && !maps.shared[i].length) {
+        word first = i < SHM_BANK ? 0 : SHM_BANK;
+        for (word back = 1; back < MAX_SHARED_SLOTS && back <= i - first; ++back) {
+            word length = maps.shared[i - back].length;
+            if (length > back * WINDOW) return i - back;
+            if (length) break;
+        }
+    }
 #endif
     return i;
 }
@@ -1275,8 +1307,8 @@ static long map_shared(word length, word prot, word flags, int fd, word offset)
     if (bytes > WINDOW) {
         extern void process_vm_large(unsigned, unsigned);
         /* Stable per-object ordinal, never addresses, paths or contents. */
-        unsigned ordinal = vfs_shm_key(id, physical) >> 25;
-        process_vm_large(ordinal, shm_leaf_count(length) | ((prot & WRITE) ? 32 : 0));
+        unsigned ordinal = vfs_shm_key(id, physical) >> VFS_SHM_OFFSET_BITS;
+        process_vm_large(ordinal, shm_leaf_count(length) | ((prot & WRITE) ? 128 : 0));
     }
 #endif
     return shm_user_base(i);
@@ -1288,7 +1320,7 @@ static int full_shm_length(const struct mapping *m, word length)
 }
 
 /* An object may grow through a separate descriptor. When extending
- * into an occupied second slot, move only with MREMAP_MAYMOVE. */
+ * into occupied slots or across the address gap, require MREMAP_MAYMOVE. */
 static long remap_shm(word addr, word old_length, word length, word flags)
 {
     word i = shm_slot(addr);
@@ -1310,7 +1342,7 @@ static long remap_shm(word addr, word old_length, word length, word flags)
     if (!vfs_shm_range(m->id, m->physical, length)) return -EFAULT;
     if ((m->prot & WRITE) && (m->readonly || !vfs_shm_writable(m->id))) return -EPERM;
 #ifdef NATIVE_DESKTOP
-    if (length > WINDOW && m->length <= WINDOW && !shm_pair_available(i)) {
+    if (length > m->length && !can_grow_shared(i, m->length, length)) {
         if (!(flags & 1)) return -ENOMEM;
         unsigned dst = free_shared_slots(length);
         if (dst == SHM_LIMIT || resize_shm_tables(dst, 0, length)) return -ENOMEM;

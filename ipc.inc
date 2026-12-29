@@ -385,7 +385,7 @@ int vfs_shm_page_owner(unsigned long frame)
 unsigned long vfs_shm_key(int id, unsigned long physical)
 {
     static unsigned long next_sequence;
-    enum { OFFSET_BITS = 25 };
+    enum { OFFSET_BITS = VFS_SHM_OFFSET_BITS };
     _Static_assert(SHM_MAX <= (1u << OFFSET_BITS), "shared futex offset bits");
     struct shared_file *m = &ipc->shared[id];
     if (!m->sequence) {

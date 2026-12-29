@@ -3,6 +3,7 @@
 #define USHERB_VFS_H
 
 #ifdef NATIVE_DESKTOP
+#include "arch.h"
 #define VFS_SLOTS 384
 #define VFS_FD_LIMIT 512
 /* Slot zero is the permanent initial mount tree. Clone prepares a private
@@ -17,10 +18,11 @@ void vfs_mount_destroy(unsigned slot);
 #define VFS_IPC_START   (512UL << 20)
 #define VFS_FILES_START (544UL << 20)
 #define VFS_HOME_START  (551UL << 20)
-#define VFS_IPC_END     (570UL << 20)
+#define VFS_IPC_END     (NATIVE_IPC_END_MIB * (1UL << 20))
 /* Physical backing shared by memfd and SysV, before the private frame pool. */
-#define VFS_SHM_END   (VFS_IPC_END + (192UL << 20))
-#define VFS_SHM_OBJECT_MAX (32U << 20)
+#define VFS_SHM_END   (VFS_IPC_END + NATIVE_SHM_SIZE_MIB * (1UL << 20))
+#define VFS_SHM_OFFSET_BITS 27
+#define VFS_SHM_OBJECT_MAX (1U << VFS_SHM_OFFSET_BITS)
 unsigned long vfs_shm_used_bytes(void);
 int vfs_is_home(int fd);
 int vfs_is_tmpfs(int fd);
