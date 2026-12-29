@@ -156,15 +156,34 @@ static int click_if_ready(Display *d, int step, const char *title)
     return sent;
 }
 
+#include "beacon_svga.h"
+
 static int launch(enum mode mode, Display *display, const char *scratch)
 {
     const int graphics = mode == WGL || mode == D3D9;
     const char *title = graphics ? "Usherb Beacon Render" : "Usherb Beacon Lights";
-    int output[2];
+    int output[2], input[2] = {-1, -1};
     if (pipe2(output, O_CLOEXEC)) return 1;
+    /* Only the packaged, interactive game can opt into this channel.
+       All WGL, D3D9, automated GDI and external PE paths stay unchanged. */
+    int render = mode == PLAY ? beacon_open() : -1;
+    if (render == -2 || (render >= 0 && pipe2(input, O_CLOEXEC))) {
+        if (render >= 0) close(render);
+        close(output[0]);
+        close(output[1]);
+        fputs("Beacon Lights SVGA3D channel unavailable after probe\n", stderr);
+        return 1;
+    }
+    if (mode == PLAY && render < 0) fputs("Beacon Lights Win32 GDI software path\n", stderr);
     pid_t parent = getpid(), child = fork();
     if (!child) {
         guard(parent, mode != PLAY);
+        if (render >= 0) {
+            close(render);
+            close(input[1]);
+            if (dup2(input[0], STDIN_FILENO) < 0) _exit(125);
+            close(input[0]);
+        }
         close(output[0]);
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(125);
         close(output[1]);
@@ -182,12 +201,30 @@ static int launch(enum mode mode, Display *display, const char *scratch)
          * Ignore Python environment overrides and all site packages. */
         execl("/usr/bin/python3.12", "python3.12", "-E", "-s", "-B", "-S",
               PROTON, "runinprefix", graphics ? TEST_DIR "render.exe" : TEST_DIR "gdi.exe",
-              modes[mode].verb, (char *)NULL);
+              render >= 0 ? "--play-svga" : modes[mode].verb, (char *)NULL);
         perror(PROTON);
         _exit(126);
     }
     close(output[1]);
-    int step = 0, result = 1;
+    int step = 0, result = 1, delivered = 0;
+    uint32_t last_fence = 0;
+    if (render >= 0) {
+        close(input[0]);
+        /* Connect after fork: the PE never inherits our observer socket. */
+        Display *observer = child > 0 ? XOpenDisplay(DISPLAY_NAME) : NULL;
+        if (observer && signal(SIGPIPE, SIG_IGN) != SIG_ERR) {
+            previous_error = XSetErrorHandler(stale_window);
+            delivered = beacon_serve(observer, render, output[0], input[1], &last_fence);
+            XSetErrorHandler(previous_error);
+        }
+        if (observer) XCloseDisplay(observer);
+        close(render);
+        close(input[1]);
+        if (delivered <= 0 || !last_fence) {
+            fputs("Beacon Lights SVGA3D IPC or pixel verification failed\n", stderr);
+            goto stop_child;
+        }
+    }
     const unsigned limit = graphics ? 9600 : 4800;
     for (unsigned tick = 0; child > 0 && (mode == PLAY || tick < limit); ++tick) {
         int status = 0;
@@ -212,9 +249,13 @@ static int launch(enum mode mode, Display *display, const char *scratch)
                 n += (size_t)got;
             }
             if (WIFEXITED(status) && WEXITSTATUS(status) == code &&
-                (!display || step == 3) && n == strlen(expected) &&
+                (!display || step == 3) && (render < 0 || code == 105 || delivered == 3) &&
+                n == strlen(expected) &&
                 !memcmp(buf, expected, n)) {
                 fwrite(buf, 1, n, stdout);
+                if (render >= 0)
+                    fprintf(stderr, "Beacon Lights SVGA3D IPC to Win32 DIB and X11 OK frames=%d fence=%u\n",
+                            delivered, last_fence);
                 result = 0;
             } else fprintf(stderr, "Wine %s wait status %d, frames %d, bytes %zu\n",
                            modes[mode].verb, status, step, n);
@@ -229,6 +270,7 @@ static int launch(enum mode mode, Display *display, const char *scratch)
         }
         usleep(25000);
     }
+stop_child:
     if (child > 1) {
         fputs("Wine observer timed out or lost its window\n", stderr);
         if (mode != PLAY) kill(-child, SIGKILL);

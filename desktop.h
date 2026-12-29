@@ -34,7 +34,12 @@
 /* Positive generation:AppID value. Accept that same 64-bit ticket as
    argument three to ENTER_PLAY_WINDOW to avoid a stale confirmation. */
 #define USHERB_PLAY_PREVIEW       0x55534466
-#define USHERB_PLAY_MAX           (16u * 1024u * 1024u)
+/* A folder approval covers the entry point and every relative path and
+   file in one canonical snapshot. Single-PE approvals stay distinct. */
+#define USHERB_PLAY_APPROVE_FOLDER 0x55534467
+#define USHERB_PLAY_IS_FOLDER      0x55534468
+#define USHERB_PLAY_EXE_MAX        (16u * 1024u * 1024u)
+#define USHERB_PLAY_MAX            (64u * 1024u * 1024u)
 #define USHERB_PLAY_PAYLOAD       5
 #define USHERB_PLAY_DONE          256
 #define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)

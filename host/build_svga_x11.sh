@@ -36,4 +36,5 @@ gcc "${client[@]}" -DUSHERB_MESA_REFERENCE tests/svga_es2check.c \
     -o build/svga-es2-reference -lEGL -lGLESv2 -lX11 -lm
 gcc "${client[@]}" -DUSHERB_MOCK_IOCTL tests/svga_es2check.c tests/svga_x11_ioctl.c \
     -o build/svga-es2-mock -lX11 -lm
+gcc "${flags[@]}" -fno-pie -no-pie tests/beacon_svga.c -o build/beacon-svga-test -lX11 -lXtst
 python3 tests/svga_es2test.py

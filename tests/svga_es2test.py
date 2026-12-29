@@ -8,6 +8,8 @@ from shift_lane_x11 import check, x11_environment
 
 def main():
     with x11_environment() as env:
+        check("build/beacon-svga-test", env=env,
+              markers=("Beacon Lights mock ioctl, IPC and X11 checks OK",))
         check("build/svga-es2-reference", "--verify", env=env,
               markers=("es2tri Mesa software reference framebuffer and X11 pixels OK",))
         if not Path("/dev/usherb3d").exists():

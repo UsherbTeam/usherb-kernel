@@ -935,6 +935,10 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
             if b"Steam PE64 descriptor verified" not in log:
                 raise AssertionError("Steam did not verify the installed compatibility tool")
             print("Steam system compatibility tool descriptor verified")
+            print("Steam compatibility access observed (watch, VDF, manifest)",
+                  b"Steam PE64 diagnostic watching two tool files" in log,
+                  b"Steam PE64 diagnostic compatibility VDF read" in log,
+                  b"Steam PE64 diagnostic toolmanifest read" in log)
         if (b"X11 anonymous setup refused" not in log or
                 b"X11 local peer verified" not in log or b"X11 pathname peer verified" not in log or
                 b"X11 server and pixel readback OK" not in log):
@@ -1704,6 +1708,25 @@ if __name__ == "__main__":
                              marker, timeout=360)
                 if "boot-rc=0" not in out.splitlines():
                     raise AssertionError("Windows bootstrap did not finish")
+        elif sys.argv[1:] == ["wine-steamrt"]:
+            import steam_runtime
+            disk = steam_runtime.prepare_disk()
+            with session(disk) as vm:
+                out = vm.run("desktopuser --steam /usr/bin/steamrt-pe64test; echo SRT-PE-RC=$?",
+                             "SRT-PE-RC=0", timeout=430)
+                for marker in ("SteamRT PE64 descriptor installation OK",
+                               "SteamRT PE64 pressure-vessel pivot OK",
+                               "SteamRT PE64 compatibilitytools.d and toolmanifest OK",
+                               "SteamRT PE64 instance launch service selected",
+                               "SteamRT PE64 waitforexitandrun Unicode argv exit 78 OK",
+                               "D-Bus session stopped"):
+                    if marker not in out.splitlines():
+                        raise AssertionError(f"Missing Valve container result {marker}")
+        elif sys.argv[1:] == ["wine-folder"]:
+            from xdesktop import run_folder
+            with session(as_user=True) as vm:
+                run_folder(vm)
+            (MACHINE.parent / "wine-folder-ok").touch()
         elif sys.argv[1:] == ["wine-play"]:
             from xdesktop import run_play
             with session(as_user=True) as vm:
@@ -1741,7 +1764,8 @@ if __name__ == "__main__":
             with session() as vm:
                 out = vm.run("desktopuser --steam /usr/bin/proton-check --steam; echo compat-rc=$?",
                              "Usherb Steam tool PE64 OK", timeout=210)
-                for marker in ("Wine MSVCRT Unicode argv OK", "BEACON RUN WIN 3/3", "compat-rc=0"):
+                for marker in ("Steam folder snapshot, preserved save and cleanup OK",
+                               "Wine MSVCRT Unicode argv OK", "BEACON RUN WIN 3/3", "compat-rc=0"):
                     if marker not in out.splitlines():
                         raise AssertionError(f"Missing compatibility tool result {marker}")
             for option, marker in (("--play", "valve-game-ok"), ("--proton", "proton-game-ok")):

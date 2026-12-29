@@ -23,6 +23,9 @@
 #include "../desktop.h"
 #include "session_bus.h"
 #include "x_authority.h"
+#ifdef NATIVE_DIAGNOSTICS
+#include "../tests/steam_tool_watch.h"
+#endif
 
 #define HOST "repo.steampowered.com"
 #define LIMIT (64u << 20)
@@ -337,6 +340,9 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
         "LD_LIBRARY_PATH=" ROOT "/ubuntu12_32:" ROOT "/ubuntu12_32/panorama:/lib32:"
             ROOT "/ubuntu12_64:/lib/x86_64-linux-gnu", NULL
     };
+#ifdef NATIVE_DIAGNOSTICS
+    struct steam_tool_watch tool_watch = steam_tool_watch_start(!bootstrap);
+#endif
     pid_t parent = getpid(), pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
@@ -356,7 +362,11 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
     }
     int status;
     pid_t rc;
+#ifdef NATIVE_DIAGNOSTICS
+    rc = steam_tool_watch_wait(tool_watch, pid, &status);
+#else
     do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
+#endif
     CHECK(rc == pid);
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) {

@@ -22,6 +22,8 @@ static int test_offer(int expected)
 {
     CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
     CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL)));
+    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE_FOLDER, TEST_APP, NULL)));
+    CHECK(syscall(USHERB_PLAY_IS_FOLDER, TEST_APP) == 0);
     CHECK(DENIED(syscall(USHERB_PLAY_PENDING)));
     CHECK(DENIED(syscall(USHERB_PLAY_PREVIEW)));
     CHECK(DENIED(syscall(USHERB_ENTER_PLAY_WINDOW, 3, 4, 0UL)));
@@ -64,6 +66,22 @@ static int play_test(void)
     CHECK(!test_pe(&data, &size));
     SHA256_HASH digest;
     Sha256Calculate(data, size, &digest);
+    CHECK(DENIED(syscall(USHERB_PLAY_IS_FOLDER, TEST_APP)));
+    CHECK(!syscall(USHERB_PLAY_APPROVE_FOLDER, TEST_APP, digest.bytes));
+    pid_t check = fork();
+    CHECK(check >= 0);
+    if (!check) {
+        CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
+        CHECK(syscall(USHERB_PLAY_IS_FOLDER, TEST_APP) == 1);
+        CHECK(!syscall(USHERB_PLAY_IS_FOLDER, TEST_APP - 1));
+        int fd = memfd_create("wrong-type", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
+        CHECK(fd >= 0 && write(fd, data, size) == (ssize_t)size);
+        CHECK(!fcntl(fd, F_ADD_SEALS,
+                     F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE));
+        CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == ENOEXEC);
+        _exit(0);
+    }
+    CHECK(!profile_wait(check) && !syscall(USHERB_PLAY_PENDING));
     CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, digest.bytes));
     CHECK(DENIED(syscall(USHERB_PLAY_OFFER, TEST_APP, 5)));
     long previous = 0;

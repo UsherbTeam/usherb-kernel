@@ -4,6 +4,7 @@
  * test bytes. No display, Valve program or real cookie is involved. */
 #include <signal.h>
 #include "../examples/x_authority.h"
+#include "private_stream.inc"
 
 #define XA_LEAF ".Xauthority-0123456789abcdef0123456789abcdef"
 #define XA_FILE DESKTOP_RUN "/" XA_LEAF
@@ -60,6 +61,7 @@ static int xauth_test(void)
     struct statfs before, live, after;
     struct stat st;
     char byte, via[128];
+    CHECK(!private_stream_test());
     CHECK(!profile_mark(XA_OTHER, 'F'));
     CHECK(open(XA_FILE, O_CREAT | O_EXCL | O_RDWR, 0600) < 0);
     CHECK(link(XA_OTHER, XA_FILE) < 0 && rename(XA_OTHER, XA_FILE) < 0);
@@ -119,17 +121,21 @@ static int xauth_test(void)
         close(pair[0]);
         /* The child's grant predates replacement by the same live owner. */
         CHECK(read(pair[1], &byte, 1) == 1 && byte == 'R');
-        CHECK(read(fd, &byte, 1) == 0 && open(XA_FILE, O_RDONLY) < 0);
+        CHECK(read(fd, &byte, 1) == 0 && byte == 'R' && open(XA_FILE, O_RDONLY) < 0);
         _exit(0);
     }
     CHECK(!unlink(XA_FILE) && !fstat(fd, &st) && !st.st_nlink && !st.st_size);
+    /* Both processes still hold the old description. Its payload page
+     * is already gone, before reuse of the exact same public name. */
+    CHECK(!statfs("/dev/shm", &after) && before.f_bfree == after.f_bfree);
     CHECK(xauth_send(pair[0], fd) < 0 && errno == EACCES && !close(fd));
     fd = open(XA_FILE, X_AUTH_CREATE, 0600);
     CHECK(fd >= 0 && write(fd, "V", 1) == 1 && !close(fd));
     CHECK(write(pair[0], "R", 1) == 1 && !profile_wait(child));
     CHECK(!profile_read(XA_FILE, 'V') && !unlink(XA_FILE));
     fd = open(XA_SHM, O_CREAT | O_EXCL | O_RDWR, 0600);
-    CHECK(fd >= 0 && xauth_send(pair[0], fd) == 1 && read(pair[1], &byte, 1) == 1);
+    CHECK(fd >= 0 && xauth_send(pair[0], fd) == 1);
+    CHECK(!private_rights(pair[1], fd, MSG_PEEK) && !private_rights(pair[1], fd, 0));
     CHECK(!close(fd) && !unlink(XA_SHM) && !close(pair[0]) && !close(pair[1]));
     CHECK(!statfs("/dev/shm", &after) && before.f_bfree == after.f_bfree &&
           before.f_ffree == after.f_ffree);

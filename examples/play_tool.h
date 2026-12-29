@@ -42,11 +42,14 @@ static void play_client(const char *verb, const char *path)
     _exit(126);
 }
 
-/* No Steam SDK, appmanifest or account is used by this offline round trip.
+/* A local launch uses no Steam SDK, appmanifest or login.
  * Only the exact immutable Beacon Lights binary is accepted with ID zero. */
-static int play_demo(void)
+static int play_local(const char *app, const char *path)
 {
-    if (access("/usr/lib/wine/x86_64-windows/gdi.exe", R_OK)) {
+    unsigned expected = 0;
+    if (app && (play_id(app, &expected) || !expected || !path || !*path || *path == '/'))
+        return 2;
+    if (!app && access("/usr/lib/wine/x86_64-windows/gdi.exe", R_OK)) {
         fputs("steam-game demo requires the Wine graphics components.\n", stderr);
         return 126;
     }
@@ -54,12 +57,16 @@ static int play_demo(void)
     if (sender < 0) return 126;
     if (!sender) {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent) _exit(126);
-        play_client("--sample", NULL);
+        if (!app) play_client("--sample", NULL);
+        execl("/usr/bin/desktopuser", "desktopuser", "--steam", PLAY_TOOL,
+              "--local", app, path, (char *)NULL);
+        _exit(126);
     }
     int result = 126;
     for (unsigned tick = 0; tick < 6000; ++tick) {
         if (play_collect(sender, WNOHANG) >= 0) return 126;
-        if (syscall(USHERB_PLAY_PENDING) == 1) {
+        long shown = syscall(USHERB_PLAY_PREVIEW);
+        if (shown > 0 && (unsigned)shown == expected) {
             puts("Steam Play queued. In F3 select steam-play, then press Enter.");
             fflush(stdout);
             pid_t desktop = fork();
@@ -77,7 +84,7 @@ static int play_demo(void)
         int sent = play_collect(sender, WNOHANG);
         if (sent >= 0) {
             if (result || sent) return 126;
-            puts("Usherb Steam Play sample OK");
+            puts(app ? "Usherb Steam Play local game OK" : "Usherb Steam Play sample OK");
             return 0;
         }
         usleep(10000);
@@ -94,10 +101,14 @@ static int seat_command(int argc, char **argv)
         fputs("steam-game requires the local login console.\n", stderr);
         return 126;
     }
-    if (argc == 2 && !strcmp(argv[1], "demo")) return pending ? 126 : play_demo();
+    if (argc == 2 && !strcmp(argv[1], "demo")) return pending ? 126 : play_local(NULL, NULL);
+    if (argc == 4 && !strcmp(argv[1], "run"))
+        return pending ? 126 : play_local(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "inspect")) play_client("--inspect", argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "inspect-folder")) play_client("--inspect-folder", argv[2]);
     unsigned id;
-    if ((argc == 4 && !strcmp(argv[1], "allow")) ||
+    int folder = argc == 4 && !strcmp(argv[1], "allow-folder");
+    if (folder || (argc == 4 && !strcmp(argv[1], "allow")) ||
         (argc == 3 && !strcmp(argv[1], "revoke"))) {
         if (play_id(argv[2], &id) || !id) return 2;
         unsigned char digest[32];
@@ -116,15 +127,16 @@ static int seat_command(int argc, char **argv)
                 digest[i] = byte;
             }
         }
-        if (syscall(USHERB_PLAY_APPROVE, (unsigned long)id, argc == 4 ? digest : NULL)) {
+        if (syscall(folder ? USHERB_PLAY_APPROVE_FOLDER : USHERB_PLAY_APPROVE,
+                    (unsigned long)id, argc == 4 ? digest : NULL)) {
             perror("steam-game: approval");
             return 126;
         }
-        printf("Steam AppID %u %s.\n", id, argc == 4 ?
+        printf("Steam AppID %u %s%s.\n", id, folder ? "folder " : "", argc == 4 ?
                "approved until reboot for this exact digest" : "approval removed for future launches");
         return 0;
     }
-    fputs("usage: steam-game demo | inspect 'directory/file.exe' | allow APPID SHA256 | revoke APPID\n", stderr);
+    fputs("usage: steam-game demo | inspect[-folder] 'directory/file.exe' | allow[-folder] APPID SHA256 | run APPID 'directory/file.exe' | revoke APPID\n", stderr);
     return 2;
 }
 

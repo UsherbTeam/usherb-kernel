@@ -49,7 +49,7 @@ static void fifo_idle(struct channel *q)
 {
     if (q->readers || q->writers) return;
     struct fifo *fifo = fifo_meta(q);
-    q->head = q->length = 0;
+    queue_discard(q);
     ipc->chunks[q - ipc->pipes] = (struct pipe_chunks){ .limit = PIPE_SLOTS };
     if (!fifo->path[0]) fifo->ino = 0;
 }

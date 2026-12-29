@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Launch X11 programs through the YDE menu and verify their visible pixels."""
 import os
+import re
 import select
 import time
 from qt import save_frame, until
 from u2launcher import card, launcher_active, selected
 from windows import controls, crop, pixel
-from yde import READY, key, text_samples
+from yde import READY, key, text_samples, font
 
 
 def _read_console(vm, data):
@@ -19,7 +20,34 @@ def _read_console(vm, data):
             raise AssertionError("Excessive X11 diagnostics")
 
 
-def launch(vm, slot, width=1280, height=720, input_test=False):
+FOLDER_ID = 4294967294  # Local regression identifier, no product or appmanifest.
+FOLDER_TARGET = "'Board Fixture/bin/board.exe'"
+
+
+def _appid_samples(start, cy):
+    # At 1280x720 the confirmation uses a 7x15 scaled subtitle. Verify all
+    # ten digits of the request before the test presses Enter.
+    bits, glyphs = font()
+    samples = []
+    for letter in f"AppID {FOLDER_ID}":
+        width, offset = glyphs[ord(letter)]
+        for row in range(15):
+            b, t = divmod(row * 19 * 256 // 14, 256)
+            for col in range(7):
+                a, f = divmod(col * (width - 1) * 256 // 6, 256)
+                c = min(a + 1, width - 1)
+                def line(y):
+                    base = offset + y * width
+                    return bits[base+a] * (256-f) + bits[base+c] * f
+                alpha = (line(b) * (256-t) + line(min(19, b + 1)) * t) >> 16
+                rgb = sum((((0xf0c685 >> shift & 255) * alpha + 27 * (255-alpha))
+                           // 255) << shift for shift in (0, 8, 16))
+                samples.append((start + col, cy + 4 + row, rgb))
+        start += 7
+    return samples
+
+
+def launch(vm, slot, width=1280, height=720, input_test=False, *, folder=False):
     if input_test and slot != 5:
         raise ValueError("The X11 input test may only run on the isolated X test target")
     transport = "wire" if width == 800 else "shared"
@@ -27,12 +55,15 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     if slot == "play":
         if (width, height) != (1280, 720):
             raise ValueError("The offline Steam Play sample uses a 1280x720 desktop")
-        vm.process.stdin.write(b"steam-game demo; echo play-window-rc=$?\n")
+        action = f"run {FOLDER_ID} {FOLDER_TARGET}" if folder else "demo"
+        vm.process.stdin.write(f"steam-game {action}; echo play-window-rc=$?\n".encode())
     else:
         vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
     vm.process.stdin.flush()
     vm.expect(READY, timeout=120 if slot == "play" else 60)
     data = bytearray()
+    descriptor = (b"X11 Steam Play approved descriptor ready" if folder else
+                  b"X11 Steam Play sample descriptor ready")
     client = {4: b"steam", 5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt",
               "beacon": b"beacon-lights", "play": b"steam-play"}[slot]
 
@@ -44,7 +75,7 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
                     b"native exit /usr/bin/" + client + b" " in data and label != "normal close"):
                 break
             if (slot == "play" and label == "Win32 board" and
-                    b"X11 Steam Play sample descriptor ready" not in data):
+                    descriptor not in data):
                 time.sleep(.25)
                 continue
             w, h, frame = vm.screenshot()
@@ -64,8 +95,10 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
         for code in "play":
             key(vm, code)
         left, top, _, h = card(0, width, height)
-        label = text_samples("steam-play", left + h + h // 4 + 13, top + h // 2 - 10,
-                             0x1b1b1b, 0xdce1f1)
+        start, cy = left + h + h // 4 + 13, top + h // 2
+        label = text_samples("steam-play", start, cy - (18 if folder else 10), 0x1b1b1b, 0xdce1f1)
+        if folder:
+            label += _appid_samples(start, cy)
         wait("pending sample", lambda f: selected(f, 0) and
              all(pixel(f, x, y) == color for x, y, color in label))
     elif slot == "beacon":
@@ -244,9 +277,9 @@ def _check_game_display(data, number):
             raise AssertionError(f"Missing game launch check {marker.decode()}")
 
 
-def _play_board(vm, sample):
+def _play_board(vm, sample, *, folder=False):
     """Play only the offline Win32 target via desktop input and visible pixels."""
-    data, base, wait = launch(vm, "play" if sample else "beacon")
+    data, base, wait = launch(vm, "play" if sample else "beacon", folder=folder)
     left, top = 240, 96
     lamps = (208, 400, 592)
     wall = crop(base, 4, 80, 16, 512)
@@ -296,10 +329,11 @@ def run_beacon(vm):
     print("Beacon Lights Win32 GDI, three desktop clicks, focus and exit OK", flush=True)
 
 
-def run_play(vm):
+def run_play(vm, *, folder=False):
     """Exercise steam-game demo and its one-shot launch, without a Steam client."""
     old_mode = vm.screenshot()[:2]
-    data = _play_board(vm, True)
+    data = _play_board(vm, True, folder=folder)
+    success = b"Usherb Steam Play local game OK" if folder else b"Usherb Steam Play sample OK"
     # Enter returns uShell to the waiting sample launcher. Read status from
     # a separate output line, without assuming the root shell's prompt.
     vm.process.stdin.write(b"\n")
@@ -310,13 +344,45 @@ def run_play(vm):
         lines = [line.rstrip(b"\r") for line in data.split(b"\n")[:-1]]
         if any(line.startswith(b"play-window-rc=") for line in lines):
             if (b"play-window-rc=0" not in lines or
-                    b"Usherb Steam Play sample OK" not in lines):
+                    success not in lines):
                 raise AssertionError("Steam Play launcher rejected the sample or its status")
             until(vm, "console after Steam Play", any, old_mode)
             print("Steam Play sample, sealed game handoff and console return OK", flush=True)
             return
         time.sleep(.1)
     raise AssertionError("Steam Play sample did not return to the console")
+
+
+def run_folder(vm):
+    """No client, credentials or appmanifest. Use a disposable guest Home."""
+    def command(cmd, expect=0):
+        vm.process.stdin.write(f"{cmd}; echo fixture-rc=$?\n".encode("ascii"))
+        vm.process.stdin.flush()
+        out = vm.expect(b"tester@usherb:~$ ", timeout=120).splitlines()
+        if f"fixture-rc={expect}" not in out:
+            raise AssertionError(f"Folder test expected exit {expect}")
+        return out
+
+    def setup(statement):
+        command("desktopuser --steam /usr/bin/python3.12 -I -S -B -c "
+                "'from pathlib import Path; p=Path.home()/\".local/share/Steam/steamapps/common/Board Fixture/bin\"; "
+                + statement + "'")
+
+    setup('p.mkdir(parents=True,mode=448)')
+    setup('(p/"board.exe").write_bytes(Path("/usr/lib/wine/x86_64-windows/folder.exe").read_bytes())')
+    board = '(p/"board.bin").write_bytes(b"L R L 3")'
+    setup(board)
+    lines = command(f"steam-game inspect-folder {FOLDER_TARGET}")
+    digests = [s.split()[-1] for s in lines if re.fullmatch("SHA-256 [0-9a-f]{64}", s)]
+    if len(digests) != 1:
+        raise AssertionError("Missing canonical folder approval digest")
+    command(f"steam-game allow-folder {FOLDER_ID} {digests[0]}")
+    setup('(p/"board.bin").write_bytes(b"L R L 4")')
+    command(f"steam-game run {FOLDER_ID} {FOLDER_TARGET}", expect=126)
+    setup(board)
+    run_play(vm, folder=True)
+    # No account state is consumed during any of these transitions.
+    print("Approved Steam library fixture, altered asset refused, exact AppID and Win32 folder OK", flush=True)
 
 
 def run_shift_lane(vm, *, runtime=False):

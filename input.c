@@ -62,6 +62,8 @@ static void emit(struct stream *s, unsigned long ms, unsigned type, unsigned cod
 static void reserve(struct stream *s, unsigned long ms, unsigned events)
 {
     if (s->count + events <= QUEUE) return;
+    /* Drop only queued reports. EVIOCGKEY still needs the live key map. */
+    memset(s->events, 0, sizeof s->events);
     s->head = s->count = 0;
     emit(s, ms, EV_SYN, SYN_DROPPED, 0);
     emit(s, ms, EV_SYN, SYN_REPORT, 0);
@@ -209,13 +211,19 @@ static void mouse_report(int absolute, int x, int y, int wheel, unsigned flags)
 
 #include "vmmouse.inc"
 
+static void discard_packet(void)
+{
+    packet_size = 0;
+    memset(packet, 0, sizeof packet);
+}
+
 static void mouse_byte(uint8_t byte)
 {
     if (!active(MOUSE) || (!packet_size && !(byte & 8))) return;
     packet[packet_size++] = byte;
     if (packet_size != 3) return;
-    packet_size = 0;
     if (vm_mouse.active) {
+        discard_packet();
         vm_mouse.pending = 1; /* PS/2 signals data, never a second motion */
         return;
     }
@@ -224,6 +232,7 @@ static void mouse_byte(uint8_t byte)
        Positive PS/2 Y points up. Linux screen coordinates point down. */
     int dx = (flags & 64) ? 0 : packet[1] - ((flags & 16) ? 256 : 0);
     int dy = (flags & 128) ? 0 : ((flags & 32) ? 256 : 0) - packet[2];
+    discard_packet();
     mouse_report(0, dx, dy, 0, flags);
 }
 
@@ -260,7 +269,7 @@ static void pump(int capture_mouse)
         if (status == 0xff || !(status & FULL)) break;
         uint8_t byte = in8(DATA);
         if (status & ERROR) {
-            if (status & AUX) packet_size = 0;
+            if (status & AUX) discard_packet();
             else {
                 extended = pause_skip = 0;
                 tty_extended = false;
@@ -277,6 +286,7 @@ int input_tty_char(void)
     if (!tty_count) pump(1);
     if (!tty_count) return -1;
     int c = tty_keys[tty_head];
+    tty_keys[tty_head] = 0;
     tty_head = (tty_head + 1) % sizeof tty_keys;
     --tty_count;
     return c;
@@ -326,7 +336,8 @@ static void stop_mouse(void)
     pump(0);
     mouse_command(0xf5); /* reporting off */
     if (set_mode(saved_mode)) send_byte(STATUS, 0xae);
-    packet_size = 0;
+    discard_packet();
+    memset(&vm_mouse, 0, sizeof vm_mouse);
 }
 
 static int start_mouse(void)
@@ -381,7 +392,8 @@ void input_close(int device)
         tty_extended = tty_ctrl = tty_caps = false;
         tty_shift = 0;
     }
-    streams[device].open = 0;
+    /* Release unread reports and held keys along with this device. */
+    memset(&streams[device], 0, sizeof streams[device]);
 }
 
 int input_ready(int device)
@@ -405,6 +417,7 @@ long input_read(int device, void *buf, unsigned long count, int nonblock)
     unsigned long n = 0;
     while (s->count && count - n >= sizeof(struct event)) {
         memcpy((uint8_t *)buf + n, &s->events[s->head], sizeof(struct event));
+        s->events[s->head] = (struct event){0};
         s->head = (s->head + 1) % QUEUE;
         --s->count;
         n += sizeof(struct event);

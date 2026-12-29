@@ -454,6 +454,8 @@ static void release_file(struct file *f)
             ++ipc->pipe_wakes[f->pipe - ipc->pipes].input;
 #ifdef NATIVE_DESKTOP
         fifo_idle(f->pipe);
+#else
+        if (!f->pipe->readers && !f->pipe->writers) queue_discard(f->pipe);
 #endif
     }
 }

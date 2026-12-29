@@ -215,6 +215,8 @@ def collect():
         from proton_runtime import add_compat_tool
         add_compat_tool(volume)
     if os.getenv("USHERB_SRT_AUDIT") == "1":
+        if os.getenv("NATIVE_DIAGNOSTICS") == "1" and os.getenv("USHERB_WINE_TEST") == "1":
+            volume.add(BUILD / "steamrt-pe64test", "/usr/bin/steamrt-pe64test")
         volume.add(BUILD / "steam-window", "/usr/bin/steam-window")
     if not already_present:
         del volume.files[loader]

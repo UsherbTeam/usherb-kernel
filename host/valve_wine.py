@@ -32,7 +32,7 @@ def add_runtime(volume, root):
         programs.append("winegditest")
         windows += ["win32u.dll", "winex11.drv", "user32.dll", "gdi32.dll", "imm32.dll",
                     "ucrtbase.dll", "sechost.dll", "advapi32.dll", "rpcrt4.dll", "combase.dll",
-                    "coml2.dll", "ole32.dll", "gdi.exe"]
+                    "coml2.dll", "ole32.dll", "gdi.exe", "folder.exe"]
         if "render.exe" in expected:
             unix.append("opengl32.so")
             windows += ["opengl32.dll", "render.exe"]

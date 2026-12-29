@@ -7,6 +7,9 @@ make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
 readelf -Wl build/usherb.elf
 sha256sum build/usherb.elf
 python3 tests/steam_pins.py
+python3 -I -B tests/game_bundle.py
+gcc -std=c11 -O2 -Wall -Wextra tests/private_queues.c -o build/private-queues-test
+./build/private-queues-test
 gcc -std=gnu11 -O2 -Wall -Wextra tests/x_focus.c -o build/x-focus-test
 ./build/x-focus-test
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/usherb-login.c -o build/usherb-login -lcrypt
@@ -32,6 +35,10 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie "${xflags[@]}" examples/steam-probe.c -o 
 gcc -O2 -Wall -Wextra -fPIE -pie tests/installed64.c -o build/installed64
 if [[ ${USHERB_SRT_AUDIT:-0} == 1 ]]; then
   xflags+=(-DUSHERB_SRT_AUDIT)
+  if [[ ${NATIVE_DIAGNOSTICS:-0} == 1 && ${USHERB_WINE_TEST:-0} == 1 ]]; then
+    gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -fno-pie -no-pie -Wl,--build-id=none \
+        tests/steamrt_pe64.c -o build/steamrt-pe64test
+  fi
   gcc -O2 -Wall -Wextra -DNATIVE_DESKTOP tests/steam_home.c -o build/steam-home
   gcc -O2 -Wall -Wextra -Werror -shared -fPIC -nostdlib -Wl,-z,relro,-z,now tests/steam_dso.c -o build/steam-test.so
   gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie -nostartfiles tests/steam_window.c -o build/steam-window \

@@ -844,6 +844,7 @@ static void isolated_game(enum game_mode game, int input_fd, int x_fd, long appi
         if (n <= 0 || (size_t)n >= sizeof number || !game_launcher_installed(PLAY_LAUNCHER) ||
             !play_image_ready(USHERB_PLAY_PAYLOAD)) _exit(125);
         if (!appid) fputs("X11 Steam Play sample descriptor ready\n", stderr);
+        else fputs("X11 Steam Play approved descriptor ready\n", stderr);
         /* The only exec to inherit the descriptor. No game path or
          * arguments from the requesting application cross this boundary. */
         if (fcntl(USHERB_PLAY_PAYLOAD, F_SETFD, 0)) _exit(125);

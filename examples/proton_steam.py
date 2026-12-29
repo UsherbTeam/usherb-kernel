@@ -13,6 +13,12 @@ import sys
 import tempfile
 import time
 
+# -I -S deliberately omits the script directory. Import only this
+# co-installed helper from the immutable volume, never from a game.
+sys.path.insert(0, "/usr/share/usherb")
+import game_bundle
+sys.path.pop(0)
+
 UID = 1000
 # This is selected only by the static, uid-checked guest entry point.
 # Security comes from the kernel handoff, never from an environment name.
@@ -191,7 +197,7 @@ def retire(prefix):
             pass
         else:
             try:
-                for link in ("c:", "z:"):
+                for link in ("c:", "g:", "z:"):
                     try:
                         os.unlink(link, dir_fd=devices)
                     except FileNotFoundError:
@@ -235,6 +241,11 @@ def read_library_program(path):
     return data
 
 
+def read_library_folder(path):
+    owned_dir(COMMON)
+    return game_bundle.pack(COMMON, path, UID)
+
+
 def offer(app, data):
     # No Home handle, path, environment, Steam login or forwarded command
     # arguments are accepted by the independent viewer. Transfer only data.
@@ -268,7 +279,7 @@ def play_window(app):
             not os.path.lexists("/home/guest"), "Isolated game window required")
     with os.fdopen(5, "rb") as stream:
         info = os.fstat(5)
-        require(stat.S_ISREG(info.st_mode) and not info.st_nlink and 256 <= info.st_size <= 16 << 20
+        require(stat.S_ISREG(info.st_mode) and not info.st_nlink and 256 <= info.st_size <= game_bundle.MAX_BYTES
                 and fcntl.fcntl(5, fcntl.F_GET_SEALS) & 47 == 47, "Unsealed game payload")
         data = stream.read(info.st_size)
         require(len(data) == info.st_size, "Incomplete game image")
@@ -280,20 +291,27 @@ def play_window(app):
     # Never run in a directory next to DLLs supplied by the Steam profile.
     # A new inbox protects against stale registry and application files.
     inbox = Path(tempfile.mkdtemp(prefix="play-", dir=directory))
-    program = inbox / "game.exe"
-    try:
+    folder = app != "0" and data.startswith(b"PK\x03\x04")
+    if folder:
+        program = game_bundle.extract(data, inbox)
+    else:
+        require(len(data) <= 16 << 20 and data.startswith(b"MZ"), "Not a single PE image")
+        program = inbox / "game.exe"
         with program.open("xb") as target:
             target.write(data)
-        del data
-        code = run_game("waitforexitandrun", program, ["--play"] if app == "0" else [],
-                        directory, display=True)
-    finally:
-        # Never recursively delete a game's own files. If it saved data
-        # next to its executable, leave the nonempty directory in Home.
-        program.unlink(missing_ok=True)
+    # Only retire a completed run. Leave any new saves or modified files
+    # untouched. Never re-use a writable staging directory.
+    code = run_game("waitforexitandrun", program, ["--play"] if app == "0" else [],
+                    directory, game_root=inbox)
+    if folder:
+        if not game_bundle.cleanup(data, program, inbox):
+            print("Game files retained in private Home", flush=True)
+    else:
         try:
-            inbox.rmdir()
-        except OSError:
+            if read_regular(program, 16 << 20, private=True) == data:
+                program.unlink()
+                inbox.rmdir()
+        except (ValueError, OSError):
             pass
     if app == "0":
         require(code == 89, f"Sample did not finish, status {code}")
@@ -304,10 +322,19 @@ def play_window(app):
 def launch(verb, path, args):
     data = compat_path()
     if not GAME and data.parent.name != "0":
-        # The library bridge currently accepts exactly one standalone EXE.
         # Do not silently drop command lines or pass game tickets to it.
+        app = data.parent.name
+        require(verb == "waitforexitandrun" and os.environ.get("SteamAppId") == app and
+                os.environ.get("STEAM_COMPAT_APP_ID") == app, "Not a game launch for this AppID")
+        require(path.is_relative_to(COMMON) and len(path.relative_to(COMMON).parts) >= 2,
+                "No Steam game folder")
+        install_root = os.environ.get("STEAM_COMPAT_INSTALL_PATH")
+        if install_root:
+            require(steam_path(install_root) == COMMON / path.relative_to(COMMON).parts[0],
+                    "Unexpected game installation path")
         require(not args, "This compatibility tool accepts no external launch arguments")
-        return offer(data.parent.name, read_library_program(path))
+        snapshot = read_library_folder if os.environ.get("USHERB_PLAY_FOLDER") == "1" else read_library_program
+        return offer(data.parent.name, snapshot(path))
     program = verified_program(path)
     # A caller cannot turn a path next to an executable into a DLL source.
     # After exec, recheck the selected immutable system program and never
@@ -320,7 +347,8 @@ def launch(verb, path, args):
     return run_game(verb, program, args, owned_dir(data, create=True))
 
 
-def run_game(verb, program, args, directory, display=False):
+def run_game(verb, program, args, directory, game_root=None):
+    display = game_root is not None
     require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
     wait = verb == "waitforexitandrun"
     with session_lock(directory, wait):
@@ -332,7 +360,16 @@ def run_game(verb, program, args, directory, display=False):
         for name in ("drive_c", "drive_c/windows", "drive_c/windows/system32"):
             require((template / name).is_dir(), "Incomplete PE64 template")
             (prefix / name).mkdir(mode=0o700)
-        os.chdir(prefix / "drive_c")
+        program_nt = nt_path(program)
+        if display:
+            # Give Windows a case-insensitive drive for adjacent assets and
+            # DLLs. Never link any DOS drive to / or to the client's Home.
+            devices = prefix / "dosdevices"
+            devices.mkdir(mode=0o700)
+            (devices / "c:").symlink_to("../drive_c")
+            (devices / "g:").symlink_to(game_root)
+            program_nt = "G:\\" + str(program.relative_to(game_root)).replace("/", "\\")
+        os.chdir(game_root if display else prefix / "drive_c")
         # No inherited caches, media pruning, appcache mirroring, global
         # Wine session, user settings or alternate DLL search directories.
         app = os.environ.get("SteamAppId")
@@ -359,7 +396,7 @@ def run_game(verb, program, args, directory, display=False):
         # Session.run needs steam.exe and wine-preloader. runinprefix
         # uses the real Wine loader directly with this prepared prefix.
         sys.path.insert(0, str(VALVE))
-        sys.argv = [str(VALVE / "proton"), "runinprefix", nt_path(program), *args]
+        sys.argv = [str(VALVE / "proton"), "runinprefix", program_nt, *args]
         try:
             runpy.run_path(sys.argv[0], run_name="__main__")
         except SystemExit as result:
@@ -408,6 +445,23 @@ def check():
         # A DLL beside the writable input must not supply the C runtime.
         with (Path(work) / "msvcrt.dll").open("xb") as f:
             f.write(b"invalid")
+        # The same tree, including the neighboring inert data, must now
+        # be bound as a unit. Never execute the extracted copy in this test.
+        snapshot = read_library_folder(sample)
+        require(snapshot == read_library_folder(sample), "Unstable game folder")
+        with tempfile.TemporaryDirectory(prefix="bundle-", dir=TMP) as root:
+            staged = Path(root) / "game"
+            staged.mkdir(mode=0o700)
+            target = game_bundle.extract(snapshot, staged)
+            require(target.read_bytes() == source and
+                    (staged / "msvcrt.dll").read_bytes() == b"invalid",
+                    "Game folder did not survive the round trip")
+            (staged / "save.dat").write_bytes(b"score")
+            require(not game_bundle.cleanup(snapshot, target, staged) and
+                    (staged / "save.dat").read_bytes() == b"score", "Game save lost")
+            (staged / "save.dat").unlink()
+            require(game_bundle.cleanup(snapshot, target, staged), "Game cleanup failed")
+        print("Steam folder snapshot, preserved save and cleanup OK", flush=True)
         result = invoke("run", sample, "two words", "", "$HOME; $(exit 9)", 'say"hi', "Маяк")
         require(result.returncode == 78 and result.stdout == b"Wine MSVCRT Unicode argv OK\r\n",
                 f"MinGW argument check failed, status {result.returncode}")
@@ -445,9 +499,23 @@ def main(argv):
         return launch(verb, Path(program), argv[4:])
     if argv == ["--sample"]:
         return offer("0", read_regular(WINDOWS / "gdi.exe", 16 << 20))
-    if len(argv) == 2 and argv[0] == "--inspect":
-        data = read_library_program(COMMON / argv[1])
-        print("Single-file PE64, bytes", len(data))
+    if len(argv) == 3 and argv[0] == "--local":
+        app, relative = argv[1:]
+        require(re.fullmatch(r"[1-9][0-9]{0,9}", app) and int(app) < 0xffffffff,
+                "Invalid local application identifier")
+        require(not Path(relative).is_absolute() and ".." not in Path(relative).parts,
+                "Expected a relative Steam library path")
+        # No client process or Steam login is required for a standalone
+        # title. Use the same entry point, launch verb and approval check.
+        path = str(TOOL / "proton")
+        os.execve(path, [path, "waitforexitandrun", str(COMMON / relative)],
+                  dict(SteamAppId=app, STEAM_COMPAT_APP_ID=app, STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
+                       STEAM_COMPAT_DATA_PATH=str(COMPAT / app)))
+    if len(argv) == 2 and argv[0] in ("--inspect", "--inspect-folder"):
+        require(not Path(argv[1]).is_absolute(), "Expected a relative Steam library path")
+        folder = argv[0] == "--inspect-folder"
+        data = (read_library_folder if folder else read_library_program)(COMMON / argv[1])
+        print("Folder PE64, bytes" if folder else "Single-file PE64, bytes", len(data))
         print("SHA-256", hashlib.sha256(data).hexdigest())
         return 0
     if argv == ["--install"]:

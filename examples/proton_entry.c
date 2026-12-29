@@ -53,13 +53,25 @@ int main(int argc, char **argv)
     const char *data = game ? NULL : getenv("STEAM_COMPAT_DATA_PATH");
     const char *client = game ? NULL : getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
     const char *app = game ? NULL : getenv("SteamAppId");
+    const char *compat_id = game ? NULL : getenv("STEAM_COMPAT_APP_ID");
+    const char *install = game ? NULL : getenv("STEAM_COMPAT_INSTALL_PATH");
+    unsigned id;
+    int folder = 0;
+    if (data) {
+        const char *leaf = strrchr(data, '/');
+        if (leaf && !play_id(leaf + 1, &id) && id)
+            folder = syscall(USHERB_PLAY_IS_FOLDER, (unsigned long)id) == 1;
+    }
     if (clearenv() || setenv("HOME", game ? GAME_HOME : STEAM_HOME, 1) ||
         setenv("TMPDIR", game ? GAME_TMP : STEAM_TMP, 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
         setenv("LC_ALL", "en_US.UTF-8", 1) || setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
         (window && (setenv("DISPLAY", ":7", 1) ||
                     setenv("XAUTHORITY", auth + sizeof X_AUTH_KEY - 1, 1))) ||
+        (folder && setenv("USHERB_PLAY_FOLDER", "1", 1)) ||
         (data && setenv("STEAM_COMPAT_DATA_PATH", data, 1)) ||
         (client && setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", client, 1)) ||
+        (compat_id && setenv("STEAM_COMPAT_APP_ID", compat_id, 1)) ||
+        (install && setenv("STEAM_COMPAT_INSTALL_PATH", install, 1)) ||
         (app && setenv("SteamAppId", app, 1))) {
         perror("Usherb PE64 environment");
         return 126;

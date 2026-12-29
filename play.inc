@@ -4,7 +4,7 @@
    The owner and viewer slots are cleared before either can be reused. */
 #include "sha256.h"
 
-struct play_approval { unsigned app; SHA256_HASH digest; };
+struct play_approval { unsigned app, folder; SHA256_HASH digest; };
 static struct play_approval play_allow[16];
 static unsigned play_generation;
 static struct {
@@ -30,7 +30,24 @@ static void play_departure(unsigned group, int status)
     }
 }
 
-static long play_approve(word app, word digest)
+static const struct play_approval *play_allowed(word app)
+{
+    if (!app || app >= 0xffffffffUL) return NULL;
+    for (unsigned i = 0; i < sizeof play_allow / sizeof *play_allow; ++i)
+        if (play_allow[i].app == app) return &play_allow[i];
+    return NULL;
+}
+
+/* A hint to the client-side snapshotter. The final submission always
+   rechecks the current grant and the SHA-256 of the entire sealed file. */
+static long play_is_folder(word app)
+{
+    if (!process_steam() || !process_private_tmp()) return -1;
+    const struct play_approval *allowed = play_allowed(app);
+    return allowed && allowed->folder;
+}
+
+static long play_approve(word app, word digest, unsigned folder)
 {
     /* Approval is local, volatile, and tied to both AppID and exact bytes.
        Zero belongs solely to the bundled offline desktop check. */
@@ -50,6 +67,7 @@ static long play_approve(word app, word digest)
     memset(slot, 0, sizeof *slot);
     if (digest) {
         slot->app = (unsigned)app;
+        slot->folder = folder;
         memcpy(slot->digest.bytes, (const void *)digest, SHA256_HASH_SIZE);
     }
     return 0;
@@ -67,19 +85,24 @@ static long play_offer(word app, word fd)
     unsigned long size;
     int rc = vfs_play_image(fd, &p, &size);
     if (rc < 0) return rc;
-    /* Check DOS header, bounded PE header, executable image, no DLL,
-       AMD64 and PE32+. Wine remains responsible for actual PE loading. */
-    unsigned off;
-    memcpy(&off, p + 60, sizeof off);
-    if (p[0] != 'M' || p[1] != 'Z' || off < 64 || off > size - 96 ||
-        memcmp(p + off, "PE\0\0\144\206", 6) ||
-        !(p[off+22] & 2) || (p[off+23] & 32) ||
-        p[off+24] != 11 || p[off+25] != 2) return -8;
-    if (app) {
-        const struct play_approval *allowed = NULL;
-        for (unsigned i = 0; i < sizeof play_allow / sizeof *play_allow; ++i)
-            if (play_allow[i].app == app) { allowed = &play_allow[i]; break; }
-        if (!allowed) return -13;
+    const struct play_approval *allowed = play_allowed(app);
+    if (app && !allowed) return -13;
+    if (allowed && allowed->folder) {
+        /* No ZIP parser in the kernel. A complete user-approved sealed
+           image is checked again by the isolated unprivileged receiver. */
+        if (memcmp(p, "PK\003\004", 4)) return -8;
+    } else {
+        /* DOS header, bounded PE header, executable image, no DLL,
+           AMD64 and PE32+. Wine handles the rest of the PE format. */
+        if (size > USHERB_PLAY_EXE_MAX) return -27;
+        unsigned off;
+        memcpy(&off, p + 60, sizeof off);
+        if (p[0] != 'M' || p[1] != 'Z' || off < 64 || off > size - 96 ||
+            memcmp(p + off, "PE\0\0\144\206", 6) ||
+            !(p[off+22] & 2) || (p[off+23] & 32) ||
+            p[off+24] != 11 || p[off+25] != 2) return -8;
+    }
+    if (allowed) {
         SHA256_HASH actual;
         Sha256Calculate(p, size, &actual);
         if (memcmp(&actual, &allowed->digest, sizeof actual)) return -13;

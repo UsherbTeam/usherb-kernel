@@ -153,6 +153,7 @@ jobs:
     env:
       USHERB_WINE_GDI: 1
       USHERB_WINE_3D: d3d9
+      USHERB_SRT_AUDIT: 1
     timeout-minutes: 65
     steps:
       - name: Fetch kernel sources at the triggering commit
@@ -193,7 +194,7 @@ jobs:
         if: always() && !cancelled()
         run: |
           if [ -f build/native/Usherb-flat.vmdk ]; then
-            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-play wine-wgl wine-d3d9
+            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-play wine-folder wine-wgl wine-d3d9 wine-steamrt
           fi
 
   steam-installer-audit:

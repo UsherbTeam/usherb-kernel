@@ -37,7 +37,7 @@ enum {
     MSG_NOSIGNAL = 0x4000, MSG_MORE = 0x8000, MSG_CMSG_CLOEXEC = 0x40000000
 };
 
-struct vector { unsigned long base, len; };
+#include "byte_queue.inc"
 struct message {
     unsigned long name;
     unsigned namelen, pad;
@@ -996,41 +996,6 @@ static int shm_control(struct file *f, int cmd, unsigned bits)
     return 0;
 }
 
-/* Ring position and length are committed only after all copies finish.
- * This handles both a wraparound and iovecs shorter than the wrap. */
-static void queue_copy(struct channel *q, char *buf, size_t n, size_t offset, int writing)
-{
-    size_t pos = (q->head + offset) % PIPE_SIZE;
-    size_t first = PIPE_SIZE - pos;
-    if (first > n) first = n;
-    if (writing) {
-        memcpy(q->data + pos, buf, first);
-        memcpy(q->data, buf + first, n - first);
-    } else {
-        memcpy(buf, q->data + pos, first);
-        memcpy(buf + first, q->data, n - first);
-    }
-}
-
-static void queue_vectors(struct channel *q, const struct vector *iov, size_t iovlen,
-                          size_t total, int writing)
-{
-    size_t done = 0;
-    for (size_t i = 0; i < iovlen && done < total; ++i) {
-        size_t n = iov[i].len;
-        if (!n) continue;
-        if (n > total - done) n = total - done;
-        queue_copy(q, (char *)iov[i].base, n, done + (writing ? q->length : 0), writing);
-        done += n;
-    }
-}
-
-static void queue_consume(struct channel *q, size_t n)
-{
-    q->head = (q->head + n) % PIPE_SIZE;
-    q->length -= n;
-}
-
 static int vectors_copy(unsigned long addr, size_t count, int writing, size_t *bytes)
 {
     if (count > IOV_MAX) return -EINVAL;
@@ -1090,11 +1055,21 @@ static struct endpoint *new_endpoint(void)
     return NULL;
 }
 
+/* A retired slot may be a duplicate moved down by memmove. Its pins
+ * now belong to the live slot, so only erase the bytes used here. */
+static void forget_batch(struct rights *r)
+{
+    memset(r, 0, offsetof(struct rights, index) + r->count * sizeof r->index[0]);
+}
+
 static void clear_rx(struct endpoint *s)
 {
-    for (unsigned b = 0; b < s->batches; ++b) release_rights(&s->rights[b]);
+    for (unsigned b = 0; b < s->batches; ++b) {
+        release_rights(&s->rights[b]);
+        forget_batch(&s->rights[b]);
+    }
     s->batches = 0;
-    s->rx.head = s->rx.length = 0;
+    queue_discard(&s->rx);
 }
 
 static void queue_close(struct endpoint *s)
@@ -1124,6 +1099,8 @@ static void close_endpoint(struct endpoint *s)
             }
         if (s->peer) s->peer->peer = NULL;
         clear_rx(s);
+        memset(&s->name, 0, sizeof s->name);
+        memset(&s->peer_name, 0, sizeof s->peer_name);
         s->state = UNUSED;
     }
     ipc->nclosing = 0;
@@ -1623,7 +1600,11 @@ static void consume_socket(struct endpoint *s, size_t n, int delivered)
             (s->batches > 1 && n == r[1].skip)) {
             --s->batches;
             memmove(r, r + 1, s->batches * sizeof *r);
-        } else r->count = 0;
+            forget_batch(r + s->batches);
+        } else if (r->count) {
+            memset(r->index, 0, r->count * sizeof r->index[0]);
+            r->count = 0;
+        }
     }
     if (s->type == SOCK_STREAM)
         for (unsigned i = 0; i < s->batches; ++i)

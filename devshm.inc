@@ -138,7 +138,9 @@ static void posix_forget(unsigned id)
         m->seals |= 2 | 4 | 8;
         current.xauth = 0;
     }
-    table->names[id].name[0] = 0;
+    /* Never leave the Xauthority nonce in a recycled name slot. Keep
+     * the inode metadata for fstat on descriptions that are still open. */
+    memset(table->names[id].name, 0, sizeof table->names[id].name);
     --m->open;
 }
 

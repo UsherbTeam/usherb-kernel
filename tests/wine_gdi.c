@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Beacon Lights. A MinGW program that paints its own frames with Win32
- * GDI. A separate Unix observer reads X server pixels and clicks each
- * illuminated tile. No observer has access to this program's bitmap. */
+/* Beacon Lights. This MinGW game owns its Win32 bitmap and input.
+ * The automated test observes GDI output and clicks each illuminated
+ * tile. Only interactive --play-svga reads boards from the supervisor. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wchar.h>
+#include "beacon_win32.h"
 
-enum { WIDTH = 320, HEIGHT = 192 };
+enum { WIDTH = BEACON_WIDTH, HEIGHT = BEACON_HEIGHT };
 static HDC canvas;
 static DWORD *bits;
 static int turn, painted = -1, interactive, cancelled;
@@ -34,15 +35,20 @@ static void box(int x, int y, int w, int h, COLORREF color)
 
 static void draw(void)
 {
-    box(0, 0, WIDTH, HEIGHT, background);
-    box(45, 95, 230, 2, waiting);
+    if (device_frames) beacon_receive((unsigned)turn, bits);
+    else {
+        box(0, 0, WIDTH, HEIGHT, background);
+        box(45, 95, 230, 2, waiting);
+    }
     for (int i = 0; i < 3; ++i) {
         int x = 64 + 96 * i;
         COLORREF color = i == turn ? light : i < turn ? caught : waiting;
-        box(x - 31, 65, 62, 62, color);
-        box(x - 28, 68, 56, 56, background);
-        for (int k = 0; k < 5; ++k)
-            box(x - 4 - 4*k, 76 + 4*k, 8 + 8*k, 40 - 8*k, color);
+        if (!device_frames) {
+            box(x - 31, 65, 62, 62, color);
+            box(x - 28, 68, 56, 56, background);
+            for (int k = 0; k < 5; ++k)
+                box(x - 4 - 4*k, 76 + 4*k, 8 + 8*k, 40 - 8*k, color);
+        }
         box(x - 22, 151, 44, 4, i < turn ? caught : waiting);
         if (GetPixel(canvas, x, 96) != color) ExitProcess(92);
     }
@@ -76,6 +82,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
             : BitBlt(dc, 0, 0, WIDTH, HEIGHT, canvas, 0, 0, SRCCOPY);
         if (!copied || !EndPaint(window, &ps)) ExitProcess(95);
         GdiFlush();
+        if (device_frames && painted != turn) beacon_event((unsigned)turn * 2 + 1);
         painted = turn;
         return 0;
     }
@@ -123,6 +130,10 @@ static int play(void)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (device_frames) {
+        beacon_event(BEACON_END);
+        MARK("Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n");
+    }
     if (result == 0 && interactive && cancelled) {
         MARK("Beacon Lights Win32 closed\r\n");
         return 105;
@@ -135,7 +146,8 @@ static int play(void)
 int wmain(int argc, wchar_t **argv)
 {
     if (argc != 2) return 99;
-    interactive = !wcscmp(argv[1], L"--play");
+    device_frames = !wcscmp(argv[1], L"--play-svga");
+    interactive = device_frames || !wcscmp(argv[1], L"--play");
     int window = interactive || !wcscmp(argv[1], L"--window");
     if (!window && wcscmp(argv[1], L"--memory")) return 99;
     /* This diagnostic prefix has no Explorer. Ask Wine to load its own
@@ -157,7 +169,7 @@ int wmain(int argc, wchar_t **argv)
     HGDIOBJ old = SelectObject(canvas, image);
     if (!old) return 103;
     draw();
-    MARK("Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n");
+    if (!device_frames) MARK("Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n");
     int status = window ? play() : 88;
     if (!SelectObject(canvas, old) || !DeleteObject(image) || !DeleteDC(canvas)) return 104;
     return status;
