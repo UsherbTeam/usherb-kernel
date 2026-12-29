@@ -52,6 +52,8 @@ static int storage(const char *phase)
 #define TOOL "/usr/lib/usherb/steam-pe64"
 #define BRIDGE TOOL "/steamrt4/beacon"
 #define PROGRAM "/usr/lib/wine/x86_64-windows/beacon.exe"
+#define WINDOW_PROGRAM "/usr/lib/wine/x86_64-windows/gdi.exe"
+#define WINDOW_BRIDGE TOOL "/steamrt4/gdi"
 
 static int launch_approved(void)
 {
@@ -75,21 +77,23 @@ int main(int argc, char **argv)
     int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
     int launcher = argc == 2 && !strcmp(argv[1], "--launcher");
     int receiving = 0;
+    int window = argc == 3 && !strcmp(argv[2], WINDOW_PROGRAM);
     int approved = argc == 3 && !strcmp(argv[1], "waitforexitandrun") &&
-                   !strcmp(argv[2], PROGRAM);
+                   (window || !strcmp(argv[2], PROGRAM));
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
           getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
     if (approved) {
         char exe[512] = {0};
         const char *compat = getenv("STEAM_COMPAT_DATA_PATH");
         CHECK(readlink("/proc/self/exe", exe, sizeof exe - 1) > 0 &&
-              !strcmp(exe, BRIDGE) && isolated() && compat &&
+              !strcmp(exe, window ? WINDOW_BRIDGE : BRIDGE) && isolated() && compat &&
               !strcmp(compat, GAME_HOME "/.local/share/Steam/steamapps/compatdata/0") &&
               !getenv("DBUS_SESSION_BUS_ADDRESS") && !getenv("DISPLAY") &&
-              !getenv("XAUTHORITY") && !access(PROGRAM, R_OK));
+              !getenv("XAUTHORITY") && !access(argv[2], R_OK));
         struct stat input;
         CHECK(!fstat(STDIN_FILENO, &input));
         receiving = S_ISFIFO(input.st_mode);
+        CHECK(!window || receiving);
         if (receiving) {
             /* The ordinary profile transition retains only an anonymous
              * read pipe. Never accept a directory or a client-side file.
@@ -132,7 +136,14 @@ int main(int argc, char **argv)
           !setenv("LP_NUM_THREADS", "1", 1) && !setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1));
     CHECK(isolated() && !storage("source"));
     puts("SLR4 private game profile OK");
-    if (graphics) return slr4_display(RUNTIME "/run", ABI64);
+    if (graphics) return slr4_display(RUNTIME "/run", ABI64, NULL);
+    if (window) {
+        /* Only the extra diagnostic image installs this private observer.
+         * It starts Xvfb after handoff and never uses an inherited display. */
+        execl("/usr/bin/slr4-x11", "/usr/bin/slr4-x11", (char *)NULL);
+        perror("SLR4 window observer");
+        return 126;
+    }
     /* Valve's flatpak_run_add_x11_args adds --tmpfs /tmp/.X11-unix
      * even without DISPLAY. Supply the mountpoint in our private /tmp
      * without opening a socket or accepting a pre-existing directory. */
@@ -236,21 +247,23 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     int graphics = argc == 2 && !strcmp(argv[1], "--graphics");
-    int approved = 0;
+    int approved = 0, window = 0;
 #ifdef USHERB_SLR4_PE
     approved = argc == 2 && !strcmp(argv[1], "--approved");
+    window = argc == 2 && !strcmp(argv[1], "--window");
 #endif
-    CHECK(argc == 2 && (graphics || approved || !strcmp(argv[1], "--inside")));
+    CHECK(argc == 2 && (graphics || approved || window || !strcmp(argv[1], "--inside")));
     CHECK(isolated() && !platform() && !graphics_abi());
     puts("Steam Linux Runtime 4 " ARCH " ABI OK");
 #ifdef __x86_64__
     CHECK(!storage("pivot"));
-    if (!graphics) CHECK(!getenv("DISPLAY") && !getenv("XAUTHORITY") && !getenv("WAYLAND_DISPLAY"));
+    if (!graphics && !window)
+        CHECK(!getenv("DISPLAY") && !getenv("XAUTHORITY") && !getenv("WAYLAND_DISPLAY"));
 #ifdef USHERB_SLR4_PE
-    if (approved) {
+    if (approved || window) {
         /* Preserve the real exit status through pv-adverb and run. */
         const char *program = "/run/host/usr/lib/usherb/slr4-proton11/files/bin/wine";
-        execl(program, program, "--approved", (char *)NULL);
+        execl(program, program, window ? "--window" : "--approved", (char *)NULL);
         perror("SLR4 approved program");
         return 126;
     }

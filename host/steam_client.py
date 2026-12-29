@@ -322,7 +322,55 @@ def inspect_dependencies(work, archive, member, name, needed):
     obj.unlink()
 
 
-def collect(audit=None):
+# Only compare a client to its own release. In particular the 32-bit
+# update channel also carries an intermediate amd64 installation. Never
+# match one release's Steam UI to another release's entry point.
+UI_FILES = ("steam", "steamclient.so", "steamui.so", "steamwebhelper",
+            "steamwebhelper.sh", "libcef.so")
+UI_REQUIRED = {"steam", "steamclient.so", "steamui.so", "steamwebhelper"}
+UI_BRANCHES = {p: ("current" if "_steamrt64.zip." in p[0] else "bridge")
+               for p in ARCHIVES if p[0].startswith(("steam_steamrt_", "bins_steamrt_", "webkit_steamrt_"))}
+
+
+def component(index, pin, archive, member, name):
+    """Fingerprint only bounded regular archive members, never links."""
+    branch = UI_BRANCHES.get(pin)
+    if not branch or not name.startswith("steamrt64/"):
+        return
+    filename = name[len("steamrt64/"):]
+    if filename not in UI_FILES:
+        return
+    items = index.setdefault(branch, {})
+    if filename in items:
+        raise ValueError(f"Repeated Steam component in {branch}: {filename}")
+    if ((member.external_attr >> 16) & 0o170000) not in (0, 0o100000):
+        print("Ignoring linked UI member", branch, filename, flush=True)
+        return
+    if not 8 <= member.file_size <= 512 << 20:
+        raise ValueError(f"Unexpected Steam component size: {filename}")
+    with archive.open(member) as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    items[filename] = (member.file_size, digest)
+    print("Steam component", branch, filename, member.file_size, flush=True)
+
+
+def ui_manifest(index, records):
+    result = []
+    clients = {(n, digest) for kind, path, n, digest in records
+               if kind == "amd64" and path == "steamrt64/steam"}
+    for branch, members in sorted(index.items()):
+        missing = UI_REQUIRED - members.keys()
+        if missing or members["steam"] not in clients:
+            print("Incomplete UI input", branch, sorted(missing), flush=True)
+            continue
+        client = members["steam"][1]
+        for name, (size, digest) in sorted(members.items()):
+            if name != "steam":
+                result.append(f"{client} {name} {size} {digest}\n")
+    return "".join(result).encode("ascii")
+
+
+def collect(audit=None, ui=None):
     records = set()
     needed = {"i386": set(), "amd64": set()}
     with tempfile.TemporaryDirectory() as temp:
@@ -344,6 +392,8 @@ def collect(audit=None):
                     name = member.filename.replace("\\", "/").removeprefix("./")
                     if pin == GRAPHICS_ARCHIVE and name not in DRIVER_QUERIES:
                         continue
+                    if ui is not None:
+                        component(ui, pin, archive, member, name)
                     tool = RT_MEMBERS.get((pin, name))
                     if pin in LD_ARCHIVES and name.endswith(("/steam-runtime-launch-client", "/pv-locale-gen", "/lsof")):
                         print("Runtime launcher inventory", name, member.file_size,
@@ -427,13 +477,15 @@ def collect(audit=None):
 
 
 def add_client(volume):
+    ui = {}
     if os.getenv("USHERB_SRT_AUDIT") == "1":
         if os.getenv("NATIVE_DIAGNOSTICS") != "1" or os.getenv("NATIVE_INSTALL_TARGET"):
             raise ValueError("Steam Runtime probes require disposable diagnostic disks")
-        records = collect(volume.files)
+        records = collect(volume.files, ui)
         volume.files["/opt/audit/runtime-ld.so.conf"] = b"/lib/x86_64-linux-gnu\n/lib32\n"
     else:
-        records = collect()
+        records = collect(ui=ui)
+    volume.files[SHARE + "steam.components"] = ui_manifest(ui, records)
     # The kernel checks these only for the matching ABI's PT_INTERP.
     # An interpreter digest must never grant a standalone executable pin.
     with tempfile.TemporaryDirectory() as temp:

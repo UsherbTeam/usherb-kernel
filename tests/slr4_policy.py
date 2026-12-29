@@ -229,13 +229,62 @@ class Inventory(unittest.TestCase):
         home.mkdir(mode=0o700)
         return home
 
-    def transfer(self):
+    def transfer(self, *, framed=False):
         layout = metadata.tree_hash(self.entries, layout=True)
         args = (str(self.home), inventory.ROOT, os.getuid(), self.expected, layout)
         plan = stage.plan_transfer(*args)
         stream = io.BytesIO()
         stage.transmit(plan, stream, *args)
+        if framed:
+            manifest = plan.encode()
+            return manifest, stream.getvalue(), layout, (len(plan.parts), stage.fingerprint(manifest))
         return stream.getvalue(), layout
+
+    def test_private_transfer_with_pinned_manifest(self):
+        payload = b"abc" * 100000
+        self.leaf.write_bytes(payload)
+        self.entries["r"] = (4, len(payload), hashlib.sha256(payload).digest())
+        self.expected = (5, 18 + len(payload), metadata.tree_hash(self.entries))
+        manifest, raw, layout, pin = self.transfer(framed=True)
+        self.assertEqual(len(manifest), 4 + 36 * pin[0])
+        self.assertEqual(pin[1], hashlib.sha256(b"Usherb SLR4 transfer v1\0" + manifest).digest())
+        stream = stage.VerifiedInput(io.BytesIO(manifest + raw), pin)
+        home = self.local_fixture("verified")
+        root = Path(stage.receive(stream, str(home), os.getuid(), self.expected, layout))
+        self.assertEqual((root / "r").read_bytes(), payload)
+        self.assertEqual(os.readlink(root / "d" / "alias"), "../r")
+
+    def test_block_manifest_rejected_before_unpack(self):
+        manifest, raw, layout, pin = self.transfer(framed=True)
+        bad = (manifest[:-1], bytes(4) + manifest[4:] + raw,
+               manifest[:4] + bytes(36) + manifest[40:] + raw, raw)
+        home = self.local_fixture("untrusted")
+        for i, data in enumerate(bad):
+            with self.subTest(case=i), self.assertRaises(inventory.InvalidTree):
+                stream = stage.VerifiedInput(io.BytesIO(data), pin)
+                stage.receive(stream, str(home), os.getuid(), self.expected, layout)
+            self.assertFalse(list(home.iterdir()))
+        for count in (0, stage.MAX_PARTS + 1):
+            source = io.BytesIO(manifest + raw)
+            with self.assertRaises(inventory.InvalidTree):
+                stage.VerifiedInput(source, (count, pin[1]))
+            self.assertEqual(source.tell(), 0)
+
+    def test_corrupted_transfer_record_rejected_before_write(self):
+        manifest, raw, layout, pin = self.transfer(framed=True)
+        for i, data in enumerate((raw.replace(b"inert", b"other", 1),
+                                  raw.replace(b"d/data", b"d/name", 1), raw[:-1], raw + b"extra")):
+            home = self.local_fixture("altered-" + str(i))
+            stream = stage.VerifiedInput(io.BytesIO(manifest + data), pin)
+            with self.subTest(case=i), self.assertRaises(inventory.InvalidTree):
+                stage.receive(stream, str(home), os.getuid(), self.expected, layout)
+            child, = home.iterdir()
+            dest = child / inventory.ROOT[-1]
+            self.assertFalse(os.path.lexists(dest / "d" / "name"))
+            self.assertFalse(os.path.lexists(dest / "d" / "alias"))
+            if (dest / "r").exists():
+                self.assertNotEqual((dest / "r").read_bytes(), b"other")
+                self.assertFalse((dest / "r").stat().st_mode & 0o111)
 
     def test_transfer_private_copy(self):
         raw, layout = self.transfer()

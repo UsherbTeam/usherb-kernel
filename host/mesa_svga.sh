@@ -52,7 +52,7 @@ fi
 python3 meson/meson.py setup out mesa --wrap-mode=nofallback \
     -Dbuildtype=plain -Doptimization=1 -Ddebug=false -Db_ndebug=true \
     -Dc_args=-g1 -Dcpp_args=-g1 -Dplatforms=x11 -Degl=enabled -Degl-native-platform=surfaceless \
-    -Dglx=dri -Dglx-direct=true -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled \
+    -Dglx=dri -Dglx-direct=true -Dxlib-lease=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled \
     -Dopengl=true -Dglvnd=enabled -Dglvnd-vendor-name=usherb_svga \
     -Dgallium-drivers=svga -Dgallium-va=disabled -Dvulkan-drivers= \
     -Dllvm=disabled -Dlibunwind=disabled -Dbuild-tests=false

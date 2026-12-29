@@ -12,12 +12,12 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "wine_frames.h"
+#include "beacon_mock.h"
 
-/* xvfb-run is the parent of both this program and Xvfb. Check its
+/* xvfb-run is the parent of both the observer and Xvfb. Check its
  * private lock before opening DISPLAY and verify the actual socket peer
  * before reading the tree, starting Wine or injecting any input. */
-static Display *private_display(void)
+static Display *private_display(pid_t xvfb_parent)
 {
     const char *name = getenv("DISPLAY"), *auth = getenv("XAUTHORITY");
     char path[80];
@@ -47,7 +47,7 @@ static Display *private_display(void)
     FILE *proc = fopen(path, "re");
     if (!proc) return NULL;
     int parent;
-    ok = fscanf(proc, "%*d %*s %*c %d", &parent) == 1 && parent == getppid();
+    ok = fscanf(proc, "%*d %*s %*c %d", &parent) == 1 && parent == xvfb_parent;
     fclose(proc);
     if (!ok) return NULL;
     Display *d = XOpenDisplay(name);
@@ -97,13 +97,79 @@ static int graphics_display(Display *d)
     return 1;
 }
 
+/* Mirror the launcher's two private pipes, including its copy of the
+ * write end until Wine exits. The model never opens a graphics device. */
+static int model_game(const char *wine, pid_t xvfb_parent)
+{
+    int from_pe[2], to_pe[2];
+    if (pipe2(from_pe, O_CLOEXEC) || pipe2(to_pe, O_CLOEXEC)) return 120;
+    pid_t owner = getpid(), renderer = fork();
+    if (renderer < 0) return 121;
+    if (!renderer) {
+        guard(owner, 0);
+        close(from_pe[1]);
+        close(to_pe[0]);
+        Display *d = private_display(xvfb_parent);
+        if (!d || signal(SIGPIPE, SIG_IGN) == SIG_ERR) _exit(122);
+        previous_error = XSetErrorHandler(stale_window);
+        int rc = demo_serve(d, MOCK_FD, from_pe[0], to_pe[1]);
+        XCloseDisplay(d);
+        _exit(rc || sequence != 3);
+    }
+    close(from_pe[0]);
+    close(to_pe[1]);
+    struct pollfd note = {to_pe[0], POLLIN, 0};
+    char ready;
+    int pe_status = -1, service_status = -1;
+    if (poll(&note, 1, 5000) > 0 && read(note.fd, &ready, 1) == 1 && ready == 'R') {
+        pid_t pe = fork();
+        if (!pe) {
+            guard(owner, 0);
+            if (dup2(to_pe[0], 0) != 0 || dup2(from_pe[1], 1) != 1 || chdir("game"))
+                _exit(125);
+            execl(wine, wine, "G:\\game.exe", "--play-svga", (char *)NULL);
+            _exit(126);
+        }
+        if (pe > 0)
+            while (waitpid(pe, &pe_status, 0) < 0 && errno == EINTR) {}
+    }
+    close(from_pe[1]);
+    close(to_pe[0]);
+    for (int tick = 0; tick < 320; ++tick) {
+        pid_t got = waitpid(renderer, &service_status, WNOHANG);
+        if (got == renderer) {
+            printf("Linux mock SVGA3D PE wait=%d renderer wait=%d\n", pe_status, service_status);
+            fflush(stdout);
+            return pe_status >= 0 && WIFEXITED(pe_status) && WEXITSTATUS(pe_status) == 89 &&
+                   WIFEXITED(service_status) && !WEXITSTATUS(service_status) ? 89 : 123;
+        }
+        if (got < 0 && errno != EINTR) return 123;
+        usleep(25000);
+    }
+    kill(renderer, SIGKILL);
+    while (waitpid(renderer, NULL, 0) < 0 && errno == EINTR) {}
+    return 124;
+}
+
+static int click_model(Display *d, int step)
+{
+    if (!beacon_visible(d, step)) return 0;
+    Window root = DefaultRootWindow(d), target;
+    int x, y;
+    if (!XTranslateCoordinates(d, root, root, 208 + 192 * step, 300, &x, &y, &target) ||
+        !target || !named_window(d, target, "Usherb Beacon Lights")) return 0;
+    return click_board(d, target, x, y);
+}
+
 int main(int argc, char **argv)
 {
     if (getuid() == 0 || getuid() != geteuid() || argc != 2) return 2;
     int drive = !strcmp(argv[1], "drive"), wgl = !strcmp(argv[1], "wgl");
     int d3d9 = !strcmp(argv[1], "d3d9"), graphics = wgl || d3d9;
-    if (!drive && !graphics && strcmp(argv[1], "direct")) return 2;
-    const char *label = d3d9 ? "D3D9" : wgl ? "WGL" : drive ? "GDI drive" : "GDI direct";
+    int model = !strcmp(argv[1], "model");
+    if (!drive && !model && !graphics && strcmp(argv[1], "direct")) return 2;
+    const char *label = model ? "GDI mock SVGA3D" : d3d9 ? "D3D9" : wgl ? "WGL" :
+                        drive ? "GDI drive" : "GDI direct";
     const char *verb = d3d9 ? "--d3d9" : wgl ? "--wgl" : "--window";
     const char *title = graphics ? "Usherb Beacon Render" : "Usherb Beacon Lights";
     int expected = d3d9 ? 91 : wgl ? 90 : 89;
@@ -115,7 +181,8 @@ int main(int argc, char **argv)
                             "../usr/lib/wine/x86_64-windows/gdi.exe", file) ||
         !realpath("../usr/lib/wine/x86_64-unix/wine", wine)) return 3;
     for (char *p = file; *p; ++p) if (*p == '/') *p = '\\';
-    Display *d = private_display();
+    pid_t xvfb_parent = getppid();
+    Display *d = private_display(xvfb_parent);
     if (!d) return 4;
     if (graphics && !graphics_display(d)) {
         XCloseDisplay(d);
@@ -125,6 +192,7 @@ int main(int argc, char **argv)
     if (!child) {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent ||
             close(ConnectionNumber(d))) _exit(125);
+        if (model) _exit(model_game(wine, xvfb_parent));
         int fd = open("probe.out", O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 3 || dup2(fd, STDOUT_FILENO) != STDOUT_FILENO || close(fd) ||
             chdir(drive ? "game" : "pfx/drive_c")) _exit(125);
@@ -139,7 +207,7 @@ int main(int argc, char **argv)
         if (rc == child) { done = 1; break; }
         if (rc < 0 && errno != EINTR) break;
         if (frames < 3 && !(tick % 4)) {
-            int sent = click_if_ready(d, frames, title);
+            int sent = model ? click_model(d, frames) : click_if_ready(d, frames, title);
             if (sent < 0) break;
             frames += sent;
         }

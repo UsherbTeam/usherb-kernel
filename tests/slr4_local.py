@@ -6,10 +6,8 @@ account or game credentials are needed. Both programs come from the
 immutable guest disk. The private destination is a disposable VM overlay.
 """
 import fcntl
-import hashlib
 import os
 import stat
-import struct
 import subprocess
 import sys
 
@@ -21,54 +19,80 @@ sys.path.pop(0)
 GAME = "/home/games"
 TOOL = "/usr/lib/usherb/steam-pe64/proton"
 PROGRAM = "/usr/lib/wine/x86_64-windows/beacon.exe"
+GDI = "/usr/lib/wine/x86_64-windows/gdi.exe"
 ABI = "/run/host/usr/bin/slr4-abi"
+# Compact transport reference computed for the exact release in inventory.
+# Never accept a digest supplied by the process sending the files.
+TRANSPORT = (19560,
+             bytes.fromhex("d27b74a2224bd2eb2faab0d1dfb751c0b9325a97082aa3fcbd9e09e8d78fe351"))
 UID = inventory.UID
 require = inventory.require
 
 
-def send(layout):
+def send(layout, window):
     require(os.getenv("HOME") == inventory.HOME and not os.access(GAME, os.F_OK))
     source = (inventory.HOME, inventory.ROOT, UID, inventory.EXPECTED, layout)
     # First verify the complete source. Only hashes of bounded records
     # are retained between passes. Recheck each record before transmission.
     plan = stage.plan_transfer(*source)
-    # This additional reference is derived only after a complete tree match.
-    # It allows a future receiver to validate a compact block manifest before
-    # creating any files. No user paths or payload bytes are logged.
-    digest = hashlib.sha256(b"Usherb SLR4 transfer v1\0")
-    digest.update(struct.pack("<I", len(plan.parts)))
-    for size, checksum in plan.parts:
-        digest.update(struct.pack("<I32s", size, checksum))
-    print("SLR4 local transfer manifest", len(plan.parts), digest.hexdigest(), flush=True)
+    manifest = plan.encode()
+    pin = len(plan.parts), stage.fingerprint(manifest)
+    require(pin == TRANSPORT)
+    print("SLR4 local transfer manifest", pin[0], pin[1].hex(), flush=True)
     print("SLR4 local Steam inventory and transfer plan OK", flush=True)
     client = inventory.HOME + "/.local/share/Steam"
     env = dict(STEAM_COMPAT_CLIENT_INSTALL_PATH=client,
                STEAM_COMPAT_DATA_PATH=client + "/steamapps/compatdata/0",
                STEAM_COMPAT_APP_ID="0")
-    with subprocess.Popen([TOOL, "waitforexitandrun", PROGRAM], env=env, close_fds=True,
+    program = GDI if window else PROGRAM
+    with subprocess.Popen([TOOL, "waitforexitandrun", program], env=env, close_fds=True,
                           stdin=subprocess.PIPE, bufsize=inventory.BLOCK) as process:
         try:
             with process.stdin:
+                require(process.stdin.write(manifest) == len(manifest))
                 stage.transmit(plan, process.stdin, *source)
             status = process.wait(timeout=420)
         finally:
             if process.poll() is None:
                 process.kill()
-    require(status == 74)
-    print("SLR4 verified local runtime returned Beacon Run status 74 OK", flush=True)
+    if window:
+        require(status == 89)
+        print("SLR4 verified local runtime returned Beacon Lights status 89 OK", flush=True)
+    else:
+        require(status == 74)
+        print("SLR4 verified local runtime returned Beacon Run status 74 OK", flush=True)
     return status
 
 
-def receive(layout):
+def display_env():
+    authority = os.environ.get("XAUTHORITY", "")
+    start = "/run/user/1000/.Xauthority-"
+    suffix = authority[len(start):]
+    require(os.getenv("DISPLAY") == ":8" and authority.startswith(start)
+            and len(suffix) == 32 and all(ch in "0123456789abcdef" for ch in suffix))
+    return dict(DISPLAY=":8", XAUTHORITY=authority, XDG_SESSION_TYPE="x11",
+                XMODIFIERS="@im=local", EGL_PLATFORM="x11", GALLIUM_DRIVER="softpipe")
+
+
+def receive(layout, window):
     require(os.getenv("HOME") == GAME and os.getcwd() == GAME
             and not os.access(inventory.HOME, os.F_OK) and not os.access("/home/guest", os.F_OK)
             and not any(k in os.environ for k in (
                 "SteamAppId", "STEAM_COMPAT_APP_ID", "STEAM_COMPAT_CLIENT_INSTALL_PATH",
-                "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "XAUTHORITY", "LD_PRELOAD", "PYTHONPATH")))
+                "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "LD_PRELOAD", "PYTHONPATH")))
+    if window:
+        # The private observer has already checked the RAM object, server
+        # PID and a rejected anonymous handshake. Do not copy any cookie.
+        display = display_env()
+    else:
+        require("DISPLAY" not in os.environ and "XAUTHORITY" not in os.environ)
+        display = {}
     require(stat.S_ISFIFO(os.fstat(0).st_mode)
             and fcntl.fcntl(0, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
     print("SLR4 local receiver in isolated GAME with one-way input OK", flush=True)
-    root = stage.receive(sys.stdin.buffer, GAME, UID, inventory.EXPECTED, layout)
+    stream = stage.VerifiedInput(sys.stdin.buffer, TRANSPORT)
+    print("SLR4 local manifest verified before unpacking OK", flush=True)
+    root = stage.receive(stream, GAME, UID, inventory.EXPECTED, layout)
     # Do not let an application inherit even the one-way transfer pipe.
     sink = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
     os.dup2(sink, 0)
@@ -82,7 +106,8 @@ def receive(layout):
                TMPDIR="/tmp", XDG_RUNTIME_DIR="/run/user/1000", XDG_DATA_HOME=GAME + "/.local/share",
                PRESSURE_VESSEL_GENERATE_LOCALES="0", PRESSURE_VESSEL_FILESYSTEMS_RW="/run/user/1000",
                MESA_SHADER_CACHE_DISABLE="true", LP_NUM_THREADS="1", LIBGL_ALWAYS_SOFTWARE="1")
-    os.execve(program, [program, "--", ABI, "--approved"], env)
+    env.update(display)
+    os.execve(program, [program, "--", ABI, "--window" if window else "--approved"], env)
     raise AssertionError("execv returned")
 
 
@@ -94,10 +119,10 @@ def main():
     with open("/usr/share/usherb/slr4-layout.sha256", "rb") as policy:
         layout = policy.read(33)
     require(len(layout) == 32)
-    if sys.argv[1:] == ["--send"]:
-        return send(layout)
-    if sys.argv[1:] == ["--receive"]:
-        return receive(layout)
+    if sys.argv[1:] in (["--send"], ["--send-window"]):
+        return send(layout, sys.argv[1] == "--send-window")
+    if sys.argv[1:] in (["--receive"], ["--receive-window"]):
+        return receive(layout, sys.argv[1] == "--receive-window")
     return 125
 
 

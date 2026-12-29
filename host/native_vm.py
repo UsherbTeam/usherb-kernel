@@ -134,6 +134,18 @@ def build(memory=DEFAULT_RAM):
                 .replace('mks.enable3d = "FALSE"', 'mks.enable3d = "TRUE"')
                 .replace('svga.vramSize = "33554432"', 'svga.vramSize = "134217728"')
                 .replace('displayName = "Usherb"', 'displayName = "Usherb Native"'))
+    # Keep these before ethernet0 so Install.vmx inherits them too. Neither
+    # guest needs a host clipboard, HGFS, VMCI or a serial log of the seat.
+    settings = settings.replace('ethernet0.present =', '''isolation.tools.copy.disable = "TRUE"
+isolation.tools.paste.disable = "TRUE"
+isolation.tools.dnd.disable = "TRUE"
+isolation.tools.hgfs.disable = "TRUE"
+sharedFolder.maxNum = "0"
+vmci0.present = "FALSE"
+serial0.present = "FALSE"
+serial1.present = "FALSE"
+parallel0.present = "FALSE"
+ethernet0.present =''', 1)
     settings += 'bios.bootOrder = "hdd"\n'
     for port, name, cid in [(0, "Home", "5553484d"), (1, "Desktop", "55534454")]:
         image = BUILD / (name.lower() + ".img")

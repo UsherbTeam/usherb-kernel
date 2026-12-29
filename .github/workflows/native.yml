@@ -160,9 +160,11 @@ jobs:
 
   steam-runtime4:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       USHERB_SLR4_TEST: 1
+      USHERB_SLR4_GDI: 1
+      USHERB_WINE_GDI: 1
       USHERB_SLR4_PE: 1
       USHERB_SRT_AUDIT: 1
       USHERB_WINE_TEST: 1
@@ -179,7 +181,7 @@ jobs:
       - name: Reject malformed Steam Linux Runtime snapshots before writing a disk
         run: python3 -I -B tests/slr4_policy.py
       - name: Build the verified Valve Wine modules for the offline PE check
-        run: timeout 15m bash host/valve_wineserver.sh
+        run: timeout 24m bash host/valve_wineserver.sh
       - name: Build a private game disk from the pinned Steam Linux Runtime 4 archive
         run: bash host/build_native.sh
       - name: Run pressure-vessel, both ABIs and private X11 in an offline guest

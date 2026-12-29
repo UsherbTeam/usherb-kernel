@@ -10,6 +10,8 @@ launch service. --client selects that check alone. After all runtime
 snapshots, a separate read-only boot inspects the actual local library
 path. --inventory selects that read-only inspection. --local selects a
 sixth snapshot which verifies and streams the local runtime into GAME.
+USHERB_SLR4_GDI=1 and USHERB_WINE_GDI=1 enable the seventh --window
+snapshot. This uses the same local transfer for a Win32 X11 game.
 The VM has no network device. The disk is removed after the final run.
 """
 import argparse
@@ -170,31 +172,48 @@ def identity(path):
             info.st_blocks, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def local_game(disk, prepared):
+def local_game(disk, prepared, *, window=False):
     """The sender sees only a pinned local installation, with no Steam client."""
-    markers = (
+    label = "window" if window else "local"
+    status = 89 if window else 74
+    markers = [
         "SLR4 local Steam inventory and transfer plan OK",
         "SteamRT4 approved PE64 handoff OK",
         "SLR4 approved game mediator in private GAME profile OK",
         "SLR4 private game profile OK",
-        "SLR4 private headless X11 mountpoint OK",
+        ("SLR4 private X11 peer and anonymous setup refusal OK" if window
+         else "SLR4 private headless X11 mountpoint OK"),
         "SLR4 local receiver in isolated GAME with one-way input OK",
+        "SLR4 local manifest verified before unpacking OK",
         "SLR4 private copy reverified and transfer input closed OK",
         "Steam Linux Runtime 4 amd64 ABI OK",
-        "SLR4 approved PE64 after pivot SHA256 OK",
-        "SLR4 isolated Proton 11 runinprefix starting",
-        "SLR4 private C drive only OK",
-        "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
-        "SLR4 verified local runtime returned Beacon Run status 74 OK",
-        "SLR4-LOCAL=74",
-    )
+    ]
+    if window:
+        markers.append("SLR4 private X11 RAM authorization after pivot OK")
+    markers.append("SLR4 approved PE64 after pivot SHA256 OK")
+    if window:
+        markers.append("SLR4 verified Wine desktop service and private X11 OK")
+    markers += ["SLR4 isolated Proton 11 runinprefix starting", "SLR4 private C drive only OK"]
+    if window:
+        markers += [
+            "SLR4 Proton 11 runinprefix Beacon Lights three clicks exit 89 OK",
+            "SLR4 private X11 three frames, exit 89 and teardown OK",
+            "SLR4 verified local runtime returned Beacon Lights status 89 OK",
+        ]
+    else:
+        markers += [
+            "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
+            "SLR4 verified local runtime returned Beacon Run status 74 OK",
+        ]
+    markers.append(f"SLR4-LOCAL={status}")
+    option = "--send-window" if window else "--send"
     command = ("desktopuser --steam /usr/bin/python3.12 -I -B -S "
-               "/usr/share/usherb/slr4_local.py --send; echo SLR4-LOCAL=$?")
-    print("SLR4 fresh read-only snapshot local", flush=True)
+               f"/usr/share/usherb/slr4_local.py {option}; echo SLR4-LOCAL=$?")
+    print("SLR4 fresh read-only snapshot", label, flush=True)
     start = time.monotonic()
     with tempfile.TemporaryDirectory() as work, chdir(work):
         with native.session(disk, nat=False, prefer_kvm=True, home_snapshot=True) as vm:
-            output = vm.run(command, "SLR4-LOCAL=74", timeout=840)
+            output = vm.run(command, markers[-1], timeout=840)
             # Multiple inventory passes can generate a large syscall trace.
             # Retain only the three required pressure-vessel exec classes.
             wanted = [4, 2, 3]
@@ -213,19 +232,30 @@ def local_game(disk, prepared):
     if (any(lines.count(m) != 1 for m in markers)
             or [line for line in lines if line in markers] != list(markers)):
         raise AssertionError("Incomplete SLR4 isolated local transfer")
+    if window:
+        # The observer and importer run concurrently. Require an independent
+        # sequence of actual XGetImage samples on the private X server.
+        frames = ["SLR4 X11 private GAME window observer OK"]
+        frames += [f"SLR4 X11 Beacon Lights frame {n} pixels and click OK" for n in (1, 2, 3)]
+        frames.append("SLR4 private X11 three frames, exit 89 and teardown OK")
+        if [line for line in lines if line in frames] != frames:
+            raise AssertionError("SLR4 Win32 X11 window did not present all three boards")
     source = storage_sample(output, "source")
     pivot = storage_sample(output, "pivot")
     blocks, inodes = (a - b for a, b in zip(source, pivot))
     if not (11531 <= blocks <= 13501 and 8028 <= inodes <= 17124):
         raise AssertionError(f"Unexpected local M4 footprint {blocks=} {inodes=}")
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    print("SLR4 local transfer plus pivot delta", blocks * 131072, "bytes,", inodes, "inodes")
-    print("SLR4 local wall seconds", round(time.monotonic() - start, 1),
+    print("SLR4", label, "transfer plus pivot delta", blocks * 131072, "bytes,", inodes, "inodes")
+    print("SLR4", label, "wall seconds", round(time.monotonic() - start, 1),
           "peak child KiB across modes", usage.ru_maxrss)
-    print("SLR4 verified local Steam-to-GAME transfer and PE64 exit 74 OK", flush=True)
+    if window:
+        print("SLR4 local Steam-to-GAME Win32 GDI three X11 frames and exit 89 OK", flush=True)
+    else:
+        print("SLR4 verified local Steam-to-GAME transfer and PE64 exit 74 OK", flush=True)
 
 
-def inspect_library(disk, original, inventory, local):
+def inspect_library(disk, original, inventory, local, window):
     """Use the verified, unchanged fixture after every runtime VM has exited."""
     reference = json.loads(metadata.REFERENCE.read_bytes())
     metadata.verify(reference)
@@ -251,6 +281,8 @@ def inspect_library(disk, original, inventory, local):
         inspect_snapshot(disk, prepared, reference, digest)
     if local:
         local_game(disk, prepared)
+    if window:
+        local_game(disk, prepared, window=True)
 
 
 def inspect_snapshot(disk, prepared, reference, digest):
@@ -269,7 +301,7 @@ def inspect_snapshot(disk, prepared, reference, digest):
     print("SLR4 guest verified the exact local Steam library tree without execution")
 
 
-def test(modes, inventory=False, local=False):
+def test(modes, inventory=False, local=False, window=False):
     disk = runtime.disk_path()
     folder = disk.parent.lstat()
     if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid()
@@ -307,8 +339,8 @@ def test(modes, inventory=False, local=False):
             raise ExceptionGroup("Isolated SLR4 probe failures", failures)
         if modes:
             print("SLR4 private snapshots left the input disk unchanged")
-        if inventory or local:
-            inspect_library(disk, original, inventory, local)
+        if inventory or local or window:
+            inspect_library(disk, original, inventory, local, window)
     finally:
         disk.unlink()
         disk.parent.rmdir()
@@ -323,10 +355,16 @@ if __name__ == "__main__":
     mode.add_argument("--client", action="store_true")
     mode.add_argument("--inventory", action="store_true")
     mode.add_argument("--local", action="store_true")
+    mode.add_argument("--window", action="store_true")
     args = parser.parse_args()
     pe = os.getenv("USHERB_SLR4_PE") == "1"
     if args.launcher and not pe:
         parser.error("--launcher requires USHERB_SLR4_PE=1")
+    gdi = os.getenv("USHERB_SLR4_GDI") == "1"
+    if args.window and not gdi:
+        parser.error("--window requires USHERB_SLR4_GDI=1")
+    if gdi and (not runtime.paired() or os.getenv("USHERB_WINE_GDI") != "1"):
+        parser.error("Window mode requires the paired private runtime and USHERB_WINE_GDI=1")
     if (args.client or args.inventory or args.local) and not runtime.paired():
         parser.error("Client fixtures require USHERB_SLR4_PE=1 and USHERB_SRT_AUDIT=1")
     if args.both:
@@ -335,7 +373,9 @@ if __name__ == "__main__":
             modes.append("launcher")
         if runtime.paired():
             modes.append("client")
-        test(modes, inventory=runtime.paired(), local=runtime.paired())
+        test(modes, inventory=runtime.paired(), local=runtime.paired(), window=gdi)
+    elif args.window:
+        test([], window=True)
     elif args.local:
         test([], local=True)
     elif args.inventory:

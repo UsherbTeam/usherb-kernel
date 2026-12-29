@@ -2113,6 +2113,10 @@ if __name__ == "__main__":
             print("Steam offline executable reuse OK")
         elif sys.argv[1:] == ["steam-fetch"]:
             with session() as vm:
+                audit = vm.run("steam-probe --verify; echo verify-rc=$?", "verify-rc=204", timeout=45)
+                if ("Steam amd64 client is not installed." not in audit.splitlines() or
+                        "Downloading " in audit or "Starting Valve " in audit):
+                    raise AssertionError("Unexpected empty Steam preflight")
                 out = vm.run("steam-probe --check; echo offline-rc=$?", "offline-rc=201", timeout=45)
                 if "Network offline." not in out or "Valve package SHA256 OK" in out:
                     raise AssertionError("Steam offline diagnostic was not delivered")

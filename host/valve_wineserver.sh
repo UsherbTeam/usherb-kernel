@@ -174,7 +174,7 @@ fi
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
 cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py,wine_pe_deps.py} source/host/
 cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_3d.c,valve_wine_gdi.c,wine_frames.h,wine_reference.py,wine_reference.c,proton_tool.py} source/tests/
-cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c,beacon_demo.h,beacon_demo.py} source/tests/
+cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c,beacon_demo.h,beacon_mock.h,beacon_demo.py} source/tests/
 cp "$here/fb3d.h" source/
 cp "$here/examples/"{proton_entry.c,session_filter.h,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h,game_window.h,beacon_demo.py} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/

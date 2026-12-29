@@ -21,6 +21,7 @@
 #include "guest_network.h"
 #include "steam_status.h"
 #include "steam_install.h"
+#include "steam_components.h"
 #include "session_filter.h"
 #include "../desktop.h"
 #include "session_bus.h"
@@ -359,6 +360,38 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
     return 1;
 }
 
+static int validate_ui(const char *actual)
+{
+    int dir = open(ROOT "/steamrt64", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    FILE *manifest = fopen("/usr/share/usherb/steam.components", "r");
+    int count = dir >= 0 && manifest ? steam_ui_check(dir, manifest, actual) : 0;
+    if (manifest) fclose(manifest);
+    if (dir >= 0) close(dir);
+    if (!count) {
+        fputs("steam: incomplete or changed UI components. Need matching Native image.\n", stderr);
+        return US_STEAM_HASH;
+    }
+    printf("Steam UI preflight matched %d pinned components\n", count);
+    return 0;
+}
+
+/* Offline and read-only with respect to the installation. Do not start
+ * Valve, its updater, an X server, or create a missing client directory. */
+static int verify_local(void)
+{
+    if (!exists(EXECUTABLE64)) {
+        puts("Steam amd64 client is not installed.");
+        return US_STEAM_VERSION;
+    }
+    char digest[65];
+    size_t size = hash_program(EXECUTABLE64, digest);
+    if (!approved_client(CLIENT64, size, digest)) {
+        fputs("Steam client version is not approved by this image.\n", stderr);
+        return US_STEAM_VERSION;
+    }
+    return validate_ui(digest);
+}
+
 struct steam_start {
     size_t size;
     const char *digest;
@@ -383,6 +416,7 @@ static int start_in_session(char *bus_env, void *arg)
                     "A matching Native image is required.\n", name, bytes, actual);
             return US_STEAM_VERSION;
         }
+        if (amd64 && validate_ui(actual)) return US_STEAM_HASH;
         if (!attempt && options->cached)
             puts(bootstrap ? "Steam bootstrap reused from Home, SHA256 OK" :
                              "Steam updated client reused from Home, SHA256 OK");
@@ -410,9 +444,11 @@ int main(int argc, char **argv)
     prog = prog ? prog + 1 : argv[0];
     int run = (argc == 1 && !strcmp(prog, "steam")) ||
               (argc == 2 && !strcmp(argv[1], "--run"));
-    if (!run && (argc != 2 || strcmp(argv[1], "--check"))) {
+    int local = argc == 2 && !strcmp(argv[1], "--verify");
+    if (!run && !local && (argc != 2 || strcmp(argv[1], "--check"))) {
         puts("steam                        run Valve's updater and client");
         puts("steam-probe --check | --run  verify installer or start Steam");
+        puts("steam-probe --verify         check the installed client and UI offline");
         return 2;
     }
     int handoff = desktop_prepare_launch();
@@ -422,7 +458,7 @@ int main(int argc, char **argv)
             execl("/usr/bin/xsession", "xsession", "--steam", NULL);
         else
             execl("/usr/bin/desktopuser", "desktopuser", "--steam", "/usr/bin/steam-probe",
-                  "--check", NULL);
+                  local ? "--verify" : "--check", NULL);
         perror("desktopuser");
         return 1;
     }
@@ -432,6 +468,7 @@ int main(int argc, char **argv)
     CHECK(!session_filter());
     puts("Steam unprivileged dual-ABI filter active");
     umask(0077);
+    if (local) return verify_local();
     char path[1024], digest[65], elf_digest[65];
     size_t size, elf_size;
     FILE *f = fopen("/usr/share/usherb/steam.manifest", "r");

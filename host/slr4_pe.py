@@ -4,7 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from steam_game_runtime import BUILD, disk_path
+from steam_game_runtime import BUILD, disk_path, paired
 
 
 def add_probe(volume):
@@ -36,6 +36,27 @@ def add_probe(volume):
             files["/usr/share/usherb/proton_steam.py"]):
         raise ValueError("Missing or ambiguous approved game handoff")
     files[bridge] = files["/usr/bin/slr4-test"]
+    if os.getenv("USHERB_SLR4_GDI") == "1":
+        if not paired() or os.getenv("USHERB_WINE_GDI") != "1":
+            raise ValueError("SLR4 GDI requires the paired private runtime and the Wine X11 build")
+        # Only the disposable image adds this project-owned PE and its
+        # exact system mediator. A normal VM uses its standard manifest.
+        window = "/usr/lib/usherb/steam-pe64/steamrt4/gdi"
+        approval = "/usr/lib/usherb/steam-pe64/approved-pe64"
+        for component in ("x86_64-windows/gdi.exe", "x86_64-windows/explorer.exe",
+                          "x86_64-windows/winex11.drv", "x86_64-windows/gdi32.dll",
+                          "x86_64-windows/user32.dll", "x86_64-unix/win32u.so",
+                          "x86_64-unix/winex11.so", "i386-unix/wine64"):
+            if not files.get("/usr/lib/wine/" + component):
+                raise ValueError(f"Missing Wine desktop component {component}")
+        if (window in files or not files[approval].endswith(b"\n")
+                or any(line.endswith(b" gdi.exe") for line in files[approval].splitlines())):
+            raise ValueError("Ambiguous SLR4 diagnostic GDI approval")
+        gdi = files["/usr/lib/wine/x86_64-windows/gdi.exe"]
+        files[approval] += f"{hashlib.sha256(gdi).hexdigest()} {len(gdi)} gdi.exe\n".encode("ascii")
+        files[window] = files["/usr/bin/slr4-test"]
+        volume.add(BUILD / "slr4-x11", "/usr/bin/slr4-x11")
+        volume.dependencies(BUILD / "slr4-x11")
     source = Path(__file__).resolve().parents[1]
     for script in ("slr4_inventory.py", "slr4_stage.py"):
         files["/usr/share/usherb/" + script] = (source / "examples" / script).read_bytes()

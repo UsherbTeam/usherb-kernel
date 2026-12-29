@@ -7,10 +7,12 @@
 #include <string.h>
 #include <unistd.h>
 #include "../desktop.h"
+#include "../examples/x_authority.h"
 
 #define ROOT "/run/host/usr"
 #define DIST ROOT "/lib/usherb/slr4-proton11"
 #define WINE ROOT "/lib/wine/x86_64-unix/wine"
+#define WINDOW "\\\\?\\unix\\run\\host\\usr\\lib\\wine\\x86_64-windows\\gdi.exe"
 #define BEACON "\\\\?\\unix\\run\\host\\usr\\lib\\wine\\x86_64-windows\\beacon.exe"
 
 static int private_prefix(void)
@@ -29,7 +31,8 @@ static int private_prefix(void)
 int main(int argc, char **argv)
 {
     char exe[512] = {0};
-    if (argc != 2 || getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
+    int gdi = argc == 3 && !strcmp(argv[1], WINDOW) && !strcmp(argv[2], "--window");
+    if ((!gdi && argc != 2) || getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
         getgid() != DESKTOP_UID || getegid() != DESKTOP_UID ||
         syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0 ||
         !getenv("HOME") || strcmp(getenv("HOME"), GAME_HOME) ||
@@ -41,6 +44,33 @@ int main(int argc, char **argv)
         strcmp(exe, DIST "/files/bin/wine") ||
         access("/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb", R_OK))
         return 125;
+    if (gdi || !strcmp(argv[1], "--window")) {
+        /* Only the fresh GAME Xauthority object can cross the pivot.
+         * Its name is independent of any client-provided path. */
+        char auth[X_AUTH_ENV_SIZE];
+        if (!getenv("DISPLAY") || strcmp(getenv("DISPLAY"), ":8") ||
+            getenv("WAYLAND_DISPLAY") || x_authority_environment(auth)) {
+            fputs("SLR4 private X11 display or RAM authorization unavailable\n", stderr);
+            return 125;
+        }
+        if (gdi) {
+            if (!private_prefix() || setenv("LD_LIBRARY_PATH",
+                    ROOT "/lib/wine/x86_64-unix:" DIST "/python-libs", 1)) return 125;
+            execl(WINE, WINE, WINDOW, "--window", (char *)NULL);
+            perror("SLR4 Wine GDI");
+        } else {
+            puts("SLR4 private X11 RAM authorization after pivot OK");
+            fflush(stdout);
+            char *const env[] = {"HOME=" GAME_HOME, "PATH=/usr/bin:/bin", "TMPDIR=/tmp",
+                                 "LC_ALL=C.UTF-8", "LD_LIBRARY_PATH=" DIST "/python-libs",
+                                 "DISPLAY=:8", auth, "XDG_RUNTIME_DIR=" DESKTOP_RUN, NULL};
+            char *const args[] = {ROOT "/bin/python3.12", "-I", "-B", "-S", DIST "/beacon.py",
+                                  "--window", NULL};
+            execve(args[0], args, env);
+            perror("SLR4 Python GDI");
+        }
+        return 126;
+    }
     int approved = !strcmp(argv[1], "--approved");
     if (approved || !strcmp(argv[1], "--probe")) {
         /* No client, display cookie, user Python paths or inherited loader overrides. */

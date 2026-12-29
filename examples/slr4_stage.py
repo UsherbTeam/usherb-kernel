@@ -14,6 +14,17 @@ import struct
 from slr4_inventory import BLOCK, FLAGS, ROOT, component, inspect, require, tree_hash
 
 
+PART = struct.Struct("<I32s")
+MAX_PARTS = ((1 << 20) - 4) // PART.size
+MAGIC = b"Usherb SLR4 transfer v1\0"
+
+
+def fingerprint(data):
+    digest = hashlib.sha256(MAGIC)
+    digest.update(data)
+    return digest.digest()
+
+
 class Plan:
     """Hold only ordered hashes from a complete, validated local inventory."""
 
@@ -21,9 +32,50 @@ class Plan:
         self.parts = []
 
     def write(self, data):
-        require(0 < len(data) <= BLOCK and len(self.parts) < 32768)
+        require(0 < len(data) <= BLOCK and len(self.parts) < MAX_PARTS)
         self.parts.append((len(data), hashlib.sha256(data).digest()))
         return len(data)
+
+    def encode(self):
+        data = bytearray(struct.pack("<I", len(self.parts)))
+        for size, checksum in self.parts:
+            data.extend(PART.pack(size, checksum))
+        return bytes(data)
+
+
+class VerifiedInput:
+    """Verify the bounded block list against an immutable local pin.
+
+    A read can split a verified record (for example into header and name).
+    A record cannot be joined to the next one or released before it matches.
+    """
+
+    def __init__(self, source, pin):
+        count, digest = pin
+        require(0 < count <= MAX_PARTS and len(digest) == 32)
+        size = 4 + PART.size * count
+        data = source.read(size)
+        require(len(data) == size and fingerprint(data) == digest
+                and struct.unpack_from("<I", data)[0] == count)
+        self.index = data
+        self.offset = 4
+        self.source = source
+        self.pending = b""
+
+    def read(self, length):
+        require(0 < length <= BLOCK)
+        if not self.pending:
+            if self.offset == len(self.index):
+                require(self.source.read(1) == b"")
+                return b""
+            size, digest = PART.unpack_from(self.index, self.offset)
+            record = take(self.source, size)
+            require(hashlib.sha256(record).digest() == digest)
+            self.pending = record
+            self.offset += PART.size
+        require(length <= len(self.pending))
+        result, self.pending = self.pending[:length], self.pending[length:]
+        return result
 
 
 class Relay:

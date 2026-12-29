@@ -61,6 +61,12 @@ def check_bundle():
         settings = config(name)
         assert settings["bios.bootOrder"] == order and settings["firmware"] == "bios"
         assert settings["memsize"] == memory
+        for feature in ("copy", "paste", "dnd", "hgfs"):
+            assert settings["isolation.tools." + feature + ".disable"] == "TRUE"
+        assert settings["sharedFolder.maxNum"] == "0"
+        assert not any(key.startswith("sharedFolder") and key.endswith(".hostPath") for key in settings)
+        for device in ("vmci0", "usb", "ehci", "usb_xhci", "serial0", "serial1", "parallel0"):
+            assert settings[device + ".present"] == "FALSE"
         if name == "Usherb.vmx":
             assert settings["mks.enable3d"] == "TRUE"
             assert int(settings["svga.vramSize"]) >= 128 << 20

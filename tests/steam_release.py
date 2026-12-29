@@ -83,6 +83,9 @@ def check(session, home, presented, close_client):
                 log.extend(data)
         if Path("trace.bin").stat().st_size:
             raise AssertionError("Unexpected kernel diagnostics on release boot")
+        if not any(f"Steam UI preflight matched {n} pinned components".encode() in log
+                   for n in (3, 4, 5)):
+            raise AssertionError("Missing versioned Steam UI preflight on release kernel")
         if b"Steam unprivileged dual-ABI filter active" not in log:
             raise AssertionError("Missing Steam syscall policy confirmation on release kernel")
         if desktop is not None:

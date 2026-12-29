@@ -17,6 +17,7 @@ GDI = b"Wine GDI DIB PatBlt BitBlt GetPixel OK\r\nBeacon Lights Win32 three clic
 CASES = {
     "direct": ("GDI direct", GDI),
     "drive": ("GDI drive", GDI),
+    "model": ("GDI mock SVGA3D", None),
     "wgl": ("WGL", b"Wine WGL three frames OK\r\n"),
     "d3d9": ("D3D9", b"Wine D3D9 three frames OK\r\n"),
 }
@@ -87,7 +88,7 @@ def probe(root, mode):
     explorer = prefix / "drive_c/windows/system32/explorer.exe"
     with explorer.open("xb") as target:
         target.write((windows / explorer.name).read_bytes())
-    if mode == "drive":
+    if mode in ("drive", "model"):
         game = home / "game"
         game.mkdir()
         (game / "game.exe").write_bytes((windows / "gdi.exe").read_bytes())
@@ -138,6 +139,11 @@ def probe(root, mode):
         missing = re.search(rb":err:module:import_dll Library ([A-Za-z0-9_.-]{1,80}) ", line)
         if missing:
             print("Wine import failed", missing[1].decode("ascii"))
+    if mode == "model":
+        # The renderer consumes and validates the exact transcript after
+        # the binary board protocol. No additional output file exists.
+        print(f"Linux {label} observer={rc} server_stopped={stopped}", flush=True)
+        return rc == 0 and stopped
     output = home / "probe.out"
     exact = (output.is_file() and not output.is_symlink() and
              output.stat().st_size == len(expected) and output.read_bytes() == expected)
@@ -157,10 +163,12 @@ def main():
         root = Path(work)
         prepare(root, graphics)
         # No shared display, prefix or save files, even between test cases.
-        modes = tuple(CASES) if graphics else ("direct", "drive")
+        modes = tuple(CASES) if graphics else ("direct", "drive", "model")
         results = {mode: probe(root, mode) for mode in modes}
     if results["direct"] and results["drive"]:
         print("Linux Wine GDI direct and drive G: three clicks and exit 89 OK")
+    if results["model"]:
+        print("Linux Wine G: mock SVGA3D, three DIBs, X11 clicks, renderer and exit 89 OK")
     if graphics and results["wgl"] and results["d3d9"]:
         print("Linux Wine WGL and D3D9 three frames, clicks and exits 90 and 91 OK")
     failed = [mode for mode, ok in results.items() if not ok]
