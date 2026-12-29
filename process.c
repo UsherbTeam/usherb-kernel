@@ -459,7 +459,7 @@ void process_exec_commit(void)
         "x86_64-linux-gnu-exec", "srt-client-container", "srt-logger", "bash",
         "steamsysinfo", "steam_monitor", "dirname", "steam-window",
         "x86_64-linux-gnu-detect-lib", "x86_64-linux-gnu-detect-platform",
-        "steam-runtime-launch-client", "pv-locale-gen"
+        "steam-runtime-launch-client", "pv-locale-gen", "lsof"
     };
     for (unsigned i = 0; i < sizeof classes / sizeof classes[0]; ++i)
         if (!strcmp(name, classes[i])) diagnostic(current.pid, 0x7ff7, 0, i + 1);
@@ -1662,7 +1662,7 @@ static void launch_outcome(unsigned nr, word arg, long rc)
         "steam-runtime-identify-library", "bwrap", "steam-runtime-logger", "systemd-run", "ldconfig",
         "desktop-file-install", "steamdeps", "sleep", "timeout", "xset", "xdg-open-generic",
         "xdg-settings-generic", "steam-runtime-bwrap", "steam-runtime-launcher",
-        "x86_64-linux-gnu-capsule-capture-libs"
+        "x86_64-linux-gnu-capsule-capture-libs", "lsof", "vulkandriverquery"
     };
     if (!user_str(arg, 512)) return;
     const char *base = (const char *)arg;

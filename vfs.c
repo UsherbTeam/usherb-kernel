@@ -92,7 +92,7 @@ struct file {
     uint64_t proc_tag;
     unsigned long token;
     enum kind kind;
-    union { unsigned shm; int semaphore; };
+    union { unsigned shm, inet_ino; int semaphore; };
     union {
         uint64_t counter, signal_mask;
         size_t pos;
@@ -330,6 +330,7 @@ static int resolve_socket(const char *arg, char *out, int binding);
 #ifdef NATIVE_DESKTOP
 #include "signalfd.inc"
 #include "inotify.inc"
+static char *proc_number(char *, unsigned);
 #include "inet_vfs.inc"
 #include "pty.inc"
 #include "fifo.inc"
@@ -873,6 +874,8 @@ static const char *link_target(const char *p)
         if (EQ(v.leaf, "/cwd")) return proc_cwd(&v);
 #ifdef NATIVE_DESKTOP
         if (proc_root_link(&v)) return "/";
+        const struct file *ip = peer_socket_link(&v);
+        if (ip) return ip->path;
 #endif
     }
     struct file *f = fd_target(p);
@@ -1281,15 +1284,17 @@ static const char *runtime_tool(const char *path)
 {
     if (!process_mntns() || !m_home_root() || !m_last ||
         !(m_last->flags & M_RO) || (m_last->flags & M_NOEXEC) ||
-        !EQ(m_last->dst, "/usr") || strncmp(m_logical, "/usr/bin/", 9) ||
+        !EQ(m_last->dst, "/usr") ||
+        (strncmp(m_logical, "/usr/bin/", 9) && !EQ(m_logical, "/usr/sbin/lsof")) ||
         m_match(m_logical, 0) != m_last) return NULL;
     char expected[PATH];
     if (m_replace(expected, m_logical, m_last->dst, m_last->src) ||
         !EQ(expected, path) || !beneath(path, DESKTOP_HOME)) return NULL;
+    if (EQ(m_logical, "/usr/sbin/lsof")) return "lsof";
     const char *tool = m_logical + 9;
     if (EQ(tool, "sh")) return "dash";
     if (EQ(tool, "dash") || EQ(tool, "bash") || EQ(tool, "env") ||
-        EQ(tool, "dirname") || EQ(tool, "readlink") ||
+        EQ(tool, "dirname") || EQ(tool, "readlink") || EQ(tool, "lsof") ||
         EQ(tool, "steam-runtime-launch-client")) return tool;
     return NULL;
 }
@@ -1343,6 +1348,7 @@ static int open_file(const char *p, unsigned flags, unsigned mode, unsigned dire
     if (target && *target != '/') {
         struct file *source = fd_target(p);
 #ifdef NATIVE_DESKTOP
+        if (!source) return -EACCES; /* peer sockets are metadata only */
         if (removed_dir(source)) return -ENOENT;
 #endif
         if (source && source->kind == SHM_NODE)
@@ -2030,7 +2036,16 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         if (memfd_noexec(internal_file(p))) s.mode &= ~0111u;
 #endif
         s.dev = 5; s.links = 0; s.blksize = 4096; break;
-    case INET_NODE: case SOCKET_NODE: s.mode = 0140777; s.dev = 6; s.blksize = 4096; break;
+    case INET_NODE: case SOCKET_NODE:
+        s.mode = 0140777; s.dev = 6; s.blksize = 4096;
+#ifdef NATIVE_DESKTOP
+        if (type == INET_NODE) {
+            const struct file *ip = internal_file(p);
+            if (!ip || ip->kind != INET_NODE) return -ENOENT;
+            s.ino = ip->inet_ino;
+        }
+#endif
+        break;
     case INOTIFY_NODE: case SIGNAL_NODE: case EVENT_NODE: case EPOLL_NODE: s.mode = 0600; s.dev = 7; break;
     case COMMAND: s.mode = 0100755; break;
     case PACKAGE_NODE:
@@ -2316,6 +2331,11 @@ static void emit_entry(const char *name, int is_dir)
         p[18] = 10; /* DT_LNK */
     if (socket_entry) p[18] = 12; /* DT_SOCK */
 #ifdef NATIVE_DESKTOP
+    if (listing.proc_dir && name[0] != '.') {
+        size_t len = strlen(listing.proc_dir);
+        if ((len >= 3 && EQ(listing.proc_dir + len - 3, "/fd")) ||
+            (EQ(listing.proc_dir, "/proc") && EQ(name, "net"))) p[18] = 10;
+    }
     if (listing_fifo) p[18] = 1; /* DT_FIFO */
     if (listing_link || home_is_link(home_listing_id())) p[18] = 10; /* DT_LNK */
 #endif

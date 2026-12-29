@@ -39,8 +39,12 @@ static int ip_install(int fd, struct file *f, int id, unsigned type, unsigned fl
 {
     *f = (struct file){ .kind = INET_NODE, .refs = 1, .flags = 2 | (flags & NONBLOCK),
                         .inet = {id, type} };
-    strcpy(f->path, "socket:[ip");
-    strcpy(ip_decimal(f->path + 10, id), "]");
+    /* A fresh inode on reuse, disjoint from AF_UNIX's three-digit IDs.
+       The low byte identifies a live IPv4 slot even across a wrap. */
+    static unsigned epoch;
+    f->inet_ino = 0x10000000u | ((++epoch & 0x000fffff) << 8) | (unsigned)id;
+    strcpy(f->path, "socket:[");
+    strcpy(proc_number(f->path + 8, f->inet_ino), "]");
     current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
     return fd;
 }

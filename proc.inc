@@ -82,6 +82,11 @@ static int proc_lookup(const char *p, struct proc_view *v)
     return 0;
 }
 
+#ifdef NATIVE_DESKTOP
+static int proc_stale(const struct file *);
+#include "proc_tcp.inc"
+#endif
+
 static int proc_threads(int pid)
 {
     int count = 0;
@@ -97,6 +102,8 @@ static int proc_is_dir(const struct proc_view *v)
 {
 #ifdef NATIVE_DESKTOP
     if (EQ(v->leaf, "/ns")) return v->state != 'Z';
+    if (!v->task && v->leader == active_slot && EQ(v->leaf, "/net")) return 1;
+    if (peer_socket_dir(v)) return 1;
     if (!v->task && EQ(v->leaf, "/fdinfo"))
         return v->state != 'Z' && v->pid == process_local_pid(process_id());
 #endif
@@ -108,7 +115,7 @@ static int proc_is_dir(const struct proc_view *v)
  * identifiers are independent of the uid/gid of the calling task. */
 static int proc_kernel_dir(const char *p)
 {
-    return EQ(p, "/proc/sys") || EQ(p, "/proc/sys/kernel");
+    return EQ(p, "/proc/sys") || EQ(p, "/proc/sys/kernel") || EQ(p, "/proc/net");
 }
 
 static int proc_overflow_id(const char *p)
@@ -170,7 +177,7 @@ static int proc_kind(const char *p)
 {
 #ifdef NATIVE_DESKTOP
     if (proc_kernel_dir(p)) return DIR_NODE;
-    if (EQ(p, "/proc/mounts")) return PROC_NODE;
+    if (EQ(p, "/proc/mounts") || tcp_net_file(p)) return PROC_NODE;
     if (EQ(p, "/proc/cpuinfo") || EQ(p, "/proc/meminfo") || proc_overflow_id(p))
         return PROC_NODE;
 #endif
@@ -178,7 +185,7 @@ static int proc_kind(const char *p)
     if (!proc_lookup(p, &v)) return -ENOENT;
     if (proc_is_dir(&v)) return DIR_NODE;
 #ifdef NATIVE_DESKTOP
-    if (proc_root_link(&v)) return LINK_NODE;
+    if (proc_root_link(&v) || peer_socket_link(&v)) return LINK_NODE;
     if (!v.task && proc_own_process(&v) && !strncmp(v.leaf, "/fdinfo/", 8))
         return proc_fdinfo_number(v.leaf + 8) >= 0 ? PROC_NODE : -ENOENT;
     if (proc_own_process(&v) && (EQ(v.leaf, "/mounts") || EQ(v.leaf, "/mountinfo")))
@@ -280,6 +287,7 @@ static const char *proc_self_link(const char *path, char *out)
     } else {
 #ifdef NATIVE_DESKTOP
         if (EQ(path, "/proc/mounts")) return "self/mounts";
+        if (EQ(path, "/proc/net")) return "self/net";
         unsigned ino = proc_ns_inode(path);
         if (!ino) return NULL;
         proc_ns_name(out, ino, path);
@@ -333,7 +341,8 @@ static void proc_list(int tgid, void (*emit)(const char *, int))
         emit("meminfo", 0);
         emit("sys", 1);
         emit("mounts", 0);
-        first += 4;
+        emit("net", 1);
+        first += 5;
 #endif
     }
     for (unsigned slot = 0; slot < VFS_SLOTS; ++slot) {
@@ -361,6 +370,7 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
     struct proc_view v;
     if (EQ(p, "/proc")) { proc_list(0, emit); return 1; }
 #ifdef NATIVE_DESKTOP
+    if (EQ(p, "/proc/net")) { emit("tcp", 0); return 1; }
     if (EQ(p, "/proc/sys")) { emit("kernel", 1); return 1; }
     if (EQ(p, "/proc/sys/kernel")) {
         emit("overflowuid", 0);
@@ -370,6 +380,18 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
 #endif
     if (!proc_lookup(p, &v) || !proc_is_dir(&v)) return 0;
 #ifdef NATIVE_DESKTOP
+    if (EQ(v.leaf, "/net")) { emit("tcp", 0); return 1; }
+    if (EQ(v.leaf, "/fd")) {
+        /* Only the metadata-only peer case reaches proc_is_dir(). */
+        for (unsigned fd = 0; fd < NFD; ++fd) if (tcp_descriptor(v.leader, fd)) {
+            char num[11];
+            proc_number(num, fd);
+            proc_cookie = 2 + fd;
+            emit(num, 0);
+        }
+        proc_cookie = 0;
+        return 1;
+    }
     if (EQ(v.leaf, "/fdinfo")) {
         if (current.empty_root && current.empty_root != generation[active_slot]) return 1;
         for (int i = 0; i < NFD; ++i) if (get(i)) {
@@ -396,6 +418,11 @@ static int proc_dir_entries(const char *p, void (*emit)(const char *, int))
         if (!v.task && proc_own_process(&v)) {
             emit("fd", 1);
             emit("fdinfo", 1);
+            emit("net", 1);
+        } else if (peer_socket_view(&v)) {
+            struct proc_view dir = v;
+            dir.leaf = "/fd";
+            if (peer_socket_dir(&dir)) emit("fd", 1);
         }
 #else
         if (EQ(p, "/proc/self")) emit("fd", 1);
@@ -728,6 +755,7 @@ static long proc_fdinfo(struct file *file, int fd, char *buf, size_t count)
 static long proc_io(struct file *f, char *buf, size_t count, int writing)
 {
 #ifdef NATIVE_DESKTOP
+    if (tcp_net_file(f->path)) return writing ? -EROFS : proc_tcp_read(f, buf, count);
     if (EQ(f->path, "/proc/mounts")) return writing ? -EROFS : proc_mounts(f, buf, count, 0);
     if (EQ(f->path, "/proc/cpuinfo")) return writing ? -EROFS : proc_cpuinfo(f, buf, count);
     if (EQ(f->path, "/proc/meminfo")) return writing ? -EROFS : proc_meminfo(f, buf, count);

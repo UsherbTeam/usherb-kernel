@@ -408,6 +408,9 @@ def steam_issue(line):
                    "Writable and read-only inodes don't match", "X connection error received",
                    "Failed to create shared memory", "Failed to create a ProcessSingleton",
                    "SingletonCookie", "SingletonSocket", "SingletonLock",
+                   "GetIPCConnectionDetails: /usr/bin/lsof", "GetIPCConnectionDetails: /usr/sbin/lsof",
+                   "GetIPCConnectionDetails", "Connection rejected", "Connection accepted",
+                   "lsof: WARNING: unsupported format", "lsof: no process ID specified",
                    "XInput", "WebUITransportController", "Assertion Failed", "Steam Controller",
                    "Steam logging initialized", "XOpenIM() failed", "XRRGetOutputInfo Workaround",
                    "XRRGetCrtcInfo Workaround", "Running query: 1 - GpuTopology",
@@ -741,6 +744,9 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
     stages = [(p, kind) for p, nr, status, kind in events if nr == 0x7ff7]
     print("Steam exec classes (pid, class)", stages[-48:])
+    probes = {p for p, k in stages if k == 21}
+    print("SteamRT lsof executions", len(probes), "wait statuses", Counter(
+        code for p, nr, _, code in events if nr == 0x7ff6 and p in probes))
     statuses = {p: opt for p, nr, _, opt in events if nr == 0x7ff6}
     print("Steam process exits (pid, wait status)", [(p, opt) for p, opt in statuses.items()
           if opt or any(pid == p for pid, _ in stages)][-48:])
@@ -1327,6 +1333,8 @@ if __name__ == "__main__":
                 if not any("0300: 15ad:0405" in line for line in inventory.splitlines()):
                     raise AssertionError("lspci did not identify the VMware SVGA II adapter")
                 print("Guest lspci identified VMware SVGA II from sysfs")
+                vm.run("desktopuser /usr/bin/mountns --tcp-owners",
+                       "lsof identified both TCP owners and respected dumpability OK", timeout=40)
                 vm.run("desktopuser /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0")
                 vm.run("if (echo 1 > /sys/devices/system/cpu/online) 2>/dev/null; then echo rw; "
                        "else echo readonly; fi", "readonly")

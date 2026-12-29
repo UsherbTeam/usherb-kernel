@@ -149,9 +149,10 @@ LD_MEMBERS = {
 }
 # These tools are only available under the matching SteamRT paths in
 # the private mount namespace. Do not mix with the generic ELF policy.
-RT_TOOLS = ("dash", "bash", "env", "dirname", "readlink", "steam-runtime-launch-client")
+RT_TOOLS = ("dash", "bash", "env", "dirname", "readlink", "steam-runtime-launch-client", "lsof")
 RT_MEMBERS = {(pin, root + "bin/" + name): name
               for pin, root in LD_ROOTS.items() for name in RT_TOOLS}
+RT_MEMBERS.update({(pin, root + "sbin/lsof"): "lsof" for pin, root in LD_ROOTS.items()})
 LD_LIMIT = 2 << 20
 SHARE = "/usr/share/usherb/"
 MAX_APPROVED = 48  # Per ABI, including local fixtures. Matches packages.c.
@@ -326,7 +327,7 @@ def collect(audit=None):
                 for member in archive.infolist():
                     name = member.filename.replace("\\", "/").removeprefix("./")
                     tool = RT_MEMBERS.get((pin, name))
-                    if pin in LD_ARCHIVES and name.endswith(("/steam-runtime-launch-client", "/pv-locale-gen")):
+                    if pin in LD_ARCHIVES and name.endswith(("/steam-runtime-launch-client", "/pv-locale-gen", "/lsof")):
                         print("Runtime launcher inventory", name, member.file_size,
                               oct(member.external_attr >> 16))
                     linker = (pin, name) in LD_MEMBERS

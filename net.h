@@ -53,6 +53,11 @@ struct inet_tcp_info {
     unsigned reordering, rcv_rtt, rcv_space, total_retrans;
 };
 int inet_tcp_info(int id, struct inet_tcp_info *info);
+/* Read-only TCP metadata for procfs. No transport pointers leave net.c. */
+struct inet_row {
+    unsigned local_ip, remote_ip, port, remote, state, tx, rx, retries;
+};
+int inet_row(int id, unsigned netns, struct inet_row *row);
 int inet_shutdown(int id, unsigned how);
 int inet_events(int id);
 int inet_available(int id);

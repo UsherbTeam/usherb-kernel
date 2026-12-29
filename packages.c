@@ -349,7 +349,8 @@ int pkg_approved_tool(const char *tool, const unsigned char digest[32])
         "/usr/share/usherb/approved-rt-dash", "/usr/share/usherb/approved-rt-bash",
         "/usr/share/usherb/approved-rt-env", "/usr/share/usherb/approved-rt-dirname",
         "/usr/share/usherb/approved-rt-readlink",
-        "/usr/share/usherb/approved-rt-steam-runtime-launch-client"
+        "/usr/share/usherb/approved-rt-steam-runtime-launch-client",
+        "/usr/share/usherb/approved-rt-lsof"
     };
     for (unsigned i = 0; i < sizeof paths / sizeof *paths; ++i)
         if (!strcmp(tool, paths[i] + sizeof("/usr/share/usherb/approved-rt-") - 1))

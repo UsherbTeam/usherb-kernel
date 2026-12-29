@@ -154,6 +154,7 @@ def test(session, runtime_abi):
                     "SteamRT 25 MiB dlopen, alias and private BSS OK",
                     "SteamRT private XDG runtime directory OK",
                     "SteamRT two independent 25 MiB IPC channels OK",
+                    "lsof identified both TCP owners and respected dumpability OK",
                     "SteamRT profile lock, cookies and session socket OK",
                     "SteamRT nested PID rendezvous and child IPC OK",
                     "SteamRT histogram and read-only field trial across fork OK",

@@ -876,6 +876,25 @@ static unsigned tcp_state(const struct client *s)
     }
 }
 
+int inet_row(int id, unsigned netns, struct inet_row *row)
+{
+    const struct client *s = client(id);
+    if (!s || s->type != STREAM || s->netns != netns || s->detached ||
+        !s->port || s->phase == IDLE || s->phase == FAILED) return 0;
+    if (!row) return 1;
+    byte address[4];
+    unsigned port;
+    if (inet_name(id, 0, address, &port)) return 0;
+    *row = (struct inet_row){ .port = port, .remote = s->remote,
+        .state = tcp_state(s), .rx = s->phase == LISTEN_LOCAL ?
+            s->tcp.pending : s->tcp.input.size,
+        .tx = s->tcp.output.size, .retries = s->tcp.tries };
+    /* Linux displays these network-order words as host hex on x86. */
+    memcpy(&row->local_ip, address, 4);
+    if (s->remote) memcpy(&row->remote_ip, s->peer.ip, 4);
+    return 1;
+}
+
 static void tcp_snapshot(const struct client *s, struct inet_tcp_info *info)
 {
     _Static_assert(sizeof *info == 104, "TCP_INFO Linux compatibility prefix");

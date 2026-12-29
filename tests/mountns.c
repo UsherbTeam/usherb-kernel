@@ -790,8 +790,15 @@ static void pv(char *helper, char *adverb, int cache)
     _exit(127);
 }
 
+#include "socket_owners.inc"
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--tcp-owners")) {
+        CHECK(getuid() == 1000);
+        test_socket_owners();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--cache-client")) {
         cache_client();
         return 0;
