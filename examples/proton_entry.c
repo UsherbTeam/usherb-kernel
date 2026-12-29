@@ -11,20 +11,27 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../desktop.h"
+#include "play_tool.h"
 
 int main(int argc, char **argv)
 {
+    if (argc && argv[0] && (!strcmp(argv[0], PLAY_BINARY) || !strcmp(argv[0], "steam-game")))
+        return seat_command(argc, argv);
+    int window = argc == 3 && !strcmp(argv[1], "--play-window");
+    char auth[X_AUTH_ENV_SIZE];
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
         getgid() != DESKTOP_UID || getegid() != DESKTOP_UID ||
-        syscall(USHERB_IS_STEAM) != 1 || syscall(USHERB_PRIVATE_TMP)) {
+        (window ? !play_window(argv[2], auth) :
+         (syscall(USHERB_IS_STEAM) != 1 || syscall(USHERB_PRIVATE_TMP)))) {
         fputs("Usherb PE64 requires the private Steam desktop session.\n", stderr);
         return 126;
     }
     /* The first pass resolves a specific approved PE in the library.
        The second runs a fresh interpreter after the irrevocable game
        handoff. Do not retain client-side file descriptors or credentials. */
-    int game = argc > 1 && !strcmp(argv[1], "--isolated-game");
-    if (game) {
+    if (!window && argc == 3 && !strcmp(argv[1], "--offer")) return play_send(argv[2]);
+    int game = window || (argc > 1 && !strcmp(argv[1], "--isolated-game"));
+    if (game && !window) {
         if (syscall(USHERB_ENTER_GAME) || syscall(USHERB_IS_GAME) != 1 ||
             syscall(USHERB_IS_STEAM) != 0 || syscall(USHERB_PRIVATE_TMP)) {
             perror("Usherb PE64 game profile");
@@ -49,6 +56,8 @@ int main(int argc, char **argv)
     if (clearenv() || setenv("HOME", game ? GAME_HOME : STEAM_HOME, 1) ||
         setenv("TMPDIR", game ? GAME_TMP : STEAM_TMP, 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
         setenv("LC_ALL", "en_US.UTF-8", 1) || setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
+        (window && (setenv("DISPLAY", ":7", 1) ||
+                    setenv("XAUTHORITY", auth + sizeof X_AUTH_KEY - 1, 1))) ||
         (data && setenv("STEAM_COMPAT_DATA_PATH", data, 1)) ||
         (client && setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", client, 1)) ||
         (app && setenv("SteamAppId", app, 1))) {

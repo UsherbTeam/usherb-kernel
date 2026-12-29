@@ -99,6 +99,12 @@ def report():
               + ("PASS" if (BUILD / "xwindow-ok").is_file() else "UNCONFIRMED"),
               "Shift Lane X11, steering, pause, exit   "
               + ("PASS" if (BUILD / "shift-lane-ok").is_file() else "UNCONFIRMED"),
+              "Game grant, transfer and revocation    "
+              + ("PASS" if (BUILD / "wine-approval-ok").is_file() else "UNCONFIRMED"),
+              "Win32 GDI game, three desktop clicks   "
+              + ("PASS" if (BUILD / "wine-desktop-ok").is_file() else "UNCONFIRMED"),
+              "Steam Play tool, offline Win32 sample  "
+              + ("PASS" if (BUILD / "wine-play-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
               + ("PASS" if (BUILD / "steam-fetch-ok").is_file() else "UNCONFIRMED"),
               "Steam is not bundled. The optional steam-probe does not test login or gameplay.",

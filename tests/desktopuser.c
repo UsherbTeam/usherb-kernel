@@ -279,9 +279,11 @@ static int exec_test(void)
 }
 
 #include "profile.inc"
+#include "play_grant.inc"
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--play-test")) return play_test();
     if (argc == 2 && !strcmp(argv[1], "--profile-test")) return profile_test();
     if (argc == 2 && !strcmp(argv[1], "--verify")) return verify();
     int test = argc == 2 && !strcmp(argv[1], "--test");
@@ -290,7 +292,7 @@ int main(int argc, char **argv)
     int steam = argc > 1 && !strcmp(argv[1], "--steam");
     int first = 1 + lib32 + steam;
     if (!test && !exec && (argc <= first || argv[first][0] != '/')) {
-        fputs("usage: desktopuser --test | --exec-test | --profile-test | [--lib32 | --steam] /path/to/program [args ...]\n", stderr);
+        fputs("usage: desktopuser --test | --exec-test | --profile-test | --play-test | [--lib32 | --steam] /path/to/program [args ...]\n", stderr);
         return 2;
     }
     if (exec) CHECK(!root_negative());

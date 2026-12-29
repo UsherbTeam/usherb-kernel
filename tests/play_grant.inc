@@ -1,0 +1,118 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by desktopuser. Test grants on a private VM with the bundled
+   signed-off PE fixture. No account, title, library database or network. */
+#include <stdlib.h>
+#include "../sha256.h"
+
+#define TEST_APP 0xfffffffeUL
+enum { PLAY_OK = 63 };
+
+static int test_pe(unsigned char **data, unsigned *size)
+{
+    int fd = open("/usr/lib/wine/x86_64-windows/argv.exe", O_RDONLY);
+    struct stat s;
+    CHECK(fd >= 0 && !fstat(fd, &s) && s.st_size >= 256 && s.st_size <= USHERB_PLAY_MAX);
+    *size = (unsigned)s.st_size;
+    *data = malloc(*size);
+    CHECK(*data && read(fd, *data, *size) == (ssize_t)*size && !close(fd));
+    return 0;
+}
+
+static int test_offer(int expected)
+{
+    CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
+    CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL)));
+    CHECK(DENIED(syscall(USHERB_PLAY_PENDING)));
+    CHECK(DENIED(syscall(USHERB_ENTER_PLAY_WINDOW, 3, 4)));
+    unsigned char *data;
+    unsigned size;
+    CHECK(!test_pe(&data, &size));
+    for (int bad = 1; bad >= 0; --bad) {
+        int fd = memfd_create("play-fixture", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
+        if (bad) data[size - 1] ^= 1;
+        CHECK(fd >= 0 && write(fd, data, size) == (ssize_t)size);
+        CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == EACCES);
+        CHECK(!fcntl(fd, F_ADD_SEALS,
+                     F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE));
+        CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP - 1, fd) < 0 && errno == EACCES);
+        if (bad || expected < 0) {
+            CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == EACCES);
+            if (bad) data[size - 1] ^= 1;
+        } else {
+            CHECK(!syscall(USHERB_PLAY_OFFER, TEST_APP, fd));
+            CHECK(syscall(USHERB_PLAY_OFFER, TEST_APP, fd) < 0 && errno == EBUSY);
+        }
+        CHECK(!close(fd));
+    }
+    free(data);
+    if (expected < 0) return 0;
+    for (unsigned i = 0; i < 1000; ++i) {
+        long result = syscall(USHERB_PLAY_STATUS);
+        if (result == USHERB_PLAY_DONE + expected) return 0;
+        CHECK(result == 0 || result == 1);
+        usleep(10000);
+    }
+    return failed(__LINE__);
+}
+
+static int play_test(void)
+{
+    CHECK(syscall(USHERB_PLAY_PENDING) == 0);
+    unsigned char *data;
+    unsigned size;
+    CHECK(!test_pe(&data, &size));
+    SHA256_HASH digest;
+    Sha256Calculate(data, size, &digest);
+    CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, digest.bytes));
+    CHECK(DENIED(syscall(USHERB_PLAY_OFFER, TEST_APP, 5)));
+    for (unsigned round = 0; round < 4; ++round) {
+        int code = round < 2 ? PLAY_OK : round == 2 ? 126 : -1;
+        pid_t source = fork();
+        CHECK(source >= 0);
+        if (!source) _exit(test_offer(code));
+        if (round == 3) {
+            CHECK(!profile_wait(source));
+            break;
+        }
+        for (int i = 0; i < 1000 && !syscall(USHERB_PLAY_PENDING); ++i) usleep(10000);
+        CHECK(syscall(USHERB_PLAY_PENDING) == 1);
+        if (!round) {
+            int status;
+            CHECK(!kill(source, SIGKILL) && waitpid(source, &status, 0) == source &&
+                  WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        } else if (round == 1) {
+            pid_t view = fork();
+            CHECK(view >= 0);
+            if (!view) {
+                int frame = memfd_create("play-screen", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
+                int events[2];
+                CHECK(frame >= 0 && !ftruncate(frame, USHERB_XWINDOW_BYTES));
+                CHECK(!pipe2(events, O_NONBLOCK));
+                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0]) < 0 && errno == EACCES);
+                CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
+                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0]) == (long)TEST_APP);
+                CHECK(syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
+                CHECK(open(STEAM_HOME, O_RDONLY) < 0 && open(DESKTOP_HOME, O_RDONLY) < 0);
+                CHECK(DENIED(syscall(USHERB_PLAY_STATUS)));
+                CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, TEST_APP, digest.bytes)));
+                CHECK(fcntl(5, F_GETFD) == FD_CLOEXEC && (fcntl(5, F_GETFL) & 3) == O_RDONLY);
+                CHECK((fcntl(5, F_GET_SEALS) & 47) == 47 && write(5, "x", 1) < 0);
+                CHECK(read(5, data, size) == (ssize_t)size);
+                SHA256_HASH actual;
+                Sha256Calculate(data, size, &actual);
+                CHECK(!memcmp(&actual, &digest, sizeof actual));
+                _exit(PLAY_OK);
+            }
+            int status;
+            CHECK(waitpid(view, &status, 0) == view && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == PLAY_OK && !profile_wait(source));
+        } else {
+            CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL));
+            CHECK(!profile_wait(source));
+        }
+        CHECK(!syscall(USHERB_PLAY_PENDING));
+    }
+    free(data);
+    puts("Play approval, transfer, sender exit and revoke OK");
+    return 0;
+}

@@ -50,7 +50,7 @@ jobs:
         run: python3 tests/native_batch.py install accounts prepare-seed
       - name: Verify the session bus, Proton launcher and user namespaces
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: python3 tests/native_batch.py wine-game hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
+        run: python3 tests/native_batch.py wine-game wine-approval hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
       - name: Check the X server, real X11 desktop client and both Linux ABIs
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         id: smoke
@@ -142,11 +142,11 @@ jobs:
       - name: Install distribution binaries on the disposable image builder
         run: bash host/native_deps.sh
       - name: Build a fresh standalone system with service diagnostics
-        run: NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
+        run: USHERB_WINE_BOOT=preloader NATIVE_INSTALL_TARGET=build/install.iso NATIVE_DIAGNOSTICS=1 bash host/build_native.sh
       - name: Enroll disposable snapshot base
         run: python3 -u tests/native.py prepare-seed
       - name: Check first boot, session bus and namespace isolation
-        run: python3 tests/native_batch.py install accounts home-integrity wine-game hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
+        run: python3 tests/native_batch.py install accounts home-integrity wine-preloader wine-game wine-approval hardlinks valve-wine bus wine-pe namespaces mountns interp bwrap lowvm
 
   valve-wine:
     runs-on: ubuntu-24.04
@@ -196,6 +196,7 @@ jobs:
             python3 -u tests/native.py wine-memory || failed=1
             python3 -u tests/native.py wine-window || failed=1
             python3 -u tests/native.py wine-desktop || failed=1
+            python3 -u tests/native.py wine-play || failed=1
             python3 -u tests/native.py wine-wgl || failed=1
             python3 -u tests/native.py wine-d3d9 || failed=1
             exit "$failed"

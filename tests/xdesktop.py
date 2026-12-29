@@ -3,10 +3,20 @@
 import os
 import select
 import time
-from qt import save_frame
+from qt import save_frame, until
 from u2launcher import card, launcher_active, selected
 from windows import controls, crop, pixel
-from yde import READY, key
+from yde import READY, key, text_samples
+
+
+def _read_console(vm, data):
+    while select.select([vm.process.stdout], [], [], 0)[0]:
+        part = os.read(vm.process.stdout.fileno(), 8192)
+        if not part:
+            raise RuntimeError("VM stopped in X11")
+        data.extend(part)
+        if len(data) > 1024 * 1024:
+            raise AssertionError("Excessive X11 diagnostics")
 
 
 def launch(vm, slot, width=1280, height=720, input_test=False):
@@ -14,37 +24,51 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
         raise ValueError("The X11 input test may only run on the isolated X test target")
     transport = "wire" if width == 800 else "shared"
     options = f"USHERB_X11_INPUT_TEST={transport} " if input_test else ""
-    vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
+    if slot == "play":
+        if (width, height) != (1280, 720):
+            raise ValueError("The offline Steam Play sample uses a 1280x720 desktop")
+        vm.process.stdin.write(b"steam-game demo; echo play-window-rc=$?\n")
+    else:
+        vm.process.stdin.write(f"{options}ushell2 {width}x{height}\n".encode())
     vm.process.stdin.flush()
-    vm.expect(READY, timeout=60)
+    vm.expect(READY, timeout=120 if slot == "play" else 60)
     data = bytearray()
     client = {4: b"steam", 5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt",
-              "beacon": b"beacon-lights"}[slot]
+              "beacon": b"beacon-lights", "play": b"steam-play"}[slot]
 
     def wait(label, condition, seconds=25):
         limit = time.monotonic() + seconds
         while time.monotonic() < limit:
-            while select.select([vm.process.stdout], [], [], 0)[0]:
-                part = os.read(vm.process.stdout.fileno(), 8192)
-                if not part:
-                    raise RuntimeError("VM stopped in X11")
-                data.extend(part)
-                if len(data) > 1024 * 1024:
-                    raise AssertionError("Excessive X11 diagnostics")
+            _read_console(vm, data)
             if b"CPU fault" in data or b"User fault" in data or (
                     b"native exit /usr/bin/" + client + b" " in data and label != "normal close"):
                 break
+            if (slot == "play" and label == "Win32 board" and
+                    b"X11 Steam Play sample descriptor ready" not in data):
+                time.sleep(.25)
+                continue
             w, h, frame = vm.screenshot()
             if (w, h) == (width, height) and condition(frame):
                 return frame
             time.sleep(.25)
-        if slot != 4:
+        if slot not in (4, "play"):
             save_frame(vm, "native-" + client.decode() + "-failed")
         raise AssertionError(f"X11 {client.decode()} {label} failed, {len(data)} console bytes")
 
     base = wait("desktop", lambda frame: launcher_active(frame, width, height))
     key(vm, "f3")
-    if slot == "beacon":
+    if slot == "play":
+        # Search only for the game entry. Verify the complete selected
+        # label before Enter, independently of catalog order and package icons.
+        wait("F3 selection", lambda f: selected(f, 0))
+        for code in "play":
+            key(vm, code)
+        left, top, _, h = card(0, width, height)
+        label = text_samples("steam-play", left + h + h // 4 + 13, top + h // 2 - 10,
+                             0x1b1b1b, 0xdce1f1)
+        wait("pending sample", lambda f: selected(f, 0) and
+             all(pixel(f, x, y) == color for x, y, color in label))
+    elif slot == "beacon":
         # The optional Steam runtime changes the number of preceding games.
         # Only activate the result when its original three-lamp icon matches.
         wait("F3 selection", lambda f: selected(f, 0, width, height))
@@ -220,9 +244,9 @@ def _check_game_display(data, number):
             raise AssertionError(f"Missing game launch check {marker.decode()}")
 
 
-def run_beacon(vm):
-    """Play the fixed, offline Win32 target via desktop input and visible pixels."""
-    data, base, wait = launch(vm, "beacon")
+def _play_board(vm, sample):
+    """Play only the offline Win32 target via desktop input and visible pixels."""
+    data, base, wait = launch(vm, "play" if sample else "beacon")
     left, top = 240, 96
     lamps = (208, 400, 592)
     wall = crop(base, 4, 80, 16, 512)
@@ -237,8 +261,9 @@ def run_beacon(vm):
                     for i, x in enumerate(lamps)))
 
     wait("Win32 board", lambda f: b"X11 mapped window" in data and board(f, 0), 240)
-    _check_game_display(data, 6)
-    save_frame(vm, "native-beacon-lights")
+    _check_game_display(data, 7 if sample else 6)
+    if not sample:
+        save_frame(vm, "native-beacon-lights")
     absolute = any(m["current"] and m["absolute"] for m in vm.qmp("query-mice"))
     move, click = _pointer(vm, 1280, 720, absolute)
     for step, x in enumerate(lamps):
@@ -247,17 +272,51 @@ def run_beacon(vm):
             # Esc belongs to the launcher. Delivering it to the game would quit.
             key(vm, "f3")
             wait("launcher focus", lambda f: launcher_active(f) and selected(f, 0))
+            if sample:
+                # The consumed request is absent even while its window is open.
+                for code in "play":
+                    key(vm, code)
+                wait("one-shot request consumed", lambda f: launcher_active(f) and not selected(f, 0))
             key(vm, "esc")
             wait("Win32 focus restored", lambda f: board(f, step))
         move(left + x, top + 300)
         click()
-    wait("normal close", lambda f: b"native exit /usr/bin/beacon-lights status=0" in data
+    client = b"steam-play" if sample else b"beacon-lights"
+    wait("normal close", lambda f: b"native exit /usr/bin/" + client + b" status=0" in data
          and not controls(f, (left, top), True), 90)
-    for marker in (b"Beacon Lights Win32 three clicks OK", b"X11 application tree stopped",
-                   b"X11 private authority removed"):
+    for marker in (b"X11 application tree stopped", b"X11 private authority removed"):
         if marker not in data:
             raise AssertionError(f"Missing game completion check {marker.decode()}")
+    return data
+
+
+def run_beacon(vm):
+    if b"Beacon Lights Win32 three clicks OK" not in _play_board(vm, False):
+        raise AssertionError("Missing Beacon Lights completion check")
     print("Beacon Lights Win32 GDI, three desktop clicks, focus and exit OK", flush=True)
+
+
+def run_play(vm):
+    """Exercise steam-game demo and its one-shot launch, without a Steam client."""
+    old_mode = vm.screenshot()[:2]
+    data = _play_board(vm, True)
+    # Enter returns uShell to the waiting sample launcher. Read status from
+    # a separate output line, without assuming the root shell's prompt.
+    vm.process.stdin.write(b"\n")
+    vm.process.stdin.flush()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        _read_console(vm, data)
+        lines = [line.rstrip(b"\r") for line in data.split(b"\n")[:-1]]
+        if any(line.startswith(b"play-window-rc=") for line in lines):
+            if (b"play-window-rc=0" not in lines or
+                    b"Usherb Steam Play sample OK" not in lines):
+                raise AssertionError("Steam Play launcher rejected the sample or its status")
+            until(vm, "console after Steam Play", any, old_mode)
+            print("Steam Play sample, sealed game handoff and console return OK", flush=True)
+            return
+        time.sleep(.1)
+    raise AssertionError("Steam Play sample did not return to the console")
 
 
 def run_shift_lane(vm, *, runtime=False):

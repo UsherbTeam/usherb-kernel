@@ -892,7 +892,9 @@ static int open_linux(int i)
     if (guest[i].state != YDE_CONNECTED) {
         if (!linux_installed(i)) {
 #ifdef NATIVE_DESKTOP
-            if (i == NATIVE_SHIFT_RT)
+            if (i == NATIVE_PLAY)
+                launch_error("Нет ожидающей игры. Повторите запуск в Steam.");
+            else if (i == NATIVE_SHIFT_RT)
                 launch_error("Сначала обновите Steam. Для игры без Steam выберите shift-lane.");
             else launch_error("Нет приложения на диске Desktop.");
 #else
@@ -1150,6 +1152,8 @@ static void refresh_linux(void)
     linux_ids[linux_count++] = NATIVE_SVGA;
     linux_ids[linux_count++] = NATIVE_GAME;
     if (guest[NATIVE_BEACON].installed) linux_ids[linux_count++] = NATIVE_BEACON;
+    /* Consumption removes the entry. A running game remains on the Windows tab. */
+    if (linux_installed(NATIVE_PLAY)) linux_ids[linux_count++] = NATIVE_PLAY;
 #else
     DIR *dir = opendir("/usr/bin");
     if (dir) {

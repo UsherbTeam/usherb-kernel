@@ -14,6 +14,8 @@ readonly gdi=${USHERB_WINE_GDI:-0}
 # shader compilation to the WGL build. Neither affects the default image.
 readonly render=${USHERB_WINE_3D:-0}
 [[ $render == 0 || ( $gdi == 1 && ( $render == wgl || $render == d3d9 ) ) ]]
+readonly boot=${USHERB_WINE_BOOT:-0}
+[[ $boot == 0 || $boot == preloader || ( $boot == prefix && $gdi == 1 ) ]]
 readonly here="$PWD"
 readonly target="$here/build/valve-wine"
 readonly sources="$here/build/valve-wine-source.tar.gz"
@@ -109,13 +111,43 @@ if [[ $gdi == 1 ]]; then
     echo "Graphics: USHERB_WINE_3D=$render (0, wgl, or d3d9 with WineD3D)" >>result/SOURCE
 fi
 
+if [[ $boot != 0 ]]; then
+    # Match the existing ntdll reservation to the guest x86-64 map.
+    # Restrict this edit to the separately enabled preloader experiment.
+    valve_git -C wine apply - <<'PATCH'
+diff --git a/loader/preloader.c b/loader/preloader.c
+--- a/loader/preloader.c
++++ b/loader/preloader.c
+@@ -117,9 +117,9 @@ static struct wine_preload_info preload_info[] =
+     { (void *)0x7f000000, 0x03000000 },  /* top-down allocations + shared user data + virtual heap */
+ #else
+-    { (void *)0x000000010000, 0x00100000 },  /* DOS area */
+-    { (void *)0x000000110000, 0x67ef0000 },  /* low memory area */
++    /* Usherb x86-64, 2026-12-29: only 128..180 MiB is mappable here. */
++    { (void *)0x08000000, 0x03400000 },
+     { (void *)0x00007f000000, 0x00ff0000 },  /* 32-bit top-down allocations + shared user data */
+     { (void *)0x7ffffe000000, 0x01ff0000 },  /* top-down allocations + virtual heap */
+ #endif
+     { 0, 0 },                            /* PE exe range set with WINEPRELOADRESERVE */
+     { 0, 0 }                             /* end of list */
+PATCH
+    echo "Diagnostic build: USHERB_WINE_BOOT=$boot" >>result/SOURCE
+    echo 'Usherb change (2026-12-29): loader/preloader.c, Win64 low reservation bounds.' >>result/SOURCE
+    if [[ $boot == prefix ]]; then
+        echo 'Private Wine bootstrap uses tests/wine_prefix.inf, a directory-only INF.' >>result/SOURCE
+    fi
+fi
+
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
 cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py} source/host/
 cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_3d.c,valve_wine_gdi.c,proton_tool.py} source/tests/
-cp "$here/examples/"{proton_entry.c,proton_steam.py,proton_check.py,x_authority.h} source/examples/
+cp "$here/examples/"{proton_entry.c,proton_steam.py,proton_check.py,x_authority.h,play_tool.h} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
+if [[ $boot != 0 ]]; then
+    cp "$here/tests/"{valve_wine_boot.c,wine_boot.py,wine_prefix.c,wine_prefix.inf} source/tests/
+fi
 cp "$here/desktop.h" source/
 cp result/SOURCE source/
 tar --exclude=wine/.git -cf - wine source | gzip -1 >source.tar.gz
@@ -165,6 +197,25 @@ if [[ $gdi == 1 ]]; then
     if [[ $render == d3d9 ]]; then
         dlls+=(wined3d d3d9)
     fi
+fi
+if [[ $boot != 0 ]]; then
+    targets+=(loader/wine-preloader)
+    extra+=(preloader wineboottest wine_boot.py)
+fi
+if [[ $boot == prefix ]]; then
+    dlls+=(setupapi newdev version userenv shell32 shcore shlwapi oleaut32 comctl32
+           comdlg32 cabinet wintrust crypt32 cryptsp bcrypt wininet mpr ws2_32
+           dnsapi iphlpapi nsi dhcpcsvc secur32 netapi32 netutils)
+    boot_unix=(ws2_32 dnsapi netapi32 bcrypt crypt32 secur32)
+    boot_programs=(wineboot services rundll32)
+    for name in "${boot_unix[@]}"; do
+        targets+=("dlls/$name/$name.so")
+        extra+=("$name.so")
+    done
+    for name in "${boot_programs[@]}"; do
+        targets+=("programs/$name/x86_64-windows/$name.exe")
+    done
+    extra+=(wine.inf)
 fi
 for name in "${dlls[@]}"; do
     targets+=("dlls/$name/x86_64-windows/$name.dll")
@@ -218,6 +269,34 @@ if [[ $render != 0 ]]; then
     test "$(awk '/DLL Name:/ {print toupper($3)}' ../render.imports | sort -u)" = \
         $'GDI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL\nOPENGL32.DLL\nUSER32.DLL'
 fi
+if [[ $boot != 0 ]]; then
+    # The kernel loads a static PIE here. Wine then maps its own loader
+    # and ld.so, and rewrites the ELF auxiliary vector before handing off.
+    readelf -hW loader/wine-preloader > ../preloader.header
+    grep -q 'Type:.*DYN' ../preloader.header
+    readelf -lW loader/wine-preloader > ../preloader.programs
+    if grep -q 'INTERP' ../preloader.programs; then exit 1; fi
+    install -m 0755 loader/wine-preloader ../result/preloader
+    gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -fno-pie -no-pie -Wl,--build-id=none \
+        "$here/tests/valve_wine_boot.c" -o ../result/wineboottest
+    install -m 0644 "$here/tests/wine_boot.py" ../result/
+    python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' ../result/wine_boot.py
+fi
+if [[ $boot == prefix ]]; then
+    for name in "${boot_unix[@]}"; do
+        install -m 0755 "dlls/$name/$name.so" ../result/
+    done
+    for name in "${boot_programs[@]}"; do
+        install -m 0644 "programs/$name/x86_64-windows/$name.exe" ../result/
+    done
+    install -m 0644 "$here/tests/wine_prefix.inf" ../result/wine.inf
+    x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
+        -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
+        "$here/tests/wine_prefix.c" -ladvapi32 -o ../result/prefix.exe
+    x86_64-w64-mingw32-objdump -p ../result/prefix.exe > ../prefix.imports
+    test "$(awk '/DLL Name:/ {print toupper($3)}' ../prefix.imports | sort -u)" = \
+        $'ADVAPI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL'
+fi
 for module in ../result/*.dll ../result/*.exe; do
     x86_64-w64-mingw32-objdump -f "$module" | grep -q 'file format pei-x86-64'
 done
@@ -249,6 +328,14 @@ if [[ $gdi == 1 ]]; then
 fi
 if [[ $render != 0 ]]; then
     install -m 0755 opengl32.so "$target/"
+fi
+if [[ $boot != 0 ]]; then
+    install -m 0755 preloader wineboottest "$target/"
+    install -m 0644 wine_boot.py "$target/"
+fi
+if [[ $boot == prefix ]]; then
+    for name in "${boot_unix[@]}"; do install -m 0755 "$name.so" "$target/"; done
+    install -m 0644 wine.inf "$target/"
 fi
 install -m 0644 ../source.tar.gz "$sources"
 cd "$here"

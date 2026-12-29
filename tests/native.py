@@ -1695,6 +1695,28 @@ if __name__ == "__main__":
                 if "pe-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE console teardown")
                 (MACHINE.parent / "valve-pe-ok").touch()
+        elif sys.argv[1:] in (["wine-preloader"], ["wine-prefix"]):
+            mode = sys.argv[1].removeprefix("wine-")
+            marker = ("Valve Wine preloader PE64 OK" if mode == "preloader" else
+                      "Valve Wine minimal wineboot prefix OK")
+            with session() as vm:
+                out = vm.run(f"desktopuser --steam /usr/bin/wineboottest --{mode}; echo boot-rc=$?",
+                             marker, timeout=360)
+                if "boot-rc=0" not in out.splitlines():
+                    raise AssertionError("Windows bootstrap did not finish")
+        elif sys.argv[1:] == ["wine-play"]:
+            from xdesktop import run_play
+            with session(as_user=True) as vm:
+                run_play(vm)
+            (MACHINE.parent / "wine-play-ok").touch()
+        elif sys.argv[1:] == ["wine-approval"]:
+            with session(as_user=True) as vm:
+                vm.process.stdin.write(b"desktopuser --play-test; echo approval-rc=$?\n")
+                vm.process.stdin.flush()
+                out = vm.expect(b"tester@usherb:~$ ", timeout=130).splitlines()
+                if "Play approval, transfer, sender exit and revoke OK" not in out or "approval-rc=0" not in out:
+                    raise AssertionError("Play approval check failed")
+                (MACHINE.parent / "wine-approval-ok").touch()
         elif sys.argv[1:] == ["wine-desktop"]:
             from xdesktop import run_beacon
             with session(as_user=True) as vm:

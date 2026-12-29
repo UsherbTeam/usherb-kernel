@@ -179,6 +179,7 @@ static long enter_desktop(int surface, int input, int console, int domain)
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
     return 0;
 }
+#include "play.inc"
 #endif
 
 static char task_state(const struct task *t)
@@ -571,6 +572,7 @@ static void finish_group(int status, int drained)
     }
     if (leader) diagnostic(owner.pid, 0x7ff6, 0, (unsigned)status);
 #endif
+    play_departure(leader, status);
     if (!drained) publish_fs();
     if (leader && !drained) parent_exiting(leader, 0);
 #endif
@@ -1358,6 +1360,11 @@ static long invoke(struct regs *r)
         return 0;
     case USHERB_IS_STEAM: return process_steam();
     case USHERB_IS_GAME: return process_game();
+    case USHERB_PLAY_APPROVE: return play_approve(a, b);
+    case USHERB_PLAY_OFFER: return play_offer(a, b);
+    case USHERB_PLAY_PENDING: return play_seat() ? play_ready() : -1;
+    case USHERB_ENTER_PLAY_WINDOW: return play_claim(a, b);
+    case USHERB_PLAY_STATUS: return play_status();
     case USHERB_ENTER_GAME: return enter_desktop(-1, -1, 0, DOMAIN_GAME);
     case USHERB_STEAMRT_INSTALLED: {
         /* One bit for the F3 menu. No dirfd, arbitrary path or contents. */

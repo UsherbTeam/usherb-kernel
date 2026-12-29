@@ -810,7 +810,7 @@ static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long 
     if (src) XFree(src);
 }
 
-enum game_mode { NO_GAME, LOCAL_GAME, RUNTIME_GAME, WIN32_GAME };
+enum game_mode { NO_GAME, LOCAL_GAME, RUNTIME_GAME, WIN32_GAME, PLAY_GAME };
 
 /* Neither the display server nor its clients may keep the desktop's
  * input channel, mapped output surface or compositor X connection.
@@ -826,7 +826,7 @@ static void child_guard(pid_t parent, struct desktop_surface *surface, int fd, D
 /* No game receives YDE's pipe, mapped frame or X client socket. Recheck
  * the inherited grant before exec. A game never launches another display
  * server or receives the Steam client's display, HOME or session bus. */
-static void isolated_game(enum game_mode game, int input_fd, int x_fd)
+static void isolated_game(enum game_mode game, int input_fd, int x_fd, long appid)
 {
     char env[X_AUTH_ENV_SIZE];
     if (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0 ||
@@ -838,7 +838,17 @@ static void isolated_game(enum game_mode game, int input_fd, int x_fd)
         !access(DESKTOP_HOME, F_OK) || x_authority_environment(env) ||
         strcmp(env + sizeof X_AUTH_KEY - 1, auth_path)) _exit(125);
     fputs("X11 isolated game handoff OK\n", stderr);
-    if (game == WIN32_GAME && beacon_available())
+    if (game == PLAY_GAME) {
+        char number[32];
+        int n = snprintf(number, sizeof number, "%ld", appid);
+        if (n <= 0 || (size_t)n >= sizeof number || !game_launcher_installed(PLAY_LAUNCHER) ||
+            !play_image_ready(USHERB_PLAY_PAYLOAD)) _exit(125);
+        if (!appid) fputs("X11 Steam Play sample descriptor ready\n", stderr);
+        /* The only exec to inherit the descriptor. No game path or
+         * arguments from the requesting application cross this boundary. */
+        if (fcntl(USHERB_PLAY_PAYLOAD, F_SETFD, 0)) _exit(125);
+        execl(PLAY_LAUNCHER, "proton", "--play-window", number, (char *)NULL);
+    } else if (game == WIN32_GAME && game_launcher_installed(BEACON_LAUNCHER))
         execl(BEACON_LAUNCHER, "winegditest", "--play", (char *)NULL);
     else if (game == LOCAL_GAME)
         execl("/usr/bin/shift-lane", "shift-lane", (char *)NULL);
@@ -858,7 +868,8 @@ static void runtime_environment(void)
         setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);
 }
 
-static int application(Display *d, struct desktop_surface *s, int fd, int steam, enum game_mode game)
+static int application(Display *d, struct desktop_surface *s, int fd, int steam,
+                       enum game_mode game, long appid)
 {
     int event, error, maj, min;
     if (fd >= 0 && !XTestQueryExtension(d, &event, &error, &maj, &min)) {
@@ -893,13 +904,17 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
                Never run a user-supplied path as the desktop or invoke a shell. */
             execl("/usr/bin/desktopbus", "desktopbus", "--", STEAMRT_CLIENT_CONTAINER, "--",
                   "/run/host/usr/bin/shift-lane", "--steamrt", (char *)NULL);
-        } else if (game == LOCAL_GAME || game == WIN32_GAME)
-            isolated_game(game, fd, ConnectionNumber(d));
+        } else if (game == LOCAL_GAME || game == WIN32_GAME || game == PLAY_GAME)
+            isolated_game(game, fd, ConnectionNumber(d), appid);
         else
             execl("/usr/bin/xclock", "xclock", "-geometry", "800x600+0+0",
                   "-bg", "#102235", "-fg", "#abbbee", "-update", "1", NULL);
         perror("X client");
         _exit(126);
+    }
+    if (game == PLAY_GAME && close(USHERB_PLAY_PAYLOAD)) {
+        stop(pid);
+        return 1;
     }
     if (setpgid(pid, pid) && getpgid(pid) != pid) {
         stop(pid);
@@ -914,7 +929,9 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
         damage = XDamageCreate(d, DefaultRootWindow(d), XDamageReportNonEmpty);
         XFlush(d);
     }
-    int result = 0;
+    /* A user can close a pending game before the first window supports
+     * WM_DELETE_WINDOW. Only the launcher's wait status confirms success. */
+    int result = game == PLAY_GAME ? 1 : 0;
     struct x_capture capture = {.info.shmid = -1};
     if (s) capture_open(d, &capture);
     struct x_input_state held = {0};
@@ -1001,7 +1018,8 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
             fputs("X11 close delivered\n", stderr);
             struct timespec now;
             if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = 1; break; }
-            close_deadline = now.tv_sec + (steam ? 60 : game == WIN32_GAME ? 20 : 8);
+            int wine = game == WIN32_GAME || game == PLAY_GAME;
+            close_deadline = now.tv_sec + (steam ? 60 : wine ? 20 : 8);
         }
     }
     stop_group(pid);
@@ -1074,6 +1092,7 @@ int main(int argc, char **argv)
     if (window && !strcmp(argv[2], "shift-lane")) game = LOCAL_GAME;
     if (window && !strcmp(argv[2], "shift-lane-rt")) game = RUNTIME_GAME;
     if (window && !strcmp(argv[2], BEACON_APP)) game = WIN32_GAME;
+    if (window && !strcmp(argv[2], PLAY_APP)) game = PLAY_GAME;
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
@@ -1097,17 +1116,29 @@ int main(int argc, char **argv)
     struct desktop_surface *surface = NULL;
     int fd = -1;
     int steam_session = steam || game == RUNTIME_GAME;
-    int game_session = game == LOCAL_GAME || game == WIN32_GAME;
+    int game_session = game == LOCAL_GAME || game == WIN32_GAME || game == PLAY_GAME;
+    long appid = -1;
     if (window) {
         int image = desktop_fd(DESKTOP_SURFACE_FD), pipefd = desktop_fd(DESKTOP_INPUT_FD);
-        int enter = game_session ? USHERB_ENTER_GAME_WINDOW :
+        int enter = game == PLAY_GAME ? USHERB_ENTER_PLAY_WINDOW :
+                    game_session ? USHERB_ENTER_GAME_WINDOW :
                     steam_session ? USHERB_ENTER_STEAM_WINDOW : USHERB_ENTER_WINDOW;
         if (image < 3 || pipefd < 3 || image == pipefd) return 1;
-        if (syscall(enter, image, pipefd) != 0) {
+        if (game == PLAY_GAME && !game_launcher_installed(PLAY_LAUNCHER))
+            return US_PLAY_UNAVAILABLE;
+        long granted = syscall(enter, image, pipefd);
+        if (granted < 0) {
             if ((game_session || steam_session) && errno == EBUSY) return US_WINDOW_BUSY;
+            if (game == PLAY_GAME && errno == ENOENT) return US_PLAY_UNAVAILABLE;
             perror("X11 window handoff");
             return 1;
         }
+        if (game == PLAY_GAME) {
+            /* The kernel consumes one request, switches profiles and
+             * supplies a sealed, initially close-on-exec PE descriptor. */
+            if (granted > UINT32_MAX || !play_image_ready(USHERB_PLAY_PAYLOAD)) return 1;
+            appid = granted;
+        } else if (granted) return 1;
         /* Drop the privileged launch environment too. */
         struct desktop_account account;
         const char *tmp = game_session ? GAME_TMP : steam_session ? STEAM_TMP : DESKTOP_TMP;
@@ -1140,11 +1171,11 @@ int main(int argc, char **argv)
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
         (steam_session && syscall(USHERB_IS_STEAM) != 1) ||
         (game_session && (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0))) return 1;
-    const char *display = game == WIN32_GAME ? ":6" : game == RUNTIME_GAME ? ":5" :
-                          game == LOCAL_GAME ? ":4" : steam ? ":0" :
+    const char *display = game == PLAY_GAME ? ":7" : game == WIN32_GAME ? ":6" :
+                          game == RUNTIME_GAME ? ":5" : game == LOCAL_GAME ? ":4" : steam ? ":0" :
                           glinfo ? ":2" : vkinfo ? ":3" : ":1";
     int supervise = window && (steam_session || game_session);
-    int glx = steam_session || game == LOCAL_GAME || glinfo || vkinfo;
+    int glx = steam_session || game == LOCAL_GAME || game == PLAY_GAME || glinfo || vkinfo;
     if (glx && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                 setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
     if (supervise && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
@@ -1163,6 +1194,7 @@ int main(int argc, char **argv)
     if (pid < 0) return 1;
     if (!pid) {
         child_guard(parent, surface, fd, NULL);
+        if (game == PLAY_GAME && close(USHERB_PLAY_PAYLOAD)) _exit(125);
         close(ready[0]);
         char notify[32];
         snprintf(notify, sizeof notify, "%d", ready[1]);
@@ -1232,7 +1264,7 @@ int main(int argc, char **argv)
         } else
 #endif
         if (!result && (steam || window))
-            result = application(d, surface, fd, steam, game);
+            result = application(d, surface, fd, steam, game, appid);
         XCloseDisplay(d);
         break;
     }

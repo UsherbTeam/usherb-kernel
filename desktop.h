@@ -23,6 +23,17 @@
 /* The trusted local launcher may start an independent game surface.
    A Steam child cannot use this to retain its client's IPC or window. */
 #define USHERB_ENTER_GAME_WINDOW  0x55534460
+/* An approved, single-file Win64 program may request a new GAME window.
+   Only the local seat can authorize a digest and accept a window.
+   The client supplies neither the new input channel nor a command line. */
+#define USHERB_PLAY_APPROVE       0x55534461
+#define USHERB_PLAY_OFFER         0x55534462
+#define USHERB_PLAY_PENDING       0x55534463
+#define USHERB_ENTER_PLAY_WINDOW  0x55534464
+#define USHERB_PLAY_STATUS        0x55534465
+#define USHERB_PLAY_MAX           (16u * 1024u * 1024u)
+#define USHERB_PLAY_PAYLOAD       5
+#define USHERB_PLAY_DONE          256
 #define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)
 /* The X bridge adds one fixed-size cursor sprite after the normal frame.
    The original handoff stays byte-identical for Wayland and SVGA. */

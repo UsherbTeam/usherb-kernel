@@ -111,6 +111,16 @@ int main(void)
     check_window(NATIVE_SHIFT);
     check_window(NATIVE_SHIFT_RT);
     check_window(NATIVE_BEACON);
+    check_window(NATIVE_PLAY);
+    assert(!play_image_ready(-1));
+    int image = memfd_create("unsealed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    assert(image >= 0 && !ftruncate(image, 4096) && !play_image_ready(image));
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", image);
+    int reader = open(path, O_RDONLY | O_CLOEXEC);
+    assert(reader >= 0 && !play_image_ready(reader));
+    close(reader);
+    close(image);
     assert(other.withdrawn == 1 && !native[NATIVE_SVGA].count);
     puts("X11 input generation, overload and close OK");
     return 0;

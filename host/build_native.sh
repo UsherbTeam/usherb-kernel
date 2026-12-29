@@ -72,7 +72,7 @@ gcc -m32 -O2 -Wall -Wextra -fPIE -pie -pthread tests/inotify.c -o build/inotify3
 gcc -m32 -O2 -Wall -Wextra -fPIE -pie tests/crossmsg.c -o build/crossmsg32
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/crossmsg.c -o build/crossmsg
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/shmwindow.c -o build/shmwindow
-gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/desktopuser.c -o build/desktopuser
+gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fno-pie -no-pie tests/desktopuser.c sha256.c -o build/desktopuser
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/webcheck.c -o build/webcheck -lssl -lcrypto
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/sockscale.c -o build/sockscale
 gcc -Os -Wall -Wextra -fno-pie -no-pie -pthread tests/sockopts.c -o build/sockopts

@@ -96,6 +96,10 @@ int runtime_is_compat(void);
 int task_socket_expired(unsigned long ms);
 long task_linger(unsigned long key, unsigned long ms);
 int vfs_enter_desktop(int surface, int input, int console, int domain);
+int vfs_play_image(int fd, const unsigned char **bytes, unsigned long *size);
+int vfs_play_pin(int fd);
+void vfs_play_drop(void);
+void vfs_play_claim(void);
 /* Linux x86-64 siginfo_t. SI_TKILL shares the PID/UID prefix with SIGCHLD. */
 struct child_info {
     int signo, error, code, padding;

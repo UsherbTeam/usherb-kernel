@@ -43,7 +43,7 @@ static int inherit_channel(int fd, const char *name)
 static int native_xwindow(int i)
 {
     return i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SHIFT ||
-           i == NATIVE_SHIFT_RT || i == NATIVE_BEACON;
+           i == NATIVE_SHIFT_RT || i == NATIVE_BEACON || i == NATIVE_PLAY;
 }
 
 static size_t native_window_bytes(int i)
@@ -263,8 +263,13 @@ static int linux_tick(int i)
         w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
-        if (native_xwindow(i) && WIFEXITED(status) && WEXITSTATUS(status) == US_WINDOW_BUSY) {
-            w->status = i == NATIVE_SHIFT || i == NATIVE_BEACON
+        if (i == NATIVE_PLAY && !w->sequence && WIFEXITED(status) &&
+            WEXITSTATUS(status) == US_PLAY_UNAVAILABLE) {
+            w->status = "Запрос игры устарел. Повторите запуск в Steam.";
+            return -1;
+        }
+        if (native_xwindow(i) && !w->sequence && WIFEXITED(status) && WEXITSTATUS(status) == US_WINDOW_BUSY) {
+            w->status = i == NATIVE_SHIFT || i == NATIVE_BEACON || i == NATIVE_PLAY
                 ? "Закройте другую игру и повторите запуск."
                 : "Закройте Steam или shift-lane-rt и повторите запуск.";
             return -1;

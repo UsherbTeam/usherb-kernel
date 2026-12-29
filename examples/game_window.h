@@ -2,23 +2,43 @@
 #ifndef USHERB_GAME_WINDOW_H
 #define USHERB_GAME_WINDOW_H
 
+#include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include "../desktop.h"
 
-/* Fixed catalog entry and executable. No PE path, command line or Wine
- * prefix comes from the menu, environment or a writable profile. */
+/* Only these installed launchers may consume game requests. Never turn
+ * a menu selection or the content of a profile into a shell command. */
 #define BEACON_APP "beacon-lights"
 #define BEACON_LAUNCHER "/usr/bin/winegditest"
-enum { US_WINDOW_BUSY = 206 };
+#define PLAY_APP "steam-play"
+#define PLAY_LAUNCHER "/usr/lib/usherb/steam-pe64/proton"
+enum { US_WINDOW_BUSY = 206, US_PLAY_UNAVAILABLE = 207 };
 
-static inline int beacon_available(void)
+static inline int game_launcher_installed(const char *path)
 {
     struct stat st;
     struct statfs fs;
-    return !lstat(BEACON_LAUNCHER, &st) && S_ISREG(st.st_mode) &&
-           !statfs(BEACON_LAUNCHER, &fs) && fs.f_type == 0x55534850 /* Desktop packages */ &&
-           (fs.f_flags & ST_RDONLY) && !access(BEACON_LAUNCHER, X_OK);
+    return !lstat(path, &st) && S_ISREG(st.st_mode) &&
+           !statfs(path, &fs) && fs.f_type == 0x55534850 /* Desktop packages */ &&
+           (fs.f_flags & ST_RDONLY) && !access(path, X_OK);
+}
+
+/* Kernel handoff ABI. The content is opaque to X11. The launcher gets
+ * a read-only, immutable data descriptor, never a path back to Steam. */
+static inline int play_image_ready(int fd)
+{
+    struct stat st;
+    struct statfs fs;
+    int flags = fcntl(fd, F_GETFL), seals = fcntl(fd, F_GET_SEALS);
+    int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | 0x20; /* EXEC */
+    return flags >= 0 && (flags & (O_ACCMODE | O_PATH)) == O_RDONLY &&
+           fcntl(fd, F_GETFD) == FD_CLOEXEC && seals >= 0 && (seals & required) == required &&
+           !fstatfs(fd, &fs) && fs.f_type == TMPFS_MAGIC && (fs.f_flags & ST_NOEXEC) &&
+           !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_nlink &&
+           st.st_size > 0 && st.st_size <= USHERB_PLAY_MAX;
 }
 #endif

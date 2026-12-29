@@ -538,6 +538,50 @@ static struct file *free_file(void)
 }
 
 #ifdef NATIVE_DESKTOP
+/* A queued program is data, never an executable kernel mapping. Keep
+   a separate read-only file description so the writer cannot move the
+   receiver's cursor. The queue holds at most one immutable payload. */
+static struct file *play_payload;
+
+int vfs_play_image(int fd, const unsigned char **bytes, unsigned long *size)
+{
+    struct file *f = get(fd);
+    if (!f || f->kind != SHM_NODE || !memfd_noexec(f) ||
+        strncmp(f->path, "memfd:[", 7) || !runtime_has_nx()) return -EACCES;
+    const struct shared_file *object = &ipc->shared[f->shm];
+    if (object->xauth_owner || (object->seals & 15u) != 15u) return -EACCES;
+    if (object->length < 256 || object->length > USHERB_PLAY_MAX) return -EINVAL;
+    *bytes = (const unsigned char *)shm_address(f->shm);
+    *size = object->length;
+    return 0;
+}
+
+int vfs_play_pin(int fd)
+{
+    if (play_payload) return -EBUSY;
+    struct file *source = get(fd), *copy = free_file();
+    if (!copy) return -EMFILE;
+    *copy = (struct file){ .kind = SHM_NODE, .refs = 1, .shm = source->shm };
+    strcpy(copy->path, source->path);
+    ++ipc->shared[copy->shm].open;
+    play_payload = copy;
+    return 0;
+}
+
+void vfs_play_drop(void)
+{
+    release_file(play_payload);
+    play_payload = NULL;
+}
+
+void vfs_play_claim(void)
+{
+    /* Called only on success of the trusted two-descriptor handoff.
+       vfs_enter_desktop has closed everything beyond descriptor 4. */
+    current.fd[USHERB_PLAY_PAYLOAD] = (struct descriptor){ play_payload, 1 };
+    play_payload = NULL;
+}
+
 int vfs_enter_desktop(int surface, int input, int console, int domain)
 {
     /* Only the launcher may opt into the YDE handoff. No device, named

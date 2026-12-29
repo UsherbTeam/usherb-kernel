@@ -16,7 +16,7 @@ import time
 UID = 1000
 # This is selected only by the static, uid-checked guest entry point.
 # Security comes from the kernel handoff, never from an environment name.
-GAME = sys.argv[1:2] == ["--isolated-game"]
+GAME = sys.argv[1:2] in (["--isolated-game"], ["--play-window"])
 HOME = Path("/home/games" if GAME else "/home/steam")
 TMP = Path("/tmp/games" if GAME else "/tmp/steam")
 CLIENT = HOME / ".local/share/Steam"
@@ -220,9 +220,95 @@ def retire(prefix):
     prefix.rmdir()
 
 
+def read_library_program(path):
+    require(path.is_relative_to(COMMON) and len(path.relative_to(COMMON).parts) >= 2
+            and path.suffix.casefold() == ".exe" and "\\" not in str(path)
+            and not any(ord(ch) < 32 for ch in str(path)), "Expected a single Steam library EXE")
+    owned_dir(path.parent)
+    data = read_regular(path, 16 << 20)
+    # The kernel revalidates the sealed copy before it can reach the game.
+    require(len(data) >= 256 and data.startswith(b"MZ"), "Not a Windows executable")
+    pe = int.from_bytes(data[60:64], "little")
+    require(64 <= pe <= len(data) - 96 and data[pe:pe+6] == b"PE\0\0\x64\x86" and
+            data[pe+24:pe+26] == b"\x0b\x02" and data[pe+22] & 2 and not data[pe+23] & 32,
+            "Expected an x86-64 PE32+ application")
+    return data
+
+
+def offer(app, data):
+    # No Home handle, path, environment, Steam login or forwarded command
+    # arguments are accepted by the independent viewer. Transfer only data.
+    require(re.fullmatch(r"0|[1-9][0-9]{0,9}", app) and int(app) < 0xffffffff,
+            "Invalid application identifier")
+    fd = os.memfd_create("win64-game", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | 8)
+    duped = False
+    try:
+        remaining = memoryview(data)
+        while remaining:
+            n = os.write(fd, remaining[:1 << 20])
+            require(n > 0, "Empty write to PE snapshot")
+            remaining = remaining[n:]
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
+                    fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        if fd != 5:
+            os.dup2(fd, 5)
+            duped = True
+        os.set_inheritable(5, True)
+        command = str(TOOL / "proton")
+        os.execve(command, [command, "--offer", app], {})
+    finally:
+        os.close(fd)
+        if duped:
+            os.close(5)
+
+
+def play_window(app):
+    require(re.fullmatch(r"0|[1-9][0-9]{0,9}", app) and int(app) < 0xffffffff and
+            os.environ.get("DISPLAY") == ":7" and not os.path.lexists("/home/steam") and
+            not os.path.lexists("/home/guest"), "Isolated game window required")
+    with os.fdopen(5, "rb") as stream:
+        info = os.fstat(5)
+        require(stat.S_ISREG(info.st_mode) and not info.st_nlink and 256 <= info.st_size <= 16 << 20
+                and fcntl.fcntl(5, fcntl.F_GET_SEALS) & 47 == 47, "Unsealed game payload")
+        data = stream.read(info.st_size)
+        require(len(data) == info.st_size, "Incomplete game image")
+    if app == "0":
+        require(data == (WINDOWS / "gdi.exe").read_bytes(), "Unexpected test program")
+    else:
+        os.environ["SteamAppId"] = app
+    directory = owned_dir(COMPAT / app / "usherb-pe64", create=True)
+    # Never run in a directory next to DLLs supplied by the Steam profile.
+    # A new inbox protects against stale registry and application files.
+    inbox = Path(tempfile.mkdtemp(prefix="play-", dir=directory))
+    program = inbox / "game.exe"
+    try:
+        with program.open("xb") as target:
+            target.write(data)
+        del data
+        code = run_game("waitforexitandrun", program, ["--play"] if app == "0" else [],
+                        directory, display=True)
+    finally:
+        # Never recursively delete a game's own files. If it saved data
+        # next to its executable, leave the nonempty directory in Home.
+        program.unlink(missing_ok=True)
+        try:
+            inbox.rmdir()
+        except OSError:
+            pass
+    if app == "0":
+        require(code == 89, f"Sample did not finish, status {code}")
+        return 0
+    return code
+
+
 def launch(verb, path, args):
-    program = verified_program(path)
     data = compat_path()
+    if not GAME and data.parent.name != "0":
+        # The library bridge currently accepts exactly one standalone EXE.
+        # Do not silently drop command lines or pass game tickets to it.
+        require(not args, "This compatibility tool accepts no external launch arguments")
+        return offer(data.parent.name, read_library_program(path))
+    program = verified_program(path)
     # A caller cannot turn a path next to an executable into a DLL source.
     # After exec, recheck the selected immutable system program and never
     # hand the original library directory to Wine.
@@ -231,7 +317,10 @@ def launch(verb, path, args):
         os.execv(command, [command, "--isolated-game", data.parent.name,
                            verb, str(program), *args])
         raise AssertionError("execv returned")
-    directory = owned_dir(data, create=True)
+    return run_game(verb, program, args, owned_dir(data, create=True))
+
+
+def run_game(verb, program, args, directory, display=False):
     require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
     wait = verb == "waitforexitandrun"
     with session_lock(directory, wait):
@@ -247,13 +336,20 @@ def launch(verb, path, args):
         # No inherited caches, media pruning, appcache mirroring, global
         # Wine session, user settings or alternate DLL search directories.
         app = os.environ.get("SteamAppId")
+        auth = os.environ["XAUTHORITY"] if display else None
         os.environ.clear()
         os.environ.update(HOME=str(HOME), PATH="/usr/bin:/bin", TMPDIR=str(TMP),
                           LC_ALL="en_US.UTF-8", HOST_LC_ALL="en_US.UTF-8",
                           STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
                           STEAM_COMPAT_DATA_PATH=str(directory), WINEPREFIX=str(prefix))
-        if program == WINDOWS / "argv.exe" and not app:
-            os.environ["WINEDEBUG"] = "-all,err+all,trace+loaddll,trace+seh"
+        if display:
+            os.environ.update(WINEPATH=nt_path(WINDOWS), WINEBOOTSTRAPMODE="1",
+                              DISPLAY=":7", XAUTHORITY=auth, XMODIFIERS="@im=local",
+                              LD_LIBRARY_PATH="/usr/lib/wine/x86_64-unix",
+                              WINEDEBUG="-all", GALLIUM_DRIVER="llvmpipe",
+                              LP_NUM_THREADS="1", LIBGL_ALWAYS_SOFTWARE="1",
+                              MESA_SHADER_CACHE_DISABLE="true", PROTON_USE_WINED3D="1",
+                              WINE_D3D_CONFIG="renderer=gl,csmt=0x0")
         if app:
             os.environ["SteamAppId"] = app
         if wait:
@@ -334,6 +430,8 @@ def main(argv):
             and TMP.samefile("/tmp"), "Use the private Steam desktop session")
     os.umask(0o077)
     if GAME:
+        if len(argv) == 2 and argv[0] == "--play-window":
+            return play_window(argv[1])
         require(len(argv) >= 4 and argv[0] == "--isolated-game" and
                 re.fullmatch(r"[0-9]{1,20}", argv[1]) and
                 argv[2] in ("run", "waitforexitandrun") and
@@ -345,6 +443,13 @@ def main(argv):
         if app != "0":
             os.environ["SteamAppId"] = app
         return launch(verb, Path(program), argv[4:])
+    if argv == ["--sample"]:
+        return offer("0", read_regular(WINDOWS / "gdi.exe", 16 << 20))
+    if len(argv) == 2 and argv[0] == "--inspect":
+        data = read_library_program(COMMON / argv[1])
+        print("Single-file PE64, bytes", len(data))
+        print("SHA-256", hashlib.sha256(data).hexdigest())
+        return 0
     if argv == ["--install"]:
         install()
         print("Usherb PE64 descriptor installed. Restart Steam to rescan custom tools.")

@@ -39,15 +39,25 @@ def add_runtime(volume, root):
             if "d3d9.dll" in expected:
                 windows += ["d3d9.dll", "wined3d.dll"]
 
+    def add_elf(name, target):
+        data = add(name, target)
+        if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b">\x00":
+            raise ValueError(f"Expected x86-64 Unix component {name}")
+
+    def add_pe(name, target):
+        data = add(name, target)
+        pe = int.from_bytes(data[60:64], "little")
+        if (data[:2] != b"MZ" or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\x86"
+                or data[pe + 24:pe + 26] != b"\x0b\x02"):
+            raise ValueError(f"Expected x86-64 PE32+ component {name}")
+
     for name in unix + programs:
         dest = "/usr/lib/wine/x86_64-unix/" if name in unix else "/usr/bin/"
         if name == "steamproton":
             target = "/usr/lib/usherb/steam-pe64/proton"
         else:
             target = dest + name
-        data = add(name, target)
-        if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b">\x00":
-            raise ValueError(f"Expected x86-64 Unix component {name}")
+        add_elf(name, target)
         # Graphics libraries need Wine's own win32u.so in addition to
         # the native X runtime. The builder's ld cache cannot resolve it.
         if name not in ("wineserver", "wineservertest", "steamproton",
@@ -58,13 +68,48 @@ def add_runtime(volume, root):
         # A fresh prefix has no wineboot-populated C:\\windows\\system32.
         # Wine searches the application's directory first, so keep our
         # test PE alongside its actual Valve-built dependencies.
-        data = add(name, "/usr/lib/wine/x86_64-windows/" + name)
-        pe = int.from_bytes(data[60:64], "little")
-        if (data[:2] != b"MZ" or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\x86"
-                or data[pe + 24:pe + 26] != b"\x0b\x02"):
-            raise ValueError(f"Expected x86-64 PE32+ component {name}")
+        add_pe(name, "/usr/lib/wine/x86_64-windows/" + name)
 
     # MSVCRT's initial C locale requests ASCII (20127) even when the
     # guest language and Windows ANSI code page are en_US and 1252.
     for name in ("l_intl", "locale", "normnfc", "c_1252", "c_437", "c_20127", "sortdefault"):
         add(name + ".nls", "/usr/share/wine/nls/" + name + ".nls")
+
+    if "wineboottest" in expected:
+        # Keep the optional experiments completely outside the system
+        # loader's search path. A neighboring wine-preloader or wineboot
+        # would change normal Wine startup even without a test command.
+        probe = "/usr/lib/usherb/wineboot/"
+        add_elf("wineboottest", "/usr/bin/wineboottest")
+        add_elf("preloader", probe + "wine-preloader")
+        add("wine_boot.py", probe + "test.py")
+        files = volume.files
+        files[probe + "apps/argv.exe"] = files["/usr/lib/wine/x86_64-windows/argv.exe"]
+        if "wineboot.exe" in expected:
+            if "winegditest" not in expected:
+                raise ValueError("The wineboot diagnostic needs the GUI modules")
+            # Wine discovers share/wine relative to its ntdll.so. Provide
+            # a private loader and data tree with no client registration.
+            private = probe + "lib/wine/"
+            for name in ("wine", "ntdll.so"):
+                files[private + "x86_64-unix/" + name] = files["/usr/lib/wine/x86_64-unix/" + name]
+            files[private + "x86_64-unix/wine-preloader"] = files[probe + "wine-preloader"]
+            # load_ntdll and load_apiset_dll open these two files directly,
+            # before normal DLL search and WINEDLLPATH take effect.
+            for name in ("ntdll.dll", "apisetschema.dll"):
+                base = "x86_64-windows/" + name
+                files[private + base] = files["/usr/lib/wine/" + base]
+            for path, data in list(files.items()):
+                if path.startswith("/usr/share/wine/nls/"):
+                    files[probe + path[len("/usr/"):]] = data
+            add("wine.inf", probe + "share/wine/wine.inf")
+            for name in ("ws2_32", "dnsapi", "netapi32", "bcrypt", "crypt32", "secur32"):
+                add_elf(name + ".so", private + "x86_64-unix/" + name + ".so")
+            for name in ("setupapi", "newdev", "version", "userenv", "shell32", "shcore", "shlwapi",
+                         "oleaut32", "comctl32", "comdlg32", "cabinet", "wintrust", "crypt32",
+                         "cryptsp", "bcrypt", "wininet", "mpr", "ws2_32", "dnsapi", "iphlpapi",
+                         "nsi", "dhcpcsvc", "secur32", "netapi32", "netutils"):
+                add_pe(name + ".dll", private + "x86_64-windows/" + name + ".dll")
+            for name in ("wineboot.exe", "services.exe", "rundll32.exe"):
+                add_pe(name, private + "x86_64-windows/" + name)
+            add_pe("prefix.exe", probe + "apps/prefix.exe")

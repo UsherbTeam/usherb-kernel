@@ -107,6 +107,35 @@ class CompatibilityTool(unittest.TestCase):
         with self.assertRaises(ValueError):
             tool.verified_program(sample)
 
+    def test_library_selection(self):
+        folder = tool.owned_dir(tool.COMMON / "With spaces", create=True)
+        sample = folder / "Sample game.EXE"
+        image = self.files[str(tool.WINDOWS / "argv.exe")]
+        sample.write_bytes(image)
+        self.assertEqual(tool.read_library_program(sample), image)
+        other = tool.COMMON / "link"
+        other.symlink_to(folder)
+        for bad in (other / sample.name, tool.HOME / sample.name,
+                    folder / ".." / folder.name / sample.name, tool.COMMON / sample.name):
+            with self.assertRaises(ValueError):
+                tool.read_library_program(bad)
+        pe = int.from_bytes(image[60:64], "little")
+        for changed in (b"not PE", b"ZZ" + image[2:],
+                        image[:pe+4] + b"XX" + image[pe+6:],
+                        image[:pe+23] + bytes([image[pe+23] | 32]) + image[pe+24:]):
+            sample.write_bytes(changed)
+            with self.assertRaises(ValueError):
+                tool.read_library_program(sample)
+        sample.write_bytes(image)
+        os.environ["STEAM_COMPAT_DATA_PATH"] = str(tool.COMPAT / "1")
+        os.environ["SteamAppId"] = "1"
+        with patch.object(tool, "offer") as submit:
+            with self.assertRaises(ValueError):
+                tool.launch("run", sample, ["unsupported"])
+            submit.assert_not_called()
+            tool.launch("waitforexitandrun", sample, [])
+            submit.assert_called_once_with("1", image)
+
     def test_compatdata(self):
         self.assertEqual(tool.compat_path(), tool.COMPAT / "0/usherb-pe64")
         for bad in ("/tmp", "relative", tool.COMPAT / "../0", tool.COMPAT / "0/group"):
