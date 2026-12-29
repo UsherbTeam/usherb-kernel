@@ -19,12 +19,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def await_interface(vm, prefix):
+def await_interface(vm, prefix, *, as_user=False):
     # Reading resolv.conf reports the kernel's current lease. Do not call
     # 'net status' here, as that command explicitly retries configuration.
     deadline = time.monotonic() + 22
     while time.monotonic() < deadline:
-        lines = vm.run("cat /etc/resolv.conf").splitlines()[1:-1]
+        if as_user:
+            from accounts import USER, send
+            send(vm, b"cat /etc/resolv.conf")
+            response = vm.expect(f"{USER}@usherb:~$ ".encode())
+        else:
+            response = vm.run("cat /etc/resolv.conf")
+        lines = response.splitlines()[1:-1]
         if any(line.startswith(prefix) for line in lines):
             return
         time.sleep(.5)

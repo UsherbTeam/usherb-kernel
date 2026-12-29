@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "guest_network.h"
+#include "steam_status.h"
 #include "../desktop.h"
 #include "session_bus.h"
 
@@ -43,7 +44,10 @@ static void verify(struct bytes data, size_t size, const char *digest)
     char actual[65];
     CHECK(data.n == size);
     sha256_hex(data, actual);
-    CHECK(!strcmp(digest, actual));
+    if (strcmp(digest, actual)) {
+        fputs("steam: SHA-256 mismatch. Installation stopped.\n", stderr);
+        exit(US_STEAM_HASH);
+    }
 }
 
 static int ready(int fd, short events)
@@ -57,8 +61,12 @@ static int ready(int fd, short events)
 static int dial(void)
 {
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
-    if (!guest_network_ready()) exit(1);
-    CHECK(!getaddrinfo(HOST, "443", &hints, &list));
+    if (!guest_network_ready()) exit(US_STEAM_OFFLINE);
+    int rc = getaddrinfo(HOST, "443", &hints, &list);
+    if (rc) {
+        fprintf(stderr, "steam: cannot resolve " HOST " (%d)\n", rc);
+        exit(US_STEAM_DNS);
+    }
     int fd = -1;
     for (struct addrinfo *a = list; a; a = a->ai_next) {
         fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -73,7 +81,10 @@ static int dial(void)
         fd = -1;
     }
     freeaddrinfo(list);
-    CHECK(fd >= 0);
+    if (fd < 0) {
+        fputs("steam: cannot connect to " HOST " on TCP 443\n", stderr);
+        exit(US_STEAM_CONNECT);
+    }
     return fd;
 }
 
@@ -337,7 +348,7 @@ static int start_in_session(char *bus_env, void *arg)
         if (!bootstrap && !approved_client(name, bytes, actual)) {
             fprintf(stderr, "steam: unapproved %s (%zu bytes, SHA256 %s). "
                     "A matching Native image is required.\n", name, bytes, actual);
-            return 126;
+            return US_STEAM_VERSION;
         }
         if (!attempt && options->cached)
             puts(bootstrap ? "Steam bootstrap reused from Home, SHA256 OK" :

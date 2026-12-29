@@ -4,6 +4,7 @@
 #ifndef USHERB_NATIVE_WINDOWS_H
 #define USHERB_NATIVE_WINDOWS_H
 #include "desktop_surface.h"
+#include "steam_status.h"
 #include "../desktop.h"
 
 #define APP_WIDTH  (W == 800 ? 640 : DESKTOP_W)
@@ -203,6 +204,29 @@ static int linux_tick(int i)
         w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
+        if (i == NATIVE_STEAM && WIFEXITED(status)) {
+            switch (WEXITSTATUS(status)) {
+            case US_STEAM_OFFLINE:
+                w->status = "Нет адреса сети. Проверьте E1000, NAT и net status.";
+                break;
+            case US_STEAM_DNS:
+                w->status = "DNS недоступен. Проверьте net dns repo.steampowered.com";
+                break;
+            case US_STEAM_CONNECT:
+                w->status = "Нет связи с сервером Steam. Выполните webcheck.";
+                break;
+            case US_STEAM_VERSION:
+                w->status = "Для этой версии Steam нужна новая сборка Usherb.";
+                break;
+            case US_STEAM_HASH:
+                w->status = "SHA-256 не совпадает. Установка Steam остановлена.";
+                break;
+            default:
+                w->status = "Steam завершился с ошибкой. См. журнал bootstrap_log.txt.";
+                break;
+            }
+            return -1;
+        }
         w->status = (i == NATIVE_SVGA || i == NATIVE_GAME) &&
                     WIFEXITED(status) && WEXITSTATUS(status) == 77
                   ? "SVGA3D unavailable. Check VMware 3D settings."

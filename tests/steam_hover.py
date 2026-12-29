@@ -36,6 +36,8 @@ class SteamHover:
         self.step = self.offset = self.routes = self.responses = 0
         self.last = None
         self.until = None
+        self.reason = "awaiting presentation"
+        self.last_state = None
 
     def observe(self, vm, log):
         now = time.monotonic()
@@ -47,19 +49,27 @@ class SteamHover:
         if not matches:
             return False
         x, y1, y2, target, shade, focused, seq = map(int, matches[-1])
+        shown = str(seq).encode() in _SHOWN.findall(log)
+        self.last_state = target, shade, focused, int(shown)
         if not (0 < x < 800 and 0 < y1 < y2 < 600 and y2 - y1 >= 32):
+            self.reason = "invalid field geometry"
             return True
         if self.field is not None and self.field != (x, y1, y2):
+            self.reason = "window moved"
             return True  # Never follow an unexpected window move.
-        if not focused or not seq or seq % 2 or str(seq).encode() not in _SHOWN.findall(log):
+        if not focused or not seq or seq % 2 or not shown:
+            self.reason = "focus" if not focused else "presentation"
             return False
         if self.field is not None:
             if target != self.order[self.step]:
+                self.reason = "pointer routing"
                 return False
             self.routes |= 1 << self.step
             if shade != (0 if target == 3 else target):
+                self.reason = "hover state"
                 return False
             if seq == self.last:
+                self.reason = "unchanged frame"
                 return False
             self.responses |= 1 << self.step
             self.last = seq
@@ -68,6 +78,7 @@ class SteamHover:
                 return True
         self.field = x, y1, y2
         y = (y1, y2, (y1 + y2) // 2)[self.order[self.step] - 1]
+        self.reason = "waiting for pointer feedback"
         self.offset = len(log)
         self.pos = move(vm, self.pos, (240 + x, 96 + y))
         return False
@@ -76,3 +87,6 @@ class SteamHover:
         print("Steam focused mouse targets seen", self.routes.bit_count(),
               "reversible field states presented", self.responses.bit_count(),
               "of", len(self.order))
+        if self.step != len(self.order):
+            print("Steam mouse stopped at step", self.step + 1, self.reason,
+                  "(target, shade, focus, shown)", self.last_state)

@@ -178,6 +178,23 @@ static const unsigned char *native_load(const struct native_node *e, unsigned lo
     return f->size ? NATIVE_BASE + f->cached : (const unsigned char *)"";
 }
 
+/* Every pathname in the read-only Desktop index has one stable slot.
+   32-bit glibc's readdir and stat reject inode numbers over UINT32_MAX.
+   Do not truncate a path hash or use the deduplicated content ID: different
+   names with identical bytes are not hard links, and directories have ID 0. */
+enum { NATIVE_INO_BASE = 0x40000000 };
+_Static_assert(NATIVE_NODES < 0x40000000, "desktop inode window");
+
+unsigned pkg_native_ino(const char *path)
+{
+    const struct native_node *node = native_find(path);
+    return node ? NATIVE_INO_BASE + (unsigned)(node - native_nodes) : 0;
+}
+
+/* As in home_listing_id(), the directory callback is synchronous. */
+static unsigned native_dirent;
+unsigned pkg_native_listing_ino(void) { return native_dirent; }
+
 static void native_list(const char *dir, void (*emit)(const char *, int))
 {
     if (!native_count) return;
@@ -209,6 +226,8 @@ static void native_list(const char *dir, void (*emit)(const char *, int))
         if (!strcmp(path, "/bin") || !strcmp(path, "/usr") ||
             !strcmp(path, "/usr/bin") || !strcmp(path, "/dev") ||
             !strcmp(path, "/proc") || (on_disk && fs_ino(path) > 0)) continue;
+        native_dirent = NATIVE_INO_BASE + i;
         emit(path + n, !native_nodes[i].id);
+        native_dirent = 0;
     }
 }

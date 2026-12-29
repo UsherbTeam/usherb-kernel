@@ -67,6 +67,25 @@ for file in LICENSE COPYING.LIB AUTHORS nls/l_intl.nls; do
     test -s "wine/$file"
     install -m 0644 "wine/$file" result/
 done
+# On this guest the only mappable sub-0x68000000 Win64 interval is
+# [MAP_START, MAP_END). Wine's no-preloader fallback recursively bisects
+# rejected mappings to 64 KiB. Do not spend ~51k syscalls per process on
+# kernel/device/heap ranges. Keep both Wine TEB reservations untouched.
+# Apply to the private build tree BEFORE archiving corresponding sources.
+valve_git -C wine apply - <<'PATCH'
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -882,5 +882,7 @@ static void mmap_init( const struct preload_info *preload_info )
+     if (preload_info) return;
+     /* if we don't have a preloader, try to reserve the space now */
+-    reserve_area( (void *)0x000000010000, (void *)0x000068000000 );
++    /* Usherb x86-64, 2026-12-29: only the 128..180 MiB window in
++     * this range permits fixed reservations (runtime.c native_range). */
++    reserve_area( (void *)0x08000000, (void *)0x0b400000 );
+     reserve_area( (void *)0x00007f000000, (void *)0x00007fff0000 );
+     reserve_area( (void *)0x7ffffe000000, (void *)0x7fffffff0000 );
+PATCH
 cat >result/SOURCE <<EOF
 Components: Valve Wine 11.0 from the Proton 11 gitlink (partial build)
 Linux x86_64: wineserver, wine, ntdll.so
@@ -75,6 +94,7 @@ Wine NLS data and notices included. This is not a full Proton distribution.
 License: GNU LGPL 2.1 or later (see LICENSE, COPYING.LIB and AUTHORS)
 Proton: https://github.com/ValveSoftware/Proton/tree/$proton
 Wine: https://github.com/ValveSoftware/wine/tree/$wine
+Usherb change (2026-12-29): dlls/ntdll/unix/virtual.c, Win64 low reservation bounds.
 Build script: host/valve_wineserver.sh
 EOF
 

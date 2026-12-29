@@ -118,6 +118,9 @@ struct runtime {
 };
 
 #ifdef NATIVE_DESKTOP
+/* Valve Wine's fallback reservation is clipped to this exact interval in
+   host/valve_wineserver.sh. Keep the two target layouts in sync. */
+_Static_assert(MAP_START == 0x08000000 && MAP_END == 0x0b400000, "Win64 reservation");
 #define FAR_ROOTS 255
 #define HIGH (4UL << 30)
 /* Large sparse reservations (including browser JIT arenas) do not

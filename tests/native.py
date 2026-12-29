@@ -71,11 +71,11 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
                 # The guest boots independently of the DHCP exchange.
                 from internet import await_interface
                 if unplugged:
-                    await_interface(vm, "# Interface offline")
+                    await_interface(vm, "# Interface offline", as_user=as_user)
                     vm.qmp("set_link", name="nic0", up=True)
                 # No privileged network command before this point. It would
                 # explicitly retry device initialization and hide the bug.
-                await_interface(vm, "nameserver ")
+                await_interface(vm, "nameserver ", as_user=as_user)
                 if unplugged:
                     print("Cold E1000 link-up acquired DHCP without net status")
             yield vm
@@ -94,6 +94,14 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
                     print("Faulting thread tail", [e[1:] for e in events if e[0] == vm.fault_pid][-60:])
                 print("mmap ENOMEM (pid, requested MiB, low 16 bits)",
                       [(p, opt) for p, nr, status, opt in events if nr == 0x7ff9][-20:])
+                if sys.argv[1:] in (["wine-pe"], ["wine-game"]):
+                    # Only the diagnostic guest records syscalls. The release
+                    # still exercises real console output, exit and controls.
+                    missed = sum(nr == 9 and rc == -12 and option == 0x4022
+                                 for _, nr, rc, option in events)
+                    print("Wine low reservation ENOMEM count", missed)
+                    if missed > 1024 and sys.exc_info()[0] is None:
+                        raise AssertionError("Wine scanned unavailable low address ranges")
                 print("Syscall counts", Counter(events).most_common(10))
                 print("tgkill", [e for e in events if e[1] == 234][-8:])
                 print("Syscall tail (pid, nr, status, option)", [ev for ev in events if ev[0] > 4][-38:])
@@ -654,19 +662,21 @@ def steam_outcome(stages, statuses, log):
     return container, helper, form
 
 
-def steam_table(phase, result):
+def steam_table(phase, result, responses=None):
     path = os.getenv("GITHUB_STEP_SUMMARY")
     if not path:
         return
     with open(path, "a", encoding="utf-8") as output:
         if phase == "install":
             print("### Steam on Usherb\n", file=output)
-            print("The job checks installation and reuse. A successful job alone"
-                  " does not establish a working sign-in screen or gameplay.\n", file=output)
+            print("Installation and a second online boot must display the sign-in form."
+                  " The mouse probe moves over the two empty inputs without clicking."
+                  " Account access and library games are untested.\n", file=output)
             print("| Guest boot | Client under Bubblewrap | Webhelper executed |"
-                  " Stable sign-in form displayed |", file=output)
-            print("|---|---|---|---|", file=output)
+                  " Stable sign-in form displayed | Pointer responses |", file=output)
+            print("|---|---|---|---|---|", file=output)
         cells = ["Confirmed" if passed else "Unconfirmed" for passed in result]
+        cells.append(f"{responses}/5" if responses is not None else "Not measured")
         print("|", phase, "|", " | ".join(cells), "|", file=output)
 
 
@@ -691,6 +701,7 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
     client_started = False
     monitor = HomeProgress(Path("data.raw"), vm) if download else None
     hover = None
+    layout_deadline = None
     while time.monotonic() < deadline:
         if monitor is not None:
             monitor.sample(log)
@@ -722,12 +733,20 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
             # The latter can download a second update before starting CEF.
             client_started = True
             deadline = max(deadline, time.monotonic() + 1200)
+        # The installer can legitimately need 20 minutes for a second
+        # download. Once the actual webhelper owns the visible sign-in
+        # window, stop waiting on the updater timer. Allow three minutes
+        # for rendering instead. A missing form still fails verification.
+        if (download or reconnect) and layout_deadline is None and b"X11 Steam bands" in log:
+            layout_deadline = time.monotonic() + 180
+            deadline = min(deadline, layout_deadline)
         # A guest fault is already a hard failure below. Preserve
         # diagnostics and allow 20 s for cleanup instead of spending
         # the entire update timeout on a terminated helper.
         if (download or reuse) and b"User fault vector=" in log:
             deadline = min(deadline, time.monotonic() + 20)
-        if log.endswith(PROMPT) or ((download or reuse) and b"native exit /usr/bin/steam status=" in log):
+        if log.endswith((PROMPT, b"tester@usherb:~$ ")) or (
+                (download or reuse) and b"native exit /usr/bin/steam status=" in log):
             break
     if download:
         import re
@@ -869,7 +888,7 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
             raise AssertionError("Steam bootstrap did not reach its startup message")
         if b"The futex facility returned an unexpected error code" in log:
             raise AssertionError("i386 glibc aborted a futex wait")
-        return launches, result
+        return launches, result, hover.responses.bit_count() if hover else None
 
 
 def check_valve_libraries():
@@ -1404,17 +1423,24 @@ if __name__ == "__main__":
                              "Valve Wine PE game OK", timeout=140)
                 if "game-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE game teardown")
-            with session(as_user=True) as vm:
-                vm.process.stdin.write(b"/usr/bin/winepetest --play; echo play-rc=$?\n")
-                vm.process.stdin.flush()
-                for key in "LSRRS":
-                    vm.expect(b"Move > ", timeout=100)
-                    vm.process.stdin.write((key + "\n").encode())
+            for option, marker in (("--play", "valve-game-ok"), ("--proton", "proton-game-ok")):
+                with session(as_user=True) as vm:
+                    cmd = f"/usr/bin/winepetest {option}; echo play-rc=$?\n"
+                    vm.process.stdin.write(cmd.encode())
                     vm.process.stdin.flush()
-                result = vm.expect(b"tester@usherb:~$ ", timeout=90).splitlines()
-                if "BEACON RUN WIN 3/3" not in result or "play-rc=0" not in result:
-                    raise AssertionError("Windows game did not complete in the interactive console")
-                (MACHINE.parent / "valve-game-ok").touch()
+                    for turn, key in enumerate("LSRRS", 1):
+                        frame = vm.expect(b"Move > ", timeout=100)
+                        if f"Gate {turn}/5" not in frame:
+                            raise AssertionError(f"Missing PE game turn {turn} via {option}")
+                        vm.process.stdin.write((key + "\n").encode())
+                        vm.process.stdin.flush()
+                    result = vm.expect(b"tester@usherb:~$ ", timeout=90).splitlines()
+                    if "BEACON RUN WIN 3/3" not in result or "play-rc=0" not in result:
+                        raise AssertionError(f"Windows game did not complete via {option}")
+                    if option == "--proton" and not any(
+                            "Valve Proton 11 Session.run_proc Beacon Run exit 74" in line for line in result):
+                        raise AssertionError("Missing completion from the Proton session")
+                    (MACHINE.parent / marker).touch()
         elif sys.argv[1:] == ["hardlinks"]:
             disk = Path.cwd() / "data.raw"
             subprocess.run([sys.executable, ROOT / "host/home_disk.py", disk], check=True)
@@ -1572,6 +1598,11 @@ if __name__ == "__main__":
             size = (800, 600) if sys.argv[1] == "xinput-small" else (1280, 720)
             with session() as vm:
                 run_input(vm, *size)
+            if sys.argv[1] == "xinput":
+                # QEMU's emulated SVGA II width is capped below QHD.
+                # Exercise the actual VMware pointer protocol on std VGA.
+                with session(video="std", vmport=True, as_user=True) as vm:
+                    run_input(vm, 2560, 1440, absolute=True)
         elif sys.argv[1:] == ["xwindow"]:
             from xdesktop import run_xclock
             with session() as vm:
@@ -1617,10 +1648,15 @@ if __name__ == "__main__":
                 print("Steam guest phase", phase, flush=True)
                 started = 0
                 result = [False, False, False]
+                responses = None
                 try:
-                    with session(disk, nat=phase != "offline restart", prefer_kvm=True) as vm:
-                        started, result = observe_steam(vm, download=phase == "install",
-                                                        reuse=phase != "install", reconnect=reconnect, observed=result)
+                    # Match the published instructions: log in to the local
+                    # test account before opening the desktop, even offline.
+                    with session(disk, nat=phase != "offline restart",
+                                 prefer_kvm=True, as_user=True) as vm:
+                        started, result, responses = observe_steam(
+                            vm, download=phase == "install", reuse=phase != "install",
+                            reconnect=reconnect, observed=result)
                 except AssertionError as error:
                     print("Steam", phase, "assertion", error)
                     failures.append(error)
@@ -1629,7 +1665,9 @@ if __name__ == "__main__":
                 # Any failures remain in the final exception group.
                 if phase == "install":
                     retry = result[0]
-                steam_table(phase, result)
+                steam_table(phase, result, responses)
+                if phase != "offline restart" and not result[2]:
+                    failures.append(AssertionError(f"Sign-in form not displayed on {phase}"))
                 home_summary(disk)
                 current = steam_disk_logs(disk)
                 if not started and not any(count > baseline.get(name, 0)
@@ -1641,6 +1679,10 @@ if __name__ == "__main__":
             if failures:
                 raise ExceptionGroup("Valve guest checks", failures)
         elif sys.argv[1:] == ["steam-fetch"]:
+            with session() as vm:
+                out = vm.run("steam-probe --check; echo offline-rc=$?", "offline-rc=201", timeout=45)
+                if "Network offline." not in out or "Valve package SHA256 OK" in out:
+                    raise AssertionError("Steam offline diagnostic was not delivered")
             with session(nat=True) as vm:
                 vm.run("steam-probe --check", "Steam sealed i386 ELF SHA256 OK", timeout=270)
             (MACHINE.parent / "steam-fetch-ok").touch()

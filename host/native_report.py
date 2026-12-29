@@ -37,6 +37,8 @@ def report():
               + ("PASS" if (BUILD / "valve-pe-ok").is_file() else "UNCONFIRMED"),
               "Beacon Run PE64, moves and exit 74      "
               + ("PASS" if (BUILD / "valve-game-ok").is_file() else "UNCONFIRMED"),
+              "Proton 11 session -> Wine -> Beacon Run "
+              + ("PASS" if (BUILD / "proton-game-ok").is_file() else "UNCONFIRMED"),
               "Proton 11 launcher and lock (no game)   "
               + ("PASS" if (BUILD / "proton-launcher-ok").is_file() else "UNCONFIRMED"),
               "Bwrap private PT_INTERP and tamper test "

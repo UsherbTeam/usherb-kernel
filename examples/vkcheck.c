@@ -2,6 +2,7 @@
 /* Exercise the distribution Vulkan loader + ICD without a WSI or an
  * account. A device name alone is not evidence that a command completed. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,12 +182,25 @@ static void draw(VkPhysicalDevice gpu, VkDevice dev, uint32_t family)
 
 int main(void)
 {
+    setenv("VK_LOADER_DEBUG", "error,warn", 0);
     setenv("LP_NUM_THREADS", "1", 1);
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     const unsigned bits = (unsigned)(sizeof(void *) * 8);
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     VkInstance instance;
-    VK_TRY(vkCreateInstance(&info, NULL, &instance));
+    VkResult created = vkCreateInstance(&info, NULL, &instance);
+    if (created != VK_SUCCESS) {
+        fprintf(stderr, "vkcheck: %u-bit vkCreateInstance returned %d\n", bits, (int)created);
+        /* Diagnostic only, after the loader failed. Do not select or load a
+         * fallback to make the actual test pass. The name is from Ubuntu. */
+        void *driver = dlopen("libvulkan_lvp.so", RTLD_NOW | RTLD_LOCAL);
+        if (!driver) fprintf(stderr, "vkcheck: driver dependency failure: %s\n", dlerror());
+        else {
+            fputs("vkcheck: driver loadable by name, check ICD discovery\n", stderr);
+            dlclose(driver);
+        }
+        return 1;
+    }
     VkPhysicalDevice devices[16];
     uint32_t count = 16;
     VK_TRY(vkEnumeratePhysicalDevices(instance, &count, devices));

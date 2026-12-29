@@ -151,6 +151,9 @@ def test(session, runtime_abi):
             if not all(s in result.splitlines() for s in (
                     "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
                     "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
+                    "Vulkan 64-bit CPU render pass and 1024 pixels OK",
+                    "Vulkan 32-bit CPU render pass and 1024 pixels OK",
+                    "SteamRT Vulkan 64-bit spawn 0 wait 0", "SteamRT Vulkan 32-bit spawn 0 wait 0",
                     "SteamRT 25 MiB dlopen, alias and private BSS OK",
                     "SteamRT private XDG runtime directory OK",
                     "SteamRT two independent 25 MiB IPC channels OK",

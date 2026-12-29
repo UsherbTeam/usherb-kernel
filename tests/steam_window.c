@@ -22,7 +22,15 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECK(ok) do { if (!(ok)) _exit(__LINE__); } while (0)
+/* wait status is only eight bits. A failing check on line 256 must
+ * never look like success. Report only the compiled-in file and line. */
+#define LINE_STR_(n) #n
+#define LINE_STR(n) LINE_STR_(n)
+#define CHECK(ok) do { if (!(ok)) { \
+    static const char what[] = "SteamRT check failed " __FILE__ " line " LINE_STR(__LINE__) "\n"; \
+    if (write(2, what, sizeof what - 1) < 0) _exit(1); \
+    _exit(1 + ((__LINE__ - 1) % 255)); \
+} } while (0)
 
 /* Use the version available with both the Runtime and provider libc. */
 extern void *open_lib(const char *, int);
@@ -160,6 +168,31 @@ static void helpers(void)
     CHECK(write(1, ok, sizeof ok - 1) > 0);
 }
 
+/* Test the actual ICD selection produced by pressure-vessel. Inherit
+ * its library and manifest paths without forcing a provider driver. */
+static void graphics(void)
+{
+    char *program[] = {"/run/host/usr/bin/vkcheck", "/run/host/usr/bin/vkcheck32"};
+    int complete = 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        char *args[] = { program[i], NULL };
+        pid_t pid;
+        int status = -1;
+        int error = posix_spawn(&pid, program[i], NULL, NULL, args, environ);
+        if (!error) {
+            pid_t done;
+            do done = waitpid(pid, &status, 0); while (done < 0 && errno == EINTR);
+            if (done != pid) error = errno;
+        }
+        char report[100];
+        int n = snprintf(report, sizeof report, "SteamRT Vulkan %u-bit spawn %d wait %d\n",
+                         i ? 32u : 64u, error, status);
+        CHECK(n > 0 && (size_t)n < sizeof report && write(1, report, n) == n);
+        if (error || status) complete = 0;
+    }
+    CHECK(complete);
+}
+
 #include "browser_sandbox.inc"
 #include "browser_profile.inc"
 #include "browser_channels.inc"
@@ -240,5 +273,6 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(access("/run/user/0", F_OK) == -1);
     static const char ok[] = "SteamRT private XDG runtime directory OK\n";
     CHECK(write(1, ok, sizeof ok - 1) > 0);
+    graphics();
     _exit(0);
 }

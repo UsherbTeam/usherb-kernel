@@ -2,6 +2,9 @@
 /* Built twice (PIE and ET_EXEC) against Ubuntu's i386 glibc. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/statfs.h>
@@ -13,6 +16,36 @@
 #include <unistd.h>
 
 _Static_assert(sizeof(void *) == 4, "expected i386 pointers");
+
+/* Use unredirected, narrow glibc interfaces like legacy i386 loaders.
+   Compare the very same entries against their 64-bit stat records. */
+static int manifests(void)
+{
+    DIR *dir = opendir("/usr/share/vulkan/icd.d");
+    if (!dir) return 0;
+    int seen = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) seen = 0;
+            break;
+        }
+        if (strncmp(entry->d_name, "lvp_icd", 7)) continue;
+        struct stat st;
+        struct stat64 wide;
+        if (!entry->d_ino ||
+            fstatat(dirfd(dir), entry->d_name, &st, 0) ||
+            fstatat64(dirfd(dir), entry->d_name, &wide, 0) ||
+            !S_ISREG(st.st_mode) || entry->d_ino != st.st_ino ||
+            st.st_ino != wide.st_ino || st.st_size <= 0) {
+            seen = 0;
+            break;
+        }
+        seen = 1;
+    }
+    return !closedir(dir) && seen;
+}
 
 int main(int argc, char **argv)
 {
@@ -42,6 +75,8 @@ int main(int argc, char **argv)
     if (mmap(NULL, 4096, PROT_READ, MAP_SHARED, pool, 0) != MAP_FAILED ||
         errno != ENOMEM || close(pool)) return 13;
     for (unsigned i = 0; i < 64; ++i) if (munmap(view[i], 4096)) return 14;
+    if (!manifests()) return 15;
+    puts("i386 readdir and stat Vulkan ICD inode OK");
     printf("i386 application RAM %llu MiB\n", total >> 20);
     puts("elf32dynamic OK");
     /* An i386 installer must be able to see the full free space on Home.

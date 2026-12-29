@@ -121,14 +121,16 @@ static void display(const char *data, size_t n)
 int main(int argc, char **args)
 {
     int trace = argc == 2 && !strcmp(args[1], "--trace");
-    int play = argc == 2 && !strcmp(args[1], "--play");
+    int proton = argc == 2 && !strcmp(args[1], "--proton");
+    int play = proton || (argc == 2 && !strcmp(args[1], "--play"));
     int test = argc == 2 && !strcmp(args[1], "--game-test");
     int game = play || test;
     if (argc != 1 && !trace && !game) {
-        fputs("usage: winepetest [--trace | --play | --game-test]\n", stderr);
+        fputs("usage: winepetest [--trace | --play | --proton | --game-test]\n", stderr);
         return 2;
     }
-    char prefix[] = DESKTOP_TMP "/wine-pe-XXXXXX";
+    char scratch[] = DESKTOP_TMP "/wine-pe-XXXXXX";
+    char prefix[sizeof scratch + 4];
     char variable[sizeof prefix + sizeof "WINEPREFIX="];
     char inpath[sizeof prefix + 8], outpath[sizeof prefix + 8];
     int input = -1, output[2] = {-1, -1}, status = 0, rc = 1;
@@ -139,14 +141,19 @@ int main(int argc, char **args)
     int console = syscall(USHERB_PRIVATE_TMP) != 0;
     if (console && (errno != EPERM || !play || !isatty(STDIN_FILENO))) return 1;
     if (play && !console) {
-        fputs("Run winepetest --play directly from your user console.\n", stderr);
+        fputs("Start the game directly from your user console.\n", stderr);
         return 1;
     }
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("Wine PE subreaper");
         return 1;
     }
-    if (!mkdtemp(prefix)) return 1;
+    if (!mkdtemp(scratch)) return 1;
+    snprintf(prefix, sizeof prefix, "%s%s", scratch, proton ? "/pfx" : "");
+    if (proton && mkdir(prefix, 0700)) {
+        rmdir(scratch);
+        return 1;
+    }
     if (lstat(prefix, &st) || !S_ISDIR(st.st_mode) || st.st_uid != DESKTOP_UID ||
         (st.st_mode & 0077)) goto done;
     if (game) {
@@ -193,8 +200,19 @@ int main(int argc, char **args)
             perror("Wine PE prefix");
             _exit(125);
         }
-        execve(LOADER, argv, env);
-        perror(LOADER);
+        if (proton) {
+            /* Only the fixed, local Beacon Run program is selectable. The
+               unmodified Proton module sets up the existing prefix session. */
+            char *const launcher[] = {
+                "/usr/bin/python3.12", "-I", "-B", "-S",
+                "/usr/share/usherb/proton_check.py", "--beacon-child", NULL
+            };
+            execve(launcher[0], launcher, env);
+            perror(launcher[0]);
+        } else {
+            execve(LOADER, argv, env);
+            perror(LOADER);
+        }
         _exit(126);
     }
     if (!game) close(output[1]);
@@ -280,5 +298,16 @@ done:
         return 1;
     }
     cleanup(prefix);
+    if (proton && lstat(prefix, &st) < 0 && errno == ENOENT) {
+        int base = open(scratch, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (base >= 0) {
+            unlinkat(base, "pfx.lock", 0);
+            close(base);
+        }
+        if (rmdir(scratch) && errno != ENOENT) {
+            perror("Proton test directory cleanup");
+            return 1;
+        }
+    }
     return rc;
 }

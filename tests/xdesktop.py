@@ -49,8 +49,9 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     return data, base, wait
 
 
-def run_input(vm, width, height):
-    """Drive the PS/2 devices. No keystrokes go to Steam or its sign-in UI."""
+def run_input(vm, width, height, *, absolute=False):
+    """Drive the isolated X11 target through PS/2 or VMMouse, never Steam."""
+    from ushell2 import absolute_axes
     data, _, wait = launch(vm, 5, width, height, input_test=True)
     cw, ch = (640, 480) if width == 800 else (800, 600)
     left, top = (width - cw) // 2, (height - ch) // 2 + 36
@@ -69,6 +70,13 @@ def run_input(vm, width, height):
         raise AssertionError(f"Unexpected X11 transport flags {shared}/{wire}")
     print("X11 framebuffer transfer", "MIT-SHM" if shared else "GetImage", flush=True)
     mx, my = width - 80, height - 60
+    axes = []
+    if absolute:
+        if not any(m["current"] and m["absolute"] for m in vm.qmp("query-mice")):
+            raise AssertionError("VMMouse is not active in the X11 desktop")
+        axes = absolute_axes(x, y, width, height)
+        vm.qmp("input-send-event", events=axes)
+        mx, my = x, y
     while (mx, my) != (x, y):
         dx = max(-94, min(94, x - mx))
         dy = max(-94, min(94, y - my))
@@ -82,7 +90,7 @@ def run_input(vm, width, height):
          pixel(f, x + 1, y + 2, width) == 0xffffff)
     def click():
         for down in (True, False):
-            vm.qmp("input-send-event", events=[
+            vm.qmp("input-send-event", events=axes + [
                 {"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(.15)
     click()
@@ -106,7 +114,8 @@ def run_input(vm, width, height):
          pixel(f, x - 10, y, width) != 0x269151, 40)
     if shared and b"X11 wire frame ready" in data:
         raise AssertionError("MIT-SHM stopped working during the redraw")
-    print(f"X11 {width}x{height} PS/2 input, focus, recovery and desktop redraw OK", flush=True)
+    device = "VMMouse" if absolute else "PS/2"
+    print(f"X11 {width}x{height} {device} input, focus, recovery and desktop redraw OK", flush=True)
 
 
 def run_xclock(vm):

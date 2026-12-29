@@ -17,6 +17,8 @@ void pkg_native_space(unsigned long *blocks, unsigned long *files);
 int pkg_approved_interpreter(unsigned elf_class, const unsigned char digest[32]);
 int pkg_approved_tool(const char *tool, const unsigned char digest[32]);
 int pkg_approved_elf(unsigned elf_class, const unsigned char digest[32]);
+unsigned pkg_native_ino(const char *path);
+unsigned pkg_native_listing_ino(void);
 void pkg_desktop_list(void);
 #endif
 int pkg_installed(const char *name);

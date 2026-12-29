@@ -2081,6 +2081,10 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
     s.blocks = (type == PACKAGE_NODE || type == SHM_NODE) ? (s.size + 511) / 512 : (s.size ? 2 : 0);
 #ifdef NATIVE_DESKTOP
     struct proc_view view;
+    if (s.dev == 4 && (type == PACKAGE_NODE || type == DIR_NODE)) {
+        unsigned ino = pkg_native_ino(p);
+        if (ino) s.ino = ino;
+    }
     if (desktop_tree(p) && home_path(p)) s.uid = s.gid = DESKTOP_UID;
     else if (proc_lookup(p, &view)) {
         s.uid = s.gid = process_uid_at(view.leader);
@@ -2320,6 +2324,8 @@ static void emit_entry(const char *name, int is_dir)
     if (listing.in_dev && EQ(name, "pts")) ino = file_id(PTS_DIR);
     if (listing_fifo) ino = listing_fifo->ino;
     if (listing_link) ino = listing_link->ino;
+    unsigned native_ino = pkg_native_listing_ino();
+    if (native_ino) ino = native_ino;
     if (home_listing_id()) ino = home_listing_id();
     if (sysfs_listing) ino = sysfs_listing;
 #endif

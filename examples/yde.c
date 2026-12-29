@@ -1034,6 +1034,12 @@ static void draw_linux(int i, int focused)
     if (u2) u2_app_icon(x+15, y+8, 20, MENU_LINUX, LOCAL_APPS+i, focused);
     else letter(x+16, y+8, 0xf2d2, focused ? ACCENT : MUTED, 0);
     utf(x+44, y+8, linux_names[i], 32, focused ? TEXT : MUTED, 1);
+#ifdef NATIVE_DESKTOP
+    /* Keep this warning in the shell decoration, outside Valve's pixels. */
+    if (i == NATIVE_STEAM)
+        utf(x+118, y+8, "Тест. Не вводите пароль и не сканируйте QR", (w->w-188)/CELL,
+            focused ? 0xf0c685 : MUTED, 0);
+#endif
     box(x+w->w-62, y+17, 12, 3, 0, focused ? TEXT : MUTED, 255);
     box(x+w->w-28, y+12, 12, 12, 6, focused ? 0xff6b81 : 0x4a4d5e, 255);
     box(x, y+TITLE, w->w, 1, 0, edge, 255);

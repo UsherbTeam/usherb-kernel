@@ -106,7 +106,7 @@ $(QT_CLIENTS): build/%: examples/%.cpp examples/qtwindow.cpp examples/qtwindow.h
 build/wlrun: examples/wlrun.c examples/desktop_surface.h Makefile | build
 	$(CC) -std=gnu11 -Os -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $< -o $@
 
-build/yde: desktop.h vmmouse.h examples/desktop_surface.h examples/native_windows.h examples/ushell2.h examples/ushell2_wall.h examples/ushell2_icons.h examples/ushell2_launcher.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
+build/yde: desktop.h vmmouse.h examples/desktop_surface.h examples/native_windows.h examples/steam_status.h examples/ushell2.h examples/ushell2_wall.h examples/ushell2_icons.h examples/ushell2_launcher.h examples/linuxapps.h online.h examples/yde.c examples/yde_gfx.h examples/yde_font.h Makefile | build
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none $(CPPFLAGS) examples/yde.c -o $@ -lpng16 -lz
 
 build/packages.tar: build/yde examples/ushell2.png host/desktop_icons.py host/panel_icons.py host/extra_icons.py \
