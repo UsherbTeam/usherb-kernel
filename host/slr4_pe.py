@@ -32,6 +32,17 @@ def add_probe(volume):
     for name in ("proton", "filelock.py", "LICENSE", "LICENSE.proton", "ORIGIN",
                  "files/bin/wineserver", "files/share/default_pfx/drive_c/windows/system32/README"):
         files[probe + name] = files[normal + name]
+    # pv-adverb can select a graphics provider's zlib outside the default
+    # search path. The probe clears its inherited environment. Keep only
+    # the packaged Python dependencies together, never a foreign libc,
+    # a loader, a Home path or an ambient LD_LIBRARY_PATH.
+    for name in ("libz.so.1", "libexpat.so.1", "libffi.so.8", "libuuid.so.1",
+                 "libbz2.so.1.0", "liblzma.so.5", "libcrypto.so.3"):
+        origin = "/lib/x86_64-linux-gnu/" + name
+        if origin in files:
+            files[probe + "python-libs/" + name] = files[origin]
+        elif name == "libz.so.1":
+            raise ValueError("The diagnostic Python is missing its packaged zlib")
     # The original production helper opens /usr/lib/wine. Inside Valve's
     # pivot that path belongs to the runtime. Use a separate fixed adapter.
     volume.add(BUILD / "slr4-proton", probe + "files/bin/wine")

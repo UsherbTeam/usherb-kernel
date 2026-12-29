@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import os
 import re
+import shutil
 import subprocess as sp
 import sys
 
@@ -30,6 +31,13 @@ def main(build, tests):
             env["SVGA_FORCE_SWTNL"] = "1"
         p = sp.run(args, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=30)
         print(f"Testing {exe.name} {mode} exited {p.returncode}\n{p.stdout}", flush=True)
+        if p.returncode < 0 and shutil.which("gdb"):
+            # Only replay the failing synthetic test in its exact process
+            # environment. No attach, core dumps, external symbols or locals.
+            sp.run(["gdb", "-q", "-nx", "-batch",
+                    "-iex", "set auto-load off", "-iex", "set debuginfod enabled off",
+                    "-ex", "set print frame-arguments none", "-ex", "run",
+                    "-ex", "bt 25", "--args", *args], env=env, timeout=60)
         if p.returncode != rc or marker not in p.stdout:
             raise RuntimeError(f"Expected {rc} and {marker!r}")
         if any(s in p.stdout.lower() for s in ("llvmpipe", "softpipe", "swrast",

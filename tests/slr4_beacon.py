@@ -29,6 +29,7 @@ def inside():
             and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
             and os.readlink("/proc/self/exe") == PYTHON and Path(__file__) == DIST / "beacon.py"
             and os.getenv("HOME") == str(GAMES), "SLR4 Python pivot")
+    require(os.getenv("LD_LIBRARY_PATH") == str(DIST / "python-libs"), "SLR4 library path")
     for path in ("/home/steam", "/home/guest", "/run/host/home/steam", "/run/host/home/guest"):
         require(not os.access(path, os.F_OK), "Unexpected client or desktop profile")
     for key in ("SteamAppId", "STEAM_COMPAT_APP_ID", "STEAM_COMPAT_CLIENT_INSTALL_PATH",
@@ -84,6 +85,7 @@ def probe():
     for path in (compat, prefix, cwd, cwd / "windows", cwd / "windows/system32"):
         path.mkdir(mode=0o700)
     env = dict(HOME=str(GAMES), TMPDIR="/tmp", PATH="/usr/bin:/bin",
+               LD_LIBRARY_PATH=str(DIST / "python-libs"),
                STEAM_COMPAT_DATA_PATH=str(compat), WINEPREFIX=str(prefix),
                LC_ALL="C.UTF-8", HOST_LC_ALL="C.UTF-8",
                WINEARCH="win64", WINESERVER=SERVER, WINEDEBUG="-all,err+all")

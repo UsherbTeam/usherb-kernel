@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include "../desktop.h"
 
@@ -31,6 +32,19 @@ static int isolated(void)
            !access(GAME_HOME, X_OK) && getenv("HOME") && !strcmp(getenv("HOME"), GAME_HOME) &&
            !getenv("SteamAppId") && !getenv("STEAM_COMPAT_APP_ID");
 }
+
+#ifdef __x86_64__
+static int storage(const char *phase)
+{
+    struct statfs fs;
+    CHECK(!statfs(GAME_HOME, &fs) && fs.f_type == 0x55534842 &&
+          fs.f_bsize == 131072 && fs.f_files == 61440 && fs.f_blocks == 64512 &&
+          fs.f_bavail <= fs.f_blocks && fs.f_ffree <= fs.f_files);
+    printf("SLR4 M4 %s free blocks %llu inodes %llu\n", phase,
+           (unsigned long long)fs.f_bavail, (unsigned long long)fs.f_ffree);
+    return 0;
+}
+#endif
 
 #ifdef SLR4_SUPERVISOR
 #include "slr4_display.h"
@@ -61,9 +75,21 @@ int main(int argc, char **argv)
           !setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1) &&
           !setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) &&
           !setenv("LP_NUM_THREADS", "1", 1) && !setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1));
-    CHECK(isolated());
+    CHECK(isolated() && !storage("source"));
     puts("SLR4 private game profile OK");
     if (graphics) return slr4_display(RUNTIME "/run", ABI64);
+    /* Valve's flatpak_run_add_x11_args adds --tmpfs /tmp/.X11-unix
+     * even without DISPLAY. Supply the mountpoint in our private /tmp
+     * without opening a socket or accepting a pre-existing directory. */
+    struct stat visible, backing, mountpoint;
+    CHECK(!lstat("/tmp", &visible) && !lstat(GAME_TMP, &backing) &&
+          S_ISDIR(visible.st_mode) && S_ISDIR(backing.st_mode) &&
+          visible.st_dev == backing.st_dev && visible.st_ino == backing.st_ino &&
+          visible.st_uid == DESKTOP_UID && !(visible.st_mode & 0077) &&
+          !mkdir("/tmp/.X11-unix", 0700) && !lstat(GAME_TMP "/.X11-unix", &mountpoint) &&
+          S_ISDIR(mountpoint.st_mode) && mountpoint.st_uid == DESKTOP_UID &&
+          (mountpoint.st_mode & 07777) == 0700);
+    puts("SLR4 private headless X11 mountpoint OK");
     execl(RUNTIME "/run", RUNTIME "/run", "--", ABI64, "--inside", (char *)NULL);
     perror("SLR4 run");
     return 126;
@@ -152,6 +178,8 @@ int main(int argc, char **argv)
     CHECK(isolated() && !platform() && !graphics_abi());
     puts("Steam Linux Runtime 4 " ARCH " ABI OK");
 #ifdef __x86_64__
+    CHECK(!storage("pivot"));
+    if (!graphics) CHECK(!getenv("DISPLAY") && !getenv("XAUTHORITY") && !getenv("WAYLAND_DISPLAY"));
     CHECK(!child(ABI32, "--inside"));
     const char *option = graphics ? "--x11" : NULL;
     int failures = child(GUEST "vkcheck", option);
@@ -162,6 +190,7 @@ int main(int argc, char **argv)
 #ifdef USHERB_SLR4_PE
     CHECK(!child("/run/host/usr/lib/usherb/slr4-proton11/files/bin/wine", "--probe"));
 #endif
+    CHECK(!storage("done"));
 #endif
     return 0;
 }

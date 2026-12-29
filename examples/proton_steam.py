@@ -18,6 +18,7 @@ import time
 # co-installed helper from the immutable volume, never from a game.
 sys.path.insert(0, "/usr/share/usherb")
 import game_bundle
+import steam_library
 sys.path.pop(0)
 
 UID = 1000
@@ -532,6 +533,10 @@ def main(argv):
         if app != "0":
             os.environ["SteamAppId"] = app
         return launch(verb, Path(program), argv[4:])
+    if argv == ["--list"]:
+        for line in steam_library.catalog(HOME, UID):
+            print(line)
+        return 0
     if argv == ["--sample"]:
         return offer("0", read_regular(WINDOWS / "gdi.exe", 16 << 20))
     if len(argv) == 3 and argv[0] == "--local":

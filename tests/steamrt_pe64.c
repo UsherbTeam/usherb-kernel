@@ -146,6 +146,7 @@ static int inside(void)
     CHECK(readlink("/proc/self/exe", exe, sizeof exe - 1) > 0 &&
           !strcmp(exe, "/run/host" TEST) &&
           !access(FROM_HOST "/libexec/steam-runtime-tools-0/pv-adverb", R_OK));
+    CHECK(!getenv("DISPLAY") && !getenv("XAUTHORITY") && !getenv("WAYLAND_DISPLAY"));
     puts("SteamRT PE64 pressure-vessel pivot OK");
     CHECK(installed());
     puts("SteamRT PE64 compatibilitytools.d and toolmanifest OK");
@@ -206,6 +207,19 @@ int main(int argc, char **argv)
           !setenv("XDG_DATA_HOME", STEAM_HOME "/.local/share", 1) &&
           !setenv("PRESSURE_VESSEL_GENERATE_LOCALES", "0", 1) &&
           !setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1));
+    /* pressure-vessel/flatpak-run-x11.c adds --tmpfs /tmp/.X11-unix
+     * even with DISPLAY unset. The guest does not allow bwrap to create
+     * mountpoints in a shared /tmp. Prepare only a new private directory
+     * before entering the namespace. Never adopt an existing entry. */
+    struct stat visible, backing, mountpoint;
+    CHECK(!lstat("/tmp", &visible) && !lstat(STEAM_TMP, &backing) &&
+          S_ISDIR(visible.st_mode) && S_ISDIR(backing.st_mode) &&
+          visible.st_dev == backing.st_dev && visible.st_ino == backing.st_ino &&
+          visible.st_uid == DESKTOP_UID && !(visible.st_mode & 0077) &&
+          !mkdir("/tmp/.X11-unix", 0700) && !lstat(STEAM_TMP "/.X11-unix", &mountpoint) &&
+          S_ISDIR(mountpoint.st_mode) && mountpoint.st_uid == DESKTOP_UID &&
+          (mountpoint.st_mode & 07777) == 0700);
+    puts("SteamRT PE64 private headless X11 mountpoint OK");
     char *install[] = {TOOL "/proton", "--install", NULL};
     CHECK(!run(install, 0, "Usherb PE64 descriptor installed. Restart Steam to rescan custom tools.\n"));
     puts("SteamRT PE64 descriptor installation OK");

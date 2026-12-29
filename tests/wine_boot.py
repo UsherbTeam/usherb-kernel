@@ -59,7 +59,7 @@ def environment(scratch, boot):
                LD_LIBRARY_PATH=":".join(str(root / UNIX) for root in roots),
                WINEPATH=";".join(nt(root / WINDOWS) for root in roots),
                WINEDEBUG="-all,err+all,trace+loaddll,trace+wineboot")
-    return env
+    return proton
 
 
 def wait_server(env, identity):
@@ -74,6 +74,48 @@ def wait_server(env, identity):
                 return
         require(time.monotonic() < deadline, "Wine descendants still present")
         time.sleep(0.02)
+
+
+def check_helper(scratch):
+    """Run Session.run, its preloader, Valve steam.exe and one fixed child.
+
+    No SteamAppId, account, Steam client data, launch arguments from outside
+    the test, or third-party game. The prefix contains no writable DLLs.
+    """
+    prefix = scratch / "pfx"
+    system32 = prefix / "drive_c/windows/system32"
+    system32.mkdir(mode=0o700, parents=True)
+    devices = prefix / "dosdevices"
+    devices.mkdir(mode=0o700)
+    (devices / "c:").symlink_to("../drive_c")
+    for src, name in ((BOOT / WINDOWS / "steam.exe", "steam.exe"),
+                      (BASE / "apps/child.exe", "child.exe")):
+        with src.open("rb") as source, (system32 / name).open("xb") as target:
+            shutil.copyfileobj(source, target)
+    identity = prefix.lstat()
+    proton = environment(scratch, True)
+    env = proton.g_session.env
+    env.update(WINEBOOTSTRAPMODE="1",
+               WINEDEBUG="-all,err+all,trace+loaddll,trace+steam,trace+process")
+    # Use the private distribution tree instead of modifying the system
+    # layout or invoking the customer's client. Preserve Session.run itself.
+    proton.g_proton.lib_dir = str(BOOT.parent) + "/"
+    require("SteamGameId" not in env and "SteamAppId" not in env, "Expected offline test")
+    old_cwd, argv = os.getcwd(), sys.argv
+    try:
+        os.chdir(prefix / "drive_c")
+        sys.argv = [str(PROTON / "proton"), "waitforexitandrun",
+                    r"C:\windows\system32\child.exe", "board one", "", "Маяк"]
+        wait_server(env, identity)
+        rc = proton.g_session.run()
+        print("Valve Proton Session.run child status", rc, flush=True)
+        wait_server(env, identity)
+    finally:
+        sys.argv = argv
+        os.chdir(old_cwd)
+    result = prefix / "drive_c/child-result.dat"
+    require(rc == 80 and result.read_bytes() == b"Proton PE64 child and Unicode arguments OK\n",
+            "The original Valve helper did not complete the Win32 child")
 
 
 def check(scratch, boot):
@@ -101,7 +143,7 @@ def check(scratch, boot):
         message = b"Wine MSVCRT Unicode argv OK\r\n"
     require(not any((BASE / "apps").glob("*.dll")) and not any(system32.glob("*.dll")),
             "Expected a DLL-free application directory and system32")
-    env = environment(scratch, boot)
+    env = environment(scratch, boot).g_session.env
     # This is the explicit ELF preloader + loader invocation used by
     # Session.run, with just our own approved PE in place of steam.exe.
     with (scratch / "stdout").open("x+b", buffering=0) as capture:
@@ -130,7 +172,7 @@ def check(scratch, boot):
 
 
 def main():
-    require(sys.argv[1:] in (["--preloader"], ["--prefix"]), "Expected one test mode")
+    require(sys.argv[1:] in (["--preloader"], ["--prefix"], ["--helper"]), "Expected one test mode")
     require(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1000 and
             TMP.samefile("/tmp") and HOME.is_dir() and not os.path.lexists("/home/steam") and
             not os.path.lexists("/home/guest"), "Expected the private game profile")
@@ -142,7 +184,10 @@ def main():
     require(stat.S_ISDIR(before.st_mode) and before.st_uid == 1000 and not before.st_mode & 0o077,
             "Unexpected scratch directory")
     try:
-        check(scratch, boot)
+        if sys.argv[1] == "--helper":
+            check_helper(scratch)
+        else:
+            check(scratch, boot)
         # Work only beneath the original parent, after Wine has stopped.
         # The prefix can contain drive symlinks. Never descend into them.
         parent = os.open(TMP, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -156,7 +201,8 @@ def main():
     except Exception:
         print(f"Retaining test prefix {scratch}", file=sys.stderr)
         raise
-    print("Valve Wine minimal wineboot prefix OK" if boot else "Valve Wine preloader PE64 OK")
+    print("Valve Proton Session.run steam.exe PE64 child OK" if sys.argv[1] == "--helper" else
+          "Valve Wine minimal wineboot prefix OK" if boot else "Valve Wine preloader PE64 OK")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ fi
 # No GLX, Vulkan, X server, software pipe or software fallback.
 python3 meson/meson.py setup out mesa --wrap-mode=nofallback \
     -Dbuildtype=plain -Doptimization=1 -Ddebug=false -Db_ndebug=true \
-    -Dplatforms= -Degl=enabled -Degl-native-platform=surfaceless \
+    -Dc_args=-g1 -Dcpp_args=-g1 -Dplatforms= -Degl=enabled -Degl-native-platform=surfaceless \
     -Dglx=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=enabled \
     -Dopengl=true -Dglvnd=enabled -Dglvnd-vendor-name=usherb_svga \
     -Dgallium-drivers=svga -Dgallium-va=disabled -Dvulkan-drivers= \
@@ -73,9 +73,10 @@ fi
 mkdir guest
 install -m 755 out/src/egl/libEGL_usherb_svga.so.0.0.0 guest/libEGL_usherb_svga.so.0
 install -m 755 out/src/gallium/targets/dri/libgallium-usherb-26.0.0.so guest/
+strip --strip-debug guest/*.so*
 readelf -Wd guest/libEGL_usherb_svga.so.0 | grep 'NEEDED.*libgallium-usherb-26.0.0.so'
 compile_clients() {
-    local -a opts=(-O2 -std=gnu11 -Wall -Wextra -Werror "$root/tests/mesa_es2.c" -lEGL -lm)
+    local -a opts=(-O2 -fno-pie -no-pie -std=gnu11 -Wall -Wextra -Werror "$root/tests/mesa_es2.c" -lEGL -lm)
     gcc "${opts[@]}" "$@" -lGLESv2 -o mesa-svga-check
     gcc "${opts[@]}" "$@" -DUS_DESKTOP_GL -lOpenGL -o mesa-svga-gl
 }

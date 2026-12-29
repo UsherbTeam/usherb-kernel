@@ -138,17 +138,33 @@ PATCH
     fi
 fi
 
+if [[ $boot == prefix ]]; then
+    # Build the official Proton helper with the matching Wine headers,
+    # import libraries and makedep rules. Leave the Valve sources unchanged.
+    mkdir wine/programs/steam
+    for name in steam.c Makefile.in; do
+        valve_git -C Proton show "$proton:steam_helper/$name" >"wine/programs/steam/$name"
+        test "$(valve_git -C Proton rev-parse "$proton:steam_helper/$name")" = \
+             "$(valve_git -C Proton hash-object --stdin <"wine/programs/steam/$name")"
+    done
+    grep -qxF 'WINE_CONFIG_MAKEFILE(programs/start)' wine/configure.ac
+    sed -i '/^WINE_CONFIG_MAKEFILE(programs\/start)$/a WINE_CONFIG_MAKEFILE(programs/steam)' wine/configure.ac
+    grep -qxF 'WINE_CONFIG_MAKEFILE(programs/steam)' wine/configure.ac
+    printf 'Valve Proton steam_helper from commit %s (unmodified).\n' "$proton" >>result/SOURCE
+    echo 'Usherb change (2026-12-29): configure.ac registers programs/steam for Win64.' >>result/SOURCE
+fi
+
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
-cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py} source/host/
+cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py,wine_pe_deps.py} source/host/
 cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_folder.c,wine_3d.c,valve_wine_gdi.c,proton_tool.py} source/tests/
-cp "$here/tests/"{game_bundle.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c} source/tests/
+cp "$here/tests/"{game_bundle.py,steam_library.py,beacon_wire.h,beacon_win32.h,beacon_svga.h,beacon_svga.c} source/tests/
 cp "$here/fb3d.h" source/
-cp "$here/examples/"{proton_entry.c,proton_steam.py,game_bundle.py,proton_check.py,x_authority.h,play_tool.h} source/examples/
+cp "$here/examples/"{proton_entry.c,proton_steam.py,game_bundle.py,steam_library.py,proton_check.py,x_authority.h,play_tool.h} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 if [[ $boot != 0 ]]; then
-    cp "$here/tests/"{valve_wine_boot.c,wine_boot.py,wine_prefix.c,wine_prefix.inf} source/tests/
+    cp "$here/tests/"{valve_wine_boot.c,wine_boot.py,wine_prefix.c,wine_prefix.inf,wine_child.c} source/tests/
 fi
 cp "$here/desktop.h" source/
 cp result/SOURCE source/
@@ -209,7 +225,7 @@ if [[ $boot == prefix ]]; then
            comdlg32 cabinet wintrust crypt32 cryptsp bcrypt wininet mpr ws2_32
            dnsapi iphlpapi nsi dhcpcsvc secur32 netapi32 netutils)
     boot_unix=(ws2_32 dnsapi netapi32 bcrypt crypt32 secur32)
-    boot_programs=(wineboot services rundll32)
+    boot_programs=(wineboot services rundll32 steam)
     for name in "${boot_unix[@]}"; do
         targets+=("dlls/$name/$name.so")
         extra+=("$name.so")
@@ -297,10 +313,16 @@ if [[ $boot == prefix ]]; then
     install -m 0644 "$here/tests/wine_prefix.inf" ../result/wine.inf
     x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
         -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
+        "$here/tests/wine_child.c" -lkernel32 -o ../result/child.exe
+    x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
+        -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
         "$here/tests/wine_prefix.c" -ladvapi32 -o ../result/prefix.exe
     x86_64-w64-mingw32-objdump -p ../result/prefix.exe > ../prefix.imports
     test "$(awk '/DLL Name:/ {print toupper($3)}' ../prefix.imports | sort -u)" = \
         $'ADVAPI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL'
+fi
+if [[ $boot == prefix ]]; then
+    python3 -I -B "$here/host/wine_pe_deps.py"
 fi
 for module in ../result/*.dll ../result/*.exe; do
     x86_64-w64-mingw32-objdump -f "$module" | grep -q 'file format pei-x86-64'
@@ -344,4 +366,5 @@ if [[ $boot == prefix ]]; then
 fi
 install -m 0644 ../source.tar.gz "$sources"
 cd "$here"
+python3 -I -B tests/steam_library.py
 python3 -B tests/proton_tool.py

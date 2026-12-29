@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Close direct PE imports using only the already verified Wine source tree.
+
+Run in the configured tree. Do not fetch runtime files from DLL sites or use
+the host's Wine. Only copy PE modules into the private diagnostic directory.
+"""
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+
+
+def imports(path):
+    report = sp.check_output(["x86_64-w64-mingw32-objdump", "-p", str(path)])
+    for raw in re.findall(rb"^\s*DLL Name:\s*(\S+)", report, re.M | re.I):
+        name = raw.decode("ascii").lower()
+        if name.startswith(("api-ms-", "ext-ms-")):
+            continue  # apisetschema.dll redirects virtual contracts
+        if not re.fullmatch(r"[a-z0-9_][a-z0-9_.-]*\.dll", name):
+            raise ValueError(f"Unexpected Wine import in {path.name}: {name!r}")
+        yield name
+
+
+def close_imports(out):
+    done = set()
+    todo = sorted(p for p in out.iterdir() if p.suffix in (".exe", ".dll", ".drv"))
+    while todo:
+        needed = {name for path in todo for name in imports(path)}
+        done.update(path.name.lower() for path in todo)
+        missing = sorted(needed - done)
+        if not missing:
+            break
+        if len(done) + len(missing) > 160:
+            raise ValueError("Unexpectedly large Wine module set")
+        targets = []
+        for name in missing:
+            directory = Path("dlls") / name[:-4]
+            if not (directory / "Makefile.in").is_file():
+                raise ValueError(f"No Wine build target for {name}")
+            targets.append(directory / "x86_64-windows" / name)
+        print("Additional Wine PE imports", *missing, flush=True)
+        sp.run(["make", "-s", "-j3", *map(str, targets)], check=True)
+        todo = []
+        for path in targets:
+            dest = out / path.name
+            with path.open("rb") as src, dest.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            todo.append(dest)
+    print("Verified direct Wine PE import closure", len(done), "modules", flush=True)
+
+
+if __name__ == "__main__":
+    close_imports(Path("../result"))

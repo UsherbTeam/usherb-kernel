@@ -8,7 +8,7 @@ def add_runtime(volume, root):
     """Keep Unix binaries, PE files and NLS data in Wine's own layout."""
     expected = {}
     for line in (root / "SOURCE").read_text(encoding="ascii").splitlines():
-        pair = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9_.]+)", line)
+        pair = re.fullmatch(r"([0-9a-f]{64})  ([a-z0-9_.-]+)", line)
         if pair:
             digest, name = pair.groups()
             if name in expected:
@@ -122,3 +122,14 @@ def add_runtime(volume, root):
             for name in ("wineboot.exe", "services.exe", "rundll32.exe"):
                 add_pe(name, private + "x86_64-windows/" + name)
             add_pe("prefix.exe", probe + "apps/prefix.exe")
+            if "steam.exe" in expected:
+                # The helper and its imports are private to the offline probe.
+                # Never add an alternate steam.exe to a game or the client.
+                add_pe("steam.exe", private + "x86_64-windows/steam.exe")
+                add_pe("child.exe", probe + "apps/child.exe")
+                for name in sorted(expected):
+                    dest = private + "x86_64-windows/" + name
+                    if name.endswith(".dll") and name not in windows and dest not in files:
+                        if not re.fullmatch(r"[a-z0-9_][a-z0-9_.-]*\.dll", name):
+                            raise ValueError(f"Bad Wine DLL name: {name}")
+                        add_pe(name, dest)

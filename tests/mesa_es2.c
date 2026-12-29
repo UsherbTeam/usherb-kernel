@@ -22,6 +22,10 @@
 
 static void check(int ok, const char *what)
 {
+#ifdef US_HOST_MODEL
+    if (ok && getenv("USHERB_MESA_TEST") && !strcmp(getenv("USHERB_MESA_TEST"), "valid"))
+        fprintf(stderr, PROFILE " passed %s\n", what);
+#endif
     if (!ok) {
         fprintf(stderr, PROFILE " check failed at %s (EGL %#x, GL %#x)\n",
                 what, (unsigned)eglGetError(), (unsigned)glGetError());

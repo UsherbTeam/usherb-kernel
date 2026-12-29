@@ -132,6 +132,8 @@ static void *us_map(struct svga_winsys_screen *ws, struct svga_winsys_buffer *b,
                     unsigned usage)
 {
    struct us_storage *s = (void *)b;
+   if (!s)
+      return NULL;
    if (((struct us_screen *)ws)->failed && (usage & PIPE_MAP_READ))
       memset(s->data, 0, s->size);
    return s->data;
@@ -165,6 +167,11 @@ us_surface(struct svga_winsys_screen *ws, SVGA3dSurfaceAllFlags flags,
            SVGA3dSurfaceFormat fmt, unsigned usage, SVGA3dSize dim,
            uint32 layers, uint32 levels, unsigned samples)
 {
+#ifdef US_TRACE_COMPILED_TEST
+   if (us_test_mode("valid"))
+      fprintf(stderr, "VGPU9 surface %u %ux%ux%u layers=%u levels=%u samples=%u\n",
+              fmt, dim.width, dim.height, dim.depth, layers, levels, samples);
+#endif
    if (!us_possible(ws, fmt, dim, layers, levels, samples))
       return NULL;
    unsigned bytes = dim.width * dim.height * (fmt == SVGA3D_BUFFER ? 1 : 4);
@@ -201,7 +208,7 @@ static bool us_export(struct svga_winsys_screen *ws, struct svga_winsys_surface 
 static bool us_flushed(struct svga_winsys_screen *ws, struct svga_winsys_surface *s)
 {
    /* Be conservative when the screen cache tries to recycle a surface. */
-   return atomic_load(&((struct us_storage *)s)->refs) == 1;
+   return s && atomic_load(&((struct us_storage *)s)->refs) == 1;
 }
 
 static void us_init_surface(struct svga_winsys_screen *ws, struct svga_winsys_surface *s,
@@ -304,6 +311,10 @@ static void us_region(struct svga_winsys_context *wc, struct SVGAGuestPtr *ptr,
 static void us_commit(struct svga_winsys_context *wc)
 {
    struct us_context *c = (void *)wc;
+#ifdef US_TRACE_COMPILED_TEST
+   if (us_test_mode("valid") && c->pending >= 8)
+      fprintf(stderr, "VGPU9 queued %u (%u)\n", c->stream[c->used / 4], c->pending);
+#endif
    c->used += c->pending;
    c->pending = c->reserved_refs = 0;
 }

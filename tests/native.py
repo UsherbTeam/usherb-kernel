@@ -18,7 +18,8 @@ MACHINE = ROOT / "build/native"
 
 @contextmanager
 def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=False, vmport=False,
-            system=None, credentials=None, first=True, as_user=False, negative=False, unplugged=False):
+            system=None, credentials=None, first=True, as_user=False, negative=False, unplugged=False,
+            home_snapshot=False):
     # An explicit disk, registration or negative-login test must still
     # exercise its own original state. Never write the enrolled base.
     seed = os.getenv("USHERB_TEST_SEED")
@@ -44,7 +45,7 @@ def session(home=None, video="vmware", expect_home=True, nat=False, prefer_kvm=F
         if system and name == "Usherb":
             path, mode = system, "cache=writeback"
         if home and name == "Home":
-            path, mode = home, "cache=writeback"
+            path, mode = home, "snapshot=on" if home_snapshot else "cache=writeback"
         args += ["-drive", f"file={path},format=raw,if=ide,index={i},{mode}"]
     with boot(None, video=video, iso=None, network=args, prefer_kvm=prefer_kvm, vmport=vmport,
               memory=(MACHINE / "RAM").read_text() + "M") as vm:
@@ -1699,9 +1700,10 @@ if __name__ == "__main__":
                 if "pe-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE console teardown")
                 (MACHINE.parent / "valve-pe-ok").touch()
-        elif sys.argv[1:] in (["wine-preloader"], ["wine-prefix"]):
+        elif sys.argv[1:] in (["wine-preloader"], ["wine-prefix"], ["wine-helper"]):
             mode = sys.argv[1].removeprefix("wine-")
             marker = ("Valve Wine preloader PE64 OK" if mode == "preloader" else
+                      "Valve Proton Session.run steam.exe PE64 child OK" if mode == "helper" else
                       "Valve Wine minimal wineboot prefix OK")
             with session() as vm:
                 out = vm.run(f"desktopuser --steam /usr/bin/wineboottest --{mode}; echo boot-rc=$?",

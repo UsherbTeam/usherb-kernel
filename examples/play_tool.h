@@ -101,6 +101,7 @@ static int seat_command(int argc, char **argv)
         fputs("steam-game requires the local login console.\n", stderr);
         return 126;
     }
+    if (argc == 2 && !strcmp(argv[1], "list")) play_client("--list", NULL);
     if (argc == 2 && !strcmp(argv[1], "demo")) return pending ? 126 : play_local(NULL, NULL);
     if (argc == 4 && !strcmp(argv[1], "run"))
         return pending ? 126 : play_local(argv[2], argv[3]);
@@ -136,7 +137,7 @@ static int seat_command(int argc, char **argv)
                "approved until reboot for this exact digest" : "approval removed for future launches");
         return 0;
     }
-    fputs("usage: steam-game demo | inspect[-folder] 'directory/file.exe' | allow[-folder] APPID SHA256 | run APPID 'directory/file.exe' | revoke APPID\n", stderr);
+    fputs("usage: steam-game list | demo | inspect[-folder] 'directory/file.exe' | allow[-folder] APPID SHA256 | run APPID 'directory/file.exe' | revoke APPID\n", stderr);
     return 2;
 }
 

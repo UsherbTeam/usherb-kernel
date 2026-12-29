@@ -20,7 +20,7 @@ def _read_console(vm, data):
             raise AssertionError("Excessive X11 diagnostics")
 
 
-FOLDER_ID = 4294967294  # Local regression identifier, no product or appmanifest.
+FOLDER_ID = 4294967294  # Local regression identifier, synthetic manifest.
 FOLDER_TARGET = "'Board Fixture/bin/board.exe'"
 
 
@@ -354,7 +354,7 @@ def run_play(vm, *, folder=False):
 
 
 def run_folder(vm):
-    """No client, credentials or appmanifest. Use a disposable guest Home."""
+    """Synthetic appmanifest. No client or credentials. Use a disposable guest Home."""
     def command(cmd, expect=0):
         vm.process.stdin.write(f"{cmd}; echo fixture-rc=$?\n".encode("ascii"))
         vm.process.stdin.flush()
@@ -372,6 +372,10 @@ def run_folder(vm):
     setup('(p/"board.exe").write_bytes(Path("/usr/lib/wine/x86_64-windows/folder.exe").read_bytes())')
     board = '(p/"board.bin").write_bytes(b"L R L 3")'
     setup(board)
+    setup('(p.parents[2]/"appmanifest_4294967294.acf").write_bytes(bytes.fromhex("22417070537461746522207b2022617070696422202234323934393637323934222022696e7374616c6c646972222022426f61726420466978747572652220224c6173744f776e65722220225052495641544522207d"))')
+    entries = command("steam-game list")
+    if f"{FOLDER_ID} {FOLDER_TARGET}" not in entries or any("PRIVATE" in line for line in entries):
+        raise AssertionError("Unexpected local PE64 library listing")
     def approve():
         lines = command(f"steam-game inspect-folder {FOLDER_TARGET}")
         digests = [s.split()[-1] for s in lines if re.fullmatch("SHA-256 [0-9a-f]{64}", s)]

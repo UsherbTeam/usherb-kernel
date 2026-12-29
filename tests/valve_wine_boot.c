@@ -13,8 +13,9 @@
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "--preloader") && strcmp(argv[1], "--prefix"))) {
-        fputs("usage: wineboottest --preloader | --prefix\n", stderr);
+    if (argc != 2 || (strcmp(argv[1], "--preloader") && strcmp(argv[1], "--prefix") &&
+                      strcmp(argv[1], "--helper"))) {
+        fputs("usage: wineboottest --preloader | --prefix | --helper\n", stderr);
         return 2;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||

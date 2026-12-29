@@ -65,7 +65,7 @@ def add_compat_tool(volume):
 }
 '''
     files["/usr/bin/steam-game"] = files[tool + "proton"]
-    for script in ("proton_steam.py", "game_bundle.py"):
+    for script in ("proton_steam.py", "game_bundle.py", "steam_library.py"):
         files["/usr/share/usherb/" + script] = (ROOT / "examples" / script).read_bytes()
     # Our own small allowlist is derived only from the verified PE files.
     # A guest's mutable data never becomes a source of approval.
