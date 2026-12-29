@@ -47,7 +47,7 @@ struct client {
         struct {
             struct packets in, out;
             struct inet_report errors[QUEUE];
-            unsigned recverr, first_error, nerrors, path_mtu;
+            unsigned recverr, first_error, nerrors, path_mtu, bound_port;
             unsigned long mtu_until;
             byte loop_ip[4]; /* only an explicit 127/8 source bind */
             unsigned long readable;
@@ -137,7 +137,7 @@ static const byte loop_source[4] = {127,0,0,1};
 static int udp_local(const struct client *s)
 {
     return s->type == DGRAM && (s->udp.loop_ip[0] ||
-           (s->remote && s->peer.ip[0] == 127));
+           (s->phase == ESTABLISHED && s->peer.ip[0] == 127));
 }
 
 static void inet_invalidate(void)
@@ -697,7 +697,9 @@ static struct client *find_client(unsigned type, unsigned port,
         if (s->netns || s->type != type || s->port != port || s->phase == LISTEN_LOCAL ||
             s->phase == CONNECTED_LOCAL || udp_local(s) ||
             (type == STREAM && s->tcp.loop_ip[0])) continue;
-        if (s->remote && (s->remote != remote || memcmp(ip, s->peer.ip, 4))) return NULL;
+        if (s->remote && s->remote != remote) return NULL;
+        if ((s->remote || (type == DGRAM && s->phase == ESTABLISHED)) &&
+            memcmp(ip, s->peer.ip, 4)) return NULL;
         return s;
     }
     return NULL;
@@ -714,7 +716,9 @@ int inet_ip_mtu(int id, int name, int set, int value)
 {
     struct client *s = client(id);
     if (!s) return -9;
-    if (name == 14 && !set) return s->remote ? (int)path_mtu(s) : -107; /* IP_MTU */
+    if (name == 14 && !set) /* IP_MTU */
+        return s->remote || (s->type == DGRAM && s->phase == ESTABLISHED) ?
+               (int)path_mtu(s) : -107;
     if (name != 10) return -92;
     if (!set) return (int)s->mtu_mode;
     if ((unsigned)value > MTU_OMIT) return -22;
@@ -1058,10 +1062,12 @@ int inet_bind(int id, const byte ip[4], unsigned port)
     int specific = ip && read32(ip);
     int loop = specific && ip[0] == 127;
     if (specific && !loop && (s->netns || !online || memcmp(ip, local, 4))) return -99; /* EADDRNOTAVAIL */
+    int fixed_port = port != 0;
     if (!port) port = ephemeral(s->type, s->netns);
     if (!port || port_busy(s->type, port, s->type == STREAM && s->tcp.reuse, s->netns)) return -98;
     if (loop) memcpy(s->type == STREAM ? s->tcp.loop_ip : s->udp.loop_ip, ip, 4);
     s->port = port;
+    if (s->type == DGRAM) s->udp.bound_port = fixed_port;
     s->bound_ip = specific;
     return 0;
 }
@@ -1097,11 +1103,32 @@ int inet_report(int id, struct inet_report *r)
     return 0;
 }
 
+/* Linux v6.12 inet_dgram_connect / __udp_disconnect (GPL-2.0-only).
+ * getaddrinfo probes the source address of each candidate, then reuses
+ * the socket with AF_UNSPEC. Only an explicit bind keeps its local port.
+ * Finish queued wire packets before their source port can be recycled. */
+int inet_udp_disconnect(int id)
+{
+    struct client *s = client(id);
+    if (!s) return -9;
+    if (s->type != DGRAM) return -95;
+    if (s->udp.out.size) return -11;
+    s->phase = IDLE;
+    s->remote = 0;
+    memset(&s->peer, 0, sizeof s->peer);
+    s->udp.path_mtu = 0;
+    s->udp.mtu_until = 0;
+    if (!s->udp.bound_port) s->port = 0;
+    return 0;
+}
+
 int inet_connect(int id, const byte ip[4], unsigned port)
 {
     struct client *s = client(id);
     if (!s) return -9;
-    if (!ip || !port || port > 65535) return -22;
+    /* A UDP source-route lookup can use port zero. It must not
+       transmit anything or provide a destination for send(). */
+    if (!ip || (!port && s->type != DGRAM) || port > 65535) return -22;
     if (s->type == STREAM && s->phase != IDLE) {
         if (s->phase == CONNECTED_LOCAL) return -106;
         if (s->phase == LISTEN_LOCAL) return -106;
@@ -1147,12 +1174,14 @@ int inet_name(int id, int peer, byte ip[4], unsigned *port)
     struct client *s = client(id);
     if (!s) return -9;
     if (!ip || !port) return -22;
-    if (peer && s->phase != ESTABLISHED && s->phase != CONNECTED_LOCAL) return -107;
+    if (peer && (!s->remote || (s->phase != ESTABLISHED && s->phase != CONNECTED_LOCAL)))
+        return -107;
     *port = peer ? s->remote : s->port;
     if (peer) memcpy(ip, s->peer.ip, 4);
     else if (s->type == STREAM && s->tcp.loop_ip[0]) memcpy(ip, s->tcp.loop_ip, 4);
     else if (udp_local(s)) memcpy(ip, s->udp.loop_ip[0] ? s->udp.loop_ip : loop_source, 4);
-    else if (s->bound_ip || s->remote) memcpy(ip, local, 4);
+    else if (s->bound_ip || s->remote || (s->type == DGRAM && s->phase == ESTABLISHED))
+        memcpy(ip, local, 4);
     else memset(ip, 0, 4);
     return 0;
 }

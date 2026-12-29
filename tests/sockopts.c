@@ -159,6 +159,35 @@ int main(void)
     size = sizeof mtu;
     CHECK(!getsockopt(udp, IPPROTO_IP, IP_MTU, &mtu, &size) && mtu == 1500);
     puts("IPv4 path MTU options OK");
+    /* glibc's getaddrinfo probes candidate routes with a zero port and
+       uses AF_UNSPEC between candidates. No packet should be necessary. */
+    struct sockaddr reset = {.sa_family = AF_UNSPEC};
+    struct sockaddr_in local = {0};
+    socklen_t local_size = sizeof local;
+    CHECK(connect(udp, &reset, 1) == -1 && errno == EINVAL);
+    CHECK(!getpeername(udp, (struct sockaddr *)&local, &local_size) &&
+          local.sin_port == peer.sin_port);
+    CHECK(!connect(udp, &reset, sizeof reset));
+    CHECK(getsockopt(udp, IPPROTO_IP, IP_MTU, &mtu, &size) == -1 && errno == ENOTCONN);
+    CHECK(getpeername(udp, (struct sockaddr *)&local, &local_size) == -1 && errno == ENOTCONN);
+    CHECK(!getsockname(udp, (struct sockaddr *)&local, &local_size) &&
+          !local.sin_port && !local.sin_addr.s_addr);
+    peer.sin_port = 0;
+    CHECK(!connect(udp, (struct sockaddr *)&peer, sizeof peer));
+    CHECK(!getsockname(udp, (struct sockaddr *)&local, &local_size) &&
+          local.sin_port && local.sin_addr.s_addr == peer.sin_addr.s_addr);
+    CHECK(getpeername(udp, (struct sockaddr *)&local, &local_size) == -1 && errno == ENOTCONN);
+    CHECK(!connect(udp, &reset, sizeof reset.sa_family));
+    local = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(22172),
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(!bind(udp, (struct sockaddr *)&local, sizeof local));
+    peer.sin_port = htons(27015);
+    CHECK(!connect(udp, (struct sockaddr *)&peer, sizeof peer));
+    CHECK(!connect(udp, &reset, sizeof reset));
+    memset(&local, 0, sizeof local);
+    CHECK(!getsockname(udp, (struct sockaddr *)&local, &local_size) &&
+          local.sin_port == htons(22172) && local.sin_addr.s_addr == peer.sin_addr.s_addr);
+    puts("UDP source selection, AF_UNSPEC and local bind OK");
     scalar(tcp, IPPROTO_TCP, TCP_NODELAY, 0);
     scalar(tcp, IPPROTO_TCP, TCP_NODELAY, 1);
     for (int name = SO_SNDBUF; name <= SO_RCVBUF; ++name) {

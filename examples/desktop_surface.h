@@ -25,6 +25,20 @@ struct desktop_surface {
     uint32_t pixels[DESKTOP_H * DESKTOP_W];
 };
 
+/* XFixes uses premultiplied ARGB and a hotspot within the sprite.
+ * Keep shape changes independent of damage to the application frame.
+ * No cursor coordinates cross this channel. Only YDE can position it. */
+enum { X_POINTER_MAX = 64 };
+struct x_pointer_image {
+    uint32_t width, height, hot_x, hot_y;
+    uint32_t pixels[X_POINTER_MAX * X_POINTER_MAX];
+};
+struct desktop_xwindow {
+    struct desktop_surface surface;
+    uint32_t cursor_sequence;
+    struct x_pointer_image cursor;
+};
+
 /* Odd while drawing. The consumer never waits for a stalled writer. */
 static inline void desktop_begin(struct desktop_surface *s)
 {
@@ -56,8 +70,9 @@ static inline void desktop_forget(void)
 
 /* No channel means direct, standalone operation. Never fall back to
  * physical input when a supplied channel is broken. */
-static inline int desktop_attach(struct desktop_surface **out, int *input)
+static inline int desktop_attach_size(struct desktop_surface **out, int *input, size_t bytes)
 {
+    if (bytes != sizeof(struct desktop_surface) && bytes != sizeof(struct desktop_xwindow)) return -1;
     if (!getenv(DESKTOP_SURFACE_FD) && !getenv(DESKTOP_INPUT_FD)) return 0;
     int fd = desktop_fd(DESKTOP_SURFACE_FD), rd = desktop_fd(DESKTOP_INPUT_FD);
     desktop_forget();
@@ -67,18 +82,23 @@ static inline int desktop_attach(struct desktop_surface **out, int *input)
     if (fd < 0 || rd < 0 || rd == fd || seals < 0 || flags < 0 ||
         !(seals & F_SEAL_SHRINK) || !(seals & F_SEAL_GROW) ||
         !(flags & O_NONBLOCK) || fcntl(rd, F_SETFD, FD_CLOEXEC) ||
-        fstat(fd, &st) || st.st_size != (off_t)sizeof(struct desktop_surface)) return -1;
-    void *p = mmap(NULL, sizeof(struct desktop_surface), PROT_READ | PROT_WRITE,
+        fstat(fd, &st) || st.st_size != (off_t)bytes) return -1;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
                    MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return -1;
     struct desktop_surface *s = (struct desktop_surface *)p;
     if (s->magic != DESKTOP_MAGIC) {
-        munmap(p, sizeof *s);
+        munmap(p, bytes);
         return -1;
     }
     *out = s;
     *input = rd;
     return 1;
+}
+
+static inline int desktop_attach(struct desktop_surface **out, int *input)
+{
+    return desktop_attach_size(out, input, sizeof(struct desktop_surface));
 }
 #endif

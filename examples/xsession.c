@@ -7,9 +7,7 @@
 #include <X11/Xproto.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
-#ifdef NATIVE_DIAGNOSTICS
 #include <X11/extensions/Xfixes.h>
-#endif
 #include <time.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -90,6 +88,7 @@ static int check(Display *d)
 
 
 _Static_assert(sizeof(struct desktop_surface) == USHERB_WINDOW_BYTES, "YDE wire size");
+_Static_assert(sizeof(struct desktop_xwindow) == USHERB_XWINDOW_BYTES, "X11 wire size");
 
 static void stop(pid_t pid)
 {
@@ -578,6 +577,43 @@ static void stop_group(pid_t leader)
 #include "../tests/x_input.inc"
 #endif
 
+/* Use the desktop arrow for Xvfb's initial root cursor. XFixes supplies
+ * a separate sprite, never pixels from the client window. Read it only
+ * when its shape changes, even for an animated cursor on a static frame. */
+static int cursor_watch(Display *d, unsigned long *initial)
+{
+    int base, error, major = 1, minor = 0;
+    if (!XFixesQueryExtension(d, &base, &error) ||
+        !XFixesQueryVersion(d, &major, &minor) || major < 1) return -1;
+    XFixesSelectCursorInput(d, DefaultRootWindow(d), XFixesDisplayCursorNotifyMask);
+    XFixesCursorImage *root = XFixesGetCursorImage(d);
+    if (root) {
+        *initial = root->cursor_serial;
+        XFree(root);
+    }
+    return base;
+}
+
+static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long initial)
+{
+    struct desktop_xwindow *window = (struct desktop_xwindow *)s;
+    XFixesCursorImage *src = XFixesGetCursorImage(d);
+    struct x_pointer_image *dst = &window->cursor;
+    __atomic_add_fetch(&window->cursor_sequence, 1, __ATOMIC_ACQ_REL);
+    dst->width = dst->height = 0;
+    if (src && src->cursor_serial != initial && src->width <= X_POINTER_MAX &&
+        src->height <= X_POINTER_MAX && src->xhot < src->width && src->yhot < src->height) {
+        dst->width = src->width;
+        dst->height = src->height;
+        dst->hot_x = src->xhot;
+        dst->hot_y = src->yhot;
+        for (unsigned i = 0; i < (unsigned)src->width * src->height; ++i)
+            dst->pixels[i] = (uint32_t)src->pixels[i];
+    }
+    __atomic_add_fetch(&window->cursor_sequence, 1, __ATOMIC_RELEASE);
+    if (src) XFree(src);
+}
+
 static int application(Display *d, struct desktop_surface *s, int fd, int steam)
 {
     int event, error, maj, min;
@@ -590,6 +626,8 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
 #endif
     struct activation ctx;
     if (s) activation_open(d, &ctx);
+    unsigned long initial_cursor = 0;
+    int cursor_base = s ? cursor_watch(d, &initial_cursor) : -1;
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
@@ -621,13 +659,6 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         damage = XDamageCreate(d, DefaultRootWindow(d), XDamageReportNonEmpty);
         XFlush(d);
     }
-#ifdef NATIVE_DIAGNOSTICS
-    /* Watch X11 cursor transitions without requesting cursor pixels. */
-    int cursor_base = -1, cursor_error;
-    if (s && steam && XFixesQueryExtension(d, &cursor_base, &cursor_error))
-        XFixesSelectCursorInput(d, DefaultRootWindow(d), XFixesDisplayCursorNotifyMask);
-    else cursor_base = -1;
-#endif
     int result = 0;
     struct x_capture capture = {.info.shmid = -1};
     if (s) capture_open(d, &capture);
@@ -645,17 +676,20 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam)
         }
         if (rc < 0 && errno != EINTR) { result = 1; goto finished; }
         if (s) {
-            int dirty = !damage || idle++ >= 18;
+            int dirty = !damage || idle++ >= 18, new_shape = 0;
             while (XPending(d)) {
                 XEvent event;
                 XNextEvent(d, &event);
+                if (cursor_base >= 0 && event.type == cursor_base + XFixesCursorNotify) {
+                    new_shape = 1;
 #ifdef NATIVE_DIAGNOSTICS
-                if (cursor_base >= 0 && event.type == cursor_base + XFixesCursorNotify)
                     steam_cursor = ((XFixesCursorNotifyEvent *)&event)->cursor_serial;
 #endif
+                }
                 if (activation_event(d, &ctx, &event)) dirty = 1;
                 if (damage && event.type == base + XDamageNotify) dirty = 1;
             }
+            if (new_shape) cursor_changed(d, s, initial_cursor);
             if (dirty) {
                 idle = 0;
                 if (damage) XDamageSubtract(d, damage, None, None);
@@ -777,7 +811,7 @@ int main(int argc, char **argv)
             setenv("HOME", DESKTOP_HOME, 1) || setenv("USER", account.user + strlen("USER="), 1) ||
             setenv("LOGNAME", account.logname + strlen("LOGNAME="), 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
             setenv("XDG_RUNTIME_DIR", DESKTOP_TMP, 1) || setenv("TMPDIR", DESKTOP_TMP, 1) ||
-            desktop_attach(&surface, &fd) != 1) {
+            desktop_attach_size(&surface, &fd, sizeof(struct desktop_xwindow)) != 1) {
             fputs("X11 private surface unavailable\n", stderr);
             return 1;
         }

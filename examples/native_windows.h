@@ -38,6 +38,12 @@ static int inherit_channel(int fd, const char *name)
     return setenv(name, value, 1);
 }
 
+static size_t native_window_bytes(int i)
+{
+    return i == NATIVE_STEAM || i == NATIVE_X ?
+        sizeof(struct desktop_xwindow) : sizeof(struct desktop_surface);
+}
+
 static int linux_open(int i)
 {
     struct native_window *w = &native[i];
@@ -45,7 +51,7 @@ static int linux_open(int i)
     int svga_client = i == NATIVE_SVGA || i == NATIVE_GAME;
     int guest = i == NATIVE_STEAM || i == NATIVE_X || svga_client;
     int fd = memfd_create("yde-window", MFD_CLOEXEC | MFD_ALLOW_SEALING | (guest ? 8 : 0));
-    size_t bytes = sizeof(struct desktop_surface);
+    size_t bytes = native_window_bytes(i);
     int input[2] = {-1, -1};
     struct desktop_surface *surface = MAP_FAILED;
     if (fd < 0 || ftruncate(fd, bytes) ||
@@ -119,7 +125,7 @@ static void linux_close(int i)
     struct native_window *w = &native[i];
     if (!w->surface) return;
     close(w->tx);
-    munmap(w->surface, sizeof *w->surface);
+    munmap(w->surface, native_window_bytes(i));
     *w = (struct native_window){0};
 }
 

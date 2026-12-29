@@ -37,8 +37,9 @@ static int send_udp_local(struct client *s, const void *data, unsigned len,
             continue;
         if (t->udp.loop_ip[0]) {
             if (memcmp(ip, t->udp.loop_ip, 4)) continue;
-        } else if (t->bound_ip || (t->remote && memcmp(ip, loop_source, 4))) continue;
-        if (t->remote && (t->remote != s->port || memcmp(src, t->peer.ip, 4))) continue;
+        } else if (t->bound_ip || (t->phase == ESTABLISHED && memcmp(ip, loop_source, 4))) continue;
+        if ((t->remote && t->remote != s->port) ||
+            (t->phase == ESTABLISHED && memcmp(src, t->peer.ip, 4))) continue;
         if (t->rd) return (int)len;
         struct datagram *d = enqueue(&t->udp.in);
         if (d) {

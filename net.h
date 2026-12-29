@@ -35,6 +35,7 @@ int inet_listen(int id, unsigned backlog);
 int inet_accept(int id, unsigned char ip[4], unsigned *port);
 unsigned long inet_generation(int id, int writing);
 int inet_connect(int id, const unsigned char ip[4], unsigned port);
+int inet_udp_disconnect(int id);
 int inet_send(int id, const void *data, unsigned len, const unsigned char *ip, unsigned port);
 int inet_recv(int id, void *data, unsigned len, unsigned char *ip, unsigned *port, unsigned flags);
 int inet_name(int id, int peer, unsigned char ip[4], unsigned *port);

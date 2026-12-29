@@ -1740,11 +1740,90 @@ static void present_row(int x, int y, int width, int keep)
     memcpy(front + (size_t)y * front_stride + x + first, src + first, bytes);
 }
 
-/* Restore or paint one clipped sprite from the most recent composed scene.
- * A QHD pointer move now touches at most two 9x14 patches, even over a
- * running client. The hotspot is exactly the pixel used by click(). */
+#ifdef NATIVE_DESKTOP
+/* Only a focused X client may supply an image, never coordinates. Copy
+ * into fixed local storage and validate once, outside the paint loop. */
+static struct x_pointer_image x_pointer, next_pointer;
+static int pointer_changed(void)
+{
+    static pid_t last_pid;
+    static uint32_t last_seq;
+    int id = top_win();
+    pid_t pid = 0;
+    uint32_t seq = 0;
+    const struct desktop_xwindow *client = NULL;
+    if (!menu && drag < 0 && (id == LOCAL_APPS + NATIVE_X || id == LOCAL_APPS + NATIVE_STEAM) &&
+        in_client(&win[id])) {
+        int i = id - LOCAL_APPS;
+        const struct native_window *w = &native[i];
+        if (guest[i].state == YDE_CONNECTED && w->surface && !w->withdrawn && !linux_status(i)) {
+            pid = w->pid;
+            client = (const struct desktop_xwindow *)w->surface;
+            seq = __atomic_load_n(&client->cursor_sequence, __ATOMIC_ACQUIRE);
+        }
+    }
+    if (last_pid == pid && last_seq == seq) return 0;
+    next_pointer.width = 0;
+    if (client && seq && !(seq & 1)) {
+        memcpy(&next_pointer, &client->cursor, sizeof next_pointer);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&client->cursor_sequence, __ATOMIC_RELAXED) != seq) return 0;
+        int visible = 0;
+        if (next_pointer.width <= X_POINTER_MAX && next_pointer.height <= X_POINTER_MAX &&
+            next_pointer.hot_x < next_pointer.width && next_pointer.hot_y < next_pointer.height) {
+            for (unsigned j = 0; j < next_pointer.width * next_pointer.height; ++j)
+                if (next_pointer.pixels[j] >> 24) { visible = 1; break; }
+        }
+        if (!visible) next_pointer.width = 0;
+    }
+    last_pid = pid;
+    last_seq = seq;
+    return 1;
+}
+
+static uint32_t pointer_over(uint32_t src, uint32_t bg)
+{
+    unsigned a = src >> 24;
+    if (!a) return bg;
+    if (a == 255) return src & 0x00ffffff;
+    uint32_t out = 0;
+    for (unsigned shift = 0; shift <= 16; shift += 8) {
+        unsigned c = ((src >> shift) & 255) + (((bg >> shift) & 255) * (255 - a) + 127) / 255;
+        out |= (c > 255 ? 255u : c) << shift;
+    }
+    return out;
+}
+
+static void x_pointer_patch(int x, int y, int paint)
+{
+    int left = x - (int)x_pointer.hot_x, top = y - (int)x_pointer.hot_y;
+    int x0 = left < 0 ? 0 : left, y0 = top < 0 ? 0 : top;
+    int x1 = clamp(left + (int)x_pointer.width, 0, W);
+    int y1 = clamp(top + (int)x_pointer.height, 0, H);
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int j = y0; j < y1; ++j) {
+        uint32_t row[X_POINTER_MAX];
+        size_t bytes = (size_t)(x1 - x0) * sizeof *row;
+        memcpy(row, previous + (size_t)j*W + x0, bytes);
+        if (paint) {
+            const uint32_t *p = x_pointer.pixels + (j - top) * x_pointer.width + (x0 - left);
+            for (int i = 0; i < x1 - x0; ++i) row[i] = pointer_over(p[i], row[i]);
+        }
+        memcpy(front + (size_t)j*front_stride + x0, row, bytes);
+    }
+}
+#endif
+
+/* Restore or paint one clipped sprite. A motion only touches the old
+ * and new bounds, including when a client changes the shape in place. */
 static void cursor_patch(int x, int y, int paint)
 {
+#ifdef NATIVE_DESKTOP
+    if (x_pointer.width) {
+        x_pointer_patch(x, y, paint);
+        return;
+    }
+#endif
     static const char shape[][10] = {
         "#", "##", "#o#", "#oo#", "#ooo#", "#oooo#", "#ooooo#", "#oooooo#",
         "#ooooooo#", "#oooo####", "#oo#o#", "#o# #o#", "##  #o#", "     ##"
@@ -1766,8 +1845,15 @@ static void cursor_patch(int x, int y, int paint)
 static void present_cursor(int scene_changed)
 {
     if (!presented) return;
-    if (cursor_x != mx || cursor_y != my) {
+    int new_shape = 0;
+#ifdef NATIVE_DESKTOP
+    new_shape = pointer_changed();
+#endif
+    if (cursor_x != mx || cursor_y != my || new_shape) {
         if (cursor_x >= 0) cursor_patch(cursor_x, cursor_y, 0);
+#ifdef NATIVE_DESKTOP
+        if (new_shape) x_pointer = next_pointer;
+#endif
         cursor_x = mx;
         cursor_y = my;
     } else if (!scene_changed) return;

@@ -548,8 +548,8 @@ int vfs_enter_desktop(int surface, int input, int console)
             !(events->flags & NONBLOCK) || fifo_meta(events->pipe)->ino)
             return -EACCES;
         const struct shared_file *object = &ipc->shared[frame->shm];
-        if (object->length != USHERB_WINDOW_BYTES || (object->seals & 7) != 7 ||
-            !memfd_noexec(frame)) return -EACCES;
+        if ((object->length != USHERB_WINDOW_BYTES && object->length != USHERB_XWINDOW_BYTES) ||
+            (object->seals & 7) != 7 || !memfd_noexec(frame)) return -EACCES;
     }
     if (!home_path(DESKTOP_HOME)) return -ENODEV;
     /* Check both before creating either. A pre-existing unmarked path

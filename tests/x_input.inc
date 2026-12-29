@@ -130,6 +130,24 @@ static int lookup_q(XIC ic, XKeyEvent *key)
     return n == 1 && bytes[0] == 'q' && (status == XLookupChars || status == XLookupBoth);
 }
 
+/* This cursor has a nonzero hotspot and transparent corners. Defining it
+ * on a stationary window must change only the desktop cursor sprite. */
+static int test_pointer(Display *peer, Window target)
+{
+    static const char cross[] = {8, 8, 8, 127, 8, 8, 8};
+    Pixmap mask = XCreateBitmapFromData(peer, target, cross, 7, 7);
+    if (!mask) return 0;
+    XColor color = {.red = 0x3737, .green = 0xe1e1, .blue = 0xa3a3,
+                    .flags = DoRed | DoGreen | DoBlue};
+    Cursor cursor = XCreatePixmapCursor(peer, mask, mask, &color, &color, 3, 3);
+    XFreePixmap(peer, mask);
+    if (!cursor) return 0;
+    XDefineCursor(peer, target, cursor);
+    XFreeCursor(peer, cursor);
+    XSync(peer, False);
+    return 1;
+}
+
 static int input_client(void)
 {
 #ifdef NATIVE_DIAGNOSTICS
@@ -207,6 +225,7 @@ static int input_client(void)
                 XGetInputFocus(peer, &focus, &revert);
                 if (focus != target) return 104;
                 XSetICFocus(context);
+                if (!test_pointer(peer, target)) return 124;
                 puts("X11 click and focus OK");
                 stage = 2;
             } else return 105;
@@ -220,6 +239,7 @@ static int input_client(void)
                 stage = 3;
             }
             else if (event.type == KeyRelease && stage == 3) {
+                XUndefineCursor(peer, target);
                 XSetWindowBackground(peer, target, 0x269151);
                 XClearWindow(peer, target);
                 XFlush(peer);

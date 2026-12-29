@@ -395,6 +395,16 @@ static long ip_call(long nr, struct file *f, unsigned long b, unsigned long c,
         return ip_install(fd, next, child, SOCK_STREAM, flags);
     }
     case 42: case 49: {
+        if (nr == 42 && f->inet.type == SOCK_DGRAM) {
+            uint16_t family;
+            if (c < sizeof family || c > 128) return -EINVAL;
+            if (!user_ok(b, c)) return -EFAULT;
+            memcpy(&family, (const void *)b, sizeof family);
+            if (!family) { /* AF_UNSPEC */
+                int rc = inet_udp_disconnect(id);
+                return rc == -EAGAIN ? ip_retry(f, 1, 0, rc) : rc;
+            }
+        }
         struct ip_address a;
         TRY(ip_in(b, c, &a));
         if (nr == 49) return inet_bind(id, a.ip, ip_port(&a));

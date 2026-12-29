@@ -415,7 +415,10 @@ static void nested_tree(void)
     starts_with("/tmp/base/original", "parent");
     CHECK(access("/tmp/base/data", F_OK) == -1 && errno == ENOENT);
     CHECK(!unlink("/tmp/files/new") && !unlink("/tmp/base/original") && !rmdir("/tmp/base"));
-    puts("guest nested mount views, shared tmpfs and inherited restrictions OK");
+    /* private_tree ends with _exit(). Its stdio buffer is not flushed. */
+    static const char ok[] =
+        "guest nested mount views, shared tmpfs and inherited restrictions OK\n";
+    CHECK(write(STDOUT_FILENO, ok, sizeof ok - 1) == (ssize_t)(sizeof ok - 1));
 }
 
 static void private_tree(int proc, int syncfd)

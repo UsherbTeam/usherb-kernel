@@ -94,10 +94,19 @@ def run_input(vm, width, height, *, absolute=False):
                 {"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(.15)
     click()
-    wait("focus at 440,320", lambda f: b"X11 click and focus OK" in data)
+    wait("XFixes cursor change without movement", lambda f:
+         b"X11 click and focus OK" in data and
+         all(pixel(f, x + a, y + b, width) == 0x37e1a3 for a, b in
+             ((0, 0), (-3, 0), (3, 0), (0, -3), (0, 3))) and
+         pixel(f, x + 1, y + 2, width) == 0x22688f and
+         pixel(f, x - 3, y - 3, width) == 0x22688f)
     key(vm, "q")
     wait("key release and repaint", lambda f: b"X11 key press and release OK" in data and
-         pixel(f, x - 10, y, width) == 0x269151)
+         pixel(f, x - 10, y, width) == 0x269151 and
+         pixel(f, x - 3, y, width) == 0x269151 and
+         pixel(f, x, y, width) == 0x0b0c12 and
+         pixel(f, x + 1, y + 2, width) == 0xffffff)
+    print(f"X11 {width}x{height} XFixes sprite, hotspot and restoration OK", flush=True)
     # The dialog with a 2px border must move inside 800x600, overlap
     # its parent, then remain above it after a click on the parent.
     dx, dy = left + 588 * cw // 800, top + 462 * ch // 600
