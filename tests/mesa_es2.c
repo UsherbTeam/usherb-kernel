@@ -119,6 +119,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < 6; ++i) {
         data[i].pos[0] = i % 3 == 2 ? 0 : (i % 3 ? 0.375f : -0.375f);
         data[i].pos[1] = i % 3 == 2 ? 0.5f : -0.5f;
+        /* Set 0 is farther away. Frame 2 draws it last, so a missing
+         * depth test would overwrite the foreground with other colors. */
+        data[i].pos[2] = i < 3 ? 0.5f : -0.5f;
         data[i].pos[3] = 1;
         data[i].rgb[(i + i/3) % 3] = 1;
         data[i].rgb[3] = 1;
@@ -146,12 +149,35 @@ int main(int argc, char **argv)
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
     check(glGetError() == GL_NO_ERROR, "VBO and FBO setup");
-    for (int frame = 0; frame < 2; frame++) {
+    GLuint ebo[2], zbo = 0;
+    glGenBuffers(2, ebo);
+    const GLushort idx16[] = {0, 0, 4, 5, 3};
+    const GLuint idx32[] = {0, 5, 3, 4, 2, 0, 1};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo[0]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx16, idx16, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx32, idx32, GL_STATIC_DRAW);
+    for (int frame = 0; frame < 3; frame++) {
+        if (frame == 2) {
+            glGenRenderbuffers(1, &zbo);
+            glBindRenderbuffer(GL_RENDERBUFFER, zbo);
+            glRenderbufferStorage(GL_RENDERBUFFER, 0x81a6 /* GL_DEPTH_COMPONENT24 */, W, H);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, zbo);
+            check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "depth FBO");
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LEQUAL);
+        }
         int center = frame ? 88 : 40;
         glClearColor(11.0f/255, 27.0f/255, (49.0f + frame*24)/255, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
+        glClear(GL_COLOR_BUFFER_BIT | (frame == 2 ? GL_DEPTH_BUFFER_BIT : 0));
         glUniform4f(shift, frame ? 0.375f : -0.375f, 0, 0, 0);
-        glDrawArrays(GL_TRIANGLES, 3 * frame, 3);
+        if (!frame) {
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        } else {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo[frame - 1]);
+            glDrawElements(GL_TRIANGLES, frame == 1 ? 3 : 6,
+                           frame == 1 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, (void *)(uintptr_t)4);
+        }
         glFinish();
         uint8_t image[W * H * 4] = {0};
         glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, image);
@@ -166,6 +192,8 @@ int main(int argc, char **argv)
             pixel(image, center - 12, 44, 48, 167, 40, 12);
         }
     }
+    glDeleteBuffers(2, ebo);
+    glDeleteRenderbuffers(1, &zbo);
     glDeleteRenderbuffers(1, &rbo);
     glDeleteFramebuffers(1, &fbo);
     glDeleteBuffers(1, &vbo);

@@ -43,12 +43,15 @@ def main(build, tests):
         if any(s in p.stdout.lower() for s in ("llvmpipe", "softpipe", "swrast",
                                                "mesa svga3d glsl", "mesa device submit")):
             raise RuntimeError("Unexpected fallback or device claim from model")
-        completed = re.findall(r"Usherb Mesa model submit triangles=1 fence=(\d+)", p.stdout)
-        if completed != [str(i + 1) for i in range(count)]:
+        completed = re.findall(r"Usherb Mesa model submit triangles=(\d+) fence=(\d+)", p.stdout)
+        if count == 3 and not all(re.search(fr"VGPU9 indexed width={width} length={size}\b", p.stdout)
+                                  for width, size in ((2, 3), (4, 6))):
+            raise RuntimeError("Both index widths must reach the driver")
+        if completed != [("1", "1"), ("1", "2"), ("2", "3")][:count]:
             raise RuntimeError(f"Incorrect number or order of model submissions {completed!r}")
 
     for exe in tests:
-        check(exe, "valid", 0, "Mesa host ioctl model GLSL VBO FBO glReadPixels OK", 2)
+        check(exe, "valid", 0, "Mesa host ioctl model GLSL VBO FBO glReadPixels OK", 3)
         for mode in ("absent", "sm2", "query-fence", "software"):
             check(exe, mode, 77, "private EGL initialization unavailable")
         check(exe, "nonlinear", 1, "rejected fragment shader")

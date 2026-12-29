@@ -25,7 +25,7 @@ static inline int session_filter(void)
                 BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
 #define FIELD(member) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, member))
 #define END BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
-    static const struct sock_filter x64[] = {
+    static const struct sock_filter rules_x64[] = {
         FIELD(nr),
         DENY(101), DENY(310), DENY(311), DENY(312), DENY(438), /* process inspection */
         DENY(169), DENY(172), DENY(173), /* reboot, I/O privilege, I/O permissions */
@@ -37,7 +37,7 @@ static inline int session_filter(void)
         DENY(USHERB_PLAY_APPROVE_FOLDER),
         END
     };
-    static const struct sock_filter i386[] = {
+    static const struct sock_filter rules_ia32[] = {
         FIELD(nr),
         DENY(26), DENY(347), DENY(348), DENY(349), DENY(438),
         DENY(88), DENY(110), DENY(101),
@@ -46,16 +46,16 @@ static inline int session_filter(void)
         END
     };
 #define COUNT_FILTER(tab) (sizeof(tab) / sizeof((tab)[0]))
-    _Static_assert(COUNT_FILTER(x64) < 255, "i386 jump");
-    struct sock_filter code[4 + COUNT_FILTER(x64) + COUNT_FILTER(i386)] = {
+    _Static_assert(COUNT_FILTER(rules_x64) < 255, "compat jump");
+    struct sock_filter code[4 + COUNT_FILTER(rules_x64) + COUNT_FILTER(rules_ia32)] = {
         FIELD(arch),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 2, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 1 + COUNT_FILTER(x64), 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 1 + COUNT_FILTER(rules_x64), 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)
     };
-    for (unsigned i = 0; i < COUNT_FILTER(x64); ++i) code[4 + i] = x64[i];
-    for (unsigned i = 0; i < COUNT_FILTER(i386); ++i)
-        code[4 + COUNT_FILTER(x64) + i] = i386[i];
+    for (unsigned i = 0; i < COUNT_FILTER(rules_x64); ++i) code[4 + i] = rules_x64[i];
+    for (unsigned i = 0; i < COUNT_FILTER(rules_ia32); ++i)
+        code[4 + COUNT_FILTER(rules_x64) + i] = rules_ia32[i];
     struct sock_fprog program = {COUNT_FILTER(code), code};
 #undef COUNT_FILTER
 #undef END

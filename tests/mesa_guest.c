@@ -58,7 +58,7 @@ static int expected_device(void)
            (q.diagnostics.ps == 13 || q.diagnostics.ps == 15);
 }
 
-static int run_client(int desktop_gl, int eligible, uint32_t previous[4])
+static int run_client(int desktop_gl, int eligible, uint32_t previous[6])
 {
     int channel[2];
     if (pipe2(channel, O_CLOEXEC))
@@ -111,7 +111,7 @@ static int run_client(int desktop_gl, int eligible, uint32_t previous[4])
     if (!eof || memchr(text, 0, used))
         return 1;
     text[used] = 0;
-    const char prefix[] = "Usherb Mesa device submit triangles=1 fence=";
+    const char prefix[] = "Usherb Mesa device submit triangles=";
     if (!eligible) {
         return code == 77 && strstr(text, "Usherb Mesa device VGPU9 unavailable\n") &&
                strstr(text, "private EGL initialization unavailable\n") &&
@@ -123,18 +123,21 @@ static int run_client(int desktop_gl, int eligible, uint32_t previous[4])
         strstr(text, "rejected") || strstr(text, "model"))
         return 1;
     char *scan = text;
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         char *marker = strstr(scan, prefix);
         if (!marker)
             return 1;
         marker += sizeof prefix - 1;
+        if (strncmp(marker, i == 2 ? "2 fence=" : "1 fence=", 8))
+            return 1;
+        marker += 8;
         unsigned long n = strtoul(marker, &scan, 10);
         if (!n || n > UINT32_MAX || *scan != '\n')
             return 1;
-        for (unsigned j = 0; j < 4; ++j)
+        for (unsigned j = 0; j < 6; ++j)
             if (previous[j] == n)
                 return 1;
-        previous[2 * desktop_gl + i] = (uint32_t)n;
+        previous[3 * desktop_gl + i] = (uint32_t)n;
     }
     return strstr(scan, prefix) ? 1 : 0;
 }
@@ -147,7 +150,7 @@ static int verify(void)
     int eligible = expected_device();
     if (eligible < 0)
         return 1;
-    uint32_t fences[4] = {0};
+    uint32_t fences[6] = {0};
     for (int api = 0; api < 2; ++api) {
         if (run_client(api, eligible, fences) != (eligible ? 0 : 77))
             return 10 + api;
@@ -186,6 +189,6 @@ int main(int argc, char **argv)
                 result == 10 ? "GLES2" : result == 11 ? "OpenGL" : "isolation");
         return 1;
     }
-    puts("Mesa SVGA OpenGL and GLES2 readback OK, four distinct device fences");
+    puts("Mesa SVGA OpenGL and GLES2 readback OK, six distinct device fences");
     return 0;
 }

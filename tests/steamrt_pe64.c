@@ -20,6 +20,7 @@
 #define TOOL "/usr/lib/usherb/steam-pe64"
 #define PROFILE_VDF STEAM_PROFILE_ROOT "/compatibilitytools.d/usherb-pe64.vdf"
 #define LAUNCHER "/usr/bin/steam-runtime-launch-client"
+#define BRIDGE TOOL "/steamrt4/beacon"
 #define FROM_HOST "/usr/lib/pressure-vessel/from-host"
 #define SERVICE "com.steampowered.PressureVessel.LaunchAlongsideSteam.Instance"
 #define CHECK(test) do { if (!(test)) { \
@@ -90,6 +91,39 @@ static int installed(void)
            !access("/run/host" TOOL "/proton", X_OK);
 }
 
+/* The client launcher forwards the game's standard output across D-Bus.
+ * Only emit known markers in order. Never copy arbitrary replies, the
+ * environment or bus metadata to the diagnostic console. */
+static int game_report(char *output, size_t length)
+{
+    static const char *const stages[] = {
+        "SteamRT4 approved PE64 handoff OK",
+        "SLR4 approved game mediator in private GAME profile OK",
+        "SLR4 private game profile OK",
+        "SLR4 private headless X11 mountpoint OK",
+        "SLR4 amd64 pivot OK, glibc 2.41",
+        "SLR4 amd64 X11 EGL GLX Vulkan symbols OK",
+        "Steam Linux Runtime 4 amd64 ABI OK",
+        "SLR4 approved PE64 after pivot SHA256 OK",
+        "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
+    };
+    unsigned seen = 0, count = sizeof stages / sizeof *stages;
+    if (memchr(output, 0, length)) return 0;
+    output[length] = 0;
+    for (char *line; (line = strsep(&output, "\n")); ) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (strcmp(line, stages[i])) continue;
+            if (i != seen) return 0;
+            puts(stages[seen++]);
+            break;
+        }
+    }
+    if (seen != count)
+        fprintf(stderr, "SteamRT PE64 paired stages %u of %u\n", seen, count);
+    return seen == count;
+}
+
 /* Bound each child lifetime and keep the result pipe one-way. A timeout,
  * signal, short write or another process's exit is never success. */
 static int run(char *const args[], int expected, const char *message)
@@ -109,7 +143,8 @@ static int run(char *const args[], int expected, const char *message)
     close(pipes[1]);
     int status;
     pid_t exited = 0;
-    for (unsigned i = 0; i < 7200; ++i) {
+    unsigned budget = message ? 7200 : 18000;
+    for (unsigned i = 0; i < budget; ++i) {
         exited = waitpid(child, &status, WNOHANG);
         if (exited == child || (exited < 0 && errno != EINTR)) break;
         usleep(25000);
@@ -121,17 +156,19 @@ static int run(char *const args[], int expected, const char *message)
     CHECK(exited == child);
     int flags = fcntl(pipes[0], F_GETFL);
     CHECK(flags >= 0 && !fcntl(pipes[0], F_SETFL, flags | O_NONBLOCK));
-    char received[256];
+    char received[8193];
     size_t n = 0;
-    while (n < sizeof received) {
-        ssize_t got = read(pipes[0], received + n, sizeof received - n);
+    while (n < sizeof received - 1) {
+        ssize_t got = read(pipes[0], received + n, sizeof received - 1 - n);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) break;
         n += (size_t)got;
     }
     close(pipes[0]);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != expected ||
-        n != strlen(message) || memcmp(message, received, n)) {
+    int ok = n < sizeof received - 1 &&
+             (message ? (n == strlen(message) && !memcmp(message, received, n)) :
+              (expected == 74 && game_report(received, n)));
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != expected || !ok) {
         /* Do not leak diagnostics, D-Bus addresses or environment strings. */
         fprintf(stderr, "SteamRT PE64 %s wait status %d, output bytes %zu\n",
                 expected ? "client" : "install", status, n);
@@ -140,7 +177,7 @@ static int run(char *const args[], int expected, const char *message)
     return 0;
 }
 
-static int inside(void)
+static int inside(int paired)
 {
     char exe[512] = {0};
     CHECK(readlink("/proc/self/exe", exe, sizeof exe - 1) > 0 &&
@@ -170,15 +207,21 @@ static int inside(void)
         LAUNCHER, bus, "--clear-env", "--directory=" STEAM_PROFILE_ROOT,
         "--pass-env=STEAM_COMPAT_CLIENT_INSTALL_PATH", "--pass-env=STEAM_COMPAT_DATA_PATH",
         "--pass-env=STEAM_COMPAT_APP_ID", "--", TOOL "/proton", "waitforexitandrun",
-        "/usr/lib/wine/x86_64-windows/argv.exe", "two words", "", "$HOME; $(exit 9)",
+        paired ? "/usr/lib/wine/x86_64-windows/beacon.exe" : "/usr/lib/wine/x86_64-windows/argv.exe",
+        paired ? NULL : "two words", "", "$HOME; $(exit 9)",
         "say\"hi", "Маяк", NULL
     };
     if (access(args[0], X_OK))
         args[0] = FROM_HOST "/bin/steam-runtime-launch-client";
     CHECK(!access(args[0], X_OK));
     puts("SteamRT PE64 instance launch service selected");
-    CHECK(!run(args, 78, "Wine MSVCRT Unicode argv OK\r\n"));
-    puts("SteamRT PE64 waitforexitandrun Unicode argv exit 78 OK");
+    if (paired) {
+        CHECK(!run(args, 74, NULL));
+        puts("SteamRT PE64 launch service returned Beacon Run status 74 OK");
+    } else {
+        CHECK(!run(args, 78, "Wine MSVCRT Unicode argv OK\r\n"));
+        puts("SteamRT PE64 waitforexitandrun Unicode argv exit 78 OK");
+    }
     return 0;
 }
 
@@ -188,8 +231,16 @@ int main(int argc, char **argv)
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
           getgid() == DESKTOP_UID && getegid() == DESKTOP_UID &&
           syscall(USHERB_IS_STEAM) == 1 && syscall(USHERB_IS_GAME) == 0);
-    if (argc == 2 && !strcmp(argv[1], "--inside")) return inside();
-    CHECK(argc == 1 && !syscall(USHERB_PRIVATE_TMP));
+    if (argc == 2 && !strcmp(argv[1], "--inside")) return inside(0);
+    if (argc == 2 && !strcmp(argv[1], "--inside-paired")) return inside(1);
+    int paired = argc == 2 && !strcmp(argv[1], "--game-runtime");
+    CHECK((argc == 1 || paired) && !syscall(USHERB_PRIVATE_TMP));
+    if (paired) {
+        CHECK(!access(BRIDGE, X_OK) && !access(STEAM_PROFILE_TOOL, X_OK) &&
+              access(STEAM_PROFILE_ROOT "/steamrt64/steam", F_OK) && errno == ENOENT &&
+              access(GAME_HOME, F_OK) && errno == EACCES);
+        puts("SteamRT PE64 separate client runtime without Steam executable OK");
+    }
     CHECK(!access(STEAM_PROFILE_TOOL, X_OK) && !access(TOOL "/proton", X_OK) &&
           !chdir(STEAM_PROFILE_ROOT));
     umask(0077);
@@ -224,6 +275,6 @@ int main(int argc, char **argv)
     CHECK(!run(install, 0, "Usherb PE64 descriptor installed. Restart Steam to rescan custom tools.\n"));
     puts("SteamRT PE64 descriptor installation OK");
     execl("/usr/bin/desktopbus", "desktopbus", "--", STEAM_PROFILE_TOOL, "--",
-          "/run/host" TEST, "--inside", (char *)NULL);
+          "/run/host" TEST, paired ? "--inside-paired" : "--inside", (char *)NULL);
     return 126;
 }

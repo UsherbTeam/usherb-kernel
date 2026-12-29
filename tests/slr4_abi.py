@@ -5,7 +5,9 @@ Use --graphics for the private Xvfb, Vulkan swapchains and Shift Lane.
 Use --both to boot both modes from independent QEMU snapshots of the same
 read-only M4 fixture. With USHERB_SLR4_PE=1 this also tests the installed
 compatibility tool in a third snapshot. --launcher selects only this check.
-The input disk is removed after the final run.
+Add USHERB_SRT_AUDIT=1 for a fourth snapshot using the real client-side
+launch service. --client selects that check alone. The VM has no network
+device. The input disk is removed after the final run.
 """
 import argparse
 from contextlib import chdir
@@ -46,18 +48,50 @@ def check_handoff(output):
     print("Steam compatibility command, GAME transition, SLR4 and Beacon Run exit 74 OK")
 
 
+def check_client(output):
+    markers = (
+        "SteamRT PE64 separate client runtime without Steam executable OK",
+        "SteamRT PE64 private headless X11 mountpoint OK",
+        "SteamRT PE64 descriptor installation OK",
+        "SteamRT PE64 pressure-vessel pivot OK",
+        "SteamRT PE64 compatibilitytools.d and toolmanifest OK",
+        "SteamRT PE64 instance launch service selected",
+        "SteamRT4 approved PE64 handoff OK",
+        "SLR4 approved game mediator in private GAME profile OK",
+        "SLR4 private game profile OK",
+        "SLR4 private headless X11 mountpoint OK",
+        "SLR4 amd64 pivot OK, glibc 2.41",
+        "SLR4 amd64 X11 EGL GLX Vulkan symbols OK",
+        "Steam Linux Runtime 4 amd64 ABI OK",
+        "SLR4 approved PE64 after pivot SHA256 OK",
+        "SLR4 isolated Proton 11 runinprefix starting",
+        "SLR4 Proton 11 runinprefix Beacon Run five moves exit 74 OK",
+        "SteamRT PE64 launch service returned Beacon Run status 74 OK",
+        "D-Bus session stopped",
+        "SLR4-RC=0",
+    )
+    lines = output.splitlines()[1:]
+    if (any(lines.count(m) != 1 for m in markers)
+            or [line for line in lines if line in markers] != list(markers)):
+        raise AssertionError("Incomplete paired client and game runtime handoff")
+    print("SteamRT client launch service, two pivots and SLR4 PE64 exit 74 OK")
+
+
 def run_one(disk, mode):
     graphics = mode == "graphics"
     launcher = mode == "launcher"
+    client = mode == "client"
     with native.session(disk, nat=False, prefer_kvm=True, home_snapshot=True) as vm:
         command = "desktopuser --steam /usr/bin/slr4-test"
         if graphics:
             command += " --graphics"
         if launcher:
             command += " --launcher"
+        if client:
+            command = "desktopuser --steam /usr/bin/steamrt-pe64test --game-runtime"
         result = "SLR4-RC=74" if launcher else "SLR4-RC=0"
         try:
-            output = vm.run(command + "; echo SLR4-RC=$?", result, timeout=420)
+            output = vm.run(command + "; echo SLR4-RC=$?", result, timeout=660 if client else 420)
         finally:
             raw = Path("trace.bin").read_bytes()
             events = list(struct.iter_unpack("<HHhH", raw[:len(raw) // 8 * 8]))
@@ -67,8 +101,14 @@ def run_one(disk, mode):
             print("SLR4 private syscall errors", [(p, kind, rc)
                   for p, nr, rc, kind in events if nr == 0x7ff5][-36:])
         sequence = iter(stages)
-        if not all(want in sequence for want in (4, 2, 3)):
-            raise AssertionError("Expected pressure-vessel-wrap, srt-bwrap, pv-adverb")
+        for _ in range(2 if client else 1):
+            if not all(want in sequence for want in (4, 2, 3)):
+                raise AssertionError("Expected pressure-vessel-wrap, srt-bwrap, pv-adverb")
+        if client:
+            check_client(output)
+            # Its first pivot creates the client runtime's private tree
+            # before the game starts, so free space has a different baseline.
+            return None
         if launcher:
             check_handoff(output)
             return storage_sample(output, "source")
@@ -142,9 +182,10 @@ def test(modes):
             try:
                 with tempfile.TemporaryDirectory() as work, chdir(work):
                     source = run_one(disk, label)
-                if baseline is not None and source != baseline:
-                    raise AssertionError("Different initial M4 free space across clean boots")
-                baseline = source
+                if source is not None:
+                    if baseline is not None and source != baseline:
+                        raise AssertionError("Different initial M4 free space across clean boots")
+                    baseline = source
             except Exception as error:
                 error.add_note("SLR4 mode " + label)
                 failures.append(error)
@@ -168,11 +209,21 @@ if __name__ == "__main__":
     mode.add_argument("--graphics", action="store_true")
     mode.add_argument("--both", action="store_true")
     mode.add_argument("--launcher", action="store_true")
+    mode.add_argument("--client", action="store_true")
     args = parser.parse_args()
     pe = os.getenv("USHERB_SLR4_PE") == "1"
     if args.launcher and not pe:
         parser.error("--launcher requires USHERB_SLR4_PE=1")
+    if args.client and not runtime.paired():
+        parser.error("--client requires USHERB_SLR4_PE=1 and USHERB_SRT_AUDIT=1")
     if args.both:
-        test(["graphics", "headless"] + (["launcher"] if pe else []))
+        modes = ["graphics", "headless"]
+        if pe:
+            modes.append("launcher")
+        if runtime.paired():
+            modes.append("client")
+        test(modes)
+    elif args.client:
+        test(["client"])
     else:
         test(["launcher" if args.launcher else "graphics" if args.graphics else "headless"])

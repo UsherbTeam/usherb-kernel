@@ -159,6 +159,7 @@ jobs:
     env:
       USHERB_SLR4_TEST: 1
       USHERB_SLR4_PE: 1
+      USHERB_SRT_AUDIT: 1
       USHERB_WINE_TEST: 1
       NATIVE_DIAGNOSTICS: 1
     steps:
@@ -181,7 +182,7 @@ jobs:
       - name: Discard the temporary Steam runtime disk
         if: always()
         run: |
-          rm -f -- "$RUNNER_TEMP/usherb-slr4/data.raw"
+          rm -f -- "$RUNNER_TEMP/usherb-slr4/data.raw" "$RUNNER_TEMP/usherb-srt.zip"
           rmdir --ignore-fail-on-non-empty "$RUNNER_TEMP/usherb-slr4" 2>/dev/null || true
 
   valve-wine:

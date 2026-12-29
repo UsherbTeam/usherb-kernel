@@ -2,6 +2,7 @@
 /* Test-only writer. The sole destination is an inherited, fresh M4 volume.
  * No member name is resolved as a path on the machine building the VM. */
 #include "home_ide.h"
+#include "../desktop.h"
 #include <stdlib.h>
 
 #ifdef NDEBUG
@@ -60,7 +61,8 @@ static void import_one(const uint32_t header[3])
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    int paired = argc == 3 && !strcmp(argv[2], "--after-srt");
+    assert(argc == 2 || paired);
     int fd = atoi(argv[1]);
     struct stat s;
     assert(fd > 2 && !fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_size == (8L << 30));
@@ -70,7 +72,17 @@ int main(int argc, char **argv)
     scratch(vol, sizeof *vol);
     scratch(extended, (EXTRA + TAIL) * sizeof *extended);
     scratch(indices, sizeof *indices);
-    assert(home_mount() == 1 && format == 4 && home_free_inodes() == expected - 3);
+    assert(home_mount() == 1 && format == 4);
+    if (paired) {
+        /* Only the disposable client runtime was written by steam-home.
+         * Keep its directory and all hard links outside the GAME tree. */
+        assert(!home_session_dir(STEAM_HOME, 0) && !home_stat(STEAM_PROFILE_TOOL, NULL));
+        assert(home_stat(STEAM_PROFILE_ROOT "/steamrt64/steam", NULL) == -2);
+        assert(home_stat(GAME_HOME, NULL) == -2);
+        assert(home_free_inodes() >= 17124 && home_free() >= (13501UL << 17));
+    } else {
+        assert(home_free_inodes() == expected - 3);
+    }
     assert(!home_session_dir("/home/games", 1));
     assert(!home_create(ROOT, 1, 0700));
     assert(!home_create("/home/games/.cache", 1, 0700));

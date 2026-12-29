@@ -169,13 +169,39 @@ static bool us_draw(struct us_context *c, const uint32_t *p, unsigned bytes)
       SVGA3dPrimitiveRange range;
       memcpy(&range, q + r * sizeof range, sizeof range);
       if (range.primType != SVGA3D_PRIMITIVE_TRIANGLELIST ||
-          range.indexArray.surfaceId != SVGA3D_INVALID_ID || range.indexWidth ||
           !range.primitiveCount || range.primitiveCount > FB3D_MAX_TRIANGLES - count)
          return false;
-      for (unsigned i = 0; i < 3 * range.primitiveCount; ++i)
-         if (!us_vertex(c, decl, n, (int64_t)range.indexBias + i,
+      /* Resolve the VGPU9 index buffer while its batch relocation is
+       * pinned. Only the expanded, bounded vertex list reaches Usherb. */
+      unsigned width = range.indexWidth, length = 3 * range.primitiveCount;
+      const unsigned char *indices = NULL;
+      if (range.indexArray.surfaceId != SVGA3D_INVALID_ID) {
+         struct us_storage *ib = us_lookup(c, range.indexArray.surfaceId, true);
+         uint32_t offset = range.indexArray.offset;
+         if (!ib || !ib->ready || ib->format != SVGA3D_BUFFER ||
+             (width != 2 && width != 4) || range.indexArray.stride != width ||
+             offset > ib->size || length > (ib->size - offset) / width)
+            return false;
+         indices = ib->data + offset;
+#ifdef US_TRACE_COMPILED_TEST
+         if (us_test_mode("valid"))
+            fprintf(stderr, "VGPU9 indexed width=%u length=%u offset=%u\n",
+                    width, length, offset);
+#endif
+      } else if (width) {
+         return false;
+      }
+      for (unsigned i = 0; i < length; ++i) {
+         uint32_t vertex = i;
+         if (indices) {
+            /* The VGPU9 and x86-64 ABIs are both little endian. */
+            vertex = 0;
+            memcpy(&vertex, indices + i * width, width);
+         }
+         if (!us_vertex(c, decl, n, (int64_t)range.indexBias + vertex,
                         &c->vertices[3 * count + i]))
             return false;
+      }
       count += range.primitiveCount;
    }
 

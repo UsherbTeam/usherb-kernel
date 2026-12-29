@@ -12,8 +12,11 @@ import io
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess as sp
+import sys
+import zipfile
 
 import home_disk
 import slr4_metadata as metadata
@@ -314,6 +317,49 @@ def disk_path():
     return root / "usherb-slr4" / "data.raw"
 
 
+def paired():
+    return os.getenv("USHERB_SRT_AUDIT") == os.getenv("USHERB_SLR4_PE") == "1"
+
+
+def add_client_runtime(fd):
+    """Populate only steamrt64, with no user files or Steam executable.
+
+    add_client already cached this public archive for the diagnostic job.
+    Consume the checked bytes once. No request, fallback or host extraction.
+    """
+    path = Path(os.environ["RUNNER_TEMP"]) / "usherb-srt.zip"
+    pin, = (p for p in steam.LD_ARCHIVES if "_steamrt64." in p[0])
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as src:
+        info = os.fstat(src.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size != pin[1]):
+            raise ValueError("Invalid cached SRT client runtime")
+        data = src.read(pin[1] + 1)
+    if len(data) != pin[1] or hashlib.sha256(data).hexdigest() != pin[2]:
+        raise ValueError("SRT client runtime failed revalidation")
+
+    saved_path = sys.path[:]
+    try:
+        sys.path.insert(0, str(BUILD.parent / "tests"))
+        from steam_runtime import populate as import_srt
+    finally:
+        sys.path[:] = saved_path
+    with zipfile.ZipFile(io.BytesIO(data)) as package:
+        # Even if Valve were to add a client to this runtime in the future,
+        # keep the fixture limited to the separate launch service.
+        for item in package.infolist():
+            name = item.filename.replace("\\", "/").removeprefix("./").rstrip("/")
+            if name == "steamrt64/steam":
+                raise ValueError("Unexpected client in the SRT archive")
+        with sp.Popen([BUILD / "steam-home", str(fd)], stdin=sp.PIPE, pass_fds=(fd,)) as proc:
+            with proc.stdin:
+                import_srt(package, proc.stdin)
+            if proc.wait():
+                raise RuntimeError("Could not write paired SRT runtime")
+    print("SLR4 paired client runtime from revalidated offline cache", pin[2], flush=True)
+
+
 def add_runtime(volume):
     disk = disk_path()
     for name in PROBES:
@@ -325,8 +371,11 @@ def add_runtime(volume):
             disk.chmod(0o600)
             with disk.open("r+b") as output:
                 fd = output.fileno()
-                with sp.Popen([BUILD / "slr4-home", str(fd)], stdin=sp.PIPE,
-                              pass_fds=(fd,)) as proc:
+                writer = [BUILD / "slr4-home", str(fd)]
+                if paired():
+                    add_client_runtime(fd)
+                    writer.append("--after-srt")
+                with sp.Popen(writer, stdin=sp.PIPE, pass_fds=(fd,)) as proc:
                     with proc.stdin:
                         approvals, release_hash, reference = populate(archive, proc.stdin)
                     if proc.wait():

@@ -93,6 +93,15 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
 +    reserve_area( (void *)0x08000000, (void *)0x0b400000 );
      reserve_area( (void *)0x00007f000000, (void *)0x00007fff0000 );
      reserve_area( (void *)0x7ffffe000000, (void *)0x7fffffff0000 );
+@@ -2556,6 +2558,7 @@ static NTSTATUS map_view
+     }
+     else
+     {
+-        void *start = address_space_start;
++        /* Usherb x86-64: do not probe the kernel window on each nonfixed view. */
++        void *start = max( address_space_start, (void *)0x08000000 );
+         void *end = min( effective_user_space_limit, host_addr_space_limit );
+         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
 PATCH
 cat >result/SOURCE <<EOF
 Components: Valve Wine 11.0 from the Proton 11 gitlink (partial build)
@@ -102,7 +111,7 @@ Wine NLS data and notices included. This is not a full Proton distribution.
 License: GNU LGPL 2.1 or later (see LICENSE, COPYING.LIB and AUTHORS)
 Proton: https://github.com/ValveSoftware/Proton/tree/$proton
 Wine: https://github.com/ValveSoftware/wine/tree/$wine
-Usherb change (2026-12-29): dlls/ntdll/unix/virtual.c, Win64 low reservation bounds.
+Usherb change (2026-12-29): dlls/ntdll/unix/virtual.c, Win64 low reservation and automatic placement bounds.
 Build script: host/valve_wineserver.sh
 EOF
 
@@ -222,7 +231,7 @@ if [[ $boot != 0 ]]; then
 fi
 if [[ $boot == prefix ]]; then
     dlls+=(setupapi newdev version userenv shell32 shcore shlwapi oleaut32 comctl32
-           comdlg32 cabinet wintrust crypt32 cryptsp bcrypt wininet mpr ws2_32
+           comdlg32 cabinet wintrust crypt32 cryptsp cryptbase bcrypt wininet mpr ws2_32
            dnsapi iphlpapi nsi dhcpcsvc secur32 netapi32 netutils)
     boot_unix=(ws2_32 dnsapi netapi32 bcrypt crypt32 secur32)
     boot_programs=(wineboot services rundll32 steam)
