@@ -12,10 +12,10 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/svga_guest.c -o build/svga-guest
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-gl.c examples/svga_egl.c -lm -o build/svga-gl
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-window.c examples/svga_egl.c -lm -o build/svga-window
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-game.c examples/svga_egl.c -lm -o build/svga-game
-gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/vkcheck.c -o build/vkcheck -lvulkan
+gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/vkcheck.c -o build/vkcheck -lvulkan -lX11
 # Use the i386 runtime SONAME. Only headers from libvulkan-dev:amd64 are needed.
 gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie examples/vkcheck.c -o build/vkcheck32 \
-  -L/usr/lib/i386-linux-gnu -l:libvulkan.so.1
+  -L/usr/lib/i386-linux-gnu -l:libvulkan.so.1 -l:libX11.so.6
 gcc -O2 -Wall -Wextra tests/svga_gl.c -lm -o build/svga-gl-test
 ./build/svga-gl-test
 python3 host/steam_audit.py --manifest build/steam.manifest --icon build/steam.png

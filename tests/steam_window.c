@@ -4,6 +4,7 @@
    inside Valve's pinned SteamRT 3c (glibc 2.31) container. */
 #define _GNU_SOURCE
 #include <gnu/libc-version.h>
+#include <locale.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <dlfcn.h>
@@ -175,7 +176,7 @@ static void graphics(void)
     char *program[] = {"/run/host/usr/bin/vkcheck", "/run/host/usr/bin/vkcheck32"};
     int complete = 1;
     for (unsigned i = 0; i < 2; ++i) {
-        char *args[] = { program[i], NULL };
+        char *args[] = { program[i], "--x11", NULL };
         pid_t pid;
         int status = -1;
         int error = posix_spawn(&pid, program[i], NULL, NULL, args, environ);
@@ -231,6 +232,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
           write(1, kind, strlen(kind)) > 0 && write(1, " errno ", 7) > 0 &&
           write(1, digits, sizeof digits) == (long)sizeof digits);
     CHECK(write_test("/tmp/steam-window-write"));
+    CHECK(setlocale(LC_CTYPE, "") && XSupportsLocale() && XSetLocaleModifiers(""));
     Display *d = XOpenDisplay(NULL);
     CHECK(d);
     verify_peer(d);
@@ -246,6 +248,15 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     CHECK(image && XGetPixel(image, 16, 16) == 0x2479ae && !XGetPixel(image, 2, 2));
     XDestroyImage(image);
     XFreeGC(d, gc);
+    XIM method = XOpenIM(d, NULL, NULL, NULL);
+    CHECK(method);
+    XIC ic = XCreateIC(method, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, w, XNFocusWindow, w, NULL);
+    CHECK(ic);
+    XDestroyIC(ic);
+    XCloseIM(method);
+    static const char im[] = "SteamRT X11 input context OK\n";
+    CHECK(write(1, im, sizeof im - 1) == (long)sizeof im - 1);
     XDestroyWindow(d, w);
     XCloseDisplay(d);
     static const char message[] = "SteamRT 3c X11 draw and readback OK\n";

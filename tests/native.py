@@ -222,6 +222,12 @@ def vulkan():
             failed.append(bits)
     if failed:
         raise AssertionError(f"Vulkan CPU readback not confirmed on {failed}")
+    with session() as vm:
+        out = vm.run("xsession --vkinfo; echo wsi-rc=$?", "wsi-rc=0", timeout=180)
+        for bits in (64, 32):
+            if f"Vulkan {bits}-bit X11 swapchain and 1024 window pixels OK" not in out.splitlines():
+                raise AssertionError(f"Vulkan {bits}-bit presentation not confirmed in X11")
+        (MACHINE.parent / "vk-x11-ok").touch()
 
 
 def multilib():

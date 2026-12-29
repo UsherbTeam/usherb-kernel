@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Exercise the distribution Vulkan loader + ICD without a WSI or an
- * account. A device name alone is not evidence that a command completed. */
+/* Exercise the distribution Vulkan loader and ICD offscreen or via X11.
+ * A device name alone is not evidence that a command completed. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define VK_USE_PLATFORM_XLIB_KHR
 #include <vulkan/vulkan.h>
 
 #define VK_TRY(call) do { VkResult result = (call); if (result != VK_SUCCESS) { \
@@ -14,6 +15,13 @@
     exit(1); } } while (0)
 
 enum { SIDE = 32, BYTES = SIDE * SIDE * 4 };
+
+static int in_region(int x, int y)
+{
+    return x >= 3 && x < 14 && y >= 5 && y < 22;
+}
+
+#include "vkpresent.h"
 
 static VkDeviceMemory allocate(VkPhysicalDevice gpu, VkDevice dev,
                                VkMemoryRequirements req, VkMemoryPropertyFlags wanted)
@@ -35,9 +43,11 @@ static VkDeviceMemory allocate(VkPhysicalDevice gpu, VkDevice dev,
     exit(1);
 }
 
-static void draw(VkPhysicalDevice gpu, VkDevice dev, uint32_t family)
+static void draw(VkPhysicalDevice gpu, VkDevice dev, uint32_t family, struct presentation *w)
 {
-    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (w) screen_acquire(w, gpu, dev);
+    const VkFormat format = w ? w->format : VK_FORMAT_R8G8B8A8_UNORM;
+    const int bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -46,12 +56,16 @@ static void draw(VkPhysicalDevice gpu, VkDevice dev, uint32_t family)
         .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     };
-    VkImage image;
-    VK_TRY(vkCreateImage(dev, &image_info, NULL, &image));
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(dev, image, &req);
-    VkDeviceMemory pixels = allocate(gpu, dev, req, 0);
-    VK_TRY(vkBindImageMemory(dev, image, pixels, 0));
+    VkDeviceMemory pixels = VK_NULL_HANDLE;
+    VkImage image;
+    if (w) image = w->image;
+    else {
+        VK_TRY(vkCreateImage(dev, &image_info, NULL, &image));
+        vkGetImageMemoryRequirements(dev, image, &req);
+        pixels = allocate(gpu, dev, req, 0);
+        VK_TRY(vkBindImageMemory(dev, image, pixels, 0));
+    }
     VkImageViewCreateInfo view_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = range,
@@ -143,6 +157,15 @@ static void draw(VkPhysicalDevice gpu, VkDevice dev, uint32_t family)
     };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &readback, 0, NULL, 0, NULL);
+    if (w) {
+        VkImageMemoryBarrier present = to_copy;
+        present.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        present.dstAccessMask = 0;
+        present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, NULL, 0, NULL, 1, &present);
+    }
     VK_TRY(vkEndCommandBuffer(cmd));
     VkQueue queue;
     vkGetDeviceQueue(dev, family, 0, &queue);
@@ -160,33 +183,49 @@ static void draw(VkPhysicalDevice gpu, VkDevice dev, uint32_t family)
     for (int y = 0; y < SIDE; ++y) {
         for (int x = 0; x < SIDE; ++x) {
             const unsigned char *p = (unsigned char *)mapped + 4*(y*SIDE + x);
-            int inside = x >= 3 && x < 14 && y >= 5 && y < 22;
-            if (p[0] != (inside ? 0 : 255) || p[1] ||
-                p[2] != (inside ? 255 : 0) || p[3] != 255) {
+            int inside = in_region(x, y);
+            if (p[bgra ? 2 : 0] != (inside ? 0 : 255) || p[1] ||
+                p[bgra ? 0 : 2] != (inside ? 255 : 0) || p[3] != 255) {
                 fprintf(stderr, "vkcheck: readback mismatch at %d,%d\n", x, y);
                 exit(1);
             }
         }
     }
     vkUnmapMemory(dev, staging);
+    if (w) screen_present(w, queue);
     vkDestroyFence(dev, fence, NULL);
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyFramebuffer(dev, frame, NULL);
     vkDestroyRenderPass(dev, pass, NULL);
     vkDestroyImageView(dev, view, NULL);
-    vkDestroyImage(dev, image, NULL);
-    vkFreeMemory(dev, pixels, NULL);
+    if (w) vkDestroySwapchainKHR(dev, w->swapchain, NULL);
+    else {
+        vkDestroyImage(dev, image, NULL);
+        vkFreeMemory(dev, pixels, NULL);
+    }
     vkDestroyBuffer(dev, buf, NULL);
     vkFreeMemory(dev, staging, NULL);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int present = argc == 2 && !strcmp(argv[1], "--x11");
+    if (argc != 1 && !present) {
+        fputs("usage: vkcheck [--x11]\n", stderr);
+        return 2;
+    }
+    if (present) require_screen(XInitThreads(), "XInitThreads failed");
     setenv("VK_LOADER_DEBUG", "error,warn", 0);
     setenv("LP_NUM_THREADS", "1", 1);
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     const unsigned bits = (unsigned)(sizeof(void *) * 8);
-    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
+    const char *swapchain = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    struct presentation w = {0};
+    VkInstanceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .enabledExtensionCount = present ? 2 : 0, .ppEnabledExtensionNames = extensions,
+    };
     VkInstance instance;
     VkResult created = vkCreateInstance(&info, NULL, &instance);
     if (created != VK_SUCCESS) {
@@ -201,6 +240,7 @@ int main(void)
         }
         return 1;
     }
+    if (present) screen_open(&w, instance);
     VkPhysicalDevice devices[16];
     uint32_t count = 16;
     VK_TRY(vkEnumeratePhysicalDevices(instance, &count, devices));
@@ -218,6 +258,11 @@ int main(void)
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, queues);
         for (uint32_t j = 0; j < n; ++j) {
             if (!(queues[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !queues[j].queueCount) continue;
+            if (present) {
+                VkBool32 supported = VK_FALSE;
+                VK_TRY(vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], j, w.surface, &supported));
+                if (!supported) continue;
+            }
             float priority = 1;
             VkDeviceQueueCreateInfo q = {
                 .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -226,17 +271,23 @@ int main(void)
             VkDeviceCreateInfo create = {
                 .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 .queueCreateInfoCount = 1, .pQueueCreateInfos = &q,
+                .enabledExtensionCount = present ? 1 : 0, .ppEnabledExtensionNames = &swapchain,
             };
             VkDevice dev;
             VK_TRY(vkCreateDevice(devices[i], &create, NULL, &dev));
-            draw(devices[i], dev, j);
+            draw(devices[i], dev, j, present ? &w : NULL);
             vkDestroyDevice(dev, NULL);
+            if (present) {
+                screen_close(&w, instance);
+                printf("Vulkan %u-bit X11 swapchain and 1024 window pixels OK\n", bits);
+            }
             vkDestroyInstance(instance, NULL);
             printf("Vulkan %u-bit CPU render pass and 1024 pixels OK\n", bits);
             return 0;
         }
     }
+    if (present) screen_close(&w, instance);
     vkDestroyInstance(instance, NULL);
-    fputs("vkcheck: no Mesa CPU graphics queue\n", stderr);
+    fputs("vkcheck: no compatible Mesa CPU graphics queue\n", stderr);
     return 1;
 }

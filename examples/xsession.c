@@ -708,6 +708,22 @@ static int runtime_window(int client)
 }
 #endif
 
+static int graphics_probe(const char *path, const char *option, int i386)
+{
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (!pid) {
+        if (i386 && setenv("LD_LIBRARY_PATH", "/lib32", 1)) _exit(126);
+        execl(path, path, option, (char *)NULL);
+        perror(path);
+        _exit(126);
+    }
+    pid_t rc;
+    int status;
+    do rc = waitpid(pid, &status, 0); while (rc < 0 && errno == EINTR);
+    return rc != pid || !WIFEXITED(status) || WEXITSTATUS(status);
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
@@ -715,6 +731,7 @@ int main(int argc, char **argv)
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
+    int vkinfo = argc == 2 && !strcmp(argv[1], "--vkinfo");
 #ifdef USHERB_SRT_AUDIT
     /* Keep only the test mode across clearenv(). The display server
        child must never consult the discarded launcher environment. */
@@ -728,7 +745,7 @@ int main(int argc, char **argv)
         steam = 1; /* Use the client's :0 display with GLX enabled. */
     }
 #endif
-    if (argc != 1 && !glinfo && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
+    if (argc != 1 && !glinfo && !vkinfo && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
     if (window) {
@@ -754,15 +771,16 @@ int main(int argc, char **argv)
     if (handoff < 0 || (handoff && window)) { perror("private /tmp"); return 1; }
     if (handoff) {
         execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
-              steam ? "--steam" : glinfo ? "--glinfo" : (char *)NULL, (char *)NULL);
+              steam ? "--steam" : glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : (char *)NULL,
+              (char *)NULL);
         perror("desktopuser");
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
-    const char *display = steam ? ":0" : glinfo ? ":2" : ":1";
-    if ((steam || glinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
+    const char *display = steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
+    if ((steam || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
-    if (setenv("DISPLAY", display, 1)) return 1;
+    if (setenv("DISPLAY", display, 1) || setenv("XMODIFIERS", "@im=local", 0)) return 1;
     int ready[2];
     if (pipe2(ready, O_CLOEXEC)) return 1;
     pid_t pid = fork();
@@ -780,7 +798,7 @@ int main(int argc, char **argv)
 #endif
         execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", shm_option, "MIT-SHM",
-              (steam || glinfo) ? "+extension" : "-extension", "GLX", NULL);
+              (steam || glinfo || vkinfo) ? "+extension" : "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
@@ -828,18 +846,10 @@ int main(int argc, char **argv)
         fputs("X11 pathname peer verified\n", stderr);
 #endif
         result = check(d);
-        if (!result && glinfo) {
-            pid_t child = fork();
-            if (!child) {
-                execl("/usr/bin/glxinfo", "glxinfo", "-B", NULL);
-                perror("glxinfo");
-                _exit(126);
-            }
-            int rc = -1;
-            if (child > 0) {
-                do rc = waitpid(child, &status, 0); while (rc < 0 && errno == EINTR);
-            }
-            result = rc < 0 || !WIFEXITED(status) || WEXITSTATUS(status);
+        if (!result && glinfo) result = graphics_probe("/usr/bin/glxinfo", "-B", 0);
+        if (!result && vkinfo) {
+            result = graphics_probe("/usr/bin/vkcheck", "--x11", 0);
+            result |= graphics_probe("/usr/bin/vkcheck32", "--x11", 1);
         }
 #ifdef USHERB_SRT_AUDIT
         if (probe) {

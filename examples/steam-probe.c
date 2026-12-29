@@ -294,6 +294,8 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
          * would ask Bubblewrap to bind the same directory inside itself. */
         "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=/tmp",
         account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0",
+        /* The guest has Compose tables but no external input-method server. */
+        "XMODIFIERS=@im=local",
         "GALLIUM_DRIVER=softpipe", "LIBGL_ALWAYS_SOFTWARE=1",
         /* Pressure Vessel sets XDG_RUNTIME_DIR to /run/user/<uid>.
            Export exactly this desktop's 0700 directory into its tree. */

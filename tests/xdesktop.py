@@ -108,6 +108,9 @@ def run_input(vm, width, height, *, absolute=False):
     wait("modal child key and stacking", lambda f:
          b"X11 modal keyboard and click suppression OK" in data and
          pixel(f, dx, dy, width) == 0xe9a040)
+    if b"X11 UTF-8 input context and child text OK" not in data:
+        raise AssertionError("Missing UTF-8 input context after modal focus")
+    print(f"X11 {width}x{height} XOpenIM and UTF-8 lookup OK", flush=True)
     print(f"X11 {width}x{height} modal placement, stacking and WM_TAKE_FOCUS OK", flush=True)
     key(vm, "f4", "alt")
     wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data and

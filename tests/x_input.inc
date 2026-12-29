@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included only in the disposable SteamRT test image. Exercise XTest
  * with a separate UID 1000 X client, never with the account form. */
+#include <locale.h>
 static int test_requested;
 
 static int dropped_events(Display *d)
@@ -118,11 +119,24 @@ static int stale_geometry(Display *d)
     return ok && XGetWindowAttributes(d, root, &attr);
 }
 
+/* A delivered keycode need not yield any text. Exercise the Xlib input
+ * context in this disposable client separately from the sign-in observer. */
+static int lookup_q(XIC ic, XKeyEvent *key)
+{
+    char bytes[8];
+    KeySym sym;
+    Status status;
+    int n = Xutf8LookupString(ic, key, bytes, sizeof bytes, &sym, &status);
+    return n == 1 && bytes[0] == 'q' && (status == XLookupChars || status == XLookupBoth);
+}
+
 static int input_client(void)
 {
 #ifdef NATIVE_DIAGNOSTICS
     if (!layout_tests()) return 115;
 #endif
+    if (!setlocale(LC_CTYPE, "en_US.UTF-8") || !XSupportsLocale() ||
+        !XSetLocaleModifiers("")) return 119;
     Display *peer = XOpenDisplay(NULL);
     if (!peer || getuid() != DESKTOP_UID) return 101;
     if (!stale_geometry(peer)) return 117;
@@ -130,6 +144,11 @@ static int input_client(void)
     Window root = DefaultRootWindow(peer);
     Window target = XCreateSimpleWindow(peer, root, 260, 175, 380, 315, 0, 0, 0x22688f);
     Window other = XCreateSimpleWindow(peer, root, 0, 0, 32, 32, 0, 0, 0x221133);
+    XIM method = XOpenIM(peer, NULL, NULL, NULL);
+    if (!method) return 120;
+    XIC context = XCreateIC(method, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                            XNClientWindow, target, XNFocusWindow, target, NULL);
+    if (!context) return 121;
     XSelectInput(peer, target, ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask);
     Atom close = XInternAtom(peer, "WM_DELETE_WINDOW", False);
     Atom protocols = XInternAtom(peer, "WM_PROTOCOLS", False);
@@ -147,7 +166,10 @@ static int input_client(void)
     for (;;) {
         XEvent event;
         XNextEvent(peer, &event);
+        if (XFilterEvent(&event, None)) continue;
         if (event.type == ClientMessage && event.xclient.data.l[0] == (long)close) {
+            XDestroyIC(context);
+            XCloseIM(method);
             XCloseDisplay(peer);
             return stage == 7 ? 0 : 102;
         }
@@ -164,6 +186,13 @@ static int input_client(void)
             if (focus != field) return 110;
             if (!wait_property(peer, root, XInternAtom(peer, "_NET_ACTIVE_WINDOW", False),
                                XA_WINDOW, dialog)) return 118;
+            /* The transient dialog is a separate top level. Its input
+               field is not a child of the original XNClientWindow. */
+            XDestroyIC(context);
+            context = XCreateIC(method, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                                XNClientWindow, dialog, XNFocusWindow, field, NULL);
+            if (!context) return 122;
+            XSetICFocus(context);
             stage = 5;
             puts("X11 WM_TAKE_FOCUS timestamp and child focus OK");
         }
@@ -177,6 +206,7 @@ static int input_client(void)
                 int revert;
                 XGetInputFocus(peer, &focus, &revert);
                 if (focus != target) return 104;
+                XSetICFocus(context);
                 puts("X11 click and focus OK");
                 stage = 2;
             } else return 105;
@@ -184,7 +214,11 @@ static int input_client(void)
         if (stage < 4 && (event.type == KeyPress || event.type == KeyRelease)) {
             if (event.xkey.keycode != KEY_Q + 8 || event.xkey.window != target ||
                 (event.xkey.state & (ControlMask | Button1Mask | ShiftMask))) return 106;
-            if (event.type == KeyPress && stage == 2) stage = 3;
+            if (event.type == KeyPress && stage == 2) {
+                if (!lookup_q(context, &event.xkey)) return 123;
+                XUnsetICFocus(context);
+                stage = 3;
+            }
             else if (event.type == KeyRelease && stage == 3) {
                 XSetWindowBackground(peer, target, 0x269151);
                 XClearWindow(peer, target);
@@ -225,7 +259,12 @@ static int input_client(void)
         } else if (stage < 7 && (event.type == KeyPress || event.type == KeyRelease)) {
             if (event.xkey.window != field || event.xkey.keycode != KEY_Q + 8 ||
                 (event.xkey.state & Button1Mask)) return 111;
-            if (event.type == KeyPress && stage == 5) stage = 6;
+            if (event.type == KeyPress && stage == 5) {
+                if (!lookup_q(context, &event.xkey)) return 124;
+                puts("X11 UTF-8 input context and child text OK");
+                XUnsetICFocus(context);
+                stage = 6;
+            }
             else if (event.type == KeyRelease && stage == 6) {
                 stage = 7;
                 XSetWindowBackground(peer, dialog, 0xe9a040);

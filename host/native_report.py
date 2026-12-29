@@ -93,6 +93,8 @@ def report():
               + ("PASS" if (BUILD / "vk64-ok").is_file() else "UNCONFIRMED"),
               "Mesa CPU Vulkan i386 render + readback  "
               + ("PASS" if (BUILD / "vk32-ok").is_file() else "UNCONFIRMED"),
+              "Vulkan to X11 window amd64 + i386      "
+              + ("PASS" if (BUILD / "vk-x11-ok").is_file() else "UNCONFIRMED"),
               "Ubuntu X clock in a desktop window     "
               + ("PASS" if (BUILD / "xwindow-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
