@@ -918,30 +918,72 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
         return launches, result, hover.responses.bit_count() if hover else None
 
 
+def shutdown_faults(data):
+    """Do not disclose paths, instruction pointers, arguments or client logs."""
+    import re
+    known = set(b"steam steamwebhelper steam-probe Xvfb xsession dbus-daemon srt-logger "
+                b"steam-runtime-launch-client steam-runtime-supervisor srt-client-container "
+                b"pressure-vessel-wrap pv-adverb srt-bwrap steam-runtime-launcher-service "
+                b"x86_64-linux-gnu-srt-launcher-service steam-launch-wrapper steam_monitor bash dash".split())
+    pattern = (rb"(User|CPU) fault vector=0x([0-9a-f]{16})"
+               rb"(?: pid=0x([0-9a-f]{16}) program=([^\r\n]{1,512}?))?"
+               rb" error=0x([0-9a-f]{16})")
+    faults = []
+    for m in re.finditer(pattern, data):
+        app = (m[4] or b"").rsplit(b"/", 1)[-1]
+        name = app.decode("ascii") if app in known else "other"
+        faults.append((m[1].decode("ascii"), int(m[2], 16), int(m[3] or b"0", 16),
+                       name, int(m[5], 16)))
+        if len(faults) == 12:
+            break
+    return faults
+
+
 def close_steam(vm):
     """Use the desktop shortcut after collecting evidence. Never type
     text or click on the sign-in form. Do not copy the screen or logs."""
     import re
+    import struct
+    offset = Path("trace.bin").stat().st_size
+    start = time.monotonic()
     key(vm, "f4", "alt")
-    limit = time.monotonic() + 70
     tail = bytearray()
-    while time.monotonic() < limit and len(tail) <= 1024 * 1024:
+    status = None
+    while time.monotonic() - start < 110 and len(tail) <= 1024 * 1024:
         if not select.select([vm.process.stdout], [], [], .25)[0]:
             continue
         chunk = os.read(vm.process.stdout.fileno(), 8192)
         if not chunk:
             break
         tail.extend(chunk)
-        if b"CPU fault" in tail or b"User fault" in tail:
-            raise AssertionError("Guest fault during Steam shutdown")
         status = re.search(rb"^native exit /usr/bin/steam status=([0-9]{1,5})\r?\n", tail, re.M)
-        if status:
-            stopped = b"X11 application tree stopped" in tail[:status.start()]
-            print("Steam supervisor exit", int(status[1]), "descendants gone", stopped)
-            if int(status[1]) or not stopped:
-                raise AssertionError("Steam shutdown did not finish normally")
-            return
-    raise AssertionError("No desktop acknowledgement of Steam close")
+        if status or (b"CPU fault" in tail and b" cs=" in tail):
+            break
+    print("Steam shutdown seconds", round(time.monotonic() - start, 1))
+    markers = (b"X11 close delivered", b"X11 no close protocol", b"X11 graceful close timed out",
+               b"Steam control FIFO available", b"Steam session shutdown queued",
+               b"desktopbus: session lost", b"D-Bus session stopped", b"Stopping X11 display",
+               b"X11 application tree stopped", b"X11 descendants still active")
+    print("Steam close markers", [name.decode() for name in markers if name in tail])
+    with Path("trace.bin").open("rb") as stream:
+        stream.seek(offset - offset % 8)
+        trace = stream.read()
+    events = list(struct.iter_unpack("<HHhH", trace[:len(trace)//8*8]))
+    print("Steam shutdown exits (pid, wait status)",
+          [(p, opt) for p, nr, _, opt in events if nr == 0x7ff6][-48:])
+    if b"CPU fault" in tail or b"User fault" in tail:
+        print("Steam shutdown faults (level, vector, pid, program, error)", shutdown_faults(tail))
+        print("Steam shutdown traps (tid, vector, error, category, library)",
+              [(p, -rc-1, opt & 31, (opt >> 5) & 7, opt >> 8)
+               for p, nr, rc, opt in events if nr == 0x7f04][:12])
+        raise AssertionError("Guest fault during Steam shutdown")
+    if not status:
+        raise AssertionError("No desktop acknowledgement of Steam close")
+    before = tail[:status.start()]
+    stopped = b"X11 application tree stopped" in before
+    print("Steam supervisor exit", int(status[1]), "descendants gone", stopped)
+    if int(status[1]) or not stopped or b"D-Bus session stopped" not in before:
+        raise AssertionError("Steam shutdown did not finish normally")
 
 
 def check_valve_libraries():
@@ -1741,20 +1783,25 @@ if __name__ == "__main__":
                                            for name, count in current.items()):
                     failures.append(AssertionError(f"No new amd64 startup record on {phase}"))
                 baseline = current
+            # Keep all failures, but don't lose the independent game result
+            # when a client with an installed Runtime has a shutdown fault.
+            if retry:
+                from xdesktop import run_shift_lane
+                print("Checking Shift Lane on the actual updater's Home", flush=True)
+                try:
+                    with session(disk, as_user=True, prefer_kvm=True) as vm:
+                        run_shift_lane(vm, runtime=True)
+                except AssertionError as error:
+                    failures.append(error)
+                else:
+                    if path := os.getenv("GITHUB_STEP_SUMMARY"):
+                        with open(path, "a", encoding="utf-8") as output:
+                            print("\nShift Lane ran offline in the installed SteamRT 3c through"
+                                  " the desktop launcher. Steering, pause and exit passed."
+                                  " No Steam library title or account was used.", file=output)
             if failures:
                 raise ExceptionGroup("Valve guest checks", failures)
             print("Steam offline executable reuse OK")
-            # Boot the very same Home with the NIC removed. Only the installed
-            # Runtime is used here. Do not start the client or take Steam photos.
-            from xdesktop import run_shift_lane
-            print("Checking Shift Lane on the actual updater's Home", flush=True)
-            with session(disk, as_user=True, prefer_kvm=True) as vm:
-                run_shift_lane(vm, runtime=True)
-            if path := os.getenv("GITHUB_STEP_SUMMARY"):
-                with open(path, "a", encoding="utf-8") as output:
-                    print("\nShift Lane ran offline in the installed SteamRT 3c through"
-                          " the desktop launcher. Steering, pause and exit passed."
-                          " No Steam library title or account was used.", file=output)
         elif sys.argv[1:] == ["steam-fetch"]:
             with session() as vm:
                 out = vm.run("steam-probe --check; echo offline-rc=$?", "offline-rc=201", timeout=45)

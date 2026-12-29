@@ -173,6 +173,8 @@ static int input_client(void)
     Atom take = XInternAtom(peer, "WM_TAKE_FOCUS", False);
     Window dialog = None, field = None;
     XSetWMProtocols(peer, target, &close, 1);
+    Window hidden = XCreateSimpleWindow(peer, root, 0, 0, 2, 2, 0, 0, 0);
+    XSetWMProtocols(peer, hidden, &close, 1);
     XMapWindow(peer, target);
     XMapWindow(peer, other);
     XSetInputFocus(peer, other, RevertToPointerRoot, CurrentTime);
@@ -186,6 +188,12 @@ static int input_client(void)
         XNextEvent(peer, &event);
         if (XFilterEvent(&event, None)) continue;
         if (event.type == ClientMessage && event.xclient.data.l[0] == (long)close) {
+            if (event.xclient.window != dialog || event.xclient.message_type != protocols ||
+                event.xclient.format != 32 || !event.xclient.data.l[1]) return 125;
+            XSync(peer, False);
+            while (XCheckTypedEvent(peer, ClientMessage, &event))
+                if (event.xclient.data.l[0] == (long)close) return 126;
+            puts("X11 close delivered to focused modal only");
             XDestroyIC(context);
             XCloseIM(method);
             XCloseDisplay(peer);

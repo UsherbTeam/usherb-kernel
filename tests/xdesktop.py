@@ -125,6 +125,8 @@ def run_input(vm, width, height, *, absolute=False):
     key(vm, "f4", "alt")
     wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data and
          pixel(f, x - 10, y, width) != 0x269151, 40)
+    if b"X11 close delivered to focused modal only" not in data:
+        raise AssertionError("Missing or misdirected WM_DELETE_WINDOW")
     if shared and b"X11 wire frame ready" in data:
         raise AssertionError("MIT-SHM stopped working during the redraw")
     device = "VMMouse" if absolute else "PS/2"

@@ -543,27 +543,43 @@ static void mirror(Display *d, struct desktop_surface *s, XImage *img)
     }
 }
 
-static void close_windows(Display *d)
+/* A private screen can contain a modal, popups and many invisible
+ * Chromium helper windows. WM_DELETE_WINDOW is addressed to one
+ * top-level client which advertised that protocol (ICCCM 4.2.8). */
+static int request_close(Display *d)
 {
     Atom protocols = XInternAtom(d, "WM_PROTOCOLS", False);
     Atom close = XInternAtom(d, "WM_DELETE_WINDOW", False);
-    Window root, parent, *children = NULL;
+    Window root, parent, focus, *children = NULL;
+    XWindowAttributes attr;
+    int revert, sent = 0;
     unsigned n = 0;
-    if (!XQueryTree(d, DefaultRootWindow(d), &root, &parent, &children, &n)) return;
     old_x_error = XSetErrorHandler(stale_window);
-    for (unsigned i = 0; i < n; ++i) {
+    XGetInputFocus(d, &focus, &revert);
+    Window target = root_child(d, focus);
+    if (!target || !ordinary_window(d, target, &attr)) {
+        target = None;
+        if (XQueryTree(d, DefaultRootWindow(d), &root, &parent, &children, &n))
+            while (n && !target) {
+                Window w = children[--n]; /* top to bottom */
+                if (ordinary_window(d, w, &attr)) target = w;
+            }
+        if (children) XFree(children);
+    }
+    if (target && contains_atom(d, target, protocols, close)) {
         XEvent e = {0};
         e.xclient.type = ClientMessage;
-        e.xclient.window = children[i];
+        e.xclient.display = d;
+        e.xclient.window = target;
         e.xclient.message_type = protocols;
         e.xclient.format = 32;
         e.xclient.data.l[0] = close;
-        e.xclient.data.l[1] = CurrentTime;
-        XSendEvent(d, children[i], False, NoEventMask, &e);
+        e.xclient.data.l[1] = server_time(d);
+        sent = XSendEvent(d, target, False, NoEventMask, &e);
     }
-    if (children) XFree(children);
     XSync(d, False);
     XSetErrorHandler(old_x_error);
+    return sent;
 }
 
 /* This supervisor owns a single X server and its client. Pressure Vessel
@@ -716,6 +732,7 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
     struct x_capture capture = {.info.shmid = -1};
     if (s) capture_open(d, &capture);
     unsigned idle = 18;
+    time_t close_deadline = 0;
     for (;;) {
         int status;
         pid_t rc;
@@ -759,10 +776,38 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
                 if (image != capture.image) XDestroyImage(image);
             }
         }
+        if (close_deadline) {
+            /* Keep servicing X and reaping the launcher's orphans. Killing
+             * the whole group here would also pull D-Bus out from under CEF. */
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec >= close_deadline) {
+                fputs("X11 graceful close timed out\n", stderr);
+                result = 1;
+                break;
+            }
+        }
         struct pollfd p = {fd, POLLIN, 0};
-        if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 && input(d, fd)) break;
+        if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 && input(d, fd)) {
+            if (close_deadline) {
+                if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) fd = -1;
+                continue;
+            }
+#ifdef NATIVE_DIAGNOSTICS
+            struct stat control;
+            if (steam && !lstat(DESKTOP_HOME "/.steam/steam.pipe", &control) &&
+                S_ISFIFO(control.st_mode) && control.st_uid == DESKTOP_UID)
+                fputs("Steam control FIFO available\n", stderr);
+#endif
+            if (!request_close(d)) {
+                fputs("X11 no close protocol\n", stderr);
+                break;
+            }
+            fputs("X11 close delivered\n", stderr);
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = 1; break; }
+            close_deadline = now.tv_sec + (steam ? 60 : 8);
+        }
     }
-    close_windows(d);
     stop_group(pid);
 finished:
     capture_close(d, &capture);

@@ -5,7 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from unittest.mock import patch
-from native import steam_outcome, steam_issue, steam_socket_counts
+from native import steam_outcome, steam_issue, steam_socket_counts, shutdown_faults
 from steam_hover import SteamHover
 
 
@@ -78,6 +78,14 @@ def check_motion():
 
 def check():
     check_motion()
+    assert shutdown_faults(bytearray(
+        b"User fault vector=0x0000000000000003 pid=0x000000000000006c "
+        b"program=/private/steamwebhelper error=0x0000000000000000 rip=0x1234\r\n"
+        b"User fault vector=0x000000000000000e pid=0x0000000000000009 "
+        b"program=/unknown/private error=0x0000000000000004\r\n"
+        b"CPU fault vector=0x000000000000000d error=0x0000000000000001\r\n")) == [
+            ("User", 3, 108, "steamwebhelper", 0), ("User", 14, 9, "other", 4),
+            ("CPU", 13, 0, "other", 1)]
     with TemporaryDirectory() as tmp:
         binary = Path(tmp) / "steam-bands"
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2",
