@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Offline observer for an actual Windows GDI program. Only our private
+/* Offline supervisor for the packaged GDI, WGL and D3D9 programs. Only our private
  * Xvfb can receive test input, never a user's desktop or Steam client. */
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
+#include <X11/Xproto.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <errno.h>
@@ -18,42 +19,48 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../desktop.h"
+#include "../examples/x_authority.h"
 
-#ifdef USHERB_ENTER_GAME
-#define TEST_HOME "/home/games"
-#define TEST_TMP "/tmp/games"
-#else
-#define TEST_HOME STEAM_HOME
-#define TEST_TMP STEAM_TMP
-#endif
 #define DISPLAY_NAME ":6"
 #define WINE_DIR "/usr/lib/wine/x86_64-unix"
-#define TEST_EXE "\\\\?\\unix\\usr\\lib\\wine\\x86_64-windows\\gdi.exe"
+#define TEST_DIR "\\\\?\\unix\\usr\\lib\\wine\\x86_64-windows\\"
 #define PROTON "/usr/lib/usherb/proton11/proton"
 #define GDI_OK "Wine GDI DIB PatBlt BitBlt GetPixel OK\r\n"
 #define WIN_OK "Beacon Lights Win32 three clicks OK\r\n"
 
-static void guard(pid_t parent)
+enum mode { MEMORY, WINDOW, PLAY, WGL, D3D9, MODE_COUNT };
+static const struct {
+    const char *verb, *expected, *success;
+    int status;
+} modes[MODE_COUNT] = {
+    [MEMORY] = {"--memory", GDI_OK, "Valve Wine GDI memory OK", 88},
+    [WINDOW] = {"--window", GDI_OK WIN_OK, "Valve Wine GDI X11 window OK", 89},
+    [PLAY] = {"--play", GDI_OK WIN_OK, NULL, 89},
+    [WGL] = {"--wgl", "Wine WGL three frames OK\r\n", "Valve Wine WGL X11 window OK", 90},
+    [D3D9] = {"--d3d9", "Wine D3D9 three frames OK\r\n", "Valve Wine D3D9 X11 window OK", 91}
+};
+
+static void guard(pid_t parent, int detached)
 {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent ||
-        setsid() < 0) _exit(125);
+        (detached && setsid() < 0)) _exit(125);
 }
 
-static Display *start_display(pid_t *server)
+static Display *start_display(pid_t *server, int glx)
 {
     int ready[2];
     if (pipe2(ready, O_CLOEXEC)) return NULL;
     pid_t parent = getpid();
     *server = fork();
     if (!*server) {
-        guard(parent);
+        guard(parent, 1);
         close(ready[0]);
         char notify[32];
         snprintf(notify, sizeof notify, "%d", ready[1]);
         if (fcntl(ready[1], F_SETFD, 0)) _exit(125);
         execl("/usr/bin/Xvfb", "Xvfb", DISPLAY_NAME, "-nolisten", "tcp", "-dumbSched",
               "-displayfd", notify, "-noreset", "-screen", "0", "800x600x24",
-              "-extension", "GLX", (char *)NULL);
+              glx ? "+extension" : "-extension", "GLX", (char *)NULL);
         perror("Xvfb");
         _exit(126);
     }
@@ -85,9 +92,19 @@ static Display *start_display(pid_t *server)
     return d;
 }
 
-static int named_window(Display *d, Window w)
+/* WineD3D creates short-lived helper windows to probe the GL driver.
+ * They can disappear between XQueryTree and XGetWindowAttributes.
+ * The latter issues GetGeometry as a second request on the same ID. */
+static XErrorHandler previous_error;
+static int stale_window(Display *d, XErrorEvent *error)
 {
-    static const char title[] = "Usherb Beacon Lights";
+    if (error->error_code == BadWindow ||
+        (error->error_code == BadDrawable && error->request_code == X_GetGeometry)) return 0;
+    return previous_error(d, error);
+}
+
+static int named_window(Display *d, Window w, const char *title)
+{
     Atom type, utf8 = XInternAtom(d, "UTF8_STRING", False);
     unsigned long count, left;
     int format;
@@ -95,14 +112,14 @@ static int named_window(Display *d, Window w)
     int ok = XGetWindowProperty(d, w, XInternAtom(d, "_NET_WM_NAME", False),
                                 0, 32, False, utf8, &type, &format, &count,
                                 &left, &text) == Success && type == utf8 && format == 8 &&
-             !left && count == sizeof title - 1 && text && !memcmp(text, title, count);
+             !left && count == strlen(title) && text && !memcmp(text, title, count);
     if (text) XFree(text);
     return ok;
 }
 
 /* Observe the X server's framebuffer, not the PE's own success string.
  * At each step all three colors must match the next expected board. */
-static int click_if_ready(Display *d, int step)
+static int click_if_ready(Display *d, int step, const char *title)
 {
     Window root = DefaultRootWindow(d), r, parent, *children = NULL;
     unsigned int count;
@@ -113,7 +130,7 @@ static int click_if_ready(Display *d, int step)
         XWindowAttributes attr;
         if (!XGetWindowAttributes(d, w, &attr) || attr.map_state != IsViewable ||
             attr.class != InputOutput || attr.width != 320 || attr.height != 192 ||
-            !named_window(d, w)) continue;
+            !named_window(d, w, title)) continue;
         int x, y;
         if (!XTranslateCoordinates(d, w, root, 64, 96, &x, &y, &target) ||
             x < 0 || y < 0 || x + 192 >= 800 || y >= 600) continue;
@@ -128,7 +145,7 @@ static int click_if_ready(Display *d, int step)
         int px, py;
         if (!valid || !XTranslateCoordinates(d, root, root, x + 96 * step, y, &px, &py, &target)
             || target != w) continue;
-        fprintf(stderr, "Wine X11 observed GDI frame %d at %d,%d\n", step + 1, px, py);
+        fprintf(stderr, "Wine X11 observed %s frame %d at %d,%d\n", title, step + 1, px, py);
         sent = XTestFakeMotionEvent(d, DefaultScreen(d), px, py, CurrentTime) &&
                XTestFakeButtonEvent(d, 1, True, CurrentTime) &&
                XTestFakeButtonEvent(d, 1, False, CurrentTime) ? 1 : -1;
@@ -139,13 +156,15 @@ static int click_if_ready(Display *d, int step)
     return sent;
 }
 
-static int launch(Display *display, const char *scratch)
+static int launch(enum mode mode, Display *display, const char *scratch)
 {
+    const int graphics = mode == WGL || mode == D3D9;
+    const char *title = graphics ? "Usherb Beacon Render" : "Usherb Beacon Lights";
     int output[2];
     if (pipe2(output, O_CLOEXEC)) return 1;
     pid_t parent = getpid(), child = fork();
     if (!child) {
-        guard(parent);
+        guard(parent, mode != PLAY);
         close(output[0]);
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(125);
         close(output[1]);
@@ -153,27 +172,33 @@ static int launch(Display *display, const char *scratch)
             mkdir("drive_c", 0700) || chdir("drive_c") ||
             mkdir("windows", 0700) || mkdir("windows/system32", 0700) ||
             setenv("STEAM_COMPAT_DATA_PATH", scratch, 1) ||
-            setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", TEST_HOME, 1) ||
+            setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", GAME_HOME, 1) ||
             setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
             setenv("LD_LIBRARY_PATH", WINE_DIR, 1) ||
-            setenv("WINEDEBUG", "-all,err+all,trace+loaddll", 1)) _exit(125);
+            setenv("WINEDEBUG", mode == PLAY ? "-all" : "-all,err+all,trace+loaddll", 1)) _exit(125);
         /* The absolute script directory contains the pinned filelock.py.
          * Ignore Python environment overrides and all site packages. */
         execl("/usr/bin/python3.12", "python3.12", "-E", "-s", "-B", "-S",
-              PROTON, "runinprefix", TEST_EXE, display ? "--window" : "--memory",
-              (char *)NULL);
+              PROTON, "runinprefix", graphics ? TEST_DIR "render.exe" : TEST_DIR "gdi.exe",
+              modes[mode].verb, (char *)NULL);
         perror(PROTON);
         _exit(126);
     }
     close(output[1]);
     int step = 0, result = 1;
-    for (int tick = 0; child > 0 && tick < 4800; ++tick) {
+    const unsigned limit = graphics ? 9600 : 4800;
+    for (unsigned tick = 0; child > 0 && (mode == PLAY || tick < limit); ++tick) {
         int status = 0;
-        pid_t rc = waitpid(child, &status, WNOHANG);
+        pid_t rc = waitpid(child, &status, mode == PLAY ? 0 : WNOHANG);
         if (rc < 0 && errno != EINTR) break;
         if (rc > 0) {
             child = -1;
-            const char *expected = display ? GDI_OK WIN_OK : GDI_OK;
+            int code = modes[mode].status;
+            const char *expected = modes[mode].expected;
+            if (mode == PLAY && WIFEXITED(status) && WEXITSTATUS(status) == 105) {
+                code = 105;
+                expected = GDI_OK "Beacon Lights Win32 closed\r\n";
+            }
             char buf[192];
             int flags = fcntl(output[0], F_GETFL);
             if (flags < 0 || fcntl(output[0], F_SETFL, flags | O_NONBLOCK)) break;
@@ -184,24 +209,27 @@ static int launch(Display *display, const char *scratch)
                 if (got <= 0) break;
                 n += (size_t)got;
             }
-            if (WIFEXITED(status) && WEXITSTATUS(status) == (display ? 89 : 88) &&
+            if (WIFEXITED(status) && WEXITSTATUS(status) == code &&
                 (!display || step == 3) && n == strlen(expected) &&
                 !memcmp(buf, expected, n)) {
                 fwrite(buf, 1, n, stdout);
                 result = 0;
-            } else fprintf(stderr, "Wine GDI wait status %d, frames %d, bytes %zu\n", status, step, n);
+            } else fprintf(stderr, "Wine %s wait status %d, frames %d, bytes %zu\n",
+                           modes[mode].verb, status, step, n);
             break;
         }
         if (display && step < 3 && tick % 4 == 0) {
-            int sent = click_if_ready(display, step);
+            previous_error = XSetErrorHandler(stale_window);
+            int sent = click_if_ready(display, step, title);
+            XSetErrorHandler(previous_error);
             if (sent < 0) break;
             step += sent;
         }
         usleep(25000);
     }
     if (child > 1) {
-        fputs("Wine GDI observer timed out or lost its window\n", stderr);
-        kill(-child, SIGKILL);
+        fputs("Wine observer timed out or lost its window\n", stderr);
+        if (mode != PLAY) kill(-child, SIGKILL);
         kill(child, SIGKILL);
     }
     close(output[0]);
@@ -254,34 +282,61 @@ static int finish(const char *scratch)
 
 int main(int argc, char **argv)
 {
-    int window = argc == 2 && !strcmp(argv[1], "--window");
-    if (argc != 2 || (!window && strcmp(argv[1], "--memory"))) return 2;
+    if (argc != 2) return 2;
+    enum mode mode;
+    for (mode = MEMORY; mode < MODE_COUNT; ++mode)
+        if (!strcmp(argv[1], modes[mode].verb)) break;
+    if (mode == MODE_COUNT) return 2;
+    int window = mode != MEMORY;
+    int graphics = mode == WGL || mode == D3D9;
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
-        getgid() != DESKTOP_UID || getegid() != DESKTOP_UID ||
-        syscall(USHERB_IS_STEAM) != 1 || syscall(USHERB_PRIVATE_TMP)) return 1;
-#ifdef USHERB_ENTER_GAME
-    if (syscall(USHERB_ENTER_GAME) || syscall(USHERB_IS_GAME) != 1 ||
-        syscall(USHERB_PRIVATE_TMP)) return 1;
-#endif
+        getgid() != DESKTOP_UID || getegid() != DESKTOP_UID) return 1;
+    char auth_env[X_AUTH_ENV_SIZE];
+    if (mode == PLAY) {
+        /* xsession owns this authenticated display, its input and its
+         * lifetime. Never run the automated observer on an external X. */
+        const char *display = getenv("DISPLAY");
+        if (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_PRIVATE_TMP) ||
+            !display || strcmp(display, DISPLAY_NAME) ||
+            x_authority_environment(auth_env)) return 1;
+    } else {
+        if (syscall(USHERB_IS_STEAM) != 1 || syscall(USHERB_PRIVATE_TMP) ||
+            syscall(USHERB_ENTER_GAME) || syscall(USHERB_IS_GAME) != 1 ||
+            syscall(USHERB_PRIVATE_TMP)) return 1;
+    }
+    if (syscall(USHERB_IS_STEAM) != 0) return 1;
     umask(0077);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) || clearenv() ||
-        setenv("HOME", TEST_HOME, 1) || setenv("TMPDIR", TEST_TMP, 1) ||
+        setenv("HOME", GAME_HOME, 1) || setenv("TMPDIR", GAME_TMP, 1) ||
         setenv("PATH", "/usr/bin:/bin", 1) || setenv("LC_ALL", "en_US.UTF-8", 1) ||
-        (window && (setenv("DISPLAY", DISPLAY_NAME, 1) || setenv("XMODIFIERS", "@im=local", 1))))
+        (window && (setenv("DISPLAY", DISPLAY_NAME, 1) || setenv("XMODIFIERS", "@im=local", 1))) ||
+        (mode == PLAY && setenv("XAUTHORITY", auth_env + sizeof X_AUTH_KEY - 1, 1)))
         return 1;
-    char scratch[] = TEST_TMP "/wine-gdi-XXXXXX";
+    if (graphics) {
+        if (access("/usr/lib/wine/x86_64-windows/render.exe", R_OK) ||
+            (mode == D3D9 && access("/usr/lib/wine/x86_64-windows/d3d9.dll", R_OK))) {
+            fputs("Wine 3D test is absent from this image\n", stderr);
+            return 2;
+        }
+        if (setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) || setenv("GALLIUM_DRIVER", "llvmpipe", 1) ||
+            setenv("LP_NUM_THREADS", "1", 1) || setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) ||
+            setenv("PROTON_USE_WINED3D", "1", 1) ||
+            setenv("WINE_D3D_CONFIG", "renderer=gl,csmt=0x0", 1)) return 1;
+    }
+    char scratch[] = GAME_TMP "/wine-gdi-XXXXXX";
     if (!mkdtemp(scratch)) return 1;
     pid_t server = -1;
-    Display *display = window ? start_display(&server) : NULL;
+    int observe = window && mode != PLAY;
+    Display *display = observe ? start_display(&server, graphics) : NULL;
     int result = 1;
-    if (window && !display) fputs("Wine GDI failed to start its private X server\n", stderr);
-    else result = launch(display, scratch);
+    if (observe && !display) fputs("Wine failed to start its private X server\n", stderr);
+    else result = launch(mode, display, scratch);
     if (display) XCloseDisplay(display);
     if (server > 1) kill(server, SIGTERM);
     if (finish(scratch)) {
-        fprintf(stderr, "Wine GDI retained its private prefix in %s\n", scratch);
+        fprintf(stderr, "Wine retained its private prefix in %s\n", scratch);
         return 1;
     }
-    if (!result) puts(window ? "Valve Wine GDI X11 window OK" : "Valve Wine GDI memory OK");
+    if (!result && modes[mode].success) puts(modes[mode].success);
     return result;
 }

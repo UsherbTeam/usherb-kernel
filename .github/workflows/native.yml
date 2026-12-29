@@ -152,7 +152,8 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       USHERB_WINE_GDI: 1
-    timeout-minutes: 45
+      USHERB_WINE_3D: d3d9
+    timeout-minutes: 65
     steps:
       - name: Fetch kernel sources at the triggering commit
         env:
@@ -194,6 +195,9 @@ jobs:
             failed=0
             python3 -u tests/native.py wine-memory || failed=1
             python3 -u tests/native.py wine-window || failed=1
+            python3 -u tests/native.py wine-desktop || failed=1
+            python3 -u tests/native.py wine-wgl || failed=1
+            python3 -u tests/native.py wine-d3d9 || failed=1
             exit "$failed"
           fi
 

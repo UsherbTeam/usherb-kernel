@@ -308,9 +308,13 @@ def run_ushell2(vm, svga=False):
     assert any((c & 255) > 150 and (c >> 8 & 255) < 120 for c in icon), "Missing Firefox artwork"
     capture_launcher(vm, "ushell2-linux")
     if svga:
-        # Native, QEMU -vga vmware. F3 starts at index zero. Wrap to the
-        # final entry. Exit 77 means no 3D, never a successful GPU frame.
-        key(vm, "up")
+        # Optional Wine packages can append other games. Check for the
+        # sole matching card before activating the fixed SVGA application.
+        for code in (*"svga", "minus", *"game"):
+            key(vm, code)
+        left, top, _, h = card(1, *MODE)
+        until(vm, "single svga-game match", lambda f: selected(f, 0) and
+              pixel(f, left+h+h//4, top+h//2) != 0xb5bdd6, MODE)
         key(vm, "ret")
         output = vm.expect(b"native exit /usr/bin/svga-game status=19712\r\n", timeout=40)
         assert "SVGA3D texture readback OK" not in output

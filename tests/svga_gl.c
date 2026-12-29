@@ -48,7 +48,7 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
         p[22 * 800 + 27] = 0xff000000u | atlas[64 + 33];
         p[22 * 800 + 35] = sample_corrupt ? 0 : 0xff000000u | atlas[64 + 37];
         ++sample_draws;
-        f->fence = complete ? 100 : 0;
+        f->fence = complete ? 100 + sample_draws : 0;
         return 0;
     }
     assert(op == USHERB_FB_3D_SIZE);
@@ -80,7 +80,7 @@ static int mock_ioctl(int fd, unsigned long op, void *arg)
         p[3] = 0xff987654;
     }
     ++draws;
-    f->fence = complete ? 99 : 0;
+    f->fence = complete ? 99 + draws : 0;
     return 0;
 }
 

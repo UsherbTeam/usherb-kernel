@@ -67,6 +67,25 @@ static void u2_app_icon(int x, int y, int size, int scope, int slot, int selecte
     static struct u2_png cache[2][COUNT(u2_pngs)];
     if (size <= 0 || size > U2I_MAX) return;
     if (scope != MENU_MAIN) {
+#ifdef NATIVE_DESKTOP
+        if (scope == MENU_LINUX && slot == LOCAL_APPS + NATIVE_BEACON) {
+            /* Beacon Lights, second turn: caught, lit and waiting. */
+            static const uint32_t colors[] = {0xffb938, 0x49dcca, 0x243756};
+            int pitch = size/3, edge = (pitch-1)/2, cy = y+size/2;
+            box(x, y, size, size, size/5, 0x0d1b32, 255);
+            box(x+size/2-pitch, cy, 2*pitch, 1, 0, 0x243756, 255);
+            for (int i = 0; i < 3; ++i) {
+                int cx = x+size/2+(i-1)*pitch;
+                box(cx-edge, cy-edge, edge*2+1, edge*2+1, 0, colors[i], 255);
+                if (edge < 2) continue;
+                box(cx-edge+1, cy-edge+1, edge*2-1, edge*2-1, 0, 0x0d1b32, 255);
+                for (int j = 0; j <= edge-2; ++j)
+                    box(cx-j, cy-edge+2+j, 2*j+1, (edge-2-j)*2+1, 0, colors[i], 255);
+                box(cx-edge+1, cy+edge+2, edge*2-1, 1, 0, i ? 0x243756 : colors[i], 255);
+            }
+            return;
+        }
+#endif
         const char *name = scope == MENU_QT ? "qt" : linux_names[slot-LOCAL_APPS];
         if (!strcmp(name, "qt6widgets") || !strcmp(name, "qtplot")) name = "qt";
 #ifdef NATIVE_DESKTOP

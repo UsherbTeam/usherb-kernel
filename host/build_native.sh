@@ -18,6 +18,7 @@ gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/svga-game.c examples/svga_egl.c 
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/shift-lane.c -o build/shift-lane -lEGL -lGLESv2 -lX11 -lm
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie tests/shift_lane_svga.c -o build/shift-lane-svga-test -lEGL -lGLESv2 -lX11 -lm
 python3 tests/shift_lane_x11.py
+bash host/build_svga_x11.sh
 gcc -O2 -Wall -Wextra -Werror -fno-pie -no-pie examples/vkcheck.c -o build/vkcheck -lvulkan -lX11
 # Use the i386 runtime SONAME. Only headers from libvulkan-dev:amd64 are needed.
 gcc -m32 -O2 -Wall -Wextra -Werror -fPIE -pie examples/vkcheck.c -o build/vkcheck32 \

@@ -4,7 +4,7 @@ import os
 import select
 import time
 from qt import save_frame
-from u2launcher import launcher_active, selected
+from u2launcher import card, launcher_active, selected
 from windows import controls, crop, pixel
 from yde import READY, key
 
@@ -18,7 +18,8 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
     data = bytearray()
-    client = {4: b"steam", 5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt"}[slot]
+    client = {4: b"steam", 5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt",
+              "beacon": b"beacon-lights"}[slot]
 
     def wait(label, condition, seconds=25):
         limit = time.monotonic() + seconds
@@ -43,10 +44,23 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
 
     base = wait("desktop", lambda frame: launcher_active(frame, width, height))
     key(vm, "f3")
-    for row in range(slot + 1):
-        if row:
-            key(vm, "down")
-        wait("F3 selection", lambda f: selected(f, row, width, height))
+    if slot == "beacon":
+        # The optional Steam runtime changes the number of preceding games.
+        # Only activate the result when its original three-lamp icon matches.
+        wait("F3 selection", lambda f: selected(f, 0, width, height))
+        for code in "beacon":
+            key(vm, code)
+        left, top, _, h = card(0, width, height)
+        size = min(30, h // 2)
+        cx, cy = left + h // 3 + size // 2, top + h // 2
+        wait("Beacon Lights catalog", lambda f: selected(f, 0, width, height) and
+             all(pixel(f, cx + (i - 1) * (size // 3), cy, width) == color
+                 for i, color in enumerate((0xffb938, 0x49dcca, 0x243756))))
+    else:
+        for row in range(slot + 1):
+            if row:
+                key(vm, "down")
+            wait("F3 selection", lambda f: selected(f, row, width, height))
     key(vm, "ret")
     # Steam checks consume only filtered diagnostic markers after launch.
     # Do not expose a screenshot or input loop for the real account form.
@@ -55,9 +69,41 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     return data, base, wait
 
 
+def _pointer(vm, width, height, absolute):
+    """YDE starts at a fixed desktop position. Keep PS/2 deltas in range."""
+    from ushell2 import absolute_axes
+    mx, my = width - 80, height - 60
+    axes = []
+    if absolute and not any(m["current"] and m["absolute"] for m in vm.qmp("query-mice")):
+        raise AssertionError("VMMouse is not active in the X11 desktop")
+
+    def move(x, y):
+        nonlocal mx, my, axes
+        if absolute:
+            axes = absolute_axes(x, y, width, height)
+            vm.qmp("input-send-event", events=axes)
+            mx, my = x, y
+        while (mx, my) != (x, y):
+            dx = max(-94, min(94, x - mx))
+            dy = max(-94, min(94, y - my))
+            vm.qmp("input-send-event", events=[
+                {"type": "rel", "data": {"axis": "x", "value": dx}},
+                {"type": "rel", "data": {"axis": "y", "value": dy}}])
+            mx += dx
+            my += dy
+            time.sleep(.14)
+
+    def click():
+        for down in (True, False):
+            vm.qmp("input-send-event", events=axes + [
+                {"type": "btn", "data": {"button": "left", "down": down}}])
+            time.sleep(.15)
+
+    return move, click
+
+
 def run_input(vm, width, height, *, absolute=False):
     """Drive the isolated X11 target through PS/2 or VMMouse, never Steam."""
-    from ushell2 import absolute_axes
     data, _, wait = launch(vm, 5, width, height, input_test=True)
     cw, ch = (640, 480) if width == 800 else (800, 600)
     left, top = (width - cw) // 2, (height - ch) // 2 + 36
@@ -81,30 +127,10 @@ def run_input(vm, width, height, *, absolute=False):
     if (shared, wire) != (width != 800, width == 800):
         raise AssertionError(f"Unexpected X11 transport flags {shared}/{wire}")
     print("X11 framebuffer transfer", "MIT-SHM" if shared else "GetImage", flush=True)
-    mx, my = width - 80, height - 60
-    axes = []
-    if absolute:
-        if not any(m["current"] and m["absolute"] for m in vm.qmp("query-mice")):
-            raise AssertionError("VMMouse is not active in the X11 desktop")
-        axes = absolute_axes(x, y, width, height)
-        vm.qmp("input-send-event", events=axes)
-        mx, my = x, y
-    while (mx, my) != (x, y):
-        dx = max(-94, min(94, x - mx))
-        dy = max(-94, min(94, y - my))
-        vm.qmp("input-send-event", events=[
-            {"type": "rel", "data": {"axis": "x", "value": dx}},
-            {"type": "rel", "data": {"axis": "y", "value": dy}}])
-        mx += dx
-        my += dy
-        time.sleep(.14)
+    move, click = _pointer(vm, width, height, absolute)
+    move(x, y)
     wait("cursor", lambda f: pixel(f, x, y, width) == 0x0b0c12 and
          pixel(f, x + 1, y + 2, width) == 0xffffff)
-    def click():
-        for down in (True, False):
-            vm.qmp("input-send-event", events=axes + [
-                {"type": "btn", "data": {"button": "left", "down": down}}])
-            time.sleep(.15)
     click()
     wait("XFixes cursor change without movement", lambda f:
          b"X11 click and focus OK" in data and
@@ -186,6 +212,54 @@ def run_xclock(vm):
     print("X11 application window and close OK", flush=True)
 
 
+def _check_game_display(data, number):
+    for marker in (f"X11 display :{number} starting".encode(), b"X11 anonymous setup refused",
+                   b"X11 pathname peer verified", b"X11 local peer verified",
+                   b"X11 isolated game handoff OK"):
+        if marker not in data:
+            raise AssertionError(f"Missing game launch check {marker.decode()}")
+
+
+def run_beacon(vm):
+    """Play the fixed, offline Win32 target via desktop input and visible pixels."""
+    data, base, wait = launch(vm, "beacon")
+    left, top = 240, 96
+    lamps = (208, 400, 592)
+    wall = crop(base, 4, 80, 16, 512)
+
+    def board(frame, step):
+        # The PE draws a 640x384 board centered on an 800x600 private screen.
+        # Sample left of each diamond center to avoid the pointer hotspot.
+        return (controls(frame, (left, top), True) and crop(frame, 4, 80, 16, 512) == wall
+                and pixel(frame, left + 118, top + 156) == 0x0d1b32 and
+                all(pixel(frame, left + x - 24, top + 300) ==
+                    (0xffb938 if i < step else 0x49dcca if i == step else 0x243756)
+                    for i, x in enumerate(lamps)))
+
+    wait("Win32 board", lambda f: b"X11 mapped window" in data and board(f, 0), 240)
+    _check_game_display(data, 6)
+    save_frame(vm, "native-beacon-lights")
+    absolute = any(m["current"] and m["absolute"] for m in vm.qmp("query-mice"))
+    move, click = _pointer(vm, 1280, 720, absolute)
+    for step, x in enumerate(lamps):
+        wait(f"Win32 board {step + 1}", lambda f: board(f, step), 60)
+        if step == 1:
+            # Esc belongs to the launcher. Delivering it to the game would quit.
+            key(vm, "f3")
+            wait("launcher focus", lambda f: launcher_active(f) and selected(f, 0))
+            key(vm, "esc")
+            wait("Win32 focus restored", lambda f: board(f, step))
+        move(left + x, top + 300)
+        click()
+    wait("normal close", lambda f: b"native exit /usr/bin/beacon-lights status=0" in data
+         and not controls(f, (left, top), True), 90)
+    for marker in (b"Beacon Lights Win32 three clicks OK", b"X11 application tree stopped",
+                   b"X11 private authority removed"):
+        if marker not in data:
+            raise AssertionError(f"Missing game completion check {marker.decode()}")
+    print("Beacon Lights Win32 GDI, three desktop clicks, focus and exit OK", flush=True)
+
+
 def run_shift_lane(vm, *, runtime=False):
     data, base, wait = launch(vm, 7 if runtime else 6)
     client = b"shift-lane-rt" if runtime else b"shift-lane"
@@ -204,6 +278,8 @@ def run_shift_lane(vm, *, runtime=False):
     if runtime:
         assert b"Shift Lane inside pressure-vessel as UID 1000" in data
         assert b"D-Bus session OK" in data
+    else:
+        _check_game_display(data, 4)
     save_frame(vm, "native-" + client.decode())
     key(vm, "spc")
     key(vm, "left")
@@ -218,5 +294,7 @@ def run_shift_lane(vm, *, runtime=False):
          and not controls(f, (240, 96), True), 65)
     if runtime:
         assert b"X11 application tree stopped" in data and b"D-Bus session stopped" in data
+    else:
+        assert b"X11 application tree stopped" in data and b"X11 private authority removed" in data
     print("Shift Lane", "SteamRT" if runtime else "Mesa",
           "X11 window, live steering, pause and exit OK", flush=True)

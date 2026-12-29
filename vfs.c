@@ -570,12 +570,12 @@ int vfs_enter_desktop(int surface, int input, int console, int domain)
     }
     for (unsigned i = 0; i < COUNT(roots); ++i)
         TRY(home_session_dir(roots[i], 1));
-    if (domain == DOMAIN_GAME) {
+    if (domain == DOMAIN_GAME) TRY(home_session_dir(GAME_RUN_STORE, 1));
+    if (domain == DOMAIN_GAME && !frame) {
         /* Start the Wine tool in a separate filesystem and IPC domain.
            Do not carry cookies, D-Bus, the client's cwd, devices or a
            redirected Home file. Preserve only directional anonymous pipes
            for console games. Unknown stdio becomes /dev/null. */
-        TRY(home_session_dir(GAME_RUN_STORE, 1));
         struct file *stdio[3] = {0}, *sink = NULL;
         for (int i = 0; i < 3; ++i) {
             struct file *f = get(i);

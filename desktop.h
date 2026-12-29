@@ -20,6 +20,9 @@
 /* Further irrevocable drop for a game launched by an isolated Steam tool. */
 #define USHERB_ENTER_GAME         0x5553445e
 #define USHERB_IS_GAME            0x5553445f
+/* The trusted local launcher may start an independent game surface.
+   A Steam child cannot use this to retain its client's IPC or window. */
+#define USHERB_ENTER_GAME_WINDOW  0x55534460
 #define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)
 /* The X bridge adds one fixed-size cursor sprite after the normal frame.
    The original handoff stays byte-identical for Wayland and SVGA. */

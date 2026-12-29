@@ -6,7 +6,7 @@
 #define PSHM "/dev/shm"
 _Static_assert(COUNT(table->names) == SHM_COUNT, "one key per shared object");
 
-/* Reserve precisely the generated names in either profile. Do this AFTER
+/* Reserve precisely the generated names in each profile. Do this AFTER
  * normal path and mount resolution so directory fds, guest links, /proc
  * and the backing directory all select the same object. Like m_ram, use
  * a non-absolute internal name: it cannot be a Home link or rename operand,
@@ -21,6 +21,8 @@ static int xauth_path(char *path)
         leaf = path + sizeof DESKTOP_RUN_STORE;
     else if (!strncmp(path, STEAM_RUN_STORE "/" XAUTH_LEAF, sizeof(STEAM_RUN_STORE "/" XAUTH_LEAF) - 1))
         leaf = path + sizeof STEAM_RUN_STORE;
+    else if (!strncmp(path, GAME_RUN_STORE "/" XAUTH_LEAF, sizeof(GAME_RUN_STORE "/" XAUTH_LEAF) - 1))
+        leaf = path + sizeof GAME_RUN_STORE;
     else return 0;
     const char *nonce = leaf + sizeof XAUTH_LEAF - 1;
     if (strlen(nonce) != 32) return 0;

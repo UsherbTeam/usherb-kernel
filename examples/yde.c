@@ -380,7 +380,8 @@ static int term_submit(void)
 #ifdef NATIVE_DESKTOP
     } else if (!busy && desktop_app >= 0 && (desktop_app < NATIVE_PLOT ||
                 desktop_app == NATIVE_SVGA || desktop_app == NATIVE_GAME ||
-                desktop_app == NATIVE_SHIFT || desktop_app == NATIVE_SHIFT_RT)) {
+                desktop_app == NATIVE_SHIFT || desktop_app == NATIVE_SHIFT_RT ||
+                desktop_app == NATIVE_BEACON)) {
         action = open_linux(desktop_app);
     } else if (!busy && single && qt_available(command)) {
         action = qt_request(command);
@@ -1148,6 +1149,7 @@ static void refresh_linux(void)
     if (guest[NATIVE_SHIFT_RT].installed) linux_ids[linux_count++] = NATIVE_SHIFT_RT;
     linux_ids[linux_count++] = NATIVE_SVGA;
     linux_ids[linux_count++] = NATIVE_GAME;
+    if (guest[NATIVE_BEACON].installed) linux_ids[linux_count++] = NATIVE_BEACON;
 #else
     DIR *dir = opendir("/usr/bin");
     if (dir) {

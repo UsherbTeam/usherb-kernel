@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Opt-in adapter for colored or textured triangles on a pbuffer or an Usherb
- * desktop surface. One thread, one context. Do not install as libEGL/libGLES.
+ * desktop surface, or on an explicit X display with USHERB_SVGA_X11.
+ * One thread, one context. Do not install as libEGL/libGLES.
  * Only the application translation unit and this file need the Khronos headers. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -9,17 +10,25 @@
 #include <GLES2/gl2.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "../fb3d.h"
+#ifndef USHERB_SVGA_X11
 #include "desktop_surface.h"
+#else
+#include <GLES2/gl2ext.h>
+#endif
+#include "svga_glsl.h"
 #include "svga_texture.h"
 #include "svga_clip.h"
 
 enum { POSITION = 0, COLOR = 1, UV = 2, BUFFER_LIMIT = 16 };
 static EGLint width, height;
+#ifndef USHERB_SVGA_X11
 static struct desktop_surface *window;
+#endif
 static int display_fd = -1;
 static int surface, context, current;
 static EGLint egl_error = EGL_SUCCESS;
@@ -29,24 +38,27 @@ static EGLint egl_error = EGL_SUCCESS;
 #define CONTEXT ((EGLContext)&context)
 
 struct shader {
-    int allocated, compiled;
+    int allocated, compiled, vec4;
+    struct svga_vars names;
     char text[1024];
 };
 struct attribute {
     const unsigned char *ptr;
-    unsigned stride, buffer;
+    unsigned stride, buffer, components;
     GLenum type;
     int enabled;
 };
 static struct {
     GLenum error, depth_func;
     int depth, cleared, dirty;
-    uint32_t clear_color;
+    uint32_t clear_color, last_fence;
     struct shader vs, ps;
     int program, linked, active, matrix;
+    struct svga_vars program_names;
+    struct { char name[SVGA_NAME_BYTES]; GLuint index; } bindings[3];
     GLfloat mvp[16];
-    GLuint array_buffer, element_buffer;
-    struct buffer { int live; unsigned char *data; size_t size; } buffers[BUFFER_LIMIT + 1];
+    GLuint array_buffer, element_buffer, pack_buffer;
+    struct buffer { int live, mapped; unsigned char *data; size_t size; } buffers[BUFFER_LIMIT + 1];
     unsigned attached;
     struct attribute attrs[3];
     int textured, frame_textured, atlas_changed;
@@ -80,22 +92,32 @@ EGLint eglGetError(void)
     return ret;
 }
 
+#ifdef USHERB_SVGA_X11
+#include "svga_egl_x11.h"
+#else
 EGLDisplay eglGetDisplay(EGLNativeDisplayType native)
 {
     return native == EGL_DEFAULT_DISPLAY ? DISPLAY : EGL_NO_DISPLAY;
 }
 
+#endif
+
 EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
 {
     if (dpy != DISPLAY) return egl_fail(EGL_BAD_DISPLAY);
+#ifdef USHERB_SVGA_X11
+    if (!xdisplay) return egl_fail(EGL_BAD_DISPLAY);
+#endif
     if (display_fd < 0) {
         struct fb3d_frame_size caps = {0};
         /* Desktop clients only use the render node. A standalone root
            diagnostic can own the display while running from the console. */
-        int fd = open(USHERB_3D_DEVICE, O_RDWR | O_CLOEXEC);
+        int fd = open(USHERB_3D_DEVICE, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+#ifndef USHERB_SVGA_X11
         if (fd < 0 && !geteuid()) fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+#endif
         if (fd < 0) return egl_fail(EGL_NOT_INITIALIZED);
-        if (ioctl(fd, USHERB_FB_3D_SIZE, &caps)) {
+        if (ioctl(fd, USHERB_FB_3D_SIZE, &caps) || caps.frame.fence) {
             close(fd);
             return egl_fail(EGL_NOT_INITIALIZED);
         }
@@ -123,7 +145,12 @@ EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrs, EGLConfig *confi
         switch (*attrs) {
         case EGL_SURFACE_TYPE: match &= !(val & ~(EGL_PBUFFER_BIT | EGL_WINDOW_BIT)); break;
         case EGL_RENDERABLE_TYPE: match &= !(val & ~EGL_OPENGL_ES2_BIT); break;
-        case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE: case EGL_ALPHA_SIZE:
+        case EGL_ALPHA_SIZE:
+#ifdef USHERB_SVGA_X11
+            match &= !val;
+            break;
+#endif
+        case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE:
             match &= val >= 0 && val <= 8;
             break;
         case EGL_DEPTH_SIZE: match &= val >= 0 && val <= 24; break;
@@ -154,12 +181,13 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig cfg, const EGLint *
     }
     width = w;
     height = h;
-    window = NULL;
+    window = 0;
     surface = 1;
     g.cleared = g.dirty = 0;
     return SURFACE;
 }
 
+#ifndef USHERB_SVGA_X11
 /* The native handle is a desktop_attach() mapping in this process.
    Only user space sees the handle. The kernel gets an ordinary pixel buffer. */
 EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg,
@@ -182,6 +210,8 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg,
     g.cleared = g.dirty = 0;
     return SURFACE;
 }
+
+#endif
 
 EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface s, EGLint attr, EGLint *out)
 {
@@ -221,6 +251,10 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
     if (!ready(dpy)) return EGL_FALSE;
     if (ctx == EGL_NO_CONTEXT && draw == EGL_NO_SURFACE && read == EGL_NO_SURFACE) {
         current = 0;
+#ifdef USHERB_SVGA_X11
+        if (release_context) eglDestroyContext(dpy, CONTEXT);
+        if (release_surface) eglDestroySurface(dpy, SURFACE);
+#endif
         return EGL_TRUE;
     }
     if (!context || ctx != CONTEXT) return egl_fail(EGL_BAD_CONTEXT);
@@ -239,7 +273,12 @@ EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
 {
     if (!ready(dpy)) return EGL_FALSE;
     if (!context || ctx != CONTEXT) return egl_fail(EGL_BAD_CONTEXT);
+#ifdef USHERB_SVGA_X11
+    if (current) { release_context = 1; return EGL_TRUE; }
+    release_context = 0;
+#else
     if (current) return egl_fail(EGL_BAD_ACCESS);
+#endif
     free_buffers();
     context = 0;
     return EGL_TRUE;
@@ -249,8 +288,14 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface s)
 {
     if (!ready(dpy)) return EGL_FALSE;
     if (!surface || s != SURFACE) return egl_fail(EGL_BAD_SURFACE);
+#ifdef USHERB_SVGA_X11
+    if (current) { release_surface = 1; return EGL_TRUE; }
+    release_surface = 0;
+    x11_release();
+#else
     if (current) return egl_fail(EGL_BAD_ACCESS);
     window = NULL;
+#endif
     surface = 0;
     return EGL_TRUE;
 }
@@ -260,7 +305,13 @@ EGLBoolean eglTerminate(EGLDisplay dpy)
     if (dpy != DISPLAY) return egl_fail(EGL_BAD_DISPLAY);
     if (display_fd >= 0) close(display_fd);
     free_buffers();
+#ifdef USHERB_SVGA_X11
+    x11_release();
+    release_context = release_surface = 0;
+    xdisplay = NULL;
+#else
     window = NULL;
+#endif
     display_fd = -1;
     surface = context = current = 0;
     return EGL_TRUE;
@@ -293,27 +344,20 @@ static const char matrix_shader[] =
 static const char fragment_shader[] =
     "varying lowp vec3 tint; void main(){ gl_FragColor = vec4(tint, 1.0); }";
 
-static int word_char(char c)
+#ifdef USHERB_SVGA_X11
+const GLubyte *glGetString(GLenum key)
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '.';
-}
-
-static int shader_matches(const char *source, const char *target)
-{
-    for (;;) {
-        source += strspn(source, " \t\r\n");
-        target += strspn(target, " \t\r\n");
-        if (!*source || !*target) return *source == *target;
-        unsigned n = 1;
-        if (word_char(*target)) {
-            while (word_char(target[n])) ++n;
-            if (strncmp(source, target, n) || word_char(source[n])) return 0;
-        } else if (*source != *target) return 0;
-        source += n;
-        target += n;
+    if (!current) { gl_fail(GL_INVALID_OPERATION); return NULL; }
+    switch (key) {
+    case GL_VENDOR: return (const GLubyte *)"Usherb";
+    case GL_RENDERER: return (const GLubyte *)"Usherb SVGA3D X11 adapter";
+    case GL_VERSION: return (const GLubyte *)"OpenGL ES 2.0 Usherb subset";
+    case GL_SHADING_LANGUAGE_VERSION: return (const GLubyte *)"Usherb fixed shader patterns";
+    case GL_EXTENSIONS: return (const GLubyte *)"";
+    default: gl_fail(GL_INVALID_ENUM); return NULL;
     }
 }
+#endif
 
 static struct shader *get_shader(GLuint id)
 {
@@ -361,9 +405,11 @@ void glShaderSource(GLuint id, GLsizei count, const GLchar *const *strings,
 void glCompileShader(GLuint id)
 {
     struct shader *s = get_shader(id);
-    if (s) s->compiled = shader_matches(s->text, id == 1 ? vertex_shader : fragment_shader) ||
-                         (id == 1 && shader_matches(s->text, matrix_shader)) ||
-                         shader_matches(s->text, id == 1 ? svga_texture_vs : svga_texture_ps);
+    if (!s) return;
+    s->vec4 = svga_vec4_program(s->text, id == 1, &s->names);
+    s->compiled = s->vec4 || shader_matches(s->text, id == 1 ? vertex_shader : fragment_shader) ||
+                  (id == 1 && shader_matches(s->text, matrix_shader)) ||
+                  shader_matches(s->text, id == 1 ? svga_texture_vs : svga_texture_ps);
 }
 
 static const char unsupported[] = "Usherb SVGA3D supports position/color with optional mvp and one 64x64 atlas";
@@ -402,27 +448,78 @@ void glAttachShader(GLuint prog, GLuint shader)
     else g.attached |= shader;
 }
 
+void glBindAttribLocation(GLuint prog, GLuint index, const GLchar *name)
+{
+    if (!current || prog != 3 || !g.program || !name || index > UV) {
+        gl_fail(GL_INVALID_VALUE);
+        return;
+    }
+    if (!svga_identifier(name, strlen(name))) { gl_fail(GL_INVALID_OPERATION); return; }
+    for (unsigned i = 0; i <= UV; ++i) {
+        if (!g.bindings[i].name[0] || !strcmp(name, g.bindings[i].name)) {
+            strcpy(g.bindings[i].name, name);
+            g.bindings[i].index = index;
+            return;
+        }
+    }
+    gl_fail(GL_OUT_OF_MEMORY);
+}
+
+static GLint attribute_index(const char *name)
+{
+    return !strcmp(name, g.program_names.position) ? POSITION :
+           !strcmp(name, g.program_names.color) ? COLOR :
+           g.textured && !strcmp(name, "uv") ? UV : -1;
+}
+
 void glLinkProgram(GLuint prog)
 {
     if (prog != 3 || !g.program || !current) gl_fail(GL_INVALID_VALUE);
     else {
         int textured = shader_matches(g.vs.text, svga_texture_vs);
         g.linked = g.attached == 3 && g.vs.compiled && g.ps.compiled &&
+                   g.vs.vec4 == g.ps.vec4 &&
+                   (!g.vs.vec4 || !strcmp(g.vs.names.varying, g.ps.names.varying)) &&
                    textured == shader_matches(g.ps.text, svga_texture_ps);
+        g.program_names = g.vs.vec4 ? g.vs.names :
+            (struct svga_vars){.position = "position", .color = "color", .matrix = "mvp"};
+        g.textured = textured;
+        /* The kernel shaders have fixed attribute slots. Fail linking if
+           a requested active binding cannot be honored. */
+        for (unsigned i = 0; i <= UV; ++i) {
+            GLint index = attribute_index(g.bindings[i].name);
+            if (index >= 0 && (GLuint)index != g.bindings[i].index) g.linked = 0;
+        }
         if (g.linked && textured) {
             struct fb3d_texture caps = {0};
             g.linked = ioctl(display_fd, USHERB_FB_3D_TEX, &caps) == 0;
         }
         g.textured = g.linked && textured;
-        g.matrix = g.linked && (textured || shader_matches(g.vs.text, matrix_shader));
+        g.matrix = g.linked && (textured || shader_matches(g.vs.text, matrix_shader) ||
+                                (g.vs.vec4 && *g.program_names.matrix));
         memset(g.mvp, 0, sizeof g.mvp);
     }
+}
+
+static const char link_error[] = "Incompatible shader pair, attribute binding or SVGA3D capability";
+
+void glGetProgramInfoLog(GLuint prog, GLsizei size, GLsizei *length, GLchar *log)
+{
+    if (prog != 3 || !g.program || !current || size < 0 || (size && !log)) {
+        gl_fail(GL_INVALID_VALUE);
+        return;
+    }
+    GLsizei n = g.linked ? 0 : (GLsizei)sizeof link_error - 1;
+    if (n >= size) n = size ? size - 1 : 0;
+    if (size) { memcpy(log, link_error, n); log[n] = 0; }
+    if (length) *length = n;
 }
 
 void glGetProgramiv(GLuint prog, GLenum pname, GLint *out)
 {
     if (prog != 3 || !g.program || !current) gl_fail(GL_INVALID_VALUE);
     else if (pname == GL_LINK_STATUS) *out = g.linked;
+    else if (pname == GL_INFO_LOG_LENGTH) *out = g.linked ? 0 : (GLint)sizeof link_error;
     else gl_fail(GL_INVALID_ENUM);
 }
 
@@ -435,14 +532,13 @@ void glUseProgram(GLuint prog)
 GLint glGetAttribLocation(GLuint prog, const GLchar *name)
 {
     if (!current || prog != 3 || !g.linked) { gl_fail(GL_INVALID_OPERATION); return -1; }
-    return !strcmp(name, "position") ? POSITION : !strcmp(name, "color") ? COLOR :
-           g.textured && !strcmp(name, "uv") ? UV : -1;
+    return attribute_index(name);
 }
 
 GLint glGetUniformLocation(GLuint prog, const GLchar *name)
 {
     if (!current || prog != 3 || !g.linked) { gl_fail(GL_INVALID_OPERATION); return -1; }
-    return g.matrix && !strcmp(name, "mvp") ? 0 :
+    return g.matrix && !strcmp(name, g.program_names.matrix) ? 0 :
            g.textured && !strcmp(name, "atlas") ? 1 : -1;
 }
 
@@ -469,7 +565,11 @@ void glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 void glClearColor(GLfloat r, GLfloat green, GLfloat b, GLfloat a)
 {
     if (!current || !(r >= 0 && r <= 1 && green >= 0 && green <= 1 &&
-                      b >= 0 && b <= 1 && a == 1)) {
+                      b >= 0 && b <= 1 && a >= 0 && a <= 1)
+#ifndef USHERB_SVGA_X11
+        || a != 1
+#endif
+    ) {
         gl_fail(GL_INVALID_VALUE);
         return;
     }
@@ -479,7 +579,8 @@ void glClearColor(GLfloat r, GLfloat green, GLfloat b, GLfloat a)
 
 void glClear(GLbitfield mask)
 {
-    if (!current || mask != (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)) {
+    if (!current || (mask != (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT) &&
+                     (mask != GL_COLOR_BUFFER_BIT || g.depth))) {
         gl_fail(GL_INVALID_OPERATION);
         return;
     }
@@ -599,6 +700,9 @@ static GLuint *binding(GLenum target)
     if (!current) { gl_fail(GL_INVALID_OPERATION); return NULL; }
     if (target == GL_ARRAY_BUFFER) return &g.array_buffer;
     if (target == GL_ELEMENT_ARRAY_BUFFER) return &g.element_buffer;
+#ifdef USHERB_SVGA_X11
+    if (target == GL_PIXEL_PACK_BUFFER_NV) return &g.pack_buffer;
+#endif
     gl_fail(GL_INVALID_ENUM);
     return NULL;
 }
@@ -621,7 +725,12 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
         return;
     }
     if (size < 0) { gl_fail(GL_INVALID_VALUE); return; }
-    if (size > 1024 * 1024) { gl_fail(GL_OUT_OF_MEMORY); return; }
+    if (g.buffers[*slot].mapped) { gl_fail(GL_INVALID_OPERATION); return; }
+    GLsizeiptr limit = 1024 * 1024;
+#ifdef USHERB_SVGA_X11
+    if (target == GL_PIXEL_PACK_BUFFER_NV) limit = 2 * 1024 * 1024;
+#endif
+    if (size > limit) { gl_fail(GL_OUT_OF_MEMORY); return; }
     unsigned char *copy = size ? calloc(1, size) : NULL;
     if (size && !copy) { gl_fail(GL_OUT_OF_MEMORY); return; }
     if (size && data) memcpy(copy, data, size);
@@ -640,6 +749,7 @@ void glDeleteBuffers(GLsizei n, const GLuint *ids)
         if (!id || id > BUFFER_LIMIT || !g.buffers[id].live) continue;
         if (g.array_buffer == id) g.array_buffer = 0;
         if (g.element_buffer == id) g.element_buffer = 0;
+        if (g.pack_buffer == id) g.pack_buffer = 0;
         for (unsigned j = 0; j <= UV; ++j)
             if (g.attrs[j].buffer == id) g.attrs[j] = (struct attribute){0};
         free(g.buffers[id].data);
@@ -653,10 +763,17 @@ void glEnableVertexAttribArray(GLuint index)
     else g.attrs[index].enabled = 1;
 }
 
+void glDisableVertexAttribArray(GLuint index)
+{
+    if (!current || index > UV) gl_fail(GL_INVALID_VALUE);
+    else g.attrs[index].enabled = 0;
+}
+
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized,
                            GLsizei stride, const void *ptr)
 {
-    if (!current || index > UV || size != (index == UV ? 2 : 3) || stride < 0 || (!ptr && !g.array_buffer)) {
+    if (!current || index > UV || (size != (index == UV ? 2 : 3) &&
+        !(index == POSITION && size == 2)) || stride < 0 || (!ptr && !g.array_buffer)) {
         gl_fail(GL_INVALID_VALUE);
         return;
     }
@@ -665,6 +782,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
         return;
     }
     g.attrs[index].buffer = g.array_buffer;
+    g.attrs[index].components = (unsigned)size;
     g.attrs[index].type = type;
     g.attrs[index].ptr = ptr;
     g.attrs[index].stride = stride ? (unsigned)stride : type == GL_FLOAT ? (unsigned)size * 4 : 3;
@@ -674,7 +792,7 @@ static const unsigned char *source(GLuint id, uintptr_t offset, size_t bytes)
 {
     if (!id) return offset && bytes <= UINTPTR_MAX - offset ? (const unsigned char *)offset : NULL;
     const struct buffer *b = &g.buffers[id];
-    if (!b->data || offset > b->size || bytes > b->size - offset) return NULL;
+    if (!b->data || b->mapped || offset > b->size || bytes > b->size - offset) return NULL;
     return b->data + offset;
 }
 
@@ -683,7 +801,8 @@ static int read_vec(unsigned attr, unsigned index, float out[3])
     const struct attribute *a = &g.attrs[attr];
     if (!a->enabled || !a->stride || index > (UINTPTR_MAX - (uintptr_t)a->ptr) / a->stride)
         return 0;
-    unsigned components = attr == UV ? 2 : 3;
+    unsigned components = a->components;
+    out[2] = 0; /* Default z for two-component position arrays. */
     const unsigned char *src = source(a->buffer, (uintptr_t)a->ptr + index * (uintptr_t)a->stride,
                                       a->type == GL_FLOAT ? components * 4 : 3);
     if (!src) return 0;
@@ -788,11 +907,11 @@ static int submit(void)
         result = ioctl(display_fd, USHERB_FB_3D_TEX, &tex);
         request.frame.fence = tex.view.frame.fence;
     } else result = ioctl(display_fd, USHERB_FB_3D_SIZE, &request);
-    if (result || !request.frame.fence) {
+    if (result || !request.frame.fence || request.frame.fence == g.last_fence) {
         gl_fail(GL_INVALID_OPERATION);
         return 0;
     }
-    g.frame.fence = request.frame.fence;
+    g.frame.fence = g.last_fence = request.frame.fence;
     g.dirty = 0;
     return 1;
 }
@@ -802,6 +921,9 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface s)
     if (!ready(dpy)) return EGL_FALSE;
     if (!surface || s != SURFACE) return egl_fail(EGL_BAD_SURFACE);
     if (!current || !submit()) return egl_fail(EGL_BAD_ACCESS);
+#ifdef USHERB_SVGA_X11
+    if (window) return x11_present();
+#else
     if (window) {
         /* Publish the completed frame in one packed copy. Keep the old
            image visible until submit() has checked the device fence. */
@@ -809,6 +931,7 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface s)
         memcpy(window->pixels, g.pixels, sizeof window->pixels);
         desktop_end(window);
     }
+#endif
     return EGL_TRUE;
 }
 
@@ -817,16 +940,67 @@ void glFinish(void)
     if (g.dirty) submit();
 }
 
+#ifdef USHERB_SVGA_X11
+/* The small pixel-pack path is synchronous. Only expose explicit,
+   read-only ranges of client-owned memory after the device readback.
+   This subset is not advertised as a full GLES extension. */
+void *glMapBufferRangeEXT(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access)
+{
+    if (target != GL_PIXEL_PACK_BUFFER_NV) { gl_fail(GL_INVALID_ENUM); return NULL; }
+    if (!current || !g.pack_buffer || access != GL_MAP_READ_BIT_EXT) {
+        gl_fail(GL_INVALID_OPERATION);
+        return NULL;
+    }
+    struct buffer *b = &g.buffers[g.pack_buffer];
+    if (b->mapped) { gl_fail(GL_INVALID_OPERATION); return NULL; }
+    if (offset < 0 || length <= 0 || (size_t)offset > b->size ||
+        (size_t)length > b->size - (size_t)offset) {
+        gl_fail(GL_INVALID_VALUE);
+        return NULL;
+    }
+    b->mapped = 1;
+    return b->data + offset;
+}
+
+GLboolean glUnmapBufferOES(GLenum target)
+{
+    if (target != GL_PIXEL_PACK_BUFFER_NV) { gl_fail(GL_INVALID_ENUM); return GL_FALSE; }
+    if (!current || !g.pack_buffer || !g.buffers[g.pack_buffer].mapped) {
+        gl_fail(GL_INVALID_OPERATION);
+        return GL_FALSE;
+    }
+    g.buffers[g.pack_buffer].mapped = 0;
+    return GL_TRUE;
+}
+
+/* Diagnostic accessor, private to the explicitly linked adapter. */
+uint32_t usherb_svga_last_fence(void)
+{
+    return current && g.cleared && !g.dirty ? g.last_fence : 0;
+}
+#endif
+
 void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
                   void *out)
 {
     if (type != GL_UNSIGNED_BYTE || format != GL_RGBA) { gl_fail(GL_INVALID_ENUM); return; }
-    if (!out || x < 0 || y < 0 || w < 0 || h < 0 || w > width - x || h > height - y) {
+    if ((!g.pack_buffer && !out) || x < 0 || y < 0 || w < 0 || h < 0 ||
+        w > width - x || h > height - y) {
         gl_fail(GL_INVALID_VALUE);
         return;
     }
-    if (!submit()) return;
     unsigned char *dst = out;
+    if (g.pack_buffer) {
+        struct buffer *b = &g.buffers[g.pack_buffer];
+        uintptr_t offset = (uintptr_t)out;
+        size_t bytes = (size_t)w * h * 4;
+        if (b->mapped || !b->data || offset > b->size || bytes > b->size - offset) {
+            gl_fail(GL_INVALID_OPERATION);
+            return;
+        }
+        dst = b->data + offset;
+    }
+    if (!submit()) return;
     for (int j = 0; j < h; ++j) {
         const uint32_t *src = g.pixels + (height - 1 - y - j) * width + x;
         for (int i = 0; i < w; ++i) {

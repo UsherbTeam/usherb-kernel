@@ -187,6 +187,8 @@ def collect():
             volume.add(wine / name, "/usr/share/doc/valve-wine/" + name)
         from valve_wine import add_runtime
         add_runtime(volume, wine)
+    from svga_x11 import add_svga_x11
+    add_svga_x11(volume)
     manifest = volume.add(BUILD / "steam.manifest", "/usr/share/usherb/steam.manifest")
     digest = bytes.fromhex(manifest.decode("ascii").splitlines()[4])
     if len(digest) != 32:

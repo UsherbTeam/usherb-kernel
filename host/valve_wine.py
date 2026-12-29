@@ -33,6 +33,11 @@ def add_runtime(volume, root):
         windows += ["win32u.dll", "winex11.drv", "user32.dll", "gdi32.dll", "imm32.dll",
                     "ucrtbase.dll", "sechost.dll", "advapi32.dll", "rpcrt4.dll", "combase.dll",
                     "coml2.dll", "ole32.dll", "gdi.exe"]
+        if "render.exe" in expected:
+            unix.append("opengl32.so")
+            windows += ["opengl32.dll", "render.exe"]
+            if "d3d9.dll" in expected:
+                windows += ["d3d9.dll", "wined3d.dll"]
 
     for name in unix + programs:
         dest = "/usr/lib/wine/x86_64-unix/" if name in unix else "/usr/bin/"
@@ -43,9 +48,10 @@ def add_runtime(volume, root):
         data = add(name, target)
         if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b">\x00":
             raise ValueError(f"Expected x86-64 Unix component {name}")
-        # winex11.so needs Wine's own win32u.so and the native X11
-        # runtime. The builder's ld cache cannot resolve Wine's modules.
-        if name not in ("wineserver", "wineservertest", "steamproton", "win32u.so", "winex11.so"):
+        # Graphics libraries need Wine's own win32u.so in addition to
+        # the native X runtime. The builder's ld cache cannot resolve it.
+        if name not in ("wineserver", "wineservertest", "steamproton",
+                        "win32u.so", "winex11.so", "opengl32.so"):
             volume.dependencies(root / name)
 
     for name in windows:
@@ -58,5 +64,7 @@ def add_runtime(volume, root):
                 or data[pe + 24:pe + 26] != b"\x0b\x02"):
             raise ValueError(f"Expected x86-64 PE32+ component {name}")
 
+    # MSVCRT's initial C locale requests ASCII (20127) even when the
+    # guest language and Windows ANSI code page are en_US and 1252.
     for name in ("l_intl", "locale", "normnfc", "c_1252", "c_437", "c_20127", "sortdefault"):
         add(name + ".nls", "/usr/share/wine/nls/" + name + ".nls")

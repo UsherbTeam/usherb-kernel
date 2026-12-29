@@ -155,7 +155,7 @@ static long enter_desktop(int surface, int input, int console, int domain)
     /* A console session may drop its device rights through the same
        sanitized handoff. No non-root caller may acquire them. */
     if (!active || process_mntns()) return -1;
-    if (domain == DOMAIN_GAME) {
+    if (domain == DOMAIN_GAME && surface == -1) {
         if (!process_steam() || !process_private_tmp()) return -1;
     } else if (process_uid() && (console || !process_console_user())) return -1;
     if (active != current.leader || has_siblings() || !runtime_private_vm()) return -16;
@@ -167,8 +167,7 @@ static long enter_desktop(int surface, int input, int console, int domain)
            updater against the same persistent profile. Live orphans count. */
         if (credentials[active].ns || pid_ns[active] || process_netns()) return -1;
         for (unsigned i = 1; i < task_end; ++i)
-            if (group_live(i) && (domain_at(i) == DOMAIN_GAME ||
-                (domain == DOMAIN_STEAM && domain_at(i) == DOMAIN_STEAM))) return -16;
+            if (group_live(i) && domain_at(i) == domain) return -16;
     }
     int rc = vfs_enter_desktop(surface, input, console, domain);
     if (rc < 0) return rc;
@@ -1371,11 +1370,13 @@ static long invoke(struct regs *r)
     case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0, 0);
     case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1, 0);
     case USHERB_ENTER_STEAM: return enter_desktop(-1, -1, 0, DOMAIN_STEAM);
+    case USHERB_ENTER_GAME_WINDOW:
     case USHERB_ENTER_STEAM_WINDOW:
     case USHERB_ENTER_WINDOW:
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
-        return enter_desktop((int)a, (int)b, 0, nr == USHERB_ENTER_STEAM_WINDOW ?
-                             DOMAIN_STEAM : DOMAIN_USER);
+        return enter_desktop((int)a, (int)b, 0,
+                             nr == USHERB_ENTER_GAME_WINDOW ? DOMAIN_GAME :
+                             nr == USHERB_ENTER_STEAM_WINDOW ? DOMAIN_STEAM : DOMAIN_USER);
 #endif
     case SYS_ONLINE:
 #ifdef NATIVE_DESKTOP

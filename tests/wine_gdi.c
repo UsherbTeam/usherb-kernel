@@ -9,7 +9,7 @@
 enum { WIDTH = 320, HEIGHT = 192 };
 static HDC canvas;
 static DWORD *bits;
-static int turn, painted = -1;
+static int turn, painted = -1, interactive, cancelled;
 static const COLORREF background = RGB(13, 27, 50);
 static const COLORREF light = RGB(73, 220, 202);
 static const COLORREF caught = RGB(255, 185, 56);
@@ -57,21 +57,32 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l)
 {
     switch (message) {
     case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
+        return interactive ? MA_ACTIVATE : MA_NOACTIVATE;
+    case WM_KEYDOWN:
+        if (!interactive || w != VK_ESCAPE) return DefWindowProcW(window, message, w, l);
+        /* fall through */
+    case WM_CLOSE:
+        cancelled = 1;
+        DestroyWindow(window);
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(window, &ps);
-        if (!dc || !BitBlt(dc, 0, 0, WIDTH, HEIGHT, canvas, 0, 0, SRCCOPY) ||
-            !EndPaint(window, &ps)) ExitProcess(95);
+        if (!dc) ExitProcess(95);
+        BOOL copied = interactive
+            ? StretchBlt(dc, 0, 0, WIDTH * 2, HEIGHT * 2, canvas, 0, 0, WIDTH, HEIGHT, SRCCOPY)
+            : BitBlt(dc, 0, 0, WIDTH, HEIGHT, canvas, 0, 0, SRCCOPY);
+        if (!copied || !EndPaint(window, &ps)) ExitProcess(95);
         GdiFlush();
         painted = turn;
         return 0;
     }
     case WM_LBUTTONUP: {
-        int dx = (int)(short)LOWORD(l) - 64 - turn * 96;
-        int dy = (int)(short)HIWORD(l) - 96;
+        int scale = interactive ? 2 : 1;
+        int dx = (int)(short)LOWORD(l) / scale - 64 - turn * 96;
+        int dy = (int)(short)HIWORD(l) / scale - 96;
         if (painted != turn || dx < -30 || dx > 30 || dy < -30 || dy > 30) return 0;
         if (++turn == 3) DestroyWindow(window);
         else {
@@ -96,17 +107,25 @@ static int play(void)
     cls.lpfnWndProc = procedure;
     cls.lpszClassName = L"UsherbBeaconLights";
     if (!RegisterClassW(&cls)) return 96;
-    HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls.lpszClassName,
-                                  L"Usherb Beacon Lights", WS_POPUP, 80, 60, WIDTH, HEIGHT,
+    int scale = interactive ? 2 : 1;
+    int width = WIDTH * scale, height = HEIGHT * scale;
+    DWORD style = WS_EX_TOOLWINDOW | (interactive ? 0 : WS_EX_NOACTIVATE);
+    HWND window = CreateWindowExW(style, cls.lpszClassName, L"Usherb Beacon Lights",
+                                  WS_POPUP, (800 - width) / 2, (600 - height) / 2, width, height,
                                   NULL, NULL, cls.hInstance, NULL);
     if (!window) return 97;
-    ShowWindow(window, SW_SHOWNOACTIVATE);
+    ShowWindow(window, interactive ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (interactive) SetFocus(window);
     UpdateWindow(window);
     MSG msg;
     int result;
     while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (result == 0 && interactive && cancelled) {
+        MARK("Beacon Lights Win32 closed\r\n");
+        return 105;
     }
     if (result < 0 || turn != 3 || painted != 2) return 98;
     MARK("Beacon Lights Win32 three clicks OK\r\n");
@@ -116,7 +135,8 @@ static int play(void)
 int wmain(int argc, wchar_t **argv)
 {
     if (argc != 2) return 99;
-    int window = !wcscmp(argv[1], L"--window");
+    interactive = !wcscmp(argv[1], L"--play");
+    int window = interactive || !wcscmp(argv[1], L"--window");
     if (!window && wcscmp(argv[1], L"--memory")) return 99;
     /* This diagnostic prefix has no Explorer. Ask Wine to load its own
      * display driver explicitly before the first DC selects a driver. */

@@ -7,6 +7,7 @@
 
 #define XA_LEAF ".Xauthority-0123456789abcdef0123456789abcdef"
 #define XA_FILE DESKTOP_RUN "/" XA_LEAF
+#define XA_SECOND X_AUTH_PREFIX "fedcba9876543210fedcba9876543210"
 #define XA_ALIAS DESKTOP_RUN "/.xauth-test-alias"
 #define XA_OTHER DESKTOP_RUN "/.xauth-test-file"
 #define XA_SHM "/dev/shm/" XA_LEAF
@@ -82,6 +83,11 @@ static int xauth_test(void)
     CHECK(!close(pair[1]) && read(pair[0], &byte, 1) == 1 && byte == 'R');
     CHECK(!statfs("/dev/shm", &live) && live.f_bfree + 1 == before.f_bfree &&
           live.f_ffree + 1 == before.f_ffree);
+    /* A second X supervisor with a valid grant of its own still cannot
+     * use the first supervisor's exact path, symlink or backing alias. */
+    int second = open(XA_SECOND, X_AUTH_CREATE, 0600);
+    CHECK(second >= 0 && write(second, "B", 1) == 1 && !close(second));
+    CHECK(!profile_read(XA_SECOND, 'B'));
     CHECK(open(XA_FILE, O_RDONLY) < 0 && lstat(XA_FILE, &st) < 0);
     char env[X_AUTH_ENV_SIZE];
     CHECK(!setenv("XAUTHORITY", XA_FILE, 1) && x_authority_environment(env) < 0);
@@ -93,6 +99,7 @@ static int xauth_test(void)
     CHECK(link(XA_FILE, XA_OTHER) < 0 && rename(XA_FILE, XA_OTHER) < 0);
     CHECK(open(XA_SHM, O_RDONLY) < 0 && !profile_mark(XA_SHM, 'D'));
     CHECK(!profile_read(XA_SHM, 'D') && !unlink(XA_SHM));
+    CHECK(!profile_read(XA_SECOND, 'B') && !unlink(XA_SECOND));
     CHECK(!kill(child, SIGKILL) && waitpid(child, &status, 0) == child &&
           WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     CHECK(!close(pair[0]) && !close(dir) && !unlink(XA_ALIAS));
@@ -105,10 +112,22 @@ static int xauth_test(void)
     int fd = open(XA_FILE, X_AUTH_CREATE, 0600);
     CHECK(fd >= 0 && write(fd, "U", 1) == 1 && !close(fd));
     fd = open(XA_FILE, O_RDONLY);
-    CHECK(fd >= 0 && !unlink(XA_FILE) && read(fd, &byte, 1) == 0);
-    CHECK(!fstat(fd, &st) && !st.st_nlink && !st.st_size);
-    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    CHECK(fd >= 0 && !socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(pair[0]);
+        /* The child's grant predates replacement by the same live owner. */
+        CHECK(read(pair[1], &byte, 1) == 1 && byte == 'R');
+        CHECK(read(fd, &byte, 1) == 0 && open(XA_FILE, O_RDONLY) < 0);
+        _exit(0);
+    }
+    CHECK(!unlink(XA_FILE) && !fstat(fd, &st) && !st.st_nlink && !st.st_size);
     CHECK(xauth_send(pair[0], fd) < 0 && errno == EACCES && !close(fd));
+    fd = open(XA_FILE, X_AUTH_CREATE, 0600);
+    CHECK(fd >= 0 && write(fd, "V", 1) == 1 && !close(fd));
+    CHECK(write(pair[0], "R", 1) == 1 && !profile_wait(child));
+    CHECK(!profile_read(XA_FILE, 'V') && !unlink(XA_FILE));
     fd = open(XA_SHM, O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(fd >= 0 && xauth_send(pair[0], fd) == 1 && read(pair[1], &byte, 1) == 1);
     CHECK(!close(fd) && !unlink(XA_SHM) && !close(pair[0]) && !close(pair[1]));

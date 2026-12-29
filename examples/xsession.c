@@ -28,6 +28,7 @@
 #include "desktop_account.h"
 #include "steam_status.h"
 #include "x_authority.h"
+#include "game_window.h"
 
 /* A bridged display owns one desktop. Describe its usable client area
  * in EWMH coordinates so clients can place transient windows even without
@@ -809,7 +810,7 @@ static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long 
     if (src) XFree(src);
 }
 
-enum game_mode { NO_GAME, LOCAL_GAME, RUNTIME_GAME };
+enum game_mode { NO_GAME, LOCAL_GAME, RUNTIME_GAME, WIN32_GAME };
 
 /* Neither the display server nor its clients may keep the desktop's
  * input channel, mapped output surface or compositor X connection.
@@ -820,6 +821,28 @@ static void child_guard(pid_t parent, struct desktop_surface *surface, int fd, D
     if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent ||
         (fd >= 0 && close(fd)) || (d && close(ConnectionNumber(d))) ||
         (surface && munmap(surface, sizeof(struct desktop_xwindow)))) _exit(125);
+}
+
+/* No game receives YDE's pipe, mapped frame or X client socket. Recheck
+ * the inherited grant before exec. A game never launches another display
+ * server or receives the Steam client's display, HOME or session bus. */
+static void isolated_game(enum game_mode game, int input_fd, int x_fd)
+{
+    char env[X_AUTH_ENV_SIZE];
+    if (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0 ||
+        input_fd < 3 || x_fd < 3 || input_fd == x_fd ||
+        fcntl(input_fd, F_GETFD) != -1 || errno != EBADF ||
+        fcntl(x_fd, F_GETFD) != -1 || errno != EBADF ||
+        getenv(DESKTOP_INPUT_FD) || getenv(DESKTOP_SURFACE_FD) ||
+        getenv("DBUS_SESSION_BUS_ADDRESS") || !access(STEAM_HOME, F_OK) ||
+        !access(DESKTOP_HOME, F_OK) || x_authority_environment(env) ||
+        strcmp(env + sizeof X_AUTH_KEY - 1, auth_path)) _exit(125);
+    fputs("X11 isolated game handoff OK\n", stderr);
+    if (game == WIN32_GAME && beacon_available())
+        execl(BEACON_LAUNCHER, "winegditest", "--play", (char *)NULL);
+    else if (game == LOCAL_GAME)
+        execl("/usr/bin/shift-lane", "shift-lane", (char *)NULL);
+    _exit(126);
 }
 
 /* Called only after the one-way handoff to the ordinary desktop account. */
@@ -870,8 +893,8 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
                Never run a user-supplied path as the desktop or invoke a shell. */
             execl("/usr/bin/desktopbus", "desktopbus", "--", STEAMRT_CLIENT_CONTAINER, "--",
                   "/run/host/usr/bin/shift-lane", "--steamrt", (char *)NULL);
-        } else if (game == LOCAL_GAME)
-            execl("/usr/bin/shift-lane", "shift-lane", (char *)NULL);
+        } else if (game == LOCAL_GAME || game == WIN32_GAME)
+            isolated_game(game, fd, ConnectionNumber(d));
         else
             execl("/usr/bin/xclock", "xclock", "-geometry", "800x600+0+0",
                   "-bg", "#102235", "-fg", "#abbbee", "-update", "1", NULL);
@@ -900,9 +923,9 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
     for (;;) {
         int status;
         pid_t rc;
-        /* Collect any orphaned helpers while Steam is still running.
+        /* Reap orphaned helpers while Steam or a game is running.
            Only the original launcher's status controls the window. */
-        do rc = waitpid(s && (steam || game == RUNTIME_GAME) ? -1 : pid, &status, WNOHANG);
+        do rc = waitpid(s && (steam || game != NO_GAME) ? -1 : pid, &status, WNOHANG);
         while (rc > 0 && rc != pid);
         if (rc == pid) {
 #ifdef NATIVE_DIAGNOSTICS
@@ -978,7 +1001,7 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
             fputs("X11 close delivered\n", stderr);
             struct timespec now;
             if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = 1; break; }
-            close_deadline = now.tv_sec + (steam ? 60 : 8);
+            close_deadline = now.tv_sec + (steam ? 60 : game == WIN32_GAME ? 20 : 8);
         }
     }
     stop_group(pid);
@@ -1050,10 +1073,12 @@ int main(int argc, char **argv)
     enum game_mode game = NO_GAME;
     if (window && !strcmp(argv[2], "shift-lane")) game = LOCAL_GAME;
     if (window && !strcmp(argv[2], "shift-lane-rt")) game = RUNTIME_GAME;
+    if (window && !strcmp(argv[2], BEACON_APP)) game = WIN32_GAME;
     int steam = (window && !strcmp(argv[2], "steam")) ||
                 (argc == 2 && !strcmp(argv[1], "--steam"));
     int glinfo = argc == 2 && !strcmp(argv[1], "--glinfo");
     int vkinfo = argc == 2 && !strcmp(argv[1], "--vkinfo");
+    int es2tri = argc == 2 && !strcmp(argv[1], "--es2tri");
 #ifdef USHERB_SRT_AUDIT
     /* Keep only the test mode across clearenv(). The display server
        child must never consult the discarded launcher environment. */
@@ -1067,27 +1092,33 @@ int main(int argc, char **argv)
         steam = 1; /* Use the client's :0 display with GLX enabled. */
     }
 #endif
-    if (argc != 1 && !glinfo && !vkinfo && !game && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
+    if (argc != 1 && !glinfo && !vkinfo && !es2tri && !game && !steam &&
+        !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
     int steam_session = steam || game == RUNTIME_GAME;
+    int game_session = game == LOCAL_GAME || game == WIN32_GAME;
     if (window) {
         int image = desktop_fd(DESKTOP_SURFACE_FD), pipefd = desktop_fd(DESKTOP_INPUT_FD);
-        if (syscall(steam_session ? USHERB_ENTER_STEAM_WINDOW : USHERB_ENTER_WINDOW,
-                    image, pipefd) != 0) {
+        int enter = game_session ? USHERB_ENTER_GAME_WINDOW :
+                    steam_session ? USHERB_ENTER_STEAM_WINDOW : USHERB_ENTER_WINDOW;
+        if (image < 3 || pipefd < 3 || image == pipefd) return 1;
+        if (syscall(enter, image, pipefd) != 0) {
+            if ((game_session || steam_session) && errno == EBUSY) return US_WINDOW_BUSY;
             perror("X11 window handoff");
             return 1;
         }
         /* Drop the privileged launch environment too. */
         struct desktop_account account;
-        const char *tmp = steam_session ? STEAM_TMP : DESKTOP_TMP;
+        const char *tmp = game_session ? GAME_TMP : steam_session ? STEAM_TMP : DESKTOP_TMP;
+        const char *home = game_session ? GAME_HOME : steam_session ? STEAM_HOME : DESKTOP_HOME;
         if (clearenv() || desktop_account_read(&account) ||
             setenv(DESKTOP_SURFACE_FD, "3", 1) ||
             setenv(DESKTOP_INPUT_FD, "4", 1) ||
-            setenv("HOME", steam_session ? STEAM_HOME : DESKTOP_HOME, 1) ||
+            setenv("HOME", home, 1) ||
             setenv("USER", account.user + strlen("USER="), 1) ||
             setenv("LOGNAME", account.logname + strlen("LOGNAME="), 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
-            setenv("XDG_RUNTIME_DIR", tmp, 1) || setenv("TMPDIR", tmp, 1) ||
+            setenv("XDG_RUNTIME_DIR", game_session ? DESKTOP_RUN : tmp, 1) || setenv("TMPDIR", tmp, 1) ||
             desktop_attach_size(&surface, &fd, sizeof(struct desktop_xwindow)) != 1) {
             fputs("X11 private surface unavailable\n", stderr);
             return 1;
@@ -1101,22 +1132,26 @@ int main(int argc, char **argv)
                   "--steam", (char *)NULL);
         else
             execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
-                  glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : (char *)NULL, (char *)NULL);
+                  glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : es2tri ? "--es2tri" : (char *)NULL,
+                  (char *)NULL);
         perror("desktopuser");
         return 1;
     }
     if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
-        (steam_session && syscall(USHERB_IS_STEAM) != 1)) return 1;
-    const char *display = game == RUNTIME_GAME ? ":5" : game == LOCAL_GAME ? ":4" :
-                          steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
-    int supervise = window && steam_session;
-    if ((steam || game || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
-                   setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
+        (steam_session && syscall(USHERB_IS_STEAM) != 1) ||
+        (game_session && (syscall(USHERB_IS_GAME) != 1 || syscall(USHERB_IS_STEAM) != 0))) return 1;
+    const char *display = game == WIN32_GAME ? ":6" : game == RUNTIME_GAME ? ":5" :
+                          game == LOCAL_GAME ? ":4" : steam ? ":0" :
+                          glinfo ? ":2" : vkinfo ? ":3" : ":1";
+    int supervise = window && (steam_session || game_session);
+    int glx = steam_session || game == LOCAL_GAME || glinfo || vkinfo;
+    if (glx && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
+                setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
     if (supervise && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
         perror("X11 child supervision");
         return 1;
     }
-    if (game && setenv("EGL_PLATFORM", "x11", 1)) return 1;
+    if ((game == LOCAL_GAME || game == RUNTIME_GAME) && setenv("EGL_PLATFORM", "x11", 1)) return 1;
     if (setenv("DISPLAY", display, 1) || setenv("XMODIFIERS", "@im=local", 0)) return 1;
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || create_authority(display)) {
         fputs("X11 private authority unavailable\n", stderr);
@@ -1141,7 +1176,7 @@ int main(int argc, char **argv)
         execl("/usr/bin/Xvfb", "Xvfb", display, "-auth", auth_path, "-nolisten", "tcp",
               "-dumbSched", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", shm_option, "MIT-SHM",
-              (steam || game || glinfo || vkinfo) ? "+extension" : "-extension", "GLX", NULL);
+              glx ? "+extension" : "-extension", "GLX", NULL);
         perror("Xvfb");
         _exit(126);
     }
@@ -1186,6 +1221,7 @@ int main(int argc, char **argv)
         fputs("X11 local peer verified\n", stderr);
         result = check(d);
         if (!result && glinfo) result = graphics_probe("/usr/bin/glxinfo", "-B", 0);
+        if (!result && es2tri) result = graphics_probe("/usr/bin/svga-es2check", "--verify", 0);
         if (!result && vkinfo) {
             result = graphics_probe("/usr/bin/vkcheck", "--x11", 0);
             result |= graphics_probe("/usr/bin/vkcheck32", "--x11", 1);
@@ -1205,12 +1241,14 @@ int main(int argc, char **argv)
     stop(pid);
     if (supervise && finish_helpers() && !result) result = 1;
     if (remove_authority()) return 1;
+    int verify_removal = game_session;
 #ifdef USHERB_SRT_AUDIT
-    if (test_requested) {
+    verify_removal |= test_requested;
+#endif
+    if (verify_removal) {
         struct stat st;
         if (!lstat(auth_path, &st) || errno != ENOENT) return 1;
         fputs("X11 private authority removed\n", stderr);
     }
-#endif
     return result;
 }

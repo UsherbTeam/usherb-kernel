@@ -42,7 +42,8 @@ static int inherit_channel(int fd, const char *name)
 
 static int native_xwindow(int i)
 {
-    return i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SHIFT || i == NATIVE_SHIFT_RT;
+    return i == NATIVE_STEAM || i == NATIVE_X || i == NATIVE_SHIFT ||
+           i == NATIVE_SHIFT_RT || i == NATIVE_BEACON;
 }
 
 static size_t native_window_bytes(int i)
@@ -262,6 +263,12 @@ static int linux_tick(int i)
         w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;
+        if (native_xwindow(i) && WIFEXITED(status) && WEXITSTATUS(status) == US_WINDOW_BUSY) {
+            w->status = i == NATIVE_SHIFT || i == NATIVE_BEACON
+                ? "Закройте другую игру и повторите запуск."
+                : "Закройте Steam или shift-lane-rt и повторите запуск.";
+            return -1;
+        }
         if (i == NATIVE_STEAM && WIFEXITED(status)) {
             switch (WEXITSTATUS(status)) {
             case US_STEAM_OFFLINE:
@@ -283,6 +290,10 @@ static int linux_tick(int i)
                 w->status = "Steam завершился с ошибкой. См. журнал bootstrap_log.txt.";
                 break;
             }
+            return -1;
+        }
+        if (i == NATIVE_BEACON) {
+            w->status = "Не удалось запустить Beacon Lights. Проверьте пакет Wine.";
             return -1;
         }
         if (i == NATIVE_SHIFT_RT) {

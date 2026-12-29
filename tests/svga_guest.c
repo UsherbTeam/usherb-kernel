@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -15,15 +16,19 @@
 #include "../fb3d.h"
 #include "../fb_draw.h"
 
-#define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
+#define CHECK(expr) do { if (!(expr)) { \
+    dprintf(2, "svga-guest failure at line %d\n", __LINE__); \
+    return 1; \
+} } while (0)
 #define ERROR(expr, code) ((expr) == -1 && errno == (code))
 
-static int isolated(void)
+static int isolated(int report)
 {
     CHECK(syscall(USHERB_ENTER_DESKTOP) == 0 && geteuid() == DESKTOP_UID);
     CHECK(ERROR(open("/dev/fb0", O_RDWR), EACCES));
+    int fd = open(USHERB_3D_DEVICE, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (report && fd < 0 && errno == ENODEV) return 77;
     CHECK(ERROR(open(USHERB_3D_DEVICE, O_RDONLY), EACCES));
-    int fd = open(USHERB_3D_DEVICE, O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
     struct stat st;
     CHECK(!fstat(fd, &st) && S_ISCHR(st.st_mode));
@@ -72,6 +77,7 @@ static int isolated(void)
         f.pixels = (uintptr_t)tile;
         CHECK(!ioctl(fd, USHERB_FB_3D, &f) && f.fence);
         CHECK((tile[128 * FB3D_EDGE + 128] & 0x00ffffff) == 0x00d090);
+        CHECK(tile[0] == 0xff000000 && tile[FB3D_BYTES / 4 - 1] == 0xff000000);
         static uint32_t image[800 * 600];
         static const struct fb3d_clip_vertex clip[] = {
             {-49152,-49152,32768,65536,0xa050d0},
@@ -151,26 +157,107 @@ static int isolated(void)
     } else {
         dprintf(1, "svga-guest texture unsupported, device test skipped\n");
     }
+    if (report && ret) return 77;
+    if (report && tex_result) return 78;
     return 0;
 }
 
-int main(void)
+/* The native console switches back to text only after the parent releases
+ * scanout. Keep a local copy of the public, zero-count capability report.
+ * Neither child inherits permission to map or control the display. */
+static const char *reason_name(unsigned reason)
 {
-    int fb = open("/dev/fb0", O_RDWR | O_CLOEXEC);
-    if (fb < 0) return 1;
+    static const char *const names[] = {
+        [FB3D_UNKNOWN] = "unknown", [FB3D_ELIGIBLE] = "eligible",
+        [FB3D_NO_DEVICE] = "no-svga-ii", [FB3D_NO_3D] = "3d-not-advertised",
+        [FB3D_NO_EXTENDED_FIFO] = "no-extended-fifo",
+        [FB3D_NO_RESERVE] = "no-reserve", [FB3D_NO_FENCE] = "no-fence",
+        [FB3D_LOW_VRAM] = "vram-below-16MiB", [FB3D_QUARANTINED] = "device-error",
+        [FB3D_BAD_PROTOCOL] = "unsupported-protocol", [FB3D_DISABLED] = "3d-disabled",
+        [FB3D_BAD_VS] = "unsupported-vs", [FB3D_BAD_PS] = "unsupported-ps",
+        [FB3D_NO_COLOR] = "no-color-target", [FB3D_NO_DEPTH] = "no-24bit-depth",
+        [FB3D_NO_TEXTURE] = "no-texture-sampling"
+    };
+    return reason < sizeof names / sizeof names[0] && names[reason] ? names[reason] : names[0];
+}
+
+static int child_test(int fb, int report, int x11)
+{
     pid_t pid = fork();
-    if (!pid) _exit(isolated());
+    if (!pid) {
+        close(fb);
+        if (!x11) _exit(isolated(report));
+        char *const args[] = {"xsession", "--es2tri", NULL};
+        char *const env[] = {"LANG=C", "PATH=/usr/bin:/bin", NULL};
+        execve("/usr/bin/xsession", args, env);
+        _exit(126);
+    }
     int status;
-    int waited = pid > 0 && waitpid(pid, &status, 0) == pid;
+    pid_t got;
+    if (pid < 0) return 1;
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    return got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+int main(int argc, char **argv)
+{
+    int report = argc == 2 && !strcmp(argv[1], "--report");
+    if (argc != 1 && !report) {
+        fputs("usage: svga-guest [--report]\n", stderr);
+        return 2;
+    }
+    int fb = open("/dev/fb0", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fb < 0) {
+        int error = errno;
+        fprintf(stderr, "svga-guest display unavailable errno=%d\n", error);
+        return report && error == ENODEV ? 77 : 1;
+    }
+    struct fb3d_texture caps = {0};
+    int query_error = 0;
+    if (report) {
+        int fd = open(USHERB_3D_DEVICE, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            query_error = errno;
+            if (query_error == ENODEV) caps.diagnostics.reason = FB3D_NO_DEVICE;
+        } else {
+            if (ioctl(fd, USHERB_FB_3D_TEX, &caps)) query_error = errno;
+            close(fd);
+        }
+    }
+    int render = child_test(fb, report, 0);
+    int no_texture = report && render == 78;
+    if (no_texture) render = 0;
+    int x11 = report && !render ? child_test(fb, report, 1) : 0;
     close(fb);
-    if (!waited || !WIFEXITED(status) || WEXITSTATUS(status)) {
-        fprintf(stderr, "svga-guest failure at line %d\n",
-                waited && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        return 1;
+    if (report) {
+        struct fb3d_frame *f = &caps.view.frame;
+        struct fb3d_diagnostics *info = &caps.diagnostics;
+        printf("svga-guest caps=%08x fifo=%08x hw=%08x vram=%u vs=%x ps=%x\n",
+               f->caps, f->fifo_caps, f->hw_version, info->vram_bytes, info->vs, info->ps);
+        printf("svga-guest texture query=%s errno=%d\n", reason_name(info->reason), query_error);
+        if (f->fence || (query_error && query_error != EOPNOTSUPP && query_error != ENODEV) ||
+            (!query_error && info->reason != FB3D_ELIGIBLE)) {
+            fputs("svga-guest capability query failed\n", stderr);
+            return 1;
+        }
     }
     if (!ERROR(open(USHERB_3D_DEVICE, O_RDWR), ENODEV)) {
-        fputs("svga-guest leaked a display reference\n", stderr);
+        fputs("svga-guest leaked a display reference or display still in use\n", stderr);
         return 1;
+    }
+    if (report && render == 77) {
+        puts("svga-guest SVGA3D unavailable, no verified device frames");
+        return 77;
+    }
+    if (render || x11) {
+        fprintf(stderr, "svga-guest failure stage=%s\n", render ? "render" : "es2tri-x11");
+        return 1;
+    }
+    if (report) {
+        puts("svga-guest device triangle and sized frame readback OK");
+        puts(no_texture ? "svga-guest textures unavailable" :
+                           "svga-guest texture, perspective and tint readback OK");
+        puts("svga-guest es2tri X11 two frames, fresh fences and pixel-pack readback OK");
     }
     puts("svga-guest isolation OK");
     return 0;

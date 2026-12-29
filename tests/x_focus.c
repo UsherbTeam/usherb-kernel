@@ -110,6 +110,7 @@ int main(void)
     check_window(NATIVE_STEAM);
     check_window(NATIVE_SHIFT);
     check_window(NATIVE_SHIFT_RT);
+    check_window(NATIVE_BEACON);
     assert(other.withdrawn == 1 && !native[NATIVE_SVGA].count);
     puts("X11 input generation, overload and close OK");
     return 0;

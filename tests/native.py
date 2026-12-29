@@ -1695,12 +1695,19 @@ if __name__ == "__main__":
                 if "pe-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE console teardown")
                 (MACHINE.parent / "valve-pe-ok").touch()
-        elif sys.argv[1:] in (["wine-memory"], ["wine-window"]):
-            mode = "memory" if sys.argv[1] == "wine-memory" else "window"
-            marker = "Valve Wine GDI " + ("memory" if mode == "memory" else "X11 window") + " OK"
+        elif sys.argv[1:] == ["wine-desktop"]:
+            from xdesktop import run_beacon
+            with session(as_user=True) as vm:
+                run_beacon(vm)
+            (MACHINE.parent / "wine-desktop-ok").touch()
+        elif sys.argv[1:] in (["wine-memory"], ["wine-window"], ["wine-wgl"], ["wine-d3d9"]):
+            mode = sys.argv[1].removeprefix("wine-")
+            driver = mode.upper() if mode in ("d3d9", "wgl") else "GDI"
+            target = "memory" if mode == "memory" else "X11 window"
+            marker = f"Valve Wine {driver} {target} OK"
             with session() as vm:
                 out = vm.run(f"desktopuser --steam /usr/bin/winegditest --{mode}; echo gdi-rc=$?",
-                             marker, timeout=260)
+                             marker, timeout=390)
                 if "gdi-rc=0" not in out.splitlines():
                     raise AssertionError("Windows GDI process did not finish cleanly")
         elif sys.argv[1:] == ["wine-game"]:

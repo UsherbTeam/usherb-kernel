@@ -87,6 +87,7 @@ static int profile_owner(int frame, int input)
     CHECK(!syscall(USHERB_PRIVATE_TMP) && !syscall(USHERB_PRIVATE_TMP));
     CHECK(open("/dev/tty", O_RDWR) < 0 && open("/dev/fb0", O_RDWR) < 0);
     CHECK(open(DESKTOP_HOME, O_RDONLY | O_DIRECTORY) < 0);
+    CHECK(DENIED(syscall(USHERB_ENTER_GAME_WINDOW, 3, 4)));
     struct desktop_account account;
     CHECK(!desktop_account_read(&account));
     CHECK(!profile_mark(PROFILE_MARK, 'S') && !profile_mark(PROFILE_RT, 'T'));
@@ -161,6 +162,41 @@ static int profile_sibling(pid_t owner, struct profile_sync copy)
     return 0;
 }
 
+/* A separately launched game gets its own fresh channel. Keeping the
+   client alive also checks that the two domains can safely coexist. */
+static int profile_game_window(int client_frame, int client_events, pid_t owner)
+{
+    int frame = memfd_create("standalone-game", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING);
+    int input[2];
+    CHECK(frame >= 0 && !ftruncate(frame, USHERB_XWINDOW_BYTES));
+    CHECK(!pipe2(input, O_NONBLOCK | O_CLOEXEC));
+    CHECK(syscall(USHERB_ENTER_GAME_WINDOW, frame, input[0]) < 0 && errno == EACCES);
+    CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+    CHECK(write(input[1], "I", 1) == 1);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!syscall(USHERB_ENTER_GAME_WINDOW, frame, input[0]));
+        CHECK(identity() && syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
+        CHECK(!syscall(USHERB_PRIVATE_TMP) && DENIED(kill(owner, 0)));
+        CHECK(DENIED(syscall(USHERB_ENTER_GAME_WINDOW, 3, 4)));
+        CHECK(fcntl(frame, F_GETFD) < 0 && errno == EBADF);
+        CHECK(fcntl(input[0], F_GETFD) < 0 && errno == EBADF);
+        CHECK(open(PROFILE_MARK, O_RDONLY) < 0 && open(PROFILE_RT, O_RDONLY) < 0);
+        char c;
+        CHECK(read(4, &c, 1) == 1 && c == 'I');
+        CHECK(pwrite(3, "W", 1, 0) == 1);
+        _exit(0);
+    }
+    CHECK(!profile_wait(pid));
+    char c;
+    CHECK(pread(frame, &c, 1, 0) == 1 && c == 'W');
+    CHECK(pread(client_frame, &c, 1, 0) == 1 && c != 'W');
+    CHECK(read(client_events, &c, 1) == -1 && errno == EAGAIN);
+    CHECK(!close(frame) && !close(input[0]) && !close(input[1]));
+    return 0;
+}
+
 static int profile_test(void)
 {
     CHECK(!syscall(USHERB_IS_STEAM));
@@ -182,6 +218,7 @@ static int profile_test(void)
     }
     CHECK(__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE));
     if (getuid()) CHECK(open(PROFILE_MARK, O_RDONLY) < 0);
+    CHECK(!profile_game_window(frame, input[0], owner));
     struct profile_sync copy = *p;
     pid_t other = fork();
     CHECK(other >= 0);

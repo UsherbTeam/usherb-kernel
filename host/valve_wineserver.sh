@@ -10,6 +10,10 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETER
 readonly proton=e78e12322b45bb31e95420a98d41e9aa13c2c07f
 readonly gdi=${USHERB_WINE_GDI:-0}
 [[ $gdi == 0 || $gdi == 1 ]]
+# Optional software graphics probes. D3D9 adds WineD3D and bundled vkd3d
+# shader compilation to the WGL build. Neither affects the default image.
+readonly render=${USHERB_WINE_3D:-0}
+[[ $render == 0 || ( $gdi == 1 && ( $render == wgl || $render == d3d9 ) ) ]]
 readonly here="$PWD"
 readonly target="$here/build/valve-wine"
 readonly sources="$here/build/valve-wine-source.tar.gz"
@@ -102,14 +106,15 @@ EOF
 
 if [[ $gdi == 1 ]]; then
     echo 'Diagnostic build: USHERB_WINE_GDI=1, Wine GDI and X11 components for Beacon Lights.' >>result/SOURCE
+    echo "Graphics: USHERB_WINE_3D=$render (0, wgl, or d3d9 with WineD3D)" >>result/SOURCE
 fi
 
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
 mkdir -p source/host source/tests source/examples source/vendor/valve-proton
 cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py} source/host/
-cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,valve_wine_gdi.c,proton_tool.py} source/tests/
-cp "$here/examples/"{proton_entry.c,proton_steam.py,proton_check.py} source/examples/
+cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,wine_gdi.c,wine_3d.c,valve_wine_gdi.c,proton_tool.py} source/tests/
+cp "$here/examples/"{proton_entry.c,proton_steam.py,proton_check.py,x_authority.h} source/examples/
 cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 cp "$here/desktop.h" source/
 cp result/SOURCE source/
@@ -133,7 +138,9 @@ autoconf
 # runner's Wine installation. x86_64 PE cross compilation is mandatory.
 graphics=(--without-x)
 if [[ $gdi == 1 ]]; then
-    graphics=(--with-x --without-opengl)
+    # This Valve tree's win32u always uses its GL framebuffer helpers.
+    # Compile them even for the GDI-only image.
+    graphics=(--with-x --with-opengl)
 fi
 CC=gcc CFLAGS="-O2 -g1 -ffile-prefix-map=$PWD=/usr/src/valve-wine" x86_64_CC=x86_64-w64-mingw32-gcc \
     ./configure --prefix=/usr --libdir=/usr/lib --enable-win64 \
@@ -144,10 +151,20 @@ dlls=(ntdll kernelbase kernel32 apisetschema msvcrt)
 targets=(server/wineserver loader/wine dlls/ntdll/ntdll.so)
 extra=()
 if [[ $gdi == 1 ]]; then
+    grep -q '^#define SONAME_LIBEGL ' include/config.h || { echo "Wine needs EGL for win32u" >&2; exit 1; }
     dlls+=(ucrtbase sechost advapi32 win32u user32 gdi32 imm32 rpcrt4 combase coml2 ole32)
     targets+=(dlls/win32u/win32u.so dlls/winex11.drv/winex11.so
               dlls/winex11.drv/x86_64-windows/winex11.drv)
     extra=(win32u.so winex11.so winex11.drv winegditest)
+    if [[ $render != 0 ]]; then
+        grep -q '^#define SONAME_LIBGL ' include/config.h
+        dlls+=(opengl32)
+        targets+=(dlls/opengl32/opengl32.so)
+        extra+=(opengl32.so)
+    fi
+    if [[ $render == d3d9 ]]; then
+        dlls+=(wined3d d3d9)
+    fi
 fi
 for name in "${dlls[@]}"; do
     targets+=("dlls/$name/x86_64-windows/$name.dll")
@@ -191,6 +208,16 @@ if [[ $gdi == 1 ]]; then
     gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--build-id=none \
         "$here/tests/valve_wine_gdi.c" -o ../result/winegditest -lX11 -lXtst
 fi
+if [[ $render != 0 ]]; then
+    install -m 0755 dlls/opengl32/opengl32.so ../result/
+    x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
+        -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
+        "$here/tests/wine_3d.c" -lopengl32 -lgdi32 -luser32 -o ../result/render.exe
+    x86_64-w64-mingw32-objdump -p ../result/render.exe > ../render.imports
+    # The 3D test selects d3d9 dynamically after loading the display driver.
+    test "$(awk '/DLL Name:/ {print toupper($3)}' ../render.imports | sort -u)" = \
+        $'GDI32.DLL\nKERNEL32.DLL\nMSVCRT.DLL\nOPENGL32.DLL\nUSER32.DLL'
+fi
 for module in ../result/*.dll ../result/*.exe; do
     x86_64-w64-mingw32-objdump -f "$module" | grep -q 'file format pei-x86-64'
 done
@@ -219,6 +246,9 @@ install -m 0755 wine wineserver winepetest wineservertest steamproton ntdll.so "
 if [[ $gdi == 1 ]]; then
     install -m 0755 win32u.so winex11.so winegditest "$target/"
     install -m 0644 winex11.drv "$target/"
+fi
+if [[ $render != 0 ]]; then
+    install -m 0755 opengl32.so "$target/"
 fi
 install -m 0644 ../source.tar.gz "$sources"
 cd "$here"
