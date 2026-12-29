@@ -671,12 +671,13 @@ enum {
 
 /* Only leaders are waitable. A repeated WNOWAIT query must neither clear
    a stop/continue report nor release the zombie's task slot. */
-static long wait_event(unsigned which, int id, unsigned options, int *status, unsigned *slot)
+static long wait_event(unsigned parent, unsigned which, int id, unsigned options,
+                       int *status, unsigned *slot)
 {
     int found = 0;
     for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
-        if (t->state == FREE || t->leader != i || t->parent != current.leader) continue;
+        if (t->state == FREE || t->leader != i || t->parent != parent) continue;
         if (which == BY_PID && t->pid != id) continue;
         if (which == BY_GROUP) {
             long pgid = t->state == ZOMBIE ? t->group :
@@ -709,7 +710,7 @@ static long wait_child(int target, word status, unsigned options, word usage)
     int id = !target ? runtime_pgid() : target > 0 ? target : process_global_pid(-target);
     if (id < 0) return -10;
     int code;
-    long pid = wait_event(which, id, options | EXITED, &code, NULL);
+    long pid = wait_event(current.leader, which, id, options | EXITED, &code, NULL);
     if (pid > 0) {
         if (status) memcpy((void *)status, &code, sizeof code);
         if (usage) memset((void *)usage, 0, 144);
@@ -732,7 +733,7 @@ static long wait_id(unsigned which, int id, word dst, unsigned options, word usa
     }
     int code;
     unsigned slot = 0;
-    long pid = wait_event(which, id, options, &code, &slot);
+    long pid = wait_event(current.leader, which, id, options, &code, &slot);
     if (pid < 0) return pid;
     struct child_info info = {0};
     if (pid) {
@@ -1533,35 +1534,67 @@ static void interrupt_call(struct task *t, int restart)
  * or delivered descriptor completes a syscall even if more data is due.
  * The saved frame belongs to the task, not to the scheduler's C stack. */
 #ifdef NATIVE_DESKTOP
-/* A short poll request and a registered epoll descriptor can both be
- * checked from kernel memory. Keep the syscall authoritative on any
- * activity, timeout or signal. PID 1 also checks child_event on poll. */
-static int sleeping_poll(unsigned slot)
+/* A wait4 or waitid blocked on a child needs neither page tables nor
+ * a scan of user pointers until a report is available. Query the same
+ * result with WNOWAIT, then let the actual call validate its buffers and
+ * consume the event. Group filters must resolve in the caller's PID ns. */
+static int sleeping_child(const struct task *t, unsigned nr, int compat)
+{
+    int code;
+    if (compat ? nr == 7 || nr == 114 : nr == 61) {
+        int id = (int)(compat ? t->frame.rbx : t->frame.rdi);
+        if (!id || id < -1) return 0;
+        unsigned flags = (unsigned)t->frame.rdx | EXITED | NOWAIT;
+        return wait_event(t->leader, id == -1 ? ANY_CHILD : BY_PID, id, flags, &code, NULL) == BLOCKED;
+    }
+    if (!compat && nr == 247 && (unsigned)t->frame.rdi <= BY_PID) {
+        unsigned flags = (unsigned)t->frame.r10 | NOWAIT;
+        return wait_event(t->leader, (unsigned)t->frame.rdi, (int)t->frame.rsi,
+                          flags, &code, NULL) == BLOCKED;
+    }
+    return 0;
+}
+
+/* Probe only calls which have already blocked without side effects.
+ * PID 1 also consumes child_event on poll, so keep its normal retry. */
+static int sleeping_call(unsigned slot)
 {
     const struct task *t = &tasks[slot];
-    if (!t->leader || !t->timed) return 0;
+    if (!t->leader || expired(t) || runtime_signal_ready(slot)) return 0;
     unsigned nr = (unsigned)t->frame.rax;
     int compat = t->frame.cs == USER32_CS;
+    int fd = (int)(compat ? t->frame.rbx : t->frame.rdi);
     int ep = nr == 441 || nr == (compat ? 256u : 232u) || nr == (compat ? 319u : 281u);
     int poll = compat ? nr == 168 || nr == 309 || nr == 414 : nr == 7 || nr == 271;
-    if ((!ep && !poll) || expired(t) || runtime_signal_ready(slot)) return 0;
-    if (ep) {
-        int fd = (int)(compat ? t->frame.rbx : t->frame.rdi);
+    /* EBX on legacy i386 socketcall is an operation, not a descriptor. */
+    int readop = compat ? nr == 3 || nr == 145 || nr == 371 || nr == 372 :
+                          nr == 0 || nr == 19 || nr == 45 || nr == 47;
+    unsigned kind;
+    if (ep && t->timed) {
         if (!vfs_epoll_idle(t->leader, fd, t->wait_file)) return 0;
-    } else {
+        kind = 1;
+    } else if (poll && t->timed) {
+        kind = 0;
         word n = compat ? (uint32_t)t->frame.rcx : t->frame.rsi;
         if (n > SHORT_POLL) return 0;
         for (unsigned i = 0; i < n; ++i) {
             struct poll_fd *p = &poll_entries[slot][i];
             if (!vfs_poll_idle(t->leader, p->fd, p->events)) return 0;
         }
+    } else if (readop) {
+        if (!vfs_read_idle(t->leader, fd, t->wait_file)) return 0;
+        kind = 2;
+    } else {
+        if (!sleeping_child(t, nr, compat)) return 0;
+        kind = 3;
     }
+    (void)kind;
 #ifdef NATIVE_DIAGNOSTICS
     /* Log geometric milestones, not one I/O operation per scan. */
-    static unsigned avoided[2];
-    unsigned count = ++avoided[ep];
+    static unsigned avoided[4];
+    unsigned count = ++avoided[kind];
     if (count && !(count & (count - 1)))
-        diagnostic(t->pid, 0x7f21, -ep, __builtin_ctz(count));
+        diagnostic(t->pid, 0x7f21, -(long)kind, __builtin_ctz(count));
 #endif
     return 1;
 }
@@ -1583,7 +1616,7 @@ static int ready(unsigned slot)
         t->state = RUN;
     }
 #ifdef NATIVE_DESKTOP
-    if (t->state == RETRY && sleeping_poll(slot)) return 0;
+    if (t->state == RETRY && sleeping_call(slot)) return 0;
     if (t->state == LINGER_WAIT) {
         /* The descriptor has been closed. A signal ends the wait, it
            must never cause a restart against a reused descriptor. */

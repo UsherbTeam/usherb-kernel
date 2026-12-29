@@ -113,6 +113,7 @@ short vfs_poll(int fd, short events);
 /* Nonblocking readiness scan. The scheduler handles the timeout. */
 int vfs_epoll(int fd, unsigned long dst, int maxevents);
 #ifdef NATIVE_DESKTOP
+int vfs_read_idle(unsigned leader, int fd, unsigned long token);
 int vfs_epoll_idle(unsigned leader, int fd, unsigned long token);
 int vfs_poll_idle(unsigned leader, int fd, short events);
 #endif

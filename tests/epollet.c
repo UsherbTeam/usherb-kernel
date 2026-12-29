@@ -268,9 +268,57 @@ static int masked(void)
     return 0;
 }
 
+/* A peer in a different address space delivers each event in turn. A
+ * scheduler probe may not consume the byte, lose EOF, or reap the child. */
+static int delayed_reads(void)
+{
+    int p[2], pair[2], fd = eventfd(0, EFD_CLOEXEC);
+    CHECK(fd >= 0 && !pipe2(p, O_CLOEXEC));
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        uint64_t value = 91;
+        close(p[0]);
+        close(pair[0]);
+        usleep(30000);
+        if (write(p[1], "p", 1) != 1) _exit(1);
+        usleep(30000);
+        close(p[1]);
+        usleep(30000);
+        if (write(pair[1], "s", 1) != 1) _exit(2);
+        usleep(30000);
+        if (shutdown(pair[1], SHUT_WR)) _exit(3);
+        usleep(30000);
+        if (write(fd, &value, sizeof value) != (ssize_t)sizeof value) _exit(4);
+        usleep(30000);
+        _exit(37);
+    }
+    CHECK(!close(p[1]) && !close(pair[1]));
+    char c = 0;
+    CHECK(read(p[0], &c, 1) == 1 && c == 'p');
+    CHECK(read(p[0], &c, 1) == 0);
+    CHECK(read(pair[0], &c, 1) == 1 && c == 's');
+    CHECK(recv(pair[0], &c, 1, 0) == 0);
+    uint64_t value;
+    CHECK(read(fd, &value, sizeof value) == (ssize_t)sizeof value && value == 91);
+#ifdef __x86_64__
+    siginfo_t info = {0};
+    CHECK(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT));
+    CHECK(info.si_pid == pid && info.si_code == CLD_EXITED && info.si_status == 37);
+#endif
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 37);
+    CHECK(waitpid(pid, &status, WNOHANG) < 0 && errno == ECHILD);
+    CHECK(!close(fd) && !close(p[0]) && !close(pair[0]));
+    printf("delayed pipe, socket, eventfd and child waits %u OK\n", (unsigned)sizeof(void *) * 8);
+    return 0;
+}
+
 int main(void)
 {
-    if (pipes() || counters() || aliases() || sockets() || sleeping() || masked()) return 1;
+    if (pipes() || counters() || aliases() || sockets() || sleeping() || masked() ||
+        delayed_reads()) return 1;
     printf("epollet%u OK\n", (unsigned)sizeof(void *) * 8);
     return 0;
 }

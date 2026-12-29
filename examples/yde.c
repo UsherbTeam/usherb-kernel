@@ -1883,6 +1883,7 @@ static void show_steam_frame(void)
     previous_sequence = w->sequence;
     fprintf(stderr, "YDE Steam frame %u\n", w->sequence);
 }
+#include "../tests/shift_present.inc"
 #endif
 
 static void show(void)
@@ -1895,6 +1896,7 @@ static void show(void)
     presented = 1;
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
     show_steam_frame();
+    show_runtime_game();
 #endif
 }
 
@@ -1917,6 +1919,7 @@ static void show_client(int id)
         present_row(w->x + 1, w->y + TITLE + 1 + row, APP_WIDTH, 1);
 #ifdef NATIVE_DIAGNOSTICS
     if (i == NATIVE_STEAM) show_steam_frame();
+    if (i == NATIVE_SHIFT_RT) show_runtime_game();
 #endif
 }
 #endif

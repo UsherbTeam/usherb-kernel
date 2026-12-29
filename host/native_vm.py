@@ -99,6 +99,22 @@ bios.bootOrder = "cdrom,hdd"
             shutil.copyfile(path, SETUP / path.name)
 
 
+def write_system(target, image, data_image):
+    """Assemble a new installed disk from a boot ISO and its ext2 image."""
+    with target.open("xb") as disk:
+        with image.open("rb") as boot:
+            shutil.copyfileobj(boot, disk)
+        marker = vm.SIZE - 4 * MIB - 512
+        if disk.tell() > marker:
+            raise ValueError("Boot image too large")
+        disk.seek(marker)
+        disk.write(b"USHERB-VM-INSTALLED-1".ljust(512, b"\0"))
+        with data_image.open("rb") as data:
+            shutil.copyfileobj(data, disk)
+        if disk.tell() != vm.SIZE:
+            raise ValueError("Invalid system disk length")
+
+
 def build(memory=DEFAULT_RAM):
     # All presets fit the kernel's physical limit, including the PCI hole.
     if memory not in (3072, 4096, 6144, DEFAULT_RAM, 12288, 16384):
@@ -107,18 +123,7 @@ def build(memory=DEFAULT_RAM):
     if installer.exists() and (SETUP.exists() or SETUP.is_symlink()):
         raise FileExistsError(f"Refusing to overwrite {SETUP}")
     DEST.mkdir()
-    with (DEST / "Usherb-flat.vmdk").open("xb") as disk:
-        with (BUILD / "usherb.iso").open("rb") as boot:
-            shutil.copyfileobj(boot, disk)
-        marker = vm.SIZE - 4 * MIB - 512
-        if disk.tell() > marker:
-            raise ValueError("Boot image too large")
-        disk.seek(marker)
-        disk.write(b"USHERB-VM-INSTALLED-1".ljust(512, b"\0"))
-        with (BUILD / "empty.img").open("rb") as data:
-            shutil.copyfileobj(data, disk)
-        if disk.tell() != vm.SIZE:
-            raise ValueError("Invalid system disk length")
+    write_system(DEST / "Usherb-flat.vmdk", BUILD / "usherb.iso", BUILD / "empty.img")
     descriptor("Usherb", "55534842")
     with (DEST / "Packages-flat.vmdk").open("xb") as disk:
         disk.write(vm.PKG_LABEL)

@@ -364,7 +364,7 @@ def runtime_abi(events):
     print("Guest idle retries skipped, minimum per wait type", {
         name: max((1 << bit for _, event, status, bit in events
                    if event == 0x7f21 and status == -kind and bit < 32), default=0)
-        for kind, name in enumerate(("poll", "epoll"))})
+        for kind, name in enumerate(("poll", "epoll", "read", "child"))})
     print("SteamRT large shared views (pid, object, 2 MiB chunks, write)",
           [(p, opt, -rc & 127, int(bool(-rc & 128))) for p, nr, rc, opt in events
            if nr == 0x7f1b][-32:])
@@ -812,9 +812,11 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
                             rb"X11 enumeration error [0-9]{1,3} request [0-9]{1,3}|"
                             rb"X11 Steam sign-in title and painted window [0-9]+x[0-9]+ frame [0-9]+)", line):
                 print("Steam stage", line.decode())
-            elif line.startswith((b"User fault vector", b"X11 local peer verified",
-                                  b"X11 pathname peer verified", b"X11 server and pixel readback OK")):
-                print("Steam stage", line[:120].decode("ascii", "replace"))
+            elif line.startswith(b"User fault vector"):
+                print("Steam guest fault", shutdown_faults(line))
+            elif line in (b"X11 local peer verified", b"X11 pathname peer verified",
+                          b"X11 server and pixel readback OK"):
+                print("Steam stage", line.decode())
             elif m := re.match(rb"^ +Major opcode of failed request: +([0-9]{1,3})\b", line):
                 print("Steam stage X11 failed request opcode", int(m[1]))
             elif msg := steam_issue(line.decode("ascii", "replace")):
@@ -984,6 +986,51 @@ def close_steam(vm):
     print("Steam supervisor exit", int(status[1]), "descendants gone", stopped)
     if int(status[1]) or not stopped or b"D-Bus session stopped" not in before:
         raise AssertionError("Steam shutdown did not finish normally")
+
+
+def play_after_steam(vm):
+    """Reuse the running uShell desktop only after confirmed shutdown.
+    Do not request QMP screendumps from a VM that has run Steam."""
+    print("After Steam: testing F3 on the same QHD desktop", flush=True)
+    data = bytearray()
+
+    def expect(marker, seconds):
+        limit = time.monotonic() + seconds
+        while time.monotonic() < limit and len(data) < 1024 * 1024:
+            if not select.select([vm.process.stdout], [], [], .25)[0]:
+                continue
+            more = os.read(vm.process.stdout.fileno(), 8192)
+            if not more:
+                break
+            data.extend(more)
+            if b"CPU fault" in data or b"User fault" in data:
+                raise AssertionError(f"Fault after Steam shutdown {shutdown_faults(data)}")
+            if marker in data:
+                print("After Steam:", marker.decode(), flush=True)
+                return
+            if b"native exit /usr/bin/shift-lane-rt status=" in data and not marker.startswith(b"native exit"):
+                break
+        raise AssertionError("Missing game milestone: " + marker.decode())
+
+    key(vm, "f3")
+    for _ in range(7):
+        key(vm, "down")
+    expect(b"YDE installed Runtime game selected", 30)
+    key(vm, "ret")
+    expect(b"YDE Runtime game start panel", 210)
+    if (b"Shift Lane inside pressure-vessel as UID 1000" not in data or
+            b"D-Bus session OK" not in data):
+        raise AssertionError("Game outside the installed Steam Runtime")
+    key(vm, "spc")
+    key(vm, "left")
+    expect(b"YDE Runtime game steering", 55)
+    key(vm, "spc")
+    expect(b"YDE Runtime game paused", 40)
+    key(vm, "esc")
+    expect(b"native exit /usr/bin/shift-lane-rt status=0", 65)
+    if b"X11 application tree stopped" not in data or b"D-Bus session stopped" not in data:
+        raise AssertionError("Unclean game shutdown on the shared desktop")
+    print("Shift Lane through SteamRT after Steam exit, without reboot OK", flush=True)
 
 
 def check_valve_libraries():
@@ -1766,6 +1813,7 @@ if __name__ == "__main__":
                             # Exercise closing the live client after the last
                             # boot, not during installation or the update.
                             close_steam(vm)
+                            play_after_steam(vm)
                 except AssertionError as error:
                     print("Steam", phase, "assertion", error)
                     failures.append(error)
@@ -1799,6 +1847,13 @@ if __name__ == "__main__":
                             print("\nShift Lane ran offline in the installed SteamRT 3c through"
                                   " the desktop launcher. Steering, pause and exit passed."
                                   " No Steam library title or account was used.", file=output)
+            if retry and result[2]:
+                import steam_release
+                try:
+                    steam_release.check(session, disk, presented_steam_form, close_steam)
+                except AssertionError as error:
+                    print("Release kernel assertion", error)
+                    failures.append(error)
             if failures:
                 raise ExceptionGroup("Valve guest checks", failures)
             print("Steam offline executable reuse OK")

@@ -2022,6 +2022,24 @@ static int independent_poll(struct file *f)
     }
 }
 
+/* Only a pinned, still-blocking file with a context-independent empty
+ * read queue can sleep. Readiness is distinct from poll here: a named
+ * FIFO with no writer can return EOF without ever reporting POLLHUP. */
+int vfs_read_idle(unsigned leader, int fd, unsigned long token)
+{
+    if (!token || leader >= VFS_SLOTS || (unsigned)fd >= NFD) return 0;
+    struct file *f = contexts[leader].fd[fd].file;
+    if (!f || f->token != token || (f->flags & (NONBLOCK | PATH_ONLY))) return 0;
+    switch (f->kind) {
+    case PIPE_NODE: return f->pipe->writers && !f->pipe->length;
+    case EVENT_NODE: return !f->counter;
+    case INOTIFY_NODE: return !table->notify[f->device].pending;
+    case SOCKET_NODE:
+        return f->socket->state == CONNECTED && !socket_readable(f->socket);
+    default: return 0;
+    }
+}
+
 int vfs_poll_idle(unsigned leader, int fd, short events)
 {
     if (fd < 0) return 1;
