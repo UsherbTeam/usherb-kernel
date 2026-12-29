@@ -28,7 +28,7 @@ static long priority_call(int set, int which, int who, int value)
     if (value < -20) value = -20;
     int best = 0, error = 0;
     for (unsigned i = 0; i < task_end; ++i) {
-        if (!live(i)) continue;
+        if (!live(i) || (caller && !process_peer(i) && process_uid_at(i) == caller)) continue;
         int tid = pid_view(pid_ns[active], i);
         if (!tid || (!which && tid != who) ||
             (which == 1 && runtime_group(tasks[i].leader, 0) != who) ||

@@ -21,6 +21,7 @@ const char *net_error(void);
    sockets without waiting for replies. Serialize with the legacy API. */
 int inet_open(int type);
 int inet_open_namespace(int type, unsigned netns);
+int inet_open_profile(int type, unsigned netns, int steam);
 void inet_close(int id);
 struct inet_linger { int enabled, seconds; };
 int inet_linger_option(int id, int set, struct inet_linger *value);

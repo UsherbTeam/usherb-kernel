@@ -4,27 +4,65 @@
 #include <locale.h>
 static int test_requested;
 
-static int dropped_events(Display *d)
+static int sample_input(Display *d, const struct input_event *packet, size_t bytes,
+                        uint32_t epoch, struct x_input_state *state, unsigned mask)
 {
-    struct input_event packet[] = {
-        { .type = EV_KEY, .code = KEY_LEFTSHIFT, .value = 1 },
-        { .type = EV_KEY, .code = BTN_MIDDLE, .value = 1 },
-        { .type = EV_SYN, .code = SYN_DROPPED },
-        { .type = EV_KEY, .code = KEY_RIGHTCTRL, .value = 1 },
-        { .type = EV_SYN, .code = SYN_REPORT }
-    };
     int ends[2];
-    if (pipe(ends)) return 0;
-    int ok = write(ends[1], packet, sizeof packet) == (ssize_t)sizeof packet &&
-             input(d, ends[0]) == 0;
+    if (pipe2(ends, O_CLOEXEC)) return 0;
+    int ok = write(ends[1], packet, bytes) == (ssize_t)bytes &&
+             input(d, ends[0], &epoch, state) == 0;
     close(ends[1]);
     close(ends[0]);
     Window root, child;
     int x, y, wx, wy;
-    unsigned mask;
+    unsigned actual;
     return ok && XQueryPointer(d, DefaultRootWindow(d), &root, &child,
-                               &x, &y, &wx, &wy, &mask) &&
-           !(mask & (Button2Mask | ShiftMask | ControlMask));
+                               &x, &y, &wx, &wy, &actual) &&
+           x == 120 && y == 115 &&
+           (actual & (Button2Mask | Button3Mask | ShiftMask | ControlMask)) == mask;
+}
+
+static int dropped_events(Display *d)
+{
+    struct x_input_state state = {0};
+    const struct input_event held[] = {
+        { .type = EV_ABS, .code = ABS_X, .value = 120 },
+        { .type = EV_ABS, .code = ABS_Y, .value = 115 },
+        { .type = EV_SYN, .code = SYN_REPORT },
+        { .type = EV_KEY, .code = KEY_LEFTSHIFT, .value = 1 },
+        { .type = EV_KEY, .code = BTN_MIDDLE, .value = 1 }
+    };
+    const struct input_event dropped[] = {
+        { .type = EV_SYN, .code = SYN_DROPPED },
+        { .type = EV_KEY, .code = KEY_RIGHTCTRL, .value = 1 },
+        { .type = EV_SYN, .code = SYN_REPORT }
+    };
+    /* Two switches while the pipe was full. Even a complete packet and
+     * an intervening reset belong to an obsolete generation. */
+    const struct input_event stale[] = {
+        { .type = EV_KEY, .code = BTN_RIGHT, .value = 1 },
+        { .type = EV_SYN, .code = SYN_DROPPED, .value = 1 },
+        { .type = EV_SYN, .code = SYN_REPORT },
+        { .type = EV_KEY, .code = KEY_RIGHTCTRL, .value = 1 },
+        { .type = EV_ABS, .code = ABS_X, .value = 500 },
+        { .type = EV_ABS, .code = ABS_Y, .value = 50 },
+        { .type = EV_SYN, .code = SYN_REPORT }
+    };
+    const struct input_event reset = { .type = EV_SYN, .code = SYN_DROPPED, .value = 2 };
+    const struct input_event resumed[] = {
+        { .type = EV_KEY, .code = BTN_RIGHT, .value = 1 },
+        { .type = EV_SYN, .code = SYN_REPORT },
+        { .type = EV_KEY, .code = KEY_RIGHTCTRL, .value = 2 },
+        { .type = EV_KEY, .code = KEY_LEFTSHIFT, .value = 1 }
+    };
+    const struct input_event up = { .type = EV_KEY, .code = KEY_LEFTSHIFT, .value = 0 };
+    return sample_input(d, held, sizeof held, 0, &state, Button2Mask | ShiftMask) &&
+           sample_input(d, dropped, sizeof dropped, 0, &state, 0) &&
+           sample_input(d, held, sizeof held, 0, &state, Button2Mask | ShiftMask) &&
+           sample_input(d, stale, sizeof stale, 2, &state, 0) &&
+           sample_input(d, &reset, sizeof reset, 2, &state, 0) &&
+           sample_input(d, resumed, sizeof resumed, 2, &state, ShiftMask) &&
+           sample_input(d, &up, sizeof up, 2, &state, 0);
 }
 
 #ifdef NATIVE_DIAGNOSTICS
@@ -148,8 +186,16 @@ static int test_pointer(Display *peer, Window target)
     return 1;
 }
 
-static int input_client(void)
+static int input_client(int channel, int display)
 {
+    char env[X_AUTH_ENV_SIZE];
+    if (channel < 3 || display < 3 || channel == display ||
+        fcntl(channel, F_GETFD) != -1 || errno != EBADF ||
+        fcntl(display, F_GETFD) != -1 || errno != EBADF ||
+        getenv(DESKTOP_INPUT_FD) || getenv(DESKTOP_SURFACE_FD) ||
+        x_authority_environment(env) || strcmp(env + sizeof X_AUTH_KEY - 1, auth_path))
+        return 113;
+    puts("X11 private descriptors closed and authority path validated");
 #ifdef NATIVE_DIAGNOSTICS
     if (!layout_tests()) return 115;
 #endif
@@ -182,10 +228,21 @@ static int input_client(void)
     if (!activate_test(peer, target, other)) return 116;
     puts("X11 WM_STATE, activation request and focus tracking OK");
     puts("X11 input target ready");
-    int stage = 0;
+    int stage = 0, focus_probe = 0;
     for (;;) {
         XEvent event;
         XNextEvent(peer, &event);
+        if (stage == 2 && (event.type == KeyPress || event.type == KeyRelease) &&
+            event.xkey.keycode == KEY_LEFTSHIFT + 8 && event.xkey.window == target) {
+            if (event.type == KeyPress && !focus_probe) {
+                focus_probe = 1;
+                puts("X11 isolated modifier held");
+            } else if (event.type == KeyRelease && focus_probe == 1) {
+                focus_probe = 2;
+                puts("X11 isolated modifier released on focus loss");
+            } else return 114;
+            continue;
+        }
         if (XFilterEvent(&event, None)) continue;
         if (event.type == ClientMessage && event.xclient.data.l[0] == (long)close) {
             if (event.xclient.window != dialog || event.xclient.message_type != protocols ||
@@ -242,7 +299,7 @@ static int input_client(void)
             if (event.xkey.keycode != KEY_Q + 8 || event.xkey.window != target ||
                 (event.xkey.state & (ControlMask | Button1Mask | ShiftMask))) return 106;
             if (event.type == KeyPress && stage == 2) {
-                if (!lookup_q(context, &event.xkey)) return 123;
+                if (focus_probe != 2 || !lookup_q(context, &event.xkey)) return 123;
                 XUnsetICFocus(context);
                 stage = 3;
             }

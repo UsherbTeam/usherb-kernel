@@ -233,7 +233,7 @@ int userns_can_write(unsigned slot)
 {
     unsigned ns = credentials[slot].ns;
     const struct ns_cred *caller = &credentials[active];
-    if (!ns || process_uid() != DESKTOP_UID ||
+    if (!ns || process_uid() != DESKTOP_UID || !process_peer(slot) ||
         tasks[slot].state == FREE || tasks[slot].state == ZOMBIE) return 0;
     if (tasks[slot].leader != current.leader && !runtime_dumpable(tasks[slot].leader))
         return 0;

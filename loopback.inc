@@ -7,7 +7,7 @@ static struct client *local_partner(const struct client *s)
 {
     if (!s->tcp.partner) return NULL;
     struct client *t = client(s->tcp.partner - 1);
-    if (!t || t->netns != s->netns || t->phase != CONNECTED_LOCAL ||
+    if (!t || t->netns != s->netns || t->steam != s->steam || t->phase != CONNECTED_LOCAL ||
         t->tcp.partner != (unsigned)(s - pool->slots) + 1) return NULL;
     return t;
 }
@@ -33,7 +33,7 @@ static int send_udp_local(struct client *s, const void *data, unsigned len,
     const byte *src = s->udp.loop_ip[0] ? s->udp.loop_ip : loop_source;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *t = &pool->slots[i];
-        if (t->type != DGRAM || t->detached || t->netns != s->netns || t->port != port)
+        if (t->type != DGRAM || t->detached || t->netns != s->netns || t->steam != s->steam || t->port != port)
             continue;
         if (t->udp.loop_ip[0]) {
             if (memcmp(ip, t->udp.loop_ip, 4)) continue;
@@ -88,7 +88,7 @@ static int connect_local(struct client *s, const byte ip[4], unsigned port)
     struct client *listener = NULL;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *t = &pool->slots[i];
-        if (t->netns != s->netns || t->type != STREAM ||
+        if (t->netns != s->netns || t->steam != s->steam || t->type != STREAM ||
             t->phase != LISTEN_LOCAL || t->port != port) continue;
         if (t->bound_ip && memcmp(ip, t->tcp.loop_ip, 4)) continue;
         listener = t;
@@ -98,7 +98,7 @@ static int connect_local(struct client *s, const byte ip[4], unsigned port)
     if (listener->tcp.pending >= listener->tcp.backlog) return -11;
     if (!s->port) s->port = ephemeral(STREAM, s->netns);
     if (!s->port) return -99;
-    int id = inet_open_namespace(STREAM, s->netns);
+    int id = inet_open_profile(STREAM, s->netns, s->steam);
     if (id < 0) return id;
     struct client *t = &pool->slots[id];
     t->tcp.accepted = 1;

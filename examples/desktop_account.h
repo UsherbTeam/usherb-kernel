@@ -19,7 +19,7 @@ static inline int desktop_account_read(struct desktop_account *out)
     struct passwd entry, *result = NULL;
     int error = getpwuid_r(DESKTOP_UID, &entry, buffer, sizeof buffer, &result);
     if (error || !result || entry.pw_uid != DESKTOP_UID || entry.pw_gid != DESKTOP_UID ||
-        !entry.pw_dir || strcmp(entry.pw_dir, DESKTOP_HOME) || !entry.pw_name ||
+        !entry.pw_dir || strcmp(entry.pw_dir, syscall(USHERB_IS_STEAM) == 1 ? STEAM_HOME : DESKTOP_HOME) || !entry.pw_name ||
         entry.pw_name[0] < 'a' || entry.pw_name[0] > 'z' || strlen(entry.pw_name) > 24 ||
         entry.pw_name[strspn(entry.pw_name, "abcdefghijklmnopqrstuvwxyz0123456789_-")] ||
         !strcmp(entry.pw_name, "root") || !strcmp(entry.pw_name, "nobody")) {

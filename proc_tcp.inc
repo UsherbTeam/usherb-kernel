@@ -9,7 +9,7 @@ static int tcp_inspectable(unsigned slot)
 {
     if (current.empty_root) return 0;
     if (slot == active_slot) return 1;
-    return process_uid_at(slot) == process_uid() &&
+    return process_peer(slot) &&
         process_net_serial_at(slot) == process_netns() &&
         process_mnt_serial_at(slot) == process_mnt_serial() &&
         process_userns(slot) == process_userns(active_slot) &&

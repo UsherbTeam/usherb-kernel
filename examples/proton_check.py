@@ -39,8 +39,13 @@ def game_prefix():
 
 def check():
     game = sys.argv[1:] == ["--beacon-child"]
+    if sys.argv[1:] in (["--install"], ["--steam"]):
+        entry = "/usr/lib/usherb/steam-pe64/proton"
+        if not os.access(entry, os.X_OK):
+            raise SystemExit("This image has no Usherb PE64 compatibility tool")
+        os.execv(entry, [entry, sys.argv[1]])
     if not game and sys.argv[1:] not in ([], ["--wine"]):
-        raise SystemExit("usage: proton-check [--wine]")
+        raise SystemExit("usage: proton-check [--wine | --install | --steam]")
     verify_wine = sys.argv[1:] == ["--wine"]
     if os.getuid() != 1000 or os.geteuid() != 1000:
         raise SystemExit("Run desktopuser /usr/bin/proton-check from root or proton-check as the user")
@@ -104,7 +109,7 @@ def check():
     print("Valve Proton 11 launcher, prefix lock and Wine environment OK")
     if verify_wine:
         print("Valve Proton Session.run_proc loaded wine-11.0 OK")
-    print("Steam must install the full tool and Steam Linux Runtime 4 for games.")
+    print("Full Valve Proton games still require the complete tool and Steam Linux Runtime 4.")
     return 0
 
 

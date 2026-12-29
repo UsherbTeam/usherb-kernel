@@ -37,6 +37,7 @@ struct packets {
 
 struct client {
     unsigned type, phase, port, remote, netns, mtu_mode;
+    unsigned steam; /* loopback domain, independent of external routing */
     int priority;
     struct peer peer;
     int error, bound_ip, detached, rd, wr;
@@ -916,6 +917,11 @@ int inet_open(int type) { return inet_open_namespace(type, 0); }
 
 int inet_open_namespace(int type, unsigned netns)
 {
+    return inet_open_profile(type, netns, 0);
+}
+
+int inet_open_profile(int type, unsigned netns, int steam)
+{
     if (type != STREAM && type != DGRAM) return -94;
     for (unsigned i = 0; i < CLIENTS; ++i) {
         struct client *s = &pool->slots[i];
@@ -924,6 +930,7 @@ int inet_open_namespace(int type, unsigned netns)
         s->type = type;
         s->mtu_mode = MTU_WANT;
         s->netns = netns;
+        s->steam = !!steam;
         s->phase = IDLE;
         if (type == STREAM) {
             s->tcp.rcvbuf = s->tcp.sndbuf = BUFSIZE;

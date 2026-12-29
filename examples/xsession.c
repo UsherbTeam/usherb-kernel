@@ -11,6 +11,8 @@
 #include <time.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/random.h>
+#include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -25,6 +27,7 @@
 #include <unistd.h>
 #include "desktop_account.h"
 #include "steam_status.h"
+#include "x_authority.h"
 
 /* A bridged display owns one desktop. Describe its usable client area
  * in EWMH coordinates so clients can place transient windows even without
@@ -115,66 +118,104 @@ static void stop(pid_t pid)
    the click, preserving focus inside its existing child widgets. */
 static int focus_pointer_window(Display *d);
 
-static int input(Display *d, int fd)
+struct x_input_state {
+    uint32_t epoch;
+    int x, y, axes, dropped, skip_left;
+    unsigned char down[256], pressed[4];
+};
+
+static void release_pressed(Display *d, struct x_input_state *state)
+{
+    for (unsigned j = 1; j < 4; ++j) if (state->pressed[j]) {
+        XTestFakeButtonEvent(d, j, False, CurrentTime);
+        state->pressed[j] = 0;
+    }
+    for (unsigned j = 8; j < 256; ++j) if (state->down[j]) {
+        XTestFakeKeyEvent(d, j, False, CurrentTime);
+        state->down[j] = 0;
+    }
+    state->axes = state->skip_left = 0;
+    state->dropped = 1;
+}
+
+static uint32_t input_epoch(const uint32_t *epoch)
+{
+    return __atomic_load_n(epoch, __ATOMIC_ACQUIRE);
+}
+
+static int input(Display *d, int fd, const uint32_t *generation,
+                 struct x_input_state *state)
 {
     struct input_event ev[64];
     ssize_t n = read(fd, ev, sizeof ev);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-    if (n <= 0 || n % sizeof ev[0]) return 1;
-    static int x, y, dropped, skip_left;
-    static unsigned char down[256], pressed[4];
-    for (int i = 0; i < n / (ssize_t)sizeof ev[0]; ++i) {
+    int closing = n <= 0 || n % sizeof ev[0];
+    for (int i = 0; !closing && i < n / (ssize_t)sizeof ev[0]; ++i) {
         struct input_event e = ev[i];
-        if (e.type == EV_SYN && e.code == SYN_CONFIG) return 1;
+        if (e.type == EV_SYN && e.code == SYN_CONFIG) { closing = 1; break; }
+        /* Read the generation for each record, including batches which
+         * straddle a focus change. A stale SYN_REPORT cannot re-enable
+         * delivery. The matching reset can arrive in a later read. */
+        uint32_t epoch = input_epoch(generation);
         if (e.type == EV_SYN && e.code == SYN_DROPPED) {
-            /* The writer inserts SYN_REPORT before the next intact packet.
-               Drop uncertain transitions, including a lost key-up. */
-            for (unsigned j = 1; j < 4; ++j) if (pressed[j]) {
-                XTestFakeButtonEvent(d, j, False, CurrentTime);
-                pressed[j] = 0;
-            }
-            for (unsigned j = 8; j < 256; ++j) if (down[j]) {
-                XTestFakeKeyEvent(d, j, False, CurrentTime);
-                down[j] = 0;
-            }
-            skip_left = 0;
-            dropped = 1;
+            release_pressed(d, state);
+            state->epoch = (uint32_t)e.value;
             continue;
         }
-        if (dropped) {
-            if (e.type == EV_SYN && e.code == SYN_REPORT) dropped = 0;
+        if (state->epoch != epoch) {
+            if (!state->dropped) release_pressed(d, state);
             continue;
         }
-        if (e.type == EV_ABS && e.code == ABS_X) x = e.value;
-        if (e.type == EV_ABS && e.code == ABS_Y) y = e.value;
-        if (e.type == EV_SYN && e.code == SYN_REPORT)
-            XTestFakeMotionEvent(d, 0, x, y, CurrentTime);
-        if (e.type == EV_KEY) {
+        if (state->dropped) {
+            if (e.type == EV_SYN && e.code == SYN_REPORT) state->dropped = 0;
+            continue;
+        }
+        if (e.type == EV_ABS && e.code == ABS_X) {
+            state->axes = (unsigned)e.value < DESKTOP_W ? 1 : 0;
+            state->x = e.value;
+        }
+        if (e.type == EV_ABS && e.code == ABS_Y) {
+            state->axes = state->axes == 1 && (unsigned)e.value < DESKTOP_H ? 2 : 0;
+            state->y = e.value;
+        }
+        if (e.type == EV_SYN && e.code == SYN_REPORT) {
+            if (state->axes == 2) XTestFakeMotionEvent(d, 0, state->x, state->y, CurrentTime);
+            state->axes = 0;
+        }
+        if (e.type == EV_KEY && (unsigned)e.value <= 2) {
             unsigned button = e.code == BTN_LEFT ? 1 : e.code == BTN_MIDDLE ? 2 :
                               e.code == BTN_RIGHT ? 3 : 0;
             if (button) {
+                if (e.value == 2) continue;
                 if (button == 1) {
-                    if (e.value == 1) skip_left = focus_pointer_window(d);
-                    if (skip_left) {
-                        if (!e.value) skip_left = 0;
+                    if (e.value == 1) state->skip_left = focus_pointer_window(d);
+                    if (state->skip_left) {
+                        if (!e.value) state->skip_left = 0;
                         continue;
                     }
                 }
+                /* Focusing a modal can require several round trips. */
+                if (epoch != input_epoch(generation) || state->pressed[button] == e.value)
+                    continue;
                 if (XTestFakeButtonEvent(d, button, !!e.value, CurrentTime))
-                    pressed[button] = !!e.value;
+                    state->pressed[button] = !!e.value;
             } else if (e.code && e.code <= 247) {
-                if (XTestFakeKeyEvent(d, e.code + 8, !!e.value, CurrentTime))
-                    down[e.code + 8] = !!e.value;
+                unsigned key = e.code + 8;
+                if (!state->down[key] && e.value != 1) continue;
+                if (XTestFakeKeyEvent(d, key, !!e.value, CurrentTime))
+                    state->down[key] = !!e.value;
             }
         }
-        if (e.type == EV_REL && e.code == REL_WHEEL) {
+        if (e.type == EV_REL && e.code == REL_WHEEL && e.value) {
             unsigned button = e.value > 0 ? 4 : 5;
             XTestFakeButtonEvent(d, button, True, CurrentTime);
             XTestFakeButtonEvent(d, button, False, CurrentTime);
         }
     }
+    explicit_bzero(ev, sizeof ev);
+    if (closing || state->epoch != input_epoch(generation)) release_pressed(d, state);
     XFlush(d);
-    return 0;
+    return closing;
 }
 
 /* XGetWindowAttributes pipelines GetWindowAttributes with GetGeometry.
@@ -347,32 +388,139 @@ static int focus_pointer_window(Display *d)
 
 #include "x_activation.h"
 
-#ifdef NATIVE_DIAGNOSTICS
-#include "../tests/x_window_info.inc"
-/* Xlib may prefer an abstract address, but the Steam Runtime also
-   needs to bind the named filesystem socket into Bubblewrap. */
-static int named_display(const char *display, pid_t pid)
+/* Xauthority fields use big endian lengths even on little endian X11.
+ * Bind the record to FamilyLocal, this hostname and one display number.
+ * Do not consult a user's .Xauthority or fall back to host-based access. */
+static char auth_path[X_AUTH_PATH_SIZE];
+static pid_t auth_owner;
+
+static int remove_authority(void)
 {
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    snprintf(addr.sun_path, sizeof addr.sun_path, "/tmp/.X11-unix/X%c", display[1]);
-    struct stat path, ref;
-    int fd = open(addr.sun_path, O_PATH | O_CLOEXEC);
-    if (fd < 0) return 0;
-    int matching = !lstat(addr.sun_path, &path) && S_ISSOCK(path.st_mode) &&
-                   !fstat(fd, &ref) && path.st_ino == ref.st_ino && path.st_dev == ref.st_dev;
-    close(fd);
-    if (!matching) return 0;
-    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return 0;
+    if (!auth_owner || auth_owner != getpid()) return 0;
+    if (unlink(auth_path) && errno != ENOENT) return -1;
+    auth_owner = 0;
+    return 0;
+}
+
+static void cleanup_authority(void)
+{
+    if (remove_authority()) fputs("X11 authority cleanup failed\n", stderr);
+}
+
+static int create_authority(const char *display)
+{
+    struct stat st;
+    char host[65];
+    unsigned char nonce[X_AUTH_NONCE];
+    if (display[0] != ':' || display[1] < '0' || display[1] > '9' || display[2] ||
+        lstat(DESKTOP_RUN, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != DESKTOP_UID || (st.st_mode & 07777) != 0700 ||
+        gethostname(host, sizeof host) || !host[0] ||
+        getrandom(nonce, sizeof nonce, 0) != sizeof nonce || atexit(cleanup_authority))
+        return -1;
+    size_t pos = sizeof X_AUTH_PREFIX - 1;
+    memcpy(auth_path, X_AUTH_PREFIX, pos);
+    for (unsigned i = 0; i < sizeof nonce; ++i) {
+        auth_path[pos++] = X_AUTH_HEX[nonce[i] >> 4];
+        auth_path[pos++] = X_AUTH_HEX[nonce[i] & 15];
+    }
+    auth_path[pos] = 0;
+    int fd = open(auth_path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    auth_owner = getpid();
+
+    static const char name[] = "MIT-MAGIC-COOKIE-1";
+    enum { COOKIE_BYTES = 16 };
+    unsigned char record[2 + 4*2 + sizeof host + 1 + sizeof name + COOKIE_BYTES] = {1, 0};
+    size_t n = 2, h = strlen(host);
+    record[n++] = 0;
+    record[n++] = h;
+    memcpy(record + n, host, h);
+    n += h;
+    record[n++] = 0;
+    record[n++] = 1;
+    record[n++] = display[1];
+    record[n++] = 0;
+    record[n++] = sizeof name - 1;
+    memcpy(record + n, name, sizeof name - 1);
+    n += sizeof name - 1;
+    record[n++] = 0;
+    record[n++] = COOKIE_BYTES;
+    int ok = !fstat(fd, &st) && x_authority_private(&st) && !st.st_size &&
+             getrandom(record + n, COOKIE_BYTES, 0) == COOKIE_BYTES &&
+             write(fd, record, n + COOKIE_BYTES) == (ssize_t)(n + COOKIE_BYTES);
+    explicit_bzero(record, sizeof record);
+    if (close(fd) || !ok || unsetenv("XAUTHLOCALHOSTNAME") ||
+        setenv("XAUTHORITY", auth_path, 1)) return -1;
+    return 0;
+}
+
+/* Xlib may prefer an abstract address, but the Steam Runtime also
+ * needs to bind the named filesystem socket into Bubblewrap. Check both
+ * possible peers before letting Xlib offer a cookie. */
+static int display_peer(int fd, pid_t pid)
+{
     struct ucred peer;
     socklen_t len = sizeof peer;
-    int ok = !connect(fd, (struct sockaddr *)&addr, sizeof addr) &&
-             !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) &&
-             len == sizeof peer && peer.uid == DESKTOP_UID && peer.pid == pid;
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) &&
+           len == sizeof peer && peer.uid == DESKTOP_UID && peer.pid == pid;
+}
+
+/* A missing or unreadable -auth file can leave X.Org accepting local
+ * clients. Require an actual X11 SetupFailed response to a well-formed
+ * anonymous request. A hangup or timeout is not proof of enforcement. */
+static int refuses_anonymous(int fd)
+{
+    const xConnClientPrefix hello = {
+        .byteOrder = 'l', .majorVersion = X_PROTOCOL, .minorVersion = X_PROTOCOL_REVISION
+    };
+    if (send(fd, &hello, sizeof hello, MSG_NOSIGNAL) != sizeof hello) return 0;
+    xConnSetupPrefix reply;
+    size_t off = 0;
+    while (off < sizeof reply) {
+        struct pollfd p = {fd, POLLIN, 0};
+        if (poll(&p, 1, 5000) != 1 || !(p.revents & POLLIN)) return 0;
+        ssize_t got = read(fd, (unsigned char *)&reply + off, sizeof reply - off);
+        if (got <= 0) return 0;
+        off += got;
+    }
+    return !reply.success && reply.majorVersion == X_PROTOCOL &&
+           reply.minorVersion == X_PROTOCOL_REVISION && reply.lengthReason &&
+           reply.length == (reply.lengthReason + 3) / 4;
+}
+
+static int private_display(const char *display, pid_t pid)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    int n = snprintf(addr.sun_path, sizeof addr.sun_path, "/tmp/.X11-unix/X%c", display[1]);
+    if (n <= 0 || (size_t)n >= sizeof addr.sun_path) return 0;
+    struct stat path, ref;
+    int fd = open(addr.sun_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int ok = !lstat(addr.sun_path, &path) && S_ISSOCK(path.st_mode) &&
+             !fstat(fd, &ref) && path.st_ino == ref.st_ino && path.st_dev == ref.st_dev;
+    close(fd);
+    if (!ok) return 0;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    ok = !connect(fd, (struct sockaddr *)&addr, sizeof addr) &&
+         display_peer(fd, pid) && refuses_anonymous(fd);
+    close(fd);
+    if (!ok) return 0;
+    memmove(addr.sun_path + 1, addr.sun_path, n);
+    addr.sun_path[0] = 0;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + n + 1;
+    if (connect(fd, (struct sockaddr *)&addr, len))
+        ok = errno == ECONNREFUSED; /* X.Org built without abstract sockets */
+    else ok = display_peer(fd, pid) && refuses_anonymous(fd);
     close(fd);
     return ok;
 }
 
+#ifdef NATIVE_DIAGNOSTICS
+#include "../tests/x_window_info.inc"
 /* Only classify window properties in the disposable test image. Never
    print arbitrary titles, X property bytes, image data or QR contents. */
 static int login_title(Display *d, Window w, Atom atom)
@@ -662,6 +810,17 @@ static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long 
 
 enum game_mode { NO_GAME, LOCAL_GAME, RUNTIME_GAME };
 
+/* Neither the display server nor its clients may keep the desktop's
+ * input channel, mapped output surface or compositor X connection.
+ * The test client runs after fork without exec, so CLOEXEC alone would
+ * be insufficient. Check for parent death during the fork/guard gap. */
+static void child_guard(pid_t parent, struct desktop_surface *surface, int fd, Display *d)
+{
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent ||
+        (fd >= 0 && close(fd)) || (d && close(ConnectionNumber(d))) ||
+        (surface && munmap(surface, sizeof(struct desktop_xwindow)))) _exit(125);
+}
+
 /* Called only after the one-way handoff to the ordinary desktop account. */
 static void runtime_environment(void)
 {
@@ -671,7 +830,7 @@ static void runtime_environment(void)
         setenv("PRESSURE_VESSEL_GENERATE_LOCALES", "0", 1) ||
         setenv("PRESSURE_VESSEL_FILESYSTEMS_RW", DESKTOP_RUN, 1) ||
         setenv("STEAMROOT", root, 1) || setenv("XDG_SESSION_TYPE", "x11", 1) ||
-        setenv("XDG_DATA_HOME", DESKTOP_HOME "/.local/share", 1) ||
+        setenv("XDG_DATA_HOME", STEAM_HOME "/.local/share", 1) ||
         setenv("PATH", "/usr/lib/usherb-runtime/bin:/usr/bin:/bin", 1)) _exit(125);
 }
 
@@ -683,20 +842,23 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
         return 1;
     }
 #ifdef USHERB_SRT_AUDIT
-    if (test_requested && !dropped_events(d)) return 1;
+    if (test_requested) {
+        if (!dropped_events(d)) return 1;
+        puts("X11 stale pipe generations discarded");
+    }
 #endif
     struct activation ctx;
     if (s) activation_open(d, &ctx);
     unsigned long initial_cursor = 0;
     int cursor_base = s ? cursor_watch(d, &initial_cursor) : -1;
-    pid_t pid = fork();
+    pid_t parent = getpid(), pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
+        child_guard(parent, s, fd, d);
         if (setpgid(0, 0)) { perror("X client process group"); _exit(126); }
 #ifdef USHERB_SRT_AUDIT
         if (test_requested) {
-            close(ConnectionNumber(d));
-            _exit(input_client());
+            _exit(input_client(fd, ConnectionNumber(d)));
         }
 #endif
         if (steam)
@@ -731,6 +893,7 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
     int result = 0;
     struct x_capture capture = {.info.shmid = -1};
     if (s) capture_open(d, &capture);
+    struct x_input_state held = {0};
     unsigned idle = 18;
     time_t close_deadline = 0;
     for (;;) {
@@ -751,7 +914,13 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
         if (rc < 0 && errno != EINTR) { result = 1; goto finished; }
         if (s) {
             int dirty = !damage || idle++ >= 18, new_shape = 0;
-            while (XPending(d)) {
+            /* A client producing a continuous event stream must not
+             * starve focus revocation or the close pipe. */
+            if (!held.dropped && held.epoch != input_epoch(&s->input_epoch)) {
+                release_pressed(d, &held);
+                XFlush(d);
+            }
+            for (unsigned n = 0; n < 256 && XPending(d); ++n) {
                 XEvent event;
                 XNextEvent(d, &event);
                 if (cursor_base >= 0 && event.type == cursor_base + XFixesCursorNotify) {
@@ -787,14 +956,17 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
             }
         }
         struct pollfd p = {fd, POLLIN, 0};
-        if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 && input(d, fd)) {
-            if (close_deadline) {
-                if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) fd = -1;
-                continue;
-            }
+        if (poll(&p, fd >= 0 ? 1 : 0, 80) > 0 &&
+            ((p.revents & (POLLHUP | POLLERR | POLLNVAL)) || input(d, fd, &s->input_epoch, &held))) {
+            /* Do not drain queued keys after the desktop handed off or
+             * disconnected. Continue servicing the client's X events. */
+            release_pressed(d, &held);
+            XFlush(d);
+            close(fd);
+            fd = -1;
 #ifdef NATIVE_DIAGNOSTICS
             struct stat control;
-            if (steam && !lstat(DESKTOP_HOME "/.steam/steam.pipe", &control) &&
+            if (steam && !lstat(STEAM_HOME "/.steam/steam.pipe", &control) &&
                 S_ISFIFO(control.st_mode) && control.st_uid == DESKTOP_UID)
                 fputs("Steam control FIFO available\n", stderr);
 #endif
@@ -821,9 +993,10 @@ finished:
    No client package, account, network or special privilege is required. */
 static int runtime_window(int client)
 {
-    pid_t pid = fork();
+    pid_t parent = getpid(), pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
+        child_guard(parent, NULL, -1, NULL);
         runtime_environment();
         if (client) {
             struct stat st;
@@ -832,13 +1005,13 @@ static int runtime_window(int client)
                 st.st_uid != getuid() || (st.st_mode & 0077) ||
                 setenv("LANG", "en_US.UTF-8", 1) ||
                 setenv("SHELL", "/bin/bash", 1) ||
-                setenv("LD_LIBRARY_PATH", DESKTOP_HOME "/.local/share/Steam/steamrt64:"
-                       DESKTOP_HOME "/.local/share/Steam/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32", 1))
+                setenv("LD_LIBRARY_PATH", STEAM_HOME "/.local/share/Steam/steamrt64:"
+                       STEAM_HOME "/.local/share/Steam/ubuntu12_64:/lib/x86_64-linux-gnu:/lib32", 1))
                 _exit(125);
         }
         execl(STEAMRT_CLIENT_CONTAINER,
               "srt-client-container", "--",
-              client ? DESKTOP_HOME "/.local/share/Steam/steamrt64/steam" :
+              client ? STEAM_HOME "/.local/share/Steam/steamrt64/steam" :
                        "/run/host/usr/bin/steam-window", (char *)NULL);
         perror("srt-client-container");
         _exit(126);
@@ -854,9 +1027,10 @@ static int runtime_window(int client)
 
 static int graphics_probe(const char *path, const char *option, int i386)
 {
-    pid_t pid = fork();
+    pid_t parent = getpid(), pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
+        child_guard(parent, NULL, -1, NULL);
         if (i386 && setenv("LD_LIBRARY_PATH", "/lib32", 1)) _exit(126);
         execl(path, path, option, (char *)NULL);
         perror(path);
@@ -895,20 +1069,24 @@ int main(int argc, char **argv)
     if (argc != 1 && !glinfo && !vkinfo && !game && !steam && !(window && !strcmp(argv[2], "xclock"))) return 2;
     struct desktop_surface *surface = NULL;
     int fd = -1;
+    int steam_session = steam || game == RUNTIME_GAME;
     if (window) {
         int image = desktop_fd(DESKTOP_SURFACE_FD), pipefd = desktop_fd(DESKTOP_INPUT_FD);
-        if (syscall(USHERB_ENTER_WINDOW, image, pipefd) != 0) {
+        if (syscall(steam_session ? USHERB_ENTER_STEAM_WINDOW : USHERB_ENTER_WINDOW,
+                    image, pipefd) != 0) {
             perror("X11 window handoff");
             return 1;
         }
         /* Drop the privileged launch environment too. */
         struct desktop_account account;
+        const char *tmp = steam_session ? STEAM_TMP : DESKTOP_TMP;
         if (clearenv() || desktop_account_read(&account) ||
             setenv(DESKTOP_SURFACE_FD, "3", 1) ||
             setenv(DESKTOP_INPUT_FD, "4", 1) ||
-            setenv("HOME", DESKTOP_HOME, 1) || setenv("USER", account.user + strlen("USER="), 1) ||
+            setenv("HOME", steam_session ? STEAM_HOME : DESKTOP_HOME, 1) ||
+            setenv("USER", account.user + strlen("USER="), 1) ||
             setenv("LOGNAME", account.logname + strlen("LOGNAME="), 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
-            setenv("XDG_RUNTIME_DIR", DESKTOP_TMP, 1) || setenv("TMPDIR", DESKTOP_TMP, 1) ||
+            setenv("XDG_RUNTIME_DIR", tmp, 1) || setenv("TMPDIR", tmp, 1) ||
             desktop_attach_size(&surface, &fd, sizeof(struct desktop_xwindow)) != 1) {
             fputs("X11 private surface unavailable\n", stderr);
             return 1;
@@ -917,16 +1095,20 @@ int main(int argc, char **argv)
     int handoff = desktop_prepare_launch();
     if (handoff < 0 || (handoff && window)) { perror("private /tmp"); return 1; }
     if (handoff) {
-        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
-              steam ? "--steam" : glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : (char *)NULL,
-              (char *)NULL);
+        if (steam)
+            execl("/usr/bin/desktopuser", "desktopuser", "--steam", "/usr/bin/xsession",
+                  "--steam", (char *)NULL);
+        else
+            execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/xsession",
+                  glinfo ? "--glinfo" : vkinfo ? "--vkinfo" : (char *)NULL, (char *)NULL);
         perror("desktopuser");
         return 1;
     }
-    if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID) return 1;
+    if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
+        (steam_session && syscall(USHERB_IS_STEAM) != 1)) return 1;
     const char *display = game == RUNTIME_GAME ? ":5" : game == LOCAL_GAME ? ":4" :
                           steam ? ":0" : glinfo ? ":2" : vkinfo ? ":3" : ":1";
-    int supervise = window && (steam || game == RUNTIME_GAME);
+    int supervise = window && steam_session;
     if ((steam || game || glinfo || vkinfo) && (setenv("GALLIUM_DRIVER", "softpipe", 1) ||
                    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1))) return 1;
     if (supervise && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
@@ -935,11 +1117,16 @@ int main(int argc, char **argv)
     }
     if (game && setenv("EGL_PLATFORM", "x11", 1)) return 1;
     if (setenv("DISPLAY", display, 1) || setenv("XMODIFIERS", "@im=local", 0)) return 1;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || create_authority(display)) {
+        fputs("X11 private authority unavailable\n", stderr);
+        return 1;
+    }
     int ready[2];
     if (pipe2(ready, O_CLOEXEC)) return 1;
-    pid_t pid = fork();
+    pid_t parent = getpid(), pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
+        child_guard(parent, surface, fd, NULL);
         close(ready[0]);
         char notify[32];
         snprintf(notify, sizeof notify, "%d", ready[1]);
@@ -950,7 +1137,8 @@ int main(int argc, char **argv)
 #ifdef USHERB_SRT_AUDIT
         if (wire_test) shm_option = "-extension";
 #endif
-        execl("/usr/bin/Xvfb", "Xvfb", display, "-nolisten", "tcp", "-dumbSched", "-displayfd", notify,
+        execl("/usr/bin/Xvfb", "Xvfb", display, "-auth", auth_path, "-nolisten", "tcp",
+              "-dumbSched", "-displayfd", notify,
               "-noreset", "-screen", "0", "800x600x24", shm_option, "MIT-SHM",
               (steam || game || glinfo || vkinfo) ? "+extension" : "-extension", "GLX", NULL);
         perror("Xvfb");
@@ -977,28 +1165,24 @@ int main(int argc, char **argv)
         bytes += (size_t)got;
         if (bytes < sizeof line) continue;
         if (line[0] != display[1] || line[1] != '\n') break;
+        close(ready[0]);
+        ready[0] = -1;
         fputs("X11 server ready, opening local display\n", stderr);
+        if (!private_display(display, pid)) {
+            fputs("X11 local peer or access control check failed\n", stderr);
+            break;
+        }
+        fputs("X11 pathname peer verified\n", stderr);
+        fputs("X11 anonymous setup refused\n", stderr);
         Display *d = XOpenDisplay(display);
         if (!d) { fputs("XOpenDisplay failed after server readiness\n", stderr); break; }
-        struct ucred peer;
-        socklen_t len = sizeof peer;
         int sock = ConnectionNumber(d);
-        if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
-            len != sizeof peer || peer.uid != DESKTOP_UID || peer.pid != pid ||
-            fcntl(sock, F_SETFD, FD_CLOEXEC)) {
+        if (!display_peer(sock, pid) || fcntl(sock, F_SETFD, FD_CLOEXEC)) {
             fputs("Unexpected X server identity\n", stderr);
             XCloseDisplay(d);
             break;
         }
         fputs("X11 local peer verified\n", stderr);
-#ifdef NATIVE_DIAGNOSTICS
-        if (!named_display(display, pid)) {
-            fputs("X11 pathname peer verification failed\n", stderr);
-            XCloseDisplay(d);
-            break;
-        }
-        fputs("X11 pathname peer verified\n", stderr);
-#endif
         result = check(d);
         if (!result && glinfo) result = graphics_probe("/usr/bin/glxinfo", "-B", 0);
         if (!result && vkinfo) {
@@ -1015,9 +1199,17 @@ int main(int argc, char **argv)
         XCloseDisplay(d);
         break;
     }
-    close(ready[0]);
+    if (ready[0] >= 0) close(ready[0]);
     fputs("Stopping X11 display\n", stderr);
     stop(pid);
     if (supervise && finish_helpers() && !result) result = 1;
+    if (remove_authority()) return 1;
+#ifdef USHERB_SRT_AUDIT
+    if (test_requested) {
+        struct stat st;
+        if (!lstat(auth_path, &st) || errno != ENOENT) return 1;
+        fputs("X11 private authority removed\n", stderr);
+    }
+#endif
     return result;
 }

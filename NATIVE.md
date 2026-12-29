@@ -1,4 +1,4 @@
-# Usherb Native 0.7.2 для VMware Workstation
+# Usherb Native 0.7.3 для VMware Workstation
 
 Это экспериментальная сборка собственного ядра Usherb для x86-64.
 Четыре диска уже подготовлены. Все программы и библиотеки находятся внутри
@@ -6,7 +6,7 @@
 
 ## Установка с ISO
 
-Для установки в VMware скачайте **usherb-native-installer-0.7.2** из раздела
+Для установки в VMware скачайте **usherb-native-installer-0.7.3** из раздела
 [Artifacts](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/native.yml?query=branch%3Acodex%2Fusherb-console).
 Этот вариант и готовая ВМ ниже содержат одну сборку. Выберите один архив.
 
@@ -45,7 +45,7 @@
 
 1. В [GitHub Actions](https://github.com/UsherbTeam/usherb-kernel/actions/workflows/native.yml?query=branch%3Acodex%2Fusherb-console)
    откройте нужную сборку **Native desktop on Usherb**. В разделе **Artifacts**
-   скачайте **usherb-native-vmware-0.7.2**. Для доступа войдите в GitHub.
+   скачайте **usherb-native-vmware-0.7.3**. Для доступа войдите в GitHub.
 2. Полностью распакуйте ZIP в новую пустую папку на диске с правом записи.
    Для распаковки оставьте не менее 12 ГиБ. Оставьте дополнительное место для памяти
    VMware и снимков. Храните предыдущую ВМ отдельно.
@@ -529,7 +529,7 @@ Home и временного каталога. Унаследованный до
 Загрузчик и его лицензия находятся в `/usr/lib/usherb/proton11`.
 Проверка загрузчика не запускает игры.
 
-В обоих архивах 0.7.2 есть `wineserver` из версии Wine, указанной в исходниках
+В обоих архивах 0.7.3 есть `wineserver` из версии Wine, указанной в исходниках
 Valve Proton 11. Проверьте его из Bash командой
 `desktopuser /usr/bin/wineservertest`. Она создаёт временный каталог,
 открывает сокет, проверяет версию протокола и полученный от сервера
@@ -623,13 +623,32 @@ Runtime 4 и запуск сторонних игр из библиотеки в
 суммы вручную. Код отказывается запускать неизвестный клиент. Сохраните
 диск Home и проверьте наличие более новой сборки с подходящими хешами.
 
-После закрытия окна прочитайте журнал из Bash командой `tail`. Для чтения из сеанса администратора используйте `desktopuser`
+В 0.7.3 у Steam отдельный профиль `/home/steam` и временный каталог
+`/tmp/steam`. Под этим же профилем работает проверка через Steam Runtime.
+Раньше файлы клиента находились в `/home/guest`. Они остаются на старом
+диске. Новая версия не подхватывает их автоматически. При первом запуске
+клиент снова скачает обновление. Начните с чистого тестового диска.
+
+Открыть профиль может локальная консоль или администратор. После перехода
+в профиль программа теряет доступ к физической клавиатуре и экрану.
+Повторный запуск блокируется до выхода всех процессов сеанса. Linux UID
+остаётся равным 1000. Для изолированных приложений разделены локальные
+соединения, абстрактные сокеты, общая память, семафоры и доступ к процессам.
+X11 проверяет ключ сеанса и отклоняет подключение без него. Профиль хранится
+на диске Home без шифрования. Ядро, локальная консоль, администратор,
+программы этого профиля и владелец файлов ВМ остаются доверенными.
+
+Команда `desktopuser --profile-test` проверяет разграничение без подключения
+к Valve. [Проверка инструмента Proton](docs/proton-pe64.md) доступна в
+образе с Wine. Сначала закройте Steam. Не пересылайте файлы профиля или
+журналы с личными данными. Для локальной диагностики в тестовой ВМ доступны
+команды
 
 ```sh
-desktopuser /usr/bin/tail -n 40 /home/guest/.local/share/Steam/logs/bootstrap_log.txt
-desktopuser /usr/bin/tail -n 40 /home/guest/.local/share/Steam/logs/console-linux.txt
-desktopuser /usr/bin/tail -n 40 /home/guest/.local/share/Steam/logs/steamui_html.txt
-desktopuser /usr/bin/tail -n 40 /home/guest/.local/share/Steam/logs/cef_log.txt
+desktopuser --steam /usr/bin/tail -n 40 /home/steam/.local/share/Steam/logs/bootstrap_log.txt
+desktopuser --steam /usr/bin/tail -n 40 /home/steam/.local/share/Steam/logs/console-linux.txt
+desktopuser --steam /usr/bin/tail -n 40 /home/steam/.local/share/Steam/logs/steamui_html.txt
+desktopuser --steam /usr/bin/tail -n 40 /home/steam/.local/share/Steam/logs/cef_log.txt
 ```
 
 Файлы появляются после соответствующего этапа запуска. Состояние

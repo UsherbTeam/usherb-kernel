@@ -155,7 +155,7 @@ static void fb_texture_status(const struct fb3d_diagnostics *info)
     case FB3D_BAD_VS: why = "no usable vertex shader 2.0, check host graphics driver"; break;
     case FB3D_BAD_PS: why = "no usable pixel shader 2.0, check host graphics driver"; break;
     case FB3D_NO_COLOR: why = "missing A8R8G8B8 render target, check host graphics driver"; break;
-    case FB3D_NO_DEPTH: why = "missing D24S8 depth support, check host graphics driver"; break;
+    case FB3D_NO_DEPTH: why = "missing 24-bit depth surface, check host graphics driver"; break;
     case FB3D_NO_TEXTURE: why = "no A8R8G8B8 sampling, try svga-window without textures"; break;
     default: why = "no capability report, check fbtest info"; break;
     }

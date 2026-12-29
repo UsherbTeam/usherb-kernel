@@ -5,7 +5,9 @@
 #define USHERB_SVGA_TEST
 #include "../svga.c"
 
-static uint32_t registers[64], ring[4096], vram[FB_WINDOW / 4];
+static uint32_t registers[64];
+static _Alignas(8) uint32_t vram[FB_WINDOW / 4];
+static _Alignas(4096) uint32_t ring[4096];
 static uint32_t pixels[FB3D_BYTES / 4];
 static struct fb3d_vertex vertices[3 * FB3D_TRIANGLES];
 static struct fb3d_frame frame;
@@ -21,8 +23,15 @@ static unsigned selected, batches, updates, kicks;
 static uint32_t devcaps[82];
 static unsigned want_depth = 9;
 static uint32_t last_update[4];
-enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE, BAD_UV, NO_SAMPLER };
+enum behavior { COMPLETE, NO_READBACK, BAD_DEPTH, PARTIAL_READBACK, NO_FENCE,
+                BAD_UV, NO_SAMPLER, DELAYED_FENCE, NO_STOP, NO_RETIRE_FENCE, PARTIAL_LAST };
 static enum behavior behavior;
+static unsigned contexts, retirements, shader_defines, shader_destroys;
+static unsigned host_context, live_shaders, negotiations, busy_reads;
+static uint32_t delayed_fence;
+static unsigned long clock_ms;
+
+unsigned long net_millis(void) { return clock_ms++; }
 
 int user_ok(unsigned long addr, unsigned long bytes)
 {
@@ -63,7 +72,8 @@ static void consume(void)
     unsigned sampling = active_frame == &tex.view.frame;
     unsigned stride = sampling ? 28 : 20;
     unsigned bound = 0, textures = 0;
-    unsigned shaders = 0, destroyed = 0, views = 0;
+    unsigned destroyed = 0, views = 0, retired = 0;
+    unsigned targets = 0, stages = 0, states = 0, range_set = 0;
     uint32_t background = 0;
     assert(!ring[14]);
     while (ring[2] != ring[3]) {
@@ -74,13 +84,24 @@ static void consume(void)
             continue;
         }
         if (cmd == 30) {
-            assert(draws == 2 && views == 3 && surfaces == 3 + 2 * sampling &&
-                   upload && readback && destroyed == surfaces && shaders == 2 &&
-                   textures == 2 * sampling && bound == (sampling ? UINT32_MAX : 0));
+            assert(!targets && !stages);
+            if (retired) {
+                assert(!host_context && !live_shaders && !surfaces && !draws);
+                ++retirements;
+            } else {
+                assert(host_context && draws == 2 && views == 3 && surfaces == 3 + 2 * sampling &&
+                       upload && readback && destroyed == surfaces && states && range_set &&
+                       textures == 2 * sampling && bound == (sampling ? UINT32_MAX : 0));
+                ++batches;
+            }
+            unsigned before_seq = ring[3];
             uint32_t seq = pop_word();
             assert(seq && seq != ring[6] && ring[2] == ring[3]);
-            if (behavior != NO_FENCE) ring[6] = seq;
-            ++batches;
+            if (retired ? behavior != NO_RETIRE_FENCE : behavior != NO_FENCE) {
+                if (!retired && behavior == DELAYED_FENCE) delayed_fence = seq;
+                else ring[6] = seq;
+            }
+            if (!retired && behavior == NO_STOP) ring[3] = before_seq;
             return;
         }
         unsigned bytes = pop_word();
@@ -89,7 +110,8 @@ static void consume(void)
         for (unsigned j = 0; j < bytes / 4; ++j) b[j] = pop_word();
         switch (cmd) {
         case 1040: /* one face and one mip */
-            assert(bytes == 48 && b[3] == 1 && b[11] == 1);
+            assert(host_context && bytes == 48 && b[3] == 1 && b[11] == 1);
+            for (unsigned j = 4; j < 9; ++j) assert(!b[j]);
             assert(b[0] == surfaces + 1);
             if (b[0] == 1) assert(b[1] == 64 && b[2] == 2);
             if (b[0] == 2) assert(b[1] == 128 && b[2] == want_depth);
@@ -101,11 +123,14 @@ static void consume(void)
             ++surfaces;
             break;
         case 1041:
-            assert(bytes == 4);
+            assert(readback && !stages && !targets && (!sampling || bound == UINT32_MAX));
+            assert(bytes == 4 && b[0] == surfaces - destroyed);
             ++destroyed;
             break;
         case 1044: /* guest, host, direction, box, suffix */
             assert(bytes == 76 && b[0] == 0xfffffffe && b[12] == 1);
+            assert(!b[4] && !b[5] && !b[7] && !b[8] && !b[9] &&
+                   !b[13] && !b[14] && !b[15]);
             assert(b[16] == 12 && b[17] == b[2] * b[11] && b[18] == 0);
             if (b[6] == 1 && b[3] >= 4) {
                 unsigned edge = textures ? 2 : 64;
@@ -145,6 +170,7 @@ static void consume(void)
                        check pixels and completing the device fence. */
                     for (unsigned k = 0; k < b[10] * b[11]; ++k) {
                         if (behavior == PARTIAL_READBACK && k == 128 * 256 + 7) continue;
+                        if (behavior == PARTIAL_LAST && k + 1 == want_width * want_height) continue;
                         target[k] = background;
                     }
                     target[0] = 0xffabcdef;
@@ -167,6 +193,7 @@ static void consume(void)
             background = b[2];
             break;
         case 1059:
+            assert(host_context && b[0] == 1 && b[1] == b[2] + 2 * sampling);
             assert((b[2] == 1 && b[3] == 0xfffe0200) ||
                    (b[2] == 2 && b[3] == 0xffff0200));
             assert(b[bytes / 4 - 1] == 0xffff);
@@ -179,9 +206,12 @@ static void consume(void)
                 assert(b[12] == 0xa00f0800 && b[13] == 0x03000042 && b[15] == 0xb0e40000);
                 assert(b[16] == 0xa0e40800 && b[17] == 0x03000005 && b[20] == 0x90e40000);
             }
-            ++shaders;
+            assert(!(live_shaders & (1u << b[1])));
+            live_shaders |= 1u << b[1];
+            ++shader_defines;
             break;
         case 1063: {
+            assert(targets == 5 && stages == 6 && states && range_set);
             unsigned range = sampling ? 30 : 21;
             assert(bytes == 4 * (range + 7) && b[1] == 2 + sampling && b[2] == 1 && b[range] == 1);
             assert(b[8] == (draws ? 3 * stride * active_frame->count : 0));
@@ -195,9 +225,58 @@ static void consume(void)
             ++draws;
             break;
         }
-        case 1045: case 1046: case 1048: case 1049: case 1050:
-        case 1060: case 1061:
+        case 1045: /* context definition, once per display lifetime */
+            assert(!host_context && !live_shaders && bytes == 4 && b[0] == 1);
+            host_context = 1;
+            ++contexts;
             break;
+        case 1046:
+            assert(host_context && !live_shaders && bytes == 4 && b[0] == 1);
+            host_context = 0;
+            retired = 1;
+            break;
+        case 1048:
+            assert(bytes == 12 && b[0] == 1 && !b[1] && b[2] == 0x3f800000);
+            range_set = 1;
+            break;
+        case 1049: {
+            const uint32_t expected[] = {1, 1,1, 2,1, 36,4, 35,1, 55,0, 5,0, 47,15};
+            assert(bytes == sizeof expected && !memcmp(b, expected, bytes));
+            states = 1;
+            break;
+        }
+        case 1050: { /* bind, then detach both targets before freeing any surface */
+            assert(bytes == 20 && b[0] == 1 && (b[1] == 2 || !b[1]) && !b[3] && !b[4]);
+            unsigned bit = 1u << b[1];
+            if (b[2] == UINT32_MAX) {
+                assert(readback && (targets & bit));
+                targets &= ~bit;
+            } else {
+                assert(!draws && !(targets & bit) && b[2] == (b[1] ? 1u : 2u));
+                targets |= bit;
+            }
+            break;
+        }
+        case 1060:
+            assert(host_context && !draws && bytes == 12 && b[0] == 1);
+            assert(b[1] >= 1 && b[1] <= 4 && b[2] == ((b[1] - 1) % 2 + 1));
+            assert(live_shaders & (1u << b[1]));
+            live_shaders &= ~(1u << b[1]);
+            ++shader_destroys;
+            break;
+        case 1061: {
+            assert(bytes == 12 && b[0] == 1 && (b[1] == 1 || b[1] == 2));
+            unsigned bit = 1u << b[1];
+            if (b[2] == UINT32_MAX) {
+                assert(readback && (stages & bit));
+                stages &= ~bit;
+            } else {
+                assert(!draws && !(stages & bit) && b[2] == b[1] + 2 * sampling);
+                assert(live_shaders & (1u << b[2]));
+                stages |= bit;
+            }
+            break;
+        }
         case 1055:
             assert(bytes == 20 && b[0] == 1 && !b[1] && b[3] == want_width);
             assert(b[2] == (views == 2 ? want_height : 0));
@@ -248,6 +327,10 @@ static uint32_t in32(uint16_t p)
         return UINT32_MAX;
     }
     assert(p == port + 1);
+    if (selected == 22 && delayed_fence && ++busy_reads == 4) {
+        ring[6] = delayed_fence;
+        delayed_fence = 0;
+    }
     if (selected == 52) {
         assert(registers[52] < 82);
         return devcaps[registers[52]];
@@ -265,6 +348,16 @@ static void out32(uint16_t p, uint32_t value)
     if (p == port) { assert(value < 64); selected = value; return; }
     assert(p == port + 1);
     registers[selected] = value;
+    if (selected == 20 && value) {
+        /* The host samples the guest protocol exactly at CONFIG_DONE. */
+        assert(registers[1] == 1 && ring[0] == PAGE && ring[1] == sizeof ring);
+        assert(ring[2] == PAGE && ring[3] == PAGE && !ring[17]);
+        if ((registers[17] & 0xc000) == 0xc000) {
+            assert(ring[288] == 0x20001);
+            ring[17] = 0x20001;
+            ++negotiations;
+        } else assert(!ring[288]);
+    }
     if (selected == 21 && value) { ++kicks; consume(); }
 }
 
@@ -279,6 +372,27 @@ static void check_pci(uint32_t id, unsigned expected)
     assert(pci_selector == SAVED_SELECTOR && pci_messages == expected);
     assert(class_reads == (expected == 2 ? 1u : 0u));
     probing = 0;
+}
+
+static void enter_mode(unsigned width, unsigned height, uint32_t caps)
+{
+    assert(!queue && !running && !programs3d && !registers[ENABLE]);
+    registers[ID] = ID_2;
+    registers[MAX_WIDTH] = 2560;
+    registers[MAX_HEIGHT] = 1440;
+    registers[CAPS] = caps;
+    registers[PITCH] = 4 * width;
+    registers[RED] = 0xff0000;
+    registers[GREEN] = 0xff00;
+    registers[BLUE] = 0xff;
+    registers[FB_SIZE] = 4 * width * height;
+    registers[VRAM_SIZE] = sizeof vram;
+    first = PAGE;
+    extended = !!(caps & EXTENDED_FIFO);
+    ring[4] = extended ? 0x141 : 0; /* revised version, reserve, fence */
+    ring[17] = ring[288] = 0;
+    assert(!svga_enter(ring, width, height) && running && empty());
+    assert(registers[CONFIG_DONE] == 1 && mode_width == width && mode_height == height);
 }
 
 static int sized_request(void)
@@ -308,26 +422,22 @@ int main(void)
     assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_DEVICE);
     port = 0x1050;
     device = (struct svga_info){0,0,sizeof ring,sizeof vram};
-    queue = ring;
-    first = ring[0] = PAGE;
-    ring[1] = sizeof ring;
-    next = ring[2] = ring[3] = sizeof ring - 4; /* force header wrap */
-    mode_width = 800;
-    mode_height = 600;
-    running = extended = reserve = 1;
-    ring[4] = CAP_RESERVE | SVGA_FIFO_CAP_FENCE;
-    registers[CAPS] = EXTENDED_FIFO;
+    enter_mode(800, 600, 0);
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_EXTENDED_FIFO);
+    svga_leave();
+    enter_mode(800, 600, EXTENDED_FIFO);
     assert(request() == -95 && !batches);
     assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_3D);
-    extended = 0;
-    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_EXTENDED_FIFO);
-    extended = 1;
-    registers[CAPS] |= SVGA_CAP_3D;
+    svga_leave();
+    enter_mode(800, 600, EXTENDED_FIFO | SVGA_CAP_3D);
+    assert(negotiations == 1 && ring[17] == 0x20001);
+    unsigned idle_kicks = kicks;
+    next = ring[2] = ring[3] = sizeof ring - 4; /* force header wrap */
+    ring[4] &= ~(1u << 8);
     ring[7] = 0x20000;
     assert(request() == -95);
     assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_BAD_PROTOCOL);
     ring[4] |= 1 << 8;
-    ring[17] = 0x20001;
     ring[4] |= 1 << 10;
     ring[16] = UINT32_MAX; /* reserved for arbitrary host data */
     ring[32] = 257;
@@ -365,6 +475,12 @@ int main(void)
     ring[40] = 44;
     ring[41] = 0;
     assert(request() == -95 && !failed3d);
+    ring[32] = 12;
+    ring[42] = 45; /* explicit legacy D24X8 */
+    ring[43] = 64;
+    assert(!request() && !frame.fence);
+    ring[43] = UINT32_MAX;
+    assert(request() == -95);
     registers[CAPS] |= SVGA_CAP_GBOBJECTS;
     assert(request() == -95);
     devcaps[0] = 1;
@@ -382,13 +498,16 @@ int main(void)
     assert(request() == -95);
     devcaps[33] = 8;
     devcaps[44] = 0;
-    assert(request() == -95 && !failed3d && !batches && !kicks);
+    assert(request() == -95 && !failed3d && !batches && kicks == idle_kicks);
     assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_DEPTH);
     devcaps[44] = 64;
     assert(!request() && !frame.fence);
     reserve = 0;
     assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_RESERVE);
     reserve = 1;
+    ring[4] &= ~0x40u;
+    assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_RESERVE);
+    ring[4] |= 0x40u;
     ring[4] &= ~1u;
     assert(request() == -95);
     assert(texture_request() == -95 && tex.diagnostics.reason == FB3D_NO_FENCE);
@@ -413,19 +532,31 @@ int main(void)
     assert(!request() && batches == 1 && frame.fence == 1);
     assert(pixels[0] == 0xffabcdef && empty());
     frame.count = 1;
+    behavior = DELAYED_FENCE;
     assert(!request() && batches == 2 && frame.fence == 2);
+    assert(busy_reads == 4 && !delayed_fence && !pending);
+    assert(contexts == 1 && shader_defines == 2 && !shader_destroys && !retirements);
     for (behavior = NO_READBACK; behavior <= NO_FENCE; ++behavior) {
         failed3d = 0; /* simulate a fresh guest */
         pixels[0] = 0;
         pixels[128 * 256 + 7] = 0x19387f4c;
+        unsigned prior = kicks + !!pending; /* a pending 2D batch drains first */
+        unsigned long then = clock_ms;
         assert(request() == (behavior == NO_FENCE ? -110 : -5));
-        assert(!frame.fence && !pixels[0] && failed3d);
+        assert(!frame.fence && !pixels[0] && failed3d && !programs3d);
+        if (behavior == NO_FENCE) {
+            assert(pending && kicks == prior + 1 && clock_ms - then >= 250);
+            assert(host_context && live_shaders); /* no unsafe teardown */
+        } else {
+            assert(!host_context && !live_shaders && !pending && kicks == prior + 2);
+        }
         assert(pixels[128 * 256 + 7] == 0x19387f4c);
         assert(request() == -5);
         assert(texture_request() == -5 && tex.diagnostics.reason == FB3D_QUARANTINED);
         assert(svga_update(0,0,800,600));
     }
     assert(updates == 4 && batches == 6);
+    host_context = live_shaders = 0; /* simulated reboot after NO_FENCE */
     /* Sized clip coordinates preserve w. Both the largest frame and an
        odd pitch must fit after the QHD scanout and before the aperture end. */
     failed3d = 0;
@@ -530,12 +661,89 @@ int main(void)
     assert(!texture_request() && active_frame->fence && batches == 9);
     assert(vram[14745600 / 4 + 5] == 0x3f800000 && vram[14745600 / 4 + 13] == 0x3f000000);
     assert(vram[14745600 / 4 - 1] == 0xaaff00aa && image[0] == 0xffabcdef);
+    /* Alternate two client requests with different sizes and programs.
+       No per-frame surface can survive the fence, and each program should
+       have been defined only once in this display lifetime. */
+    unsigned old_shaders = shader_defines, old_contexts = contexts;
+    unsigned old_retired = retirements, old_destroyed = shader_destroys;
+    assert(live_shaders == 0x1e && programs3d == 3);
+    uint32_t previous = active_frame->fence;
+    for (unsigned i = 0; i < 12; ++i) {
+        active_frame = &sized.frame;
+        want_width = sized.width;
+        want_height = sized.height;
+        active_frame->background = 0x405060 + i;
+        assert(!sized_request() && active_frame->fence != previous && empty());
+        assert(image[1] == (0xff405060u + i));
+        previous = active_frame->fence;
+        active_frame = &tex.view.frame;
+        want_width = tex.view.width;
+        want_height = tex.view.height;
+        atlas[0] ^= 0x00ffffff;
+        assert(!texture_request() && active_frame->fence != previous && empty());
+        assert(image[1] == 0xff000000);
+        previous = active_frame->fence;
+    }
+    assert(shader_defines == old_shaders && contexts == old_contexts);
+    assert(svga_update(0,0,800,600)); /* queued 2D work before teardown */
+    svga_leave();
+    assert(!failed3d && !queue && !pending && !running && !programs3d);
+    assert(!registers[CONFIG_DONE] && !registers[ENABLE] && !host_context && !live_shaders);
+    assert(retirements == old_retired + 1 && shader_destroys == old_destroyed + 4);
+    assert(texture_request() == -95 && !active_frame->fence);
+    /* A new display owner must renegotiate and rebuild the context. */
+    uint32_t modern = EXTENDED_FIFO | SVGA_CAP_3D | SVGA_CAP_GBOBJECTS;
+    enter_mode(1024, 768, modern);
+    assert(negotiations == 2);
+    devcaps[81] = 0;
+    devcaps[45] = 1; /* D24X8 sample-only cannot serve as depth */
+    assert(texture_request() == -95 && !host_context);
+    devcaps[45] = 64;
+    want_depth = 38;
+    assert(!texture_request() && active_frame->fence);
+    assert(contexts == old_contexts + 1 && shader_defines == old_shaders + 2);
+    assert(live_shaders == 0x18 && programs3d == 2);
     for (behavior = BAD_UV; behavior <= NO_SAMPLER; ++behavior) {
         failed3d = 0;
         image[0] = 0x1234;
         assert(texture_request() == -5 && failed3d && !active_frame->fence);
-        assert(image[0] == 0x1234 && empty());
+        assert(image[0] == 0x1234 && empty() && !host_context && !live_shaders);
     }
+    /* A missing final unpaired pixel in an odd-sized frame fails before
+       the caller receives even the first byte. */
+    failed3d = 0;
+    behavior = PARTIAL_LAST;
+    active_frame = &sized.frame;
+    want_width = sized.width;
+    want_height = sized.height;
+    image[0] = 0x4400;
+    image[513 * 257 - 1] = 0x5500;
+    assert(sized_request() == -5 && failed3d && !active_frame->fence);
+    assert(image[0] == 0x4400 && image[513 * 257 - 1] == 0x5500);
+    active_frame = &tex.view.frame;
+    want_width = tex.view.width;
+    want_height = tex.view.height;
+    /* A completed fence without a drained FIFO is insufficient. */
+    failed3d = 0;
+    behavior = COMPLETE;
+    assert(!texture_request() && active_frame->fence);
+    behavior = NO_STOP;
+    before = kicks;
+    image[0] = 0xa5;
+    assert(texture_request() == -110 && !active_frame->fence && failed3d);
+    assert(image[0] == 0xa5 && pending && !empty() && !programs3d && kicks == before + 1);
+    ring[3] = ring[2]; /* the host finally drains after the timeout */
+    assert(svga_update(0,0,800,600));
+    svga_leave();
+    host_context = live_shaders = 0; /* simulated device reset */
+    enter_mode(800, 600, modern);
+    assert(texture_request() == -5 && !active_frame->fence); /* still quarantined */
+    failed3d = 0; /* simulate a fresh guest */
+    behavior = NO_RETIRE_FENCE;
+    assert(!texture_request() && active_frame->fence);
+    svga_leave();
+    assert(failed3d && !queue && !running && !programs3d && !registers[ENABLE]);
+    puts("SVGA3D mock negotiation, context lifetime and delayed fence checks passed");
     puts("SVGA3D mock texture DMA, sampling, depth and stale-data rejection passed");
     puts("SVGA3D mocked FIFO packet, fence, readback and 2D batch checks passed");
     return 0;

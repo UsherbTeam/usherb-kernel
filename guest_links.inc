@@ -29,8 +29,8 @@ static int guest_link_below(const char *dir)
 
 static const char *guest_link_root(const char *target)
 {
-    if (beneath(target, DESKTOP_HOME)) return DESKTOP_HOME;
-    if (beneath(target, DESKTOP_TMP)) return DESKTOP_TMP;
+    if (beneath(target, profile_home())) return profile_home();
+    if (beneath(target, profile_tmp())) return profile_tmp();
     return NULL;
 }
 
@@ -60,7 +60,7 @@ static int guest_link_create(const char *path, unsigned long src, int at_dir, co
      * absolute links into their future container. Store the literal
      * text in M3 only. Outside a pivoted private tree guest_link_expand
      * continues to refuse those links, even after a rename/reboot. */
-    if (!root && absolute && at_dir && home_extended() && beneath(path, DESKTOP_HOME))
+    if (!root && absolute && at_dir && home_extended() && beneath(path, profile_home()))
         root = "/";
     else if (!root || (!session && !desktop_tree(root))) return -EACCES;
     /* Check lexical confinement now, and actual confinement after each

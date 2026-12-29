@@ -65,7 +65,7 @@ static long cap_sets(int set, word addr, word data)
             ++slot;
         if (slot == task_end) return -3;
     }
-    if (process_uid_at(slot) != DESKTOP_UID) return -1;
+    if (process_uid_at(slot) != DESKTOP_UID || !process_permits(slot)) return -1;
     if (!user_writable(data, bytes)) return -14;
     const struct ns_cred *cred = &credentials[slot];
     struct cap_data sets[2];

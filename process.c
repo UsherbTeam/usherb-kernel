@@ -94,8 +94,28 @@ int process_uid_at(unsigned slot)
     return desktop_user[tasks[slot].leader] ? DESKTOP_UID : 0;
 }
 int process_uid(void) { return process_uid_at(active); }
-int process_private_tmp(void) { return desktop_user[current.leader] == 2; }
-int process_console_user(void) { return desktop_user[current.leader] == 3; }
+enum { DESKTOP_APP = 1, PRIVATE_APP, LOCAL_CONSOLE, STEAM_APP, PRIVATE_STEAM };
+static int steam_at(unsigned i) { return desktop_user[tasks[i].leader] >= STEAM_APP; }
+int process_steam(void) { return steam_at(active); }
+int process_private_tmp(void)
+{
+    unsigned kind = desktop_user[current.leader];
+    return kind == PRIVATE_APP || kind == PRIVATE_STEAM;
+}
+int process_console_user(void) { return desktop_user[current.leader] == LOCAL_CONSOLE; }
+
+/* UID 1000 is shared for Linux/NSS compatibility. Neither a mapped root
+   nor an ordinary app can control the seat or an unrelated Steam client. */
+int process_peer(unsigned slot)
+{
+    return process_uid_at(slot) == process_uid() && steam_at(slot) == process_steam() &&
+           (desktop_user[tasks[slot].leader] == LOCAL_CONSOLE) == process_console_user();
+}
+int process_permits(unsigned slot)
+{
+    if (!process_uid()) return 1;
+    return process_peer(slot) || (process_console_user() && process_uid_at(slot) == DESKTOP_UID);
+}
 #endif
 static int next_pid = 2, restarting;
 extern const unsigned char _binary_applets_bin_start[], _binary_applets_bin_end[];
@@ -124,7 +144,7 @@ static int has_siblings(void)
 #include "pidns.inc"
 #include "priority.inc"
 
-static long enter_desktop(int surface, int input, int console)
+static long enter_desktop(int surface, int input, int console, int steam)
 {
     /* A vfork child still sees its parent's VM until the first exec. A
      * session may not keep privileged children, shared pages or open files. */
@@ -136,11 +156,18 @@ static long enter_desktop(int surface, int input, int console)
     for (unsigned i = 1; i < SLOTS; ++i)
         if (tasks[i].state != FREE && tasks[i].leader == i && tasks[i].parent == active)
             return -16;
-    int rc = vfs_enter_desktop(surface, input, console);
+    if (steam) {
+        /* Do not transfer a namespace owner's authority or race a second
+           updater against the same persistent profile. Live orphans count. */
+        if (credentials[active].ns || pid_ns[active] || process_netns()) return -1;
+        for (unsigned i = 1; i < task_end; ++i)
+            if (group_live(i) && steam_at(i)) return -16;
+    }
+    int rc = vfs_enter_desktop(surface, input, console, steam);
     if (rc < 0) return rc;
     runtime_unmap_shared();
-    if (!process_uid()) runtime_set_dumpable(0);
-    desktop_user[active] = console ? 3 : 1;
+    if (!process_uid() || steam) runtime_set_dumpable(0);
+    desktop_user[active] = console ? LOCAL_CONSOLE : steam ? STEAM_APP : DESKTOP_APP;
     protection[active].signal = 0;
     runtime_call(95, 0077, 0, 0, 0, 0, 0);
     return 0;
@@ -757,7 +784,7 @@ int process_tty_signal(int sid, int pgrp, unsigned sig)
     for (unsigned i = 1; i < task_end; ++i) {
         struct task *t = &tasks[i];
         if (!group_live(i) || !pid_view(pid_ns[active], i) ||
-            (process_uid() && process_uid_at(i) != process_uid()) ||
+            !process_permits(i) ||
             runtime_group(i, 1) != sid || runtime_group(i, 0) != pgrp) continue;
         int action = runtime_disposition(i, sig);
         if (action < 0) {
@@ -803,7 +830,7 @@ static long send_signal(int target, unsigned sig)
             long group = runtime_group(i, 0);
             if (group != (target ? -(long)target : runtime_pgid())) continue;
         }
-        if (process_uid() && process_uid_at(i) != process_uid()) {
+        if (!process_permits(i)) {
             failure = -1;
             continue;
         }
@@ -1281,7 +1308,7 @@ static long thread_signal(int pid, int tid, unsigned sig)
         if (!live(i) || tasks[i].pid != tid) continue;
         int tgid = tasks[tasks[i].leader].pid;
         if (pid && pid != tgid) return -3;
-        if (process_uid() && process_uid_at(i) != process_uid()) return -1;
+        if (!process_permits(i)) return -1;
 #ifdef NATIVE_DESKTOP
         /* NPTL's reserved SIGCANCEL must never become a group kill. */
         if (pid && sig == 32) return runtime_queue_cancel(i);
@@ -1318,15 +1345,26 @@ static long invoke(struct regs *r)
         if (process_uid() != DESKTOP_UID || process_console_user() || process_mntns()) return -1;
         if (has_siblings()) return -16;
         /* A pre-existing unmarked path cannot become a session root. */
-        rc = home_session_dir(DESKTOP_RUN_STORE, 1);
+        rc = home_session_dir(profile_run(), 1);
         if (rc) return rc;
-        desktop_user[current.leader] = 2;
+        desktop_user[current.leader] = process_steam() ? PRIVATE_STEAM : PRIVATE_APP;
         return 0;
-    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0);
-    case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1);
+    case USHERB_IS_STEAM: return process_steam();
+    case USHERB_STEAMRT_INSTALLED: {
+        /* One bit for the F3 menu. No dirfd, arbitrary path or contents. */
+        if (process_uid() && !process_console_user()) return -1;
+        if (home_session_dir(STEAM_HOME, 0)) return 0;
+        int id = home_ino(STEAM_PROFILE_TOOL);
+        return id > 0 && !home_is_link(id) && (home_mode(id) & 0100) &&
+               home_stat(STEAM_PROFILE_TOOL, NULL) == 0;
+    }
+    case USHERB_ENTER_DESKTOP: return enter_desktop(-1, -1, 0, 0);
+    case USHERB_ENTER_CONSOLE: return enter_desktop(-1, -1, 1, 0);
+    case USHERB_ENTER_STEAM: return enter_desktop(-1, -1, 0, 1);
+    case USHERB_ENTER_STEAM_WINDOW:
     case USHERB_ENTER_WINDOW:
         if (a < 3 || a >= VFS_FD_LIMIT || b < 3 || b >= VFS_FD_LIMIT) return -9;
-        return enter_desktop((int)a, (int)b, 0);
+        return enter_desktop((int)a, (int)b, 0, nr == USHERB_ENTER_STEAM_WINDOW);
 #endif
     case SYS_ONLINE:
 #ifdef NATIVE_DESKTOP

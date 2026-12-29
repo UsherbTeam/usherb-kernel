@@ -44,15 +44,15 @@ __asm__(".symver close_lib,dlclose@GLIBC_2.2.5");
 
 static void shared_library(void)
 {
-    void *lib = open_lib("/home/guest/.local/share/Steam/steamrt64/steam-test.so", RTLD_NOW);
+    void *lib = open_lib("/home/steam/.local/share/Steam/steamrt64/steam-test.so", RTLD_NOW);
     CHECK(lib);
-    void *alias = open_lib("/home/guest/.steam/root/steamrt64/steam-test.so", RTLD_NOW);
+    void *alias = open_lib("/home/steam/.steam/root/steamrt64/steam-test.so", RTLD_NOW);
     CHECK(alias && alias == lib);
     int (*test)(size_t, size_t) = symbol(lib, "usherb_dso_check");
     CHECK(test && test(25U << 20, (2U << 20) - 1) == 42);
     /* A second descriptor maps the same library. Keep the explicit
        alias live so a separate mapping by the child can reuse its pages. */
-    int fd = open("/home/guest/.steam/root/steamrt64/steam-test.so", O_RDONLY);
+    int fd = open("/home/steam/.steam/root/steamrt64/steam-test.so", O_RDONLY);
     size_t bytes = 25U << 20;
     CHECK(fd >= 0);
     unsigned char *view = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -134,9 +134,9 @@ static void mounts(void)
         char *opts = strchr(col, ' ');
         if (!opts) continue;
         *opts++ = 0;
-        static const char *const paths[] = {"/usr", "/bin", "/home", "/home/guest",
-            "/tmp", "/home/guest/.local", "/home/guest/.local/share",
-            "/home/guest/.local/share/Steam", "/run/user/1000"};
+        static const char *const paths[] = {"/usr", "/bin", "/home", "/home/steam",
+            "/tmp", "/home/steam/.local", "/home/steam/.local/share",
+            "/home/steam/.local/share/Steam", "/run/user/1000"};
         for (unsigned j = 0; j < sizeof paths / sizeof *paths; ++j) {
             if (strcmp(col, paths[j])) continue;
             const char *label = !strncmp(opts, "ro", 2) ? " ro\n" : " rw\n";
@@ -422,14 +422,14 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void)
     XCloseDisplay(d);
     static const char message[] = "SteamRT 3c X11 draw and readback OK\n";
     CHECK(write(1, message, sizeof message - 1) == (long)sizeof message - 1);
-    int created = write_test("/home/guest/.local/share/Steam/logs/.window-probe");
+    int created = write_test("/home/steam/.local/share/Steam/logs/.window-probe");
     const char *home = created ?
                        "SteamRT logs direct write OK\n" : "SteamRT logs direct write failed\n";
     CHECK(write(1, home, strlen(home)) > 0);
     helpers();
     CHECK(created);
-    CHECK(!access("/home/guest/.steam/root/logs", R_OK));
-    CHECK(!access("/home/guest/.steam/steam/logs", R_OK));
+    CHECK(!access("/home/steam/.steam/root/logs", R_OK));
+    CHECK(!access("/home/steam/.steam/steam/logs", R_OK));
     static const char link[] = "SteamRT aliases readable\n";
     CHECK(write(1, link, sizeof link - 1) > 0);
     shared_library();

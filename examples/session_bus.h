@@ -64,9 +64,11 @@ static pid_t bus_tool(char **args, char *env_address, int *reader)
         close(p[0]);
         if (dup2(p[1], STDOUT_FILENO) < 0) _exit(125);
         close(p[1]);
+        int steam = syscall(USHERB_IS_STEAM) == 1;
         char *env[] = {
-            "PATH=/usr/bin:/bin", "HOME=" DESKTOP_HOME, "LANG=C",
-            "XDG_RUNTIME_DIR=" DESKTOP_TMP, "TMPDIR=" DESKTOP_TMP,
+            "PATH=/usr/bin:/bin", steam ? "HOME=" STEAM_HOME : "HOME=" DESKTOP_HOME, "LANG=C",
+            steam ? "XDG_RUNTIME_DIR=" STEAM_TMP : "XDG_RUNTIME_DIR=" DESKTOP_TMP,
+            steam ? "TMPDIR=" STEAM_TMP : "TMPDIR=" DESKTOP_TMP,
             account.user, account.logname, env_address, NULL
         };
         execve(args[0], args, env);

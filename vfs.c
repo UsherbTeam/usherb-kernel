@@ -285,8 +285,8 @@ static int sysfs_list(const char *p, void (*emit)(const char *, int))
  * fallback disk, even if a matching directory happens to exist there. */
 static int desktop_tree(const char *p)
 {
-    return (beneath(p, DESKTOP_HOME) && !home_session_dir(DESKTOP_HOME, 0)) ||
-           (beneath(p, DESKTOP_TMP) && !home_session_dir(DESKTOP_TMP, 0));
+    return (beneath(p, profile_home()) && !home_session_dir(profile_home(), 0)) ||
+           (beneath(p, profile_tmp()) && !home_session_dir(profile_tmp(), 0));
 }
 
 static int desktop_visible(const char *p)
@@ -318,8 +318,8 @@ static int may_change(const char *p)
     if (process_mntns()) return 0; /* opt in per operation via m_home_change */
     if (sysfs_tree(p)) return 0;
     if (!process_uid()) return 1;
-    return home_path(p) && desktop_tree(p) && !EQ(p, DESKTOP_HOME) &&
-           !EQ(p, DESKTOP_TMP) && !EQ(p, DESKTOP_RUN_STORE);
+    return home_path(p) && desktop_tree(p) && !EQ(p, profile_home()) &&
+           !EQ(p, profile_tmp()) && !EQ(p, profile_run());
 }
 #else
 static int may_change(const char *p) { (void)p; return 1; }
@@ -534,7 +534,7 @@ static struct file *free_file(void)
 }
 
 #ifdef NATIVE_DESKTOP
-int vfs_enter_desktop(int surface, int input, int console)
+int vfs_enter_desktop(int surface, int input, int console, int steam)
 {
     /* Only the launcher may opt into the YDE handoff. No device, named
        FIFO, regular file or inherited stdio crosses this uid transition.
@@ -551,10 +551,12 @@ int vfs_enter_desktop(int surface, int input, int console)
         if ((object->length != USHERB_WINDOW_BYTES && object->length != USHERB_XWINDOW_BYTES) ||
             (object->seals & 7) != 7 || !memfd_noexec(frame)) return -EACCES;
     }
-    if (!home_path(DESKTOP_HOME)) return -ENODEV;
+    const char *home = steam ? STEAM_HOME : DESKTOP_HOME;
+    const char *tmp = steam ? STEAM_TMP : DESKTOP_TMP;
+    if (!home_path(home)) return -ENODEV;
     /* Check both before creating either. A pre-existing unmarked path
        belongs to the administrator, including on an older volume. */
-    const char *roots[] = {DESKTOP_HOME, DESKTOP_TMP};
+    const char *roots[] = {home, tmp};
     for (unsigned i = 0; i < COUNT(roots); ++i) {
         if (bound_name(roots[i])) return -EEXIST;
         int rc = home_session_dir(roots[i], 0);
@@ -580,7 +582,7 @@ int vfs_enter_desktop(int surface, int input, int console)
     }
     current.fd[0] = (struct descriptor){ in, 0 };
     current.fd[1] = current.fd[2] = (struct descriptor){ out, 0 };
-    strcpy(current.cwd, DESKTOP_HOME);
+    strcpy(current.cwd, home);
     current.cwd_tag = 0;
     return 0;
 }
@@ -1005,17 +1007,17 @@ static int resolve(int at, const char *p, char *out, int how)
 #ifdef NATIVE_DESKTOP
         /* Some Linux tools (notably xkbcomp) hardcode /tmp instead of
            honouring TMPDIR. Keep their entire namespace in the marked
-           user directory. The explicit /tmp/guest spelling stays valid. */
+           user directory. Preserve the current profile's explicit name. */
         if (process_private_tmp() && EQ(out, "/tmp") &&
-            !(n == 5 && !memcmp(start, "guest", 5)) &&
+            !(n == 5 && !memcmp(start, profile_tmp() + 5, 5)) &&
             !(n == 2 && !memcmp(start, "..", 2))) {
-            strcpy(out, DESKTOP_TMP);
-            used = sizeof(DESKTOP_TMP) - 1;
+            strcpy(out, profile_tmp());
+            used = strlen(profile_tmp());
         }
 #endif
         if (n == 2 && !memcmp(start, "..", 2)) {
 #ifdef NATIVE_DESKTOP
-            if (followed && (EQ(out, DESKTOP_HOME) || EQ(out, DESKTOP_TMP))) return -EACCES;
+            if (followed && (EQ(out, profile_home()) || EQ(out, profile_tmp()))) return -EACCES;
 #endif
             while (used > 1 && out[used - 1] != '/') --used;
             if (used > 1) --used;
@@ -1030,9 +1032,9 @@ static int resolve(int at, const char *p, char *out, int how)
         /* A session-specific XDG directory, kept separate from /tmp.
            No host /run entries or sibling users are exposed. */
         if (process_private_tmp() && EQ(out, DESKTOP_RUN)) {
-            if (home_session_dir(DESKTOP_RUN_STORE, 0)) return -EACCES;
-            strcpy(out, DESKTOP_RUN_STORE);
-            used = sizeof(DESKTOP_RUN_STORE) - 1;
+            if (home_session_dir(profile_run(), 0)) return -EACCES;
+            strcpy(out, profile_run());
+            used = strlen(profile_run());
         }
         /* A proc root is a jump to the process root, including when
            followed by more components. Resolve the remainder normally:
@@ -1094,7 +1096,7 @@ static int resolve(int at, const char *p, char *out, int how)
         }
     }
 #ifdef NATIVE_DESKTOP
-    if (process_private_tmp() && EQ(out, "/tmp")) strcpy(out, DESKTOP_TMP);
+    if (process_private_tmp() && EQ(out, "/tmp")) strcpy(out, profile_tmp());
     if (!desktop_visible(out)) return -EACCES;
 #endif
     return 0;
@@ -1244,7 +1246,7 @@ static int inspect(const char *path, size_t *size)
 static int socket_path_allowed(const char *p)
 {
     struct binding *b = bound_name(p);
-    return b && b->uid == process_uid() && desktop_tree(p);
+    return b && b->uid == process_ipc_owner() && desktop_tree(p);
 }
 #include "mounts.inc"
 #include "empty_root.inc"
@@ -1289,7 +1291,7 @@ static const char *runtime_tool(const char *path)
         m_match(m_logical, 0) != m_last) return NULL;
     char expected[PATH];
     if (m_replace(expected, m_logical, m_last->dst, m_last->src) ||
-        !EQ(expected, path) || !beneath(path, DESKTOP_HOME)) return NULL;
+        !EQ(expected, path) || !beneath(path, profile_home())) return NULL;
     if (EQ(m_logical, "/usr/libexec/lsof")) return "lsof";
     const char *tool = m_logical + 9;
     if (EQ(tool, "sh")) return "dash";
@@ -1792,6 +1794,23 @@ static long transfer(int fd, char *buf, size_t count, int writing)
     char data[FS_MAX_FILE + 1];
     TRY(status(fs_read(f->path, data)));
     size_t len = strlen(data);
+#ifdef NATIVE_DESKTOP
+    /* NSS and launcher must agree. Project the immutable enrolled user's
+       home in this one read buffer. Never edit the ext2 account file.
+       The fixed-width substitution also preserves offset reads and stat. */
+    _Static_assert(sizeof STEAM_HOME == sizeof DESKTOP_HOME &&
+                   sizeof STEAM_TMP == sizeof DESKTOP_TMP, "profile path widths");
+    if (process_steam() && EQ(f->path, "/etc/passwd")) {
+        const char prefix[] = ":x:1000:1000:Desktop:";
+        const char field[] = ":x:1000:1000:Desktop:" DESKTOP_HOME ":";
+        for (size_t i = 0; i + sizeof(field) - 1 <= len; ++i) {
+            if (data[i] == ':' && !memcmp(data + i, field, sizeof(field) - 1)) {
+                memcpy(data + i + sizeof(prefix) - 1, STEAM_HOME, sizeof(STEAM_HOME) - 1);
+                break;
+            }
+        }
+    }
+#endif
     if (writing) {
         size_t pos = (f->flags & APPEND) ? len : f->pos;
         if (pos > len) return -EOPNOTSUPP; /* no holes or embedded NULs */
@@ -2095,7 +2114,7 @@ static int file_info(const char *p, struct linux_stat *out, int nofollow)
         if (key) {
             s.mode = 0100000 | key->mode;
             s.ino = key->ino;
-            s.uid = s.gid = key->uid;
+            s.uid = s.gid = key->uid == STEAM_IPC_OWNER ? DESKTOP_UID : key->uid;
             s.links = !!key->name[0];
         }
     }
@@ -2178,7 +2197,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
     if (sysfs_tree(p)) return sysfs_list(p, emit);
     if (EQ(p, PSHM)) {
         for (unsigned i = 0; i < SHM_COUNT; ++i)
-            if (table->names[i].name[0] && table->names[i].uid == process_uid())
+            if (table->names[i].name[0] && table->names[i].uid == process_ipc_owner())
                 emit(table->names[i].name, 0);
         return 0;
     }
@@ -2188,7 +2207,7 @@ int vfs_list(const char *p, void (*emit)(const char *, int))
         return 0;
     }
     if (process_uid() && (EQ(p, "/tmp") || EQ(p, "/home"))) {
-        emit("guest", 1);
+        emit(process_steam() ? "steam" : "guest", 1);
         return 0;
     }
 
@@ -2842,7 +2861,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             if (socket) {
                 if (nr == 84 || (nr == 263 && c)) return -ENOTDIR;
                 TRY(m_bind_access(direct, path, 0));
-                if (socket->uid != process_uid()) return -EACCES;
+                if (socket->uid != process_ipc_owner()) return -EACCES;
                 if (home_busy(path, NULL)) return -EBUSY;
                 memset(socket, 0, sizeof *socket);
                 notify_event(path, IN_DELETE, 0, 0);
@@ -2862,7 +2881,7 @@ long vfs_call(long nr, unsigned long a, unsigned long b, unsigned long c,
             return 0;
         }
         struct binding *bound = bound_name(path);
-        if (bound && process_uid() && bound->uid != process_uid()) return -EACCES;
+        if (bound && process_uid() && bound->uid != process_ipc_owner()) return -EACCES;
         /* Keep a pinned name or bind mount from silently following a
            different listener when the original path is replaced. */
         if (bound && home_busy(path, NULL)) return -EBUSY;

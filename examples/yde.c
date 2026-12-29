@@ -1428,8 +1428,18 @@ static void client_event(int i, int type, unsigned code, int value)
 static void release_input(void)
 {
     drag = -1;
-    for (unsigned code = 0; code < KEY_CNT; ++code)
-        if (owner[code]) client_event(owner[code]-1, EV_KEY, code, 0);
+#ifdef NATIVE_DESKTOP
+    native_focus_lost();
+#endif
+    for (unsigned code = 0; code < KEY_CNT; ++code) {
+        if (!owner[code]) continue;
+#ifdef NATIVE_DESKTOP
+        /* The X proxy releases keys itself, without forwarding the new
+           window's cursor position to a client that just lost focus. */
+        if (native_xwindow(owner[code]-1)) continue;
+#endif
+        client_event(owner[code]-1, EV_KEY, code, 0);
+    }
     memset(owner, 0, sizeof owner);
     shifts = ctrls = shift = ctrl = 0;
 }
@@ -1927,6 +1937,9 @@ static void show_client(int id)
 /* Give the screen and input to another program, then take them back. */
 static int launch(char *const argv[])
 {
+    release_input();
+    alts = 0;
+    motion.pending = 0;
     release();
     pid_t pid = fork();
     if (!pid) {

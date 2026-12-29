@@ -37,7 +37,7 @@ static long notify_open(unsigned flags)
         struct in_group *g = &table->notify[i];
         if (g->next) continue;
         g->next = 1;
-        g->uid = process_uid();
+        g->uid = process_ipc_owner();
         *f = (struct file){ .kind = INOTIFY_NODE, .refs = 1, .device = i, .flags = flags & NONBLOCK };
         strcpy(f->path, "anon_inode:inotify");
         current.fd[fd] = (struct descriptor){f, !!(flags & CLOEXEC)};
@@ -58,7 +58,7 @@ static int notify_add(int fd, unsigned long address, unsigned mask)
     if (!f) return -EBADF;
     if (f->kind != INOTIFY_NODE) return -EINVAL;
     struct in_group *g = &table->notify[f->device];
-    if (g->uid != process_uid()) return -EACCES;
+    if (g->uid != process_ipc_owner()) return -EACCES;
     if (!(mask & IN_ALL_EVENTS) ||
         (mask & ~(IN_ALL_EVENTS | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK |
                   IN_MASK_CREATE | IN_MASK_ADD | IN_ONESHOT)) ||
@@ -137,7 +137,7 @@ static int notify_rm(int fd, int wd)
     if (!f) return -EBADF;
     if (f->kind != INOTIFY_NODE) return -EINVAL;
     struct in_group *g = &table->notify[f->device];
-    if (g->uid != process_uid()) return -EACCES;
+    if (g->uid != process_ipc_owner()) return -EACCES;
     for (unsigned i = 0; i < g->count; ++i)
         if (g->marks[i].wd == wd) {
             notify_remove(g, i);
@@ -154,7 +154,7 @@ static void notify_event(const char *path, unsigned event, int dir, unsigned coo
     const char *slash = path + strlen(path);
     while (*slash != '/') --slash;
     size_t parent = slash - path;
-    int uid = process_uid();
+    int uid = process_ipc_owner();
     for (unsigned bits = table->watching; bits; bits &= bits - 1) {
         struct in_group *g = &table->notify[__builtin_ctz(bits)];
         if (g->uid != uid) continue;
@@ -188,7 +188,7 @@ static void notify_deleted(const char *path, int directory, int replaced)
         for (unsigned i = 0; i < g->count; ++i) {
             const struct in_mark *m = &g->marks[i];
             if (!EQ(m->path, path)) continue;
-            if (g->uid == process_uid()) {
+            if (g->uid == process_ipc_owner()) {
                 int attr = !directory && (m->mask & IN_ATTRIB);
                 if (attr) notify_queue(g, m->wd, IN_ATTRIB, 0, "");
                 if ((m->mask & IN_DELETE_SELF) && !(attr && (m->mask & IN_ONESHOT)))
@@ -225,7 +225,7 @@ static int notify_change(const char *path, unsigned event, int result)
 static long notify_read(struct file *f, const struct vector *iov, size_t count, size_t bytes)
 {
     struct in_group *g = &table->notify[f->device];
-    if (g->uid != process_uid()) return -EACCES;
+    if (g->uid != process_ipc_owner()) return -EACCES;
     size_t done = 0, index = 0, offset = 0;
     while (g->pending) {
         const struct in_record *r = &g->queue[g->head];

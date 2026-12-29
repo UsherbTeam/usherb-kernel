@@ -5,7 +5,7 @@
 #include "home_ide.h"
 #include <stdlib.h>
 
-#define ROOT "/home/guest/.local/share/Steam"
+#define ROOT "/home/steam/.local/share/Steam"
 static unsigned char chunk[128 * 1024];
 
 static void import_one(const uint32_t header[3])
@@ -57,9 +57,9 @@ int main(int argc, char **argv)
     scratch(extended, (EXTRA + TAIL) * sizeof *extended);
     scratch(indices, sizeof *indices);
     assert(home_mount() == 1 && format == 4 && home_free_inodes() == expected - 3);
-    assert(!home_session_dir("/home/guest", 1));
-    assert(!home_create("/home/guest/.local", 1, 0700));
-    assert(!home_create("/home/guest/.local/share", 1, 0700));
+    assert(!home_session_dir("/home/steam", 1));
+    assert(!home_create("/home/steam/.local", 1, 0700));
+    assert(!home_create("/home/steam/.local/share", 1, 0700));
     assert(!home_create(ROOT, 1, 0700));
     assert(!home_create(ROOT "/steamrt64", 1, 0755));
     assert(!home_create(ROOT "/logs", 1, 0700));
@@ -67,11 +67,11 @@ int main(int argc, char **argv)
     assert(!home_create(ROOT "/clientui", 1, 0700));
     assert(!home_create(ROOT "/clientui/fonts", 1, 0700));
     assert(!home_create(ROOT "/public", 1, 0700));
-    assert(!home_create("/home/guest/.cache", 1, 0700));
-    assert(!home_create("/home/guest/.config", 1, 0700));
-    assert(!home_create("/home/guest/.steam", 1, 0700));
-    assert(!home_symlink("/home/guest/.steam/root", ROOT "/"));
-    assert(!home_symlink("/home/guest/.steam/steam", ROOT));
+    assert(!home_create("/home/steam/.cache", 1, 0700));
+    assert(!home_create("/home/steam/.config", 1, 0700));
+    assert(!home_create("/home/steam/.steam", 1, 0700));
+    assert(!home_symlink("/home/steam/.steam/root", ROOT "/"));
+    assert(!home_symlink("/home/steam/.steam/steam", ROOT));
     uint32_t header[3];
     for (;;) {
         assert(fread(header, sizeof *header, 3, stdin) == 3);

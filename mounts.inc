@@ -248,7 +248,7 @@ static unsigned m_home_root(void)
    parent and any sibling names remain outside the guest's writable root. */
 static const char *m_write_root(const struct m_entry *e)
 {
-    return EQ(e->src, "/home") ? DESKTOP_HOME : e->src;
+    return EQ(e->src, "/home") ? profile_home() : e->src;
 }
 
 /* Pressure Vessel can re-bind an already-visible directory at exactly
@@ -278,7 +278,7 @@ static int m_bind_access(unsigned id, const char *path, int directory_handle)
     const char *scope = m_write_root(e);
     if (!e->home_dir || !m_home_root() || !home_path(path) || !desktop_tree(path) ||
         !desktop_tree(scope) || !beneath(path, scope) ||
-        (!directory_handle && (EQ(path, scope) || EQ(path, DESKTOP_RUN_STORE)))) return -EACCES;
+        (!directory_handle && (EQ(path, scope) || EQ(path, profile_run())))) return -EACCES;
     char visible[PATH];
     if (m_replace(visible, path, e->src, e->dst) || m_match(visible, 0) != e)
         return -EACCES;
@@ -447,11 +447,11 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
             /* Resolve only the original session's synthetic runtime
                name. After pivot it must exist as a real bind or tmpfs. */
             if (m_last->id == 1 && process_private_tmp() && beneath(out, DESKTOP_RUN)) {
-                if (home_session_dir(DESKTOP_RUN_STORE, 0)) return -EACCES;
-                TRY(m_replace(out, out, DESKTOP_RUN, DESKTOP_RUN_STORE));
+                if (home_session_dir(profile_run(), 0)) return -EACCES;
+                TRY(m_replace(out, out, DESKTOP_RUN, profile_run()));
             }
-            if (process_private_tmp() && beneath(out, "/tmp") && !beneath(out, DESKTOP_TMP))
-                TRY(m_replace(out, out, "/tmp", DESKTOP_TMP));
+            if (process_private_tmp() && beneath(out, "/tmp") && !beneath(out, profile_tmp()))
+                TRY(m_replace(out, out, "/tmp", profile_tmp()));
             if (!desktop_visible(out)) return -EACCES;
             struct guest_link *link = guest_link_find(out);
             if (link && (*p || !(how & (RES_ENTRY | RES_NOFOLLOW)))) {
@@ -535,17 +535,17 @@ static int m_walk_view(int at, const char *arg, char *out, int how, unsigned *di
    lookup walks the private root afresh and cannot grant write authority. */
 static const char *m_session_target(const char *path, const char *target)
 {
-    if (!process_private_tmp() || !beneath(path, DESKTOP_HOME) || !m_home_root())
+    if (!process_private_tmp() || !beneath(path, profile_home()) || !m_home_root())
         return NULL;
     const char *base, *store;
     if (beneath(target, "/tmp")) {
         base = "/tmp";
-        store = DESKTOP_TMP;
-        if (beneath(target, DESKTOP_TMP) || beneath(target, "/tmp/.xdg-runtime") ||
+        store = profile_tmp();
+        if (beneath(target, profile_tmp()) || beneath(target, "/tmp/.xdg-runtime") ||
             beneath(target, "/tmp/.X11-unix")) return NULL;
     } else if (beneath(target, DESKTOP_RUN)) {
         base = DESKTOP_RUN;
-        store = DESKTOP_RUN_STORE;
+        store = profile_run();
     } else return NULL;
     const char *part = target + strlen(base);
     if (!*part) return NULL;
@@ -634,7 +634,7 @@ static int m_mount(unsigned long src, unsigned long dst, unsigned long fs,
         home_dir = kind == DIR_NODE && direct == m_last->id &&
                    (direct == 1 || m_last->home_dir) && process_uid() == DESKTOP_UID &&
                    home_path(source) && (desktop_tree(source) ||
-                   (EQ(source, "/home") && desktop_tree(DESKTOP_HOME)));
+                   (EQ(source, "/home") && desktop_tree(profile_home())));
         if (sysfs_tree(source)) mode |= M_RO | M_NOSUID | M_NODEV | M_NOEXEC;
     } else {
         if (type != DIR_NODE) return -ENOTDIR;

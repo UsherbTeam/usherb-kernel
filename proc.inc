@@ -64,7 +64,7 @@ static int proc_lookup(const char *p, struct proc_view *v)
         if (v->pid == pid) break;
     }
     if (v->slot == VFS_SLOTS) return 0;
-    if (process_uid() && process_uid_at(v->slot) != process_uid()) return 0;
+    if (process_uid() && !process_peer(v->slot)) return 0;
     v->leader = v->slot;
 #ifdef NATIVE_DESKTOP
     /* Linux v6.12 fs/proc/{base,namespaces}.c uses PTRACE_MODE_READ_FSCREDS
@@ -356,7 +356,7 @@ static void proc_list(int tgid, void (*emit)(const char *, int))
             id = process_query(slot, &owner, &state, &path);
             if (!id) continue;
         }
-        if (process_uid() && process_uid_at(slot) != process_uid()) continue;
+        if (process_uid() && !process_peer(slot)) continue;
         char name[11];
         proc_number(name, id);
         proc_cookie = first + slot;
@@ -708,7 +708,8 @@ static long proc_mounts(struct file *f, char *buf, size_t count, int detailed)
             "3 1 0:8 /home /home rw,nosuid,nodev - usherb Home rw\n" :
             "Home /home usherb rw,nosuid,nodev 0 0\n");
         if (detailed) {
-            p = proc_text(p, process_private_tmp() ? "4 1 0:8 /tmp/guest" : "4 1 0:8 /tmp");
+            p = proc_text(p, !process_private_tmp() ? "4 1 0:8 /tmp" :
+                               process_steam() ? "4 1 0:8 " STEAM_TMP : "4 1 0:8 " DESKTOP_TMP);
             p = proc_text(p, " /tmp rw,nosuid,nodev - usherb Home rw\n");
         } else p = proc_text(p, "Home /tmp usherb rw,nosuid,nodev 0 0\n");
     }

@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Steam's custom tool runs in the same unprivileged guest profile as
+ * its client. Do not mix the client's runtime linker or Wine session
+ * with the system Python, Proton and Wine binaries. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "../desktop.h"
+
+int main(int argc, char **argv)
+{
+    if (getuid() != DESKTOP_UID || geteuid() != DESKTOP_UID ||
+        getgid() != DESKTOP_UID || getegid() != DESKTOP_UID ||
+        syscall(USHERB_IS_STEAM) != 1 || syscall(USHERB_PRIVATE_TMP)) {
+        fputs("Usherb PE64 requires the private Steam desktop session.\n", stderr);
+        return 126;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
+        perror("Usherb PE64 subreaper");
+        return 126;
+    }
+    umask(0077);
+    /* All entries refer to the initial execve environment on the stack. */
+    const char *data = getenv("STEAM_COMPAT_DATA_PATH");
+    const char *client = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
+    const char *app = getenv("SteamAppId");
+    if (clearenv() || setenv("HOME", STEAM_HOME, 1) ||
+        setenv("TMPDIR", STEAM_TMP, 1) || setenv("PATH", "/usr/bin:/bin", 1) ||
+        setenv("LC_ALL", "en_US.UTF-8", 1) || setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
+        (data && setenv("STEAM_COMPAT_DATA_PATH", data, 1)) ||
+        (client && setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", client, 1)) ||
+        (app && setenv("SteamAppId", app, 1))) {
+        perror("Usherb PE64 environment");
+        return 126;
+    }
+
+    /* Forward the argument vector literally. In particular, neither
+     * spaces nor empty arguments are interpreted by a command shell. */
+    char **args = calloc((size_t)argc + 6, sizeof *args);
+    if (!args) return 126;
+    args[0] = "/usr/bin/python3.12";
+    args[1] = "-I";
+    args[2] = "-B";
+    args[3] = "-S";
+    args[4] = "/usr/share/usherb/proton_steam.py";
+    for (int i = 1; i < argc; ++i) args[4 + i] = argv[i];
+    execv(args[0], args);
+    perror(args[0]);
+    return 126;
+}

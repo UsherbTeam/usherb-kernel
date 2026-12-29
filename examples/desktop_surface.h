@@ -21,7 +21,13 @@ struct desktop_surface {
     uint32_t magic, sequence;
     /* A client can withdraw its final window during ordinary teardown.
      * This bit only controls visibility. Process lifetime belongs to waitpid. */
-    uint32_t withdrawn;
+    union {
+        uint32_t withdrawn;
+        /* X11 uses an extended surface and never withdraws it. Only YDE
+         * writes this field. A focus change invalidates queued input even
+         * if the nonblocking pipe is full. Keep the existing wire size. */
+        uint32_t input_epoch;
+    };
     uint32_t pixels[DESKTOP_H * DESKTOP_W];
 };
 

@@ -79,6 +79,7 @@ def check(session, home, presented, close_client):
             raise AssertionError("Unexpected kernel diagnostics on release boot")
         if not (b"Steam updated client reused from Home, SHA256 OK" in log and
                 b"Starting Valve client on Usherb" in log and b"Valve package SHA256 OK" not in log and
+                b"X11 anonymous setup refused" in log and
                 b"X11 local peer verified" in log and b"X11 pathname peer verified" in log and
                 b"X11 server and pixel readback OK" in log and presented(log) and hover):
             raise AssertionError("Production kernel did not show the installed client's sign-in form")

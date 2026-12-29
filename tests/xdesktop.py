@@ -18,7 +18,7 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
     vm.process.stdin.flush()
     vm.expect(READY, timeout=60)
     data = bytearray()
-    client = {5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt"}.get(slot, b"xclock")
+    client = {4: b"steam", 5: b"xclock", 6: b"shift-lane", 7: b"shift-lane-rt"}[slot]
 
     def wait(label, condition, seconds=25):
         limit = time.monotonic() + seconds
@@ -37,8 +37,9 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
             if (w, h) == (width, height) and condition(frame):
                 return frame
             time.sleep(.25)
-        save_frame(vm, "native-" + client.decode() + "-failed")
-        raise AssertionError(f"X11 {label}: {data[-2000:]!r}")
+        if slot != 4:
+            save_frame(vm, "native-" + client.decode() + "-failed")
+        raise AssertionError(f"X11 {client.decode()} {label} failed, {len(data)} console bytes")
 
     base = wait("desktop", lambda frame: launcher_active(frame, width, height))
     key(vm, "f3")
@@ -47,6 +48,10 @@ def launch(vm, slot, width=1280, height=720, input_test=False):
             key(vm, "down")
         wait("F3 selection", lambda f: selected(f, row, width, height))
     key(vm, "ret")
+    # Steam checks consume only filtered diagnostic markers after launch.
+    # Do not expose a screenshot or input loop for the real account form.
+    if slot == 4:
+        return data, None, None
     return data, base, wait
 
 
@@ -59,6 +64,12 @@ def run_input(vm, width, height, *, absolute=False):
     x, y = left + 440 * cw // 800, top + 320 * ch // 600
     wait("input target", lambda f: b"X11 input target ready" in data and
          pixel(f, x - 10, y, width) == 0x22688f, 90)
+    for marker in (b"X11 anonymous setup refused", b"X11 pathname peer verified",
+                   b"X11 local peer verified", b"X11 stale pipe generations discarded",
+                   b"X11 private descriptors closed and authority path validated"):
+        if marker not in data:
+            raise AssertionError(f"Missing X11 startup check {marker.decode()}")
+    print(f"X11 {width}x{height} private display, descriptors and stale input OK", flush=True)
     if b"X11 stale geometry recovery OK" not in data:
         raise AssertionError("Desktop did not recover from a vanished X11 window")
     print(f"X11 {width}x{height} stale geometry recovery OK", flush=True)
@@ -101,6 +112,26 @@ def run_input(vm, width, height, *, absolute=False):
              ((0, 0), (-3, 0), (3, 0), (0, -3), (0, 3))) and
          pixel(f, x + 1, y + 2, width) == 0x22688f and
          pixel(f, x - 3, y - 3, width) == 0x22688f)
+
+    # Keep a physical modifier down until the isolated test client has
+    # already observed its release. The intervening menu key belongs to YDE.
+    def shift(down):
+        vm.qmp("input-send-event", events=[{"type": "key", "data": {
+            "down": down, "key": {"type": "qcode", "data": "shift"}}}])
+
+    shift(True)
+    try:
+        wait("held modifier", lambda f: b"X11 isolated modifier held" in data)
+        key(vm, "f3")
+        wait("release on focus loss", lambda f:
+             b"X11 isolated modifier released on focus loss" in data and
+             selected(f, 0, width, height))
+        key(vm, "down")
+        wait("menu owns keyboard", lambda f: selected(f, 1, width, height))
+    finally:
+        shift(False)
+    key(vm, "f3")
+    wait("focus restored", lambda f: pixel(f, x, y, width) == 0x37e1a3)
     key(vm, "q")
     wait("key release and repaint", lambda f: b"X11 key press and release OK" in data and
          pixel(f, x - 10, y, width) == 0x269151 and
@@ -125,6 +156,8 @@ def run_input(vm, width, height, *, absolute=False):
     key(vm, "f4", "alt")
     wait("normal close", lambda f: b"native exit /usr/bin/xclock status=0" in data and
          pixel(f, x - 10, y, width) != 0x269151, 40)
+    if b"X11 private authority removed" not in data:
+        raise AssertionError("Private Xauthority survived normal close")
     if b"X11 close delivered to focused modal only" not in data:
         raise AssertionError("Missing or misdirected WM_DELETE_WINDOW")
     if shared and b"X11 wire frame ready" in data:

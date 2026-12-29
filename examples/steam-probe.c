@@ -22,6 +22,7 @@
 #include "steam_status.h"
 #include "../desktop.h"
 #include "session_bus.h"
+#include "x_authority.h"
 
 #define HOST "repo.steampowered.com"
 #define LIMIT (64u << 20)
@@ -181,7 +182,7 @@ static struct bytes member(struct bytes input, const char *name)
     return out;
 }
 
-#define USERHOME DESKTOP_HOME
+#define USERHOME STEAM_HOME
 #define ROOT USERHOME "/.local/share/Steam"
 #define CLIENT32 "ubuntu12_32/steam"
 #define CLIENT64 "steamrt64/steam"
@@ -285,6 +286,8 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
 {
     struct desktop_account account;
     CHECK(!desktop_account_read(&account));
+    char auth_env[X_AUTH_ENV_SIZE];
+    CHECK(!x_authority_environment(auth_env));
     char *args[] = {program, NULL};
     /* desktopuser dropped inherited credentials and descriptors. Keep root's
      * session environment out of the child, including loader overrides. */
@@ -293,7 +296,7 @@ static int launch(char *program, int amd64, int bootstrap, char *bus_env)
          * already exports /tmp, so spelling TMPDIR with its backing path
          * would ask Bubblewrap to bind the same directory inside itself. */
         "PATH=/usr/lib/usherb-runtime/bin:/usr/bin:/bin", "SHELL=/bin/bash", "HOME=" USERHOME, "TMPDIR=/tmp",
-        account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0",
+        account.user, account.logname, "LANG=en_US.UTF-8", "DISPLAY=:0", auth_env,
         /* The guest has Compose tables but no external input-method server. */
         "XMODIFIERS=@im=local",
         /* Both UTF-8 locales already ship on Desktop. Use the supported
@@ -390,13 +393,17 @@ int main(int argc, char **argv)
     int handoff = desktop_prepare_launch();
     CHECK(handoff >= 0);
     if (handoff) {
-        execl("/usr/bin/desktopuser", "desktopuser", "/usr/bin/steam-probe",
-              run ? "--run" : "--check", NULL);
+        if (run)
+            execl("/usr/bin/xsession", "xsession", "--steam", NULL);
+        else
+            execl("/usr/bin/desktopuser", "desktopuser", "--steam", "/usr/bin/steam-probe",
+                  "--check", NULL);
         perror("desktopuser");
         return 1;
     }
     CHECK(getuid() == DESKTOP_UID && geteuid() == DESKTOP_UID &&
           getgid() == DESKTOP_UID && getegid() == DESKTOP_UID);
+    CHECK(syscall(USHERB_IS_STEAM) == 1);
     umask(0077);
     char path[1024], digest[65], elf_digest[65];
     size_t size, elf_size;

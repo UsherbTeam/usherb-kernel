@@ -27,7 +27,7 @@ import steam_client as steam
 
 def emit(stream, kind, path, length=0):
     name = path.encode("utf-8")
-    if len(name) + len("/home/guest/.local/share/Steam/") >= 512:
+    if len(name) + len("/home/steam/.local/share/Steam/") >= 512:
         raise ValueError("Guest path too long")
     stream.write(struct.pack("<III", kind, len(name), length))
     stream.write(name)
@@ -146,10 +146,10 @@ def test(session, runtime_abi):
     disk = prepare_disk({"steamrt64/steam-test.so": obj})
     with session(disk) as vm:
         try:
-            result = vm.run("desktopuser /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-probe"
+            result = vm.run("desktopuser --steam /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-probe"
                             "; echo SRT-STATUS=$?", "SRT-STATUS=0", timeout=250)
             if not all(s in result.splitlines() for s in (
-                    "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
+                    "X11 anonymous setup refused", "X11 pathname peer verified", "SteamRT 3c X11 draw and readback OK",
                     "SteamRT sh, bash and dirname OK", "SteamRT aliases readable",
                     "SteamRT X11 input context OK",
                     "SteamRT libdbus unique name and Peer.Ping OK",
@@ -213,7 +213,7 @@ def offline_client(session, runtime_abi, issue, read_logs):
     simulating the install database, updater flags or network. The full
     F3 run from an empty Home remains the only online UI check."""
     disk = prepare_disk(client_files())
-    cmd = "desktopuser /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-client"
+    cmd = "desktopuser --steam /usr/bin/desktopbus -- /usr/bin/xsession --steamrt-client"
     with session(disk) as vm:
         vm.process.stdin.write((cmd + "; echo CLIENT-STATUS=$?\n").encode())
         vm.process.stdin.flush()

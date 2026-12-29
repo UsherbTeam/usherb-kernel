@@ -10,6 +10,13 @@
 #define USHERB_PRIVATE_TMP  0x55534457
 /* Irreversibly start a local, unprivileged physical console session. */
 #define USHERB_ENTER_CONSOLE 0x55534459
+/* Same Linux UID, separate kernel security domain. Only the local
+   console or root can make a one-way transition. Restricted programs
+   cannot elect themselves members or reopen the physical console. */
+#define USHERB_ENTER_STEAM        0x5553445a
+#define USHERB_ENTER_STEAM_WINDOW 0x5553445b
+#define USHERB_IS_STEAM           0x5553445c
+#define USHERB_STEAMRT_INSTALLED  0x5553445d
 #define USHERB_WINDOW_BYTES (12 + 800 * 600 * 4)
 /* The X bridge adds one fixed-size cursor sprite after the normal frame.
    The original handoff stays byte-identical for Wayland and SVGA. */
@@ -17,6 +24,13 @@
 #define DESKTOP_UID 1000
 #define DESKTOP_HOME "/home/guest"
 #define DESKTOP_TMP "/tmp/guest"
+#define STEAM_IPC_OWNER 65536 /* Not a Linux ID. Internal object key. */
+#define STEAM_HOME "/home/steam"
+#define STEAM_TMP "/tmp/steam"
+#define STEAM_RUN_STORE STEAM_TMP "/.xdg-runtime"
+#define STEAM_PROFILE_ROOT STEAM_HOME "/.local/share/Steam"
+#define STEAM_PROFILE_TOOL STEAM_PROFILE_ROOT "/steamrt64/pv-runtime/steam-runtime-steamrt/" \
+                           "pressure-vessel/libexec/steam-runtime-tools-0/srt-client-container"
 #define DESKTOP_RUN "/run/user/1000"
 #define DESKTOP_RUN_STORE DESKTOP_TMP "/.xdg-runtime"
 #endif

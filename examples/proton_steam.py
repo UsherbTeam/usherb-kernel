@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Guest-only Steam compatibility tool for the packaged x86-64 PE programs."""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+UID = 1000
+HOME = Path("/home/steam")
+TMP = Path("/tmp/steam")
+CLIENT = HOME / ".local/share/Steam"
+COMMON = CLIENT / "steamapps/common"
+COMPAT = CLIENT / "steamapps/compatdata"
+TOOL = Path("/usr/lib/usherb/steam-pe64")
+VALVE = Path("/usr/lib/usherb/proton11")
+WINDOWS = Path("/usr/lib/wine/x86_64-windows")
+SERVER = VALVE / "files/bin/wineserver"
+UNIX_DEVICE = "\\\\?\\unix"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def owned_dir(path, *, create=False):
+    """Refuse foreign directories and symlink components, including dangling ones."""
+    relative = path.relative_to(HOME)
+    require(".." not in relative.parts, "Invalid Steam directory")
+    current = HOME
+    for part in relative.parts:
+        current /= part
+        if create:
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+        info = current.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o022,
+                "Unsafe Steam directory")
+    return current
+
+
+def steam_path(raw):
+    """Accept the two client aliases only when they still refer to this profile."""
+    path = Path(raw)
+    require(path.is_absolute() and ".." not in path.parts, "Expected an absolute Steam path")
+    for alias in (HOME / ".steam/root", HOME / ".steam/steam"):
+        if path.is_relative_to(alias):
+            require(alias.samefile(CLIENT), "Unexpected Steam client alias")
+            return CLIENT / path.relative_to(alias)
+    return path
+
+
+def read_regular(path, limit):
+    # A FIFO substituted after a directory check must not block open().
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, "Invalid input file")
+        data = stream.read(limit + 1)
+        require(len(data) == info.st_size, "Input changed during read")
+        return data
+
+
+def install():
+    root = owned_dir(CLIENT / "compatibilitytools.d", create=True)
+    descriptor = root / "usherb-pe64.vdf"
+    expected = (TOOL / "compatibilitytool.vdf").read_bytes()
+    try:
+        fd = os.open(descriptor, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        pass  # An existing install must be identical. Never overwrite another descriptor.
+    else:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(expected)
+    actual = read_regular(descriptor, len(expected))
+    require(actual == expected, "Existing Steam tool descriptor differs from the system copy")
+    directory = re.search(rb'"install_path"\s+"([^"]+)"', actual)
+    require(directory and directory[1] == bytes(TOOL), "Unexpected compatibility tool directory")
+    manifest = (TOOL / "toolmanifest.vdf").read_bytes()
+    command = re.search(rb'"commandline"\s+"([^"]+)"', manifest)
+    require(command and command[1] == b"/proton %verb%", "Unexpected tool command line")
+    entry = Path(os.fsdecode(directory[1]) + os.fsdecode(command[1].split()[0]))
+    require(os.access(entry, os.X_OK), "Missing executable compatibility tool")
+    return entry
+
+
+def verified_program(path):
+    """Never use a mutable executable or its containing directory as a DLL search path."""
+    if path.parent != WINDOWS:
+        require(path.is_relative_to(COMMON), "Expected an executable in the Steam library")
+        owned_dir(path.parent)
+    require(path.suffix.lower() == ".exe", "Expected a PE executable")
+    approved = {}
+    for line in (TOOL / "approved-pe64").read_text(encoding="ascii").splitlines():
+        digest, size, name = line.split()
+        approved[(int(size), digest)] = WINDOWS / name
+    data = read_regular(path, max(size for size, _ in approved))
+    match = approved.get((len(data), hashlib.sha256(data).hexdigest()))
+    require(match is not None, "Unsupported PE64. Only the exact bundled programs can run.")
+    # Return the system path even for a byte-for-byte match in Home.
+    # A rename after verification must not change any executable input.
+    return match
+
+
+def compat_path():
+    root = steam_path(os.environ.get("STEAM_COMPAT_CLIENT_INSTALL_PATH", ""))
+    require(root == CLIENT, "Unexpected Steam client directory")
+    data = steam_path(os.environ.get("STEAM_COMPAT_DATA_PATH", ""))
+    require(data.parent == COMPAT and re.fullmatch(r"[0-9]{1,20}", data.name),
+            "Expected this library's numeric compatdata directory")
+    app = os.environ.get("SteamAppId", "")
+    require(app in ("", "0", data.name), "SteamAppId and compatdata disagree")
+    return data / "usherb-pe64"
+
+
+def nt_path(path):
+    return UNIX_DEVICE + os.fspath(path).replace("/", "\\")
+
+
+@contextmanager
+def session_lock(directory, wait):
+    # filelock.py opens existing lock files with O_TRUNC. This is a guest-
+    # writable directory, so take a non-truncating, no-follow lock instead.
+    fd = os.open(directory / "pfx.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
+                 os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b", buffering=0):
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
+                and not info.st_mode & 0o077, "Unsafe prefix lock")
+        deadline = time.monotonic() + (180 if wait else 0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline, "Steam compatibility session is busy")
+                time.sleep(0.1)
+        yield
+
+
+def wait_server(prefix):
+    subprocess.run([SERVER, "-w"], check=True, timeout=30)
+    # Wine's -w command exits zero even on a failed F_SETLKW. Confirm
+    # socket teardown independently before removing anything.
+    info = prefix.lstat()
+    path = TMP / f".wine-{UID}/server-{info.st_dev:x}-{info.st_ino:x}/socket"
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            if not os.path.lexists(path):
+                return
+        require(time.monotonic() < deadline, "Wine server busy, retaining prefix")
+        time.sleep(0.02)
+
+
+def retire(prefix):
+    """Clean up only our own known files after the Wine server has stopped."""
+    # Do not recurse into dosdevices or follow a replaced directory.
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    root = os.open(prefix, flags)
+    try:
+        try:
+            devices = os.open("dosdevices", flags, dir_fd=root)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                for link in ("c:", "z:"):
+                    try:
+                        os.unlink(link, dir_fd=devices)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                os.close(devices)
+            os.rmdir("dosdevices", dir_fd=root)
+        for name in ("system.reg", "user.reg", "userdef.reg"):
+            try:
+                os.unlink(name, dir_fd=root)
+            except FileNotFoundError:
+                pass
+        drive = os.open("drive_c", flags, dir_fd=root)
+        try:
+            windows = os.open("windows", flags, dir_fd=drive)
+            try:
+                os.rmdir("system32", dir_fd=windows)
+            finally:
+                os.close(windows)
+            os.rmdir("windows", dir_fd=drive)
+        finally:
+            os.close(drive)
+        os.rmdir("drive_c", dir_fd=root)
+    finally:
+        os.close(root)
+    prefix.rmdir()
+
+
+def launch(verb, path, args):
+    program = verified_program(path)
+    directory = owned_dir(compat_path(), create=True)
+    require(not directory.lstat().st_mode & 0o077, "Private compatdata required")
+    wait = verb == "waitforexitandrun"
+    with session_lock(directory, wait):
+        # A previous crash may have left untrusted Wine registry or startup
+        # files. Never adopt or delete a pre-existing prefix.
+        prefix = directory / "pfx"
+        prefix.mkdir(mode=0o700)
+        template = VALVE / "files/share/default_pfx"
+        for name in ("drive_c", "drive_c/windows", "drive_c/windows/system32"):
+            require((template / name).is_dir(), "Incomplete PE64 template")
+            (prefix / name).mkdir(mode=0o700)
+        os.chdir(prefix / "drive_c")
+        # No inherited caches, media pruning, appcache mirroring, global
+        # Wine session, user settings or alternate DLL search directories.
+        app = os.environ.get("SteamAppId")
+        os.environ.clear()
+        os.environ.update(HOME=str(HOME), PATH="/usr/bin:/bin", TMPDIR=str(TMP),
+                          LC_ALL="en_US.UTF-8", HOST_LC_ALL="en_US.UTF-8",
+                          STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
+                          STEAM_COMPAT_DATA_PATH=str(directory), WINEPREFIX=str(prefix))
+        if app:
+            os.environ["SteamAppId"] = app
+        if wait:
+            wait_server(prefix)
+
+        # Execute the pinned, unmodified Valve __main__. Its normal
+        # Session.run needs steam.exe and wine-preloader. runinprefix
+        # uses the real Wine loader directly with this prepared prefix.
+        sys.path.insert(0, str(VALVE))
+        sys.argv = [str(VALVE / "proton"), "runinprefix", nt_path(program), *args]
+        try:
+            runpy.run_path(sys.argv[0], run_name="__main__")
+        except SystemExit as result:
+            code = result.code
+        else:
+            raise RuntimeError("Valve launcher did not return an exit status")
+        finally:
+            os.chdir(directory)
+            wait_server(prefix)
+            retire(prefix)
+        require(isinstance(code, int), "Invalid Valve launcher status")
+        return code if code >= 0 else 128 - code
+
+
+def check():
+    """Exercise the command from the installed descriptor in an offline guest."""
+    entry = install()
+    # Zero is reserved for this local check. Do not invent a Steam product,
+    # write an appmanifest or consult an account's library or login data.
+    env = dict(os.environ, STEAM_COMPAT_CLIENT_INSTALL_PATH=str(CLIENT),
+               STEAM_COMPAT_DATA_PATH=str(COMPAT / "0"))
+    env.pop("SteamAppId", None)
+
+    def invoke(verb, target, *arguments, data=b""):
+        return subprocess.run([entry, verb, target, *arguments], input=data,
+                              stdout=subprocess.PIPE, env=env, timeout=100)
+
+    owned_dir(COMMON, create=True)
+    with tempfile.TemporaryDirectory(prefix="Usherb PE64 ", dir=COMMON) as work:
+        source = (WINDOWS / "argv.exe").read_bytes()
+        sample = Path(work) / "With spaces.exe"
+        with sample.open("xb") as f:
+            f.write(source)
+        altered = Path(work) / "Changed.exe"
+        with altered.open("xb") as f:
+            f.write(source[:-1] + bytes([source[-1] ^ 1]))
+        rejected = invoke("run", altered)
+        require(rejected.returncode == 126 and not rejected.stdout, "Changed PE was not rejected")
+        nt = invoke("getcompatpath", sample)
+        require(not nt.returncode and nt.stdout == os.fsencode(nt_path(sample)) + b"\n",
+                "Unix to NT path conversion failed")
+        unix = invoke("getnativepath", nt_path(sample))
+        require(not unix.returncode and unix.stdout == bytes(sample) + b"\n",
+                "NT to Unix path conversion failed")
+        # A DLL beside the writable input must not supply the C runtime.
+        with (Path(work) / "msvcrt.dll").open("xb") as f:
+            f.write(b"invalid")
+        result = invoke("run", sample, "two words", "", "$HOME; $(exit 9)", 'say"hi', "Маяк")
+        require(result.returncode == 78 and result.stdout == b"Wine MSVCRT Unicode argv OK\r\n",
+                f"MinGW argument check failed, status {result.returncode}")
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.flush()
+    result = invoke("waitforexitandrun", WINDOWS / "beacon.exe", data=b"LSRRS")
+    require(result.returncode == 74 and result.stdout.count(b"Move > ") == 5
+            and result.stdout.count(b"Beacon collected!") == 3
+            and result.stdout.endswith(b"BEACON RUN WIN 3/3\r\n"),
+            f"Beacon Run did not complete, status {result.returncode}")
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.flush()
+    require(not os.path.lexists(COMPAT / "0/usherb-pe64/pfx"), "Test prefix still present")
+    print("Usherb Steam tool PE64 OK")
+
+
+def main(argv):
+    require(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == UID and
+            os.environ.get("HOME") == str(HOME) and os.environ.get("TMPDIR") == str(TMP)
+            and TMP.samefile("/tmp"), "Use the private Steam desktop session")
+    os.umask(0o077)
+    if argv == ["--install"]:
+        install()
+        print("Usherb PE64 descriptor installed. Restart Steam to rescan custom tools.")
+        return 0
+    if argv == ["--steam"]:
+        check()
+        return 0
+    require(len(argv) >= 2, "Expected a Steam verb and program path")
+    verb, target, *args = argv
+    if verb in ("getcompatpath", "getnativepath"):
+        require(not args and not any(c in target for c in "\r\n"), "Expected one path")
+        if verb == "getnativepath":
+            require(target.startswith(UNIX_DEVICE + "\\"), "Expected a Wine Unix device path")
+            target = target[len(UNIX_DEVICE):].replace("\\", "/")
+        require("\\" not in target, "Invalid Unix path")
+        path = steam_path(target)
+        require(path.is_relative_to(CLIENT) or path.is_relative_to(WINDOWS),
+                "Path is outside this tool's library")
+        print(nt_path(path) if verb == "getcompatpath" else path)
+        return 0
+    require(verb in ("run", "waitforexitandrun"), "Unsupported Steam compatibility verb")
+    return launch(verb, steam_path(target), args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Usherb PE64: {error}", file=sys.stderr)
+        sys.exit(126)

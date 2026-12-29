@@ -91,6 +91,7 @@ def test(session, machine):
         prompt = b"tester@usherb:~$ "
         for cmd, expected in (
                 (b"id -u", "1000"),
+                (b"desktopuser --profile-test", "Steam profile isolation OK"),
                 (b"net status", "Network offline"),
                 (b"netstatus", "Network offline"),
                 (b"net get example.com", "net get requires root. Use webcheck to test HTTPS."),

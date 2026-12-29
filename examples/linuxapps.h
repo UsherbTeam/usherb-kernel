@@ -68,7 +68,7 @@ static int linux_installed(int i)
     if (i == NATIVE_SHIFT_RT) {
         /* Only the entry point is in Home. The game itself must always
            come from the read-only Desktop disk. */
-        return !access(STEAMRT_CLIENT_CONTAINER, X_OK) && !access("/usr/bin/shift-lane", X_OK);
+        return syscall(USHERB_STEAMRT_INSTALLED) == 1 && !access("/usr/bin/shift-lane", X_OK);
     }
     char binary[80];
     snprintf(binary, sizeof binary, "/usr/bin/%.*s", LINUX_NAME, linux_names[i]);

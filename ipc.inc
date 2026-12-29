@@ -859,7 +859,7 @@ _Static_assert(HOME_SNAPSHOT_MAX <= SHM_BYTES, "Home executable snapshot fits th
 int vfs_installed32(const char *path)
 {
     if (process_uid() != DESKTOP_UID || !runtime_has_nx() ||
-        !beneath(path, DESKTOP_HOME) || !desktop_tree(path)) return 0;
+        !beneath(path, profile_home()) || !desktop_tree(path)) return 0;
     int id = home_ino(path);
     return id > 0 && !home_is_link(id) && (home_mode(id) & 06100u) == 0100u;
 }
@@ -1051,7 +1051,7 @@ static void list_sockets(const char *dir, void (*emit)(const char *, int))
     size_t n = strlen(dir);
     for (unsigned i = 0; i < NSOCK; ++i) {
         const char *path = ipc->bindings[i].path;
-        if (ipc->bindings[i].uid != process_uid()) continue;
+        if (ipc->bindings[i].uid != process_ipc_owner()) continue;
         if (!*path || strncmp(path, dir, n)) continue;
         if (n > 1 && path[n] != '/') continue;
         const char *name = path + n + (n > 1);
@@ -1221,7 +1221,7 @@ static struct binding *socket_binding(const struct unix_key *key, const char *ba
     for (unsigned i = 0; i < NSOCK; ++i) {
         struct binding *b = &ipc->bindings[i];
         if (b->abstract_len == key->len && b->owner && b->owner->netns == netns &&
-            b->uid == process_uid() &&
+            b->uid == process_ipc_owner() &&
             !memcmp(b->path, key->path, key->len)) return b;
     }
     return NULL;
@@ -1251,7 +1251,7 @@ static int socket_bind(struct endpoint *s, unsigned long addr, unsigned len)
         }
         s->name = key;
         b->owner = s;
-        b->uid = process_uid();
+        b->uid = process_ipc_owner();
 #ifdef NATIVE_DESKTOP
         if (*path) notify_created(path, 0);
 #endif
@@ -1279,7 +1279,7 @@ static int socket_connect(struct file *f, unsigned long addr, unsigned len)
     struct binding *b = socket_binding(&key, backing, s->netns);
     if (!b) return *key.path ? -ENOENT : -ECONNREFUSED;
     /* Sharing an AF_UNIX connection also permits SCM_RIGHTS. */
-    if (b->uid != process_uid()) return -EACCES;
+    if (b->uid != process_ipc_owner()) return -EACCES;
     struct endpoint *listener = b->owner;
     if (!listener || listener->state != LISTENER) return -ECONNREFUSED;
     if (listener->waiting >= listener->backlog) return would_block(f, 0);

@@ -278,33 +278,38 @@ static int exec_test(void)
     return 0;
 }
 
+#include "profile.inc"
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--profile-test")) return profile_test();
     if (argc == 2 && !strcmp(argv[1], "--verify")) return verify();
     int test = argc == 2 && !strcmp(argv[1], "--test");
     int exec = argc == 2 && !strcmp(argv[1], "--exec-test");
     int lib32 = argc > 1 && !strcmp(argv[1], "--lib32");
-    int first = 1 + lib32;
+    int steam = argc > 1 && !strcmp(argv[1], "--steam");
+    int first = 1 + lib32 + steam;
     if (!test && !exec && (argc <= first || argv[first][0] != '/')) {
-        fputs("usage: desktopuser --test | --exec-test | [--lib32] /path/to/program [args ...]\n", stderr);
+        fputs("usage: desktopuser --test | --exec-test | --profile-test | [--lib32 | --steam] /path/to/program [args ...]\n", stderr);
         return 2;
     }
     if (exec) CHECK(!root_negative());
     if (test) CHECK(dup2(2, 63) == 63);
-    if (syscall(USHERB_ENTER_DESKTOP) != 0) {
+    if (syscall(steam ? USHERB_ENTER_STEAM : USHERB_ENTER_DESKTOP) != 0) {
         if (errno == EEXIST)
-            fputs("desktopuser: existing unowned /home/guest or /tmp/guest; refusing to adopt it\n",
+            fputs("desktopuser: existing unowned profile directory, refusing to adopt it\n",
                   stderr);
         else perror("desktopuser: cannot enter desktop session");
         return 1;
     }
-    CHECK(identity());
+    CHECK(identity() && syscall(USHERB_IS_STEAM) == steam);
     if (exec) return exec_test();
     /* Never forward root's environment, Wayland descriptors or X11 settings. */
     struct desktop_account account;
     CHECK(!desktop_account_read(&account));
-    char *env[] = { "HOME=" DESKTOP_HOME, account.user, account.logname,
-                    "TMPDIR=" DESKTOP_TMP, "XDG_RUNTIME_DIR=" DESKTOP_TMP,
+    char *env[] = { steam ? "HOME=" STEAM_HOME : "HOME=" DESKTOP_HOME, account.user, account.logname,
+                    steam ? "TMPDIR=" STEAM_TMP : "TMPDIR=" DESKTOP_TMP,
+                    steam ? "XDG_RUNTIME_DIR=" STEAM_TMP : "XDG_RUNTIME_DIR=" DESKTOP_TMP,
                     "PATH=/usr/bin:/bin", "SHELL=/bin/bash", "LANG=C",
                     lib32 ? "LD_LIBRARY_PATH=/lib32" : NULL, NULL };
     char *self[] = {"/usr/bin/desktopuser", "--verify", NULL};

@@ -7,6 +7,8 @@ make -j3 NATIVE_DESKTOP=1 NATIVE_DIAGNOSTICS="${NATIVE_DIAGNOSTICS:-0}" \
 readelf -Wl build/usherb.elf
 sha256sum build/usherb.elf
 python3 tests/steam_pins.py
+gcc -std=gnu11 -O2 -Wall -Wextra tests/x_focus.c -o build/x-focus-test
+./build/x-focus-test
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/usherb-login.c -o build/usherb-login -lcrypt
 gcc -O2 -Wall -Wextra -fno-pie -no-pie examples/desktopbus.c -o build/desktopbus
 gcc -O2 -Wall -Wextra -fno-pie -no-pie tests/svga_guest.c -o build/svga-guest

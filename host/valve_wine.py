@@ -21,16 +21,21 @@ def add_runtime(volume, root):
             raise ValueError(f"Inconsistent Wine build output for {name}")
         return data
 
-    for name in ("wine", "ntdll.so", "winepetest", "wineservertest", "wineserver"):
+    for name in ("wine", "ntdll.so", "winepetest", "wineservertest", "wineserver", "steamproton"):
         unix = name in ("wine", "ntdll.so")
         dest = "/usr/lib/wine/x86_64-unix/" if unix else "/usr/bin/"
-        data = add(name, dest + name)
+        if name == "steamproton":
+            target = "/usr/lib/usherb/steam-pe64/proton"
+        else:
+            target = dest + name
+        data = add(name, target)
         if not data.startswith(b"\x7fELF\x02\x01") or data[18:20] != b">\x00":
             raise ValueError(f"Expected x86-64 Unix component {name}")
         if name not in ("wineserver", "wineservertest"):
             volume.dependencies(root / name)
 
-    for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "apisetschema.dll", "hello.exe", "beacon.exe"):
+    for name in ("ntdll.dll", "kernelbase.dll", "kernel32.dll", "apisetschema.dll", "msvcrt.dll",
+                 "hello.exe", "beacon.exe", "argv.exe"):
         # A fresh prefix has no wineboot-populated C:\\windows\\system32.
         # Wine searches the application's directory first, so keep our
         # test PE alongside its actual Valve-built dependencies.

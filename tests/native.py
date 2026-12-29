@@ -664,7 +664,7 @@ def steam_disk_logs(disk, cm=None):
         # Discover missing resources in the installer's own tree. Use only
         # exact filenames, report size (never file contents) and batch the
         # guest queries to stay below the interactive command line limit.
-        prefix = "/home/guest/.local/share/Steam/"
+        prefix = "/home/steam/.local/share/Steam/"
         paths = ("package/steam_client_steamrt64.installed", "package/steam_client_steamrt64.manifest",
                  "ubuntu12_32/vulkandriverquery", "ubuntu12_64/vulkandriverquery",
                  "steamrt64/steam", "steamrt64/steamsysinfo", "steamrt64/steamwebhelper.sh",
@@ -678,7 +678,7 @@ def steam_disk_logs(disk, cm=None):
         for start in range(0, len(paths), 3):
             batch = paths[start:start + 3]
             with redirect_stdout(io.StringIO()):
-                command = "desktopuser /usr/bin/stat -Lc 'probe %n %s' " + " ".join(
+                command = "desktopuser --steam /usr/bin/stat -Lc 'probe %n %s' " + " ".join(
                     prefix + path for path in batch)
                 vm.process.stdin.write((command + "\n").encode("ascii"))
                 vm.process.stdin.flush()
@@ -693,11 +693,11 @@ def steam_disk_logs(disk, cm=None):
                      "steamui_system.txt", "steamui_html.txt", "connection_log.txt", "browser_log.txt",
                      "steamui_login.txt", "steamui_log.txt", "webhelper_js.txt", "steamui.txt", "transport_client.txt",
                      "transport_steamui.txt"):
-            path = "/home/guest/.local/share/Steam/logs/" + name
+            path = "/home/steam/.local/share/Steam/logs/" + name
             # This disposable VM never accepts input from a real Steam user.
             # Only print a few startup diagnostics, never the entire logs.
             with redirect_stdout(io.StringIO()):
-                command = f"desktopuser /usr/bin/tail -c 65536 {path}\n"
+                command = f"desktopuser --steam /usr/bin/tail -c 65536 {path}\n"
                 vm.process.stdin.write(command.encode("ascii"))
                 vm.process.stdin.flush()
                 out = vm.expect(timeout=60, sensitive=True)
@@ -924,14 +924,15 @@ def observe_steam(vm, download=False, reuse=False, reconnect=False, observed=Non
                 print("Steam stage", line.decode())
             elif line.startswith(b"User fault vector"):
                 print("Steam guest fault", shutdown_faults(line))
-            elif line in (b"X11 local peer verified", b"X11 pathname peer verified",
+            elif line in (b"X11 anonymous setup refused", b"X11 local peer verified", b"X11 pathname peer verified",
                           b"X11 server and pixel readback OK"):
                 print("Steam stage", line.decode())
             elif m := re.match(rb"^ +Major opcode of failed request: +([0-9]{1,3})\b", line):
                 print("Steam stage X11 failed request opcode", int(m[1]))
             elif msg := steam_issue(line.decode("ascii", "replace")):
                 print("Steam stage", msg)
-        if (b"X11 local peer verified" not in log or b"X11 pathname peer verified" not in log or
+        if (b"X11 anonymous setup refused" not in log or
+                b"X11 local peer verified" not in log or b"X11 pathname peer verified" not in log or
                 b"X11 server and pixel readback OK" not in log):
             raise AssertionError("Steam requires an authenticated local X11 display on both boots")
     # Only the probe fetches the installer. The updater itself always checks
@@ -1696,6 +1697,12 @@ if __name__ == "__main__":
                              "Valve Wine PE game OK", timeout=140)
                 if "game-rc=0" not in out.splitlines():
                     raise AssertionError("Wine did not finish PE game teardown")
+            with session() as vm:
+                out = vm.run("desktopuser --steam /usr/bin/proton-check --steam; echo compat-rc=$?",
+                             "Usherb Steam tool PE64 OK", timeout=210)
+                for marker in ("Wine MSVCRT Unicode argv OK", "BEACON RUN WIN 3/3", "compat-rc=0"):
+                    if marker not in out.splitlines():
+                        raise AssertionError(f"Missing compatibility tool result {marker}")
             for option, marker in (("--play", "valve-game-ok"), ("--proton", "proton-game-ok")):
                 with session(as_user=True) as vm:
                     cmd = f"/usr/bin/winepetest {option}; echo play-rc=$?\n"
@@ -1803,6 +1810,7 @@ if __name__ == "__main__":
                        " /usr/bin/grep -x 0 /sys/devices/system/cpu/online", "0", timeout=80)
         elif sys.argv[1:] == ["namespaces"]:
             with session() as vm:
+                vm.run("desktopuser --profile-test", "Steam profile isolation OK", timeout=60)
                 vm.run("desktopuser /usr/bin/userns64", "guest userns 64 OK", timeout=70)
                 vm.run("desktopuser --lib32 /usr/bin/userns32", "guest userns 32 OK", timeout=70)
                 vm.run("desktopuser /usr/bin/unshare --user --map-root-user /usr/bin/userns64 --mapped",

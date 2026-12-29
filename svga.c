@@ -13,10 +13,13 @@ enum {
     CONFIG_DONE = 20, SYNC = 21, BUSY = 22, MEM_REGS = 30,
     EXTENDED_FIFO = 1 << 15, CMD_UPDATE = 1,
     Q_MIN = 0, Q_MAX = 1, Q_NEXT = 2, Q_STOP = 3, Q_CAPS = 4,
-    Q_RESERVED = 14, Q_BUSY = 290, CAP_RESERVE = 1 << 6,
+    Q_RESERVED = 14, SVGA_FIFO_GUEST_3D_HWVERSION = 288, Q_BUSY = 290,
+    CAP_RESERVE = 1 << 6,
     PAGE = 4096, WINDOW = 2 << 20, MIN_RING = 10 << 10
 };
 #define ID_2 0x90000002u
+#define SVGA_CAP_3D 0x00004000
+#define SVGA3D_HWVERSION_WS8_B1 0x00020001
 
 _Static_assert(FB_STRIDE == FB_WIDTH * 4 && FB_BYTES <= WINDOW, "SVGA layout");
 
@@ -168,10 +171,13 @@ static int sync_fifo(void) {
     return 0;
 }
 
+static void release_3d(void);
+
 void svga_leave(void) {
     if (!queue) return;
-    if (pending) sync_fifo();  /* bounded drain before giving VGA back */
-    pending = running = 0;
+    if (pending && sync_fifo()) pending = 0;
+    release_3d();  /* retire kernel shaders before disabling this FIFO */
+    pending = running = reserve = 0;
     set(CONFIG_DONE, 0);
     set(ENABLE, 0);
     queue = NULL;
@@ -206,6 +212,11 @@ int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height) {
     if (extended) {
         queue[Q_RESERVED] = 0;
         queue[Q_BUSY] = 0;
+        /* VMware SVGA Device Interface, FIFO initialization. The host
+           samples the guest protocol at CONFIG_DONE, before any draw or
+           capability query. This advertises only our own supported version. */
+        if (first > 4 * SVGA_FIFO_GUEST_3D_HWVERSION && (reg(CAPS) & SVGA_CAP_3D))
+            queue[SVGA_FIFO_GUEST_3D_HWVERSION] = SVGA3D_HWVERSION_WS8_B1;
     }
     __asm__ volatile ("mfence" ::: "memory");
     set(WIDTH, width);
@@ -228,7 +239,10 @@ int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height) {
    batch. Publish an entire reserved batch with one NEXT_CMD change. */
 static void publish(const uint32_t *words, unsigned count) {
     __asm__ volatile ("sfence" ::: "memory");
-    if (reserve) queue[Q_RESERVED] = count * 4;
+    if (reserve) {
+        queue[Q_RESERVED] = count * 4;
+        __asm__ volatile ("sfence" ::: "memory");
+    }
     for (unsigned i = 0; i < count; ++i) {
         queue[next / 4] = words[i];
         next += 4;
@@ -238,6 +252,7 @@ static void publish(const uint32_t *words, unsigned count) {
         if (!reserve) queue[Q_NEXT] = next;
     }
     if (reserve) {
+        __asm__ volatile ("sfence" ::: "memory");
         queue[Q_NEXT] = next;
         queue[Q_RESERVED] = 0;
     }

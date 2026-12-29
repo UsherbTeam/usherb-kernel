@@ -48,6 +48,7 @@ _Static_assert(sizeof(struct ipc_perm64) == 48 && sizeof(struct ipc_perm32) == 3
 
 static struct ipc_perm64 ipc_metadata(int id, int key, int uid, int mode)
 {
+    if (uid == STEAM_IPC_OWNER) uid = DESKTOP_UID;
     unsigned owner = process_map_id(uid, 0), group = process_map_id(uid, 1);
     return (struct ipc_perm64){ .key = key, .uid = owner, .gid = group,
         .cuid = owner, .cgid = group, .mode = mode, .sequence = (unsigned)id >> 10 };
@@ -73,7 +74,7 @@ static long segment_get(int key, unsigned long bytes, unsigned flags)
     int slot = -1;
     for (unsigned i = 0; i < SHM_COUNT; ++i) {
         struct shared_file *m = &ipc->shared[i];
-        if (key && segments[i].id && segments[i].key == key && segments[i].uid == process_uid()) {
+        if (key && segments[i].id && segments[i].key == key && segments[i].uid == process_ipc_owner()) {
             if ((flags & (IPC_NEW | IPC_ONLY)) == (IPC_NEW | IPC_ONLY)) return -EEXIST;
             return bytes > m->length ? -EINVAL : segments[i].id;
         }
@@ -88,7 +89,7 @@ static long segment_get(int key, unsigned long bytes, unsigned flags)
     int rc = shm_resize(&f, bytes);
     if (rc) { m->open = 0; return rc; }
     segments[slot] = (struct segment){ .id = ipc_id(slot), .key = key, .pid = process_id(),
-        .mode = flags & 0777, .uid = process_uid(), .changed = runtime_realtime_ms() / 1000 };
+        .mode = flags & 0777, .uid = process_ipc_owner(), .changed = runtime_realtime_ms() / 1000 };
     return segments[slot].id;
 }
 
@@ -97,7 +98,7 @@ static long segment_op(int nr, int id, unsigned long a, unsigned long b)
     int slot = id & 1023;
     if (!id || slot >= SHM_COUNT || segments[slot].id != id) return -EINVAL;
     struct segment *s = &segments[slot];
-    if (s->uid != process_uid()) return -EACCES;
+    if (s->uid != process_ipc_owner()) return -EACCES;
     struct shared_file *m = &ipc->shared[slot];
     if (nr == 30) { /* shmat. Use a private transient descriptor for map_shared. */
         if (a || (b & ~010000UL)) return -EINVAL;
@@ -159,7 +160,7 @@ static long sem_get(int key, int n, int flags)
     int empty = -1;
     for (int i = 0; i < SEM_SETS; ++i) {
         if (!ipc->sems[i].id) { if (empty < 0) empty = i; continue; }
-        if (!key || ipc->sems[i].key != key || ipc->sems[i].uid != process_uid()) continue;
+        if (!key || ipc->sems[i].key != key || ipc->sems[i].uid != process_ipc_owner()) continue;
         if ((flags & (IPC_NEW | IPC_ONLY)) == (IPC_NEW | IPC_ONLY)) return -EEXIST;
         return n > ipc->sems[i].count ? -EINVAL : ipc->sems[i].id;
     }
@@ -170,7 +171,7 @@ static long sem_get(int key, int n, int flags)
     memset(s, 0, sizeof *s);
     s->id = ipc_id(empty);
     s->key = key;
-    s->uid = process_uid();
+    s->uid = process_ipc_owner();
     s->count = n;
     s->mode = flags & 0777;
     s->changed = runtime_realtime_ms() / 1000;
@@ -209,7 +210,7 @@ static long sem_op(int nr, int id, unsigned long arg, unsigned long n, unsigned 
     if (!id || index >= SEM_SETS || ipc->sems[index].id != id)
         return retry ? -43 : -EINVAL; /* EIDRM for a waiter after IPC_RMID */
     struct sem_set *s = &ipc->sems[index];
-    if (s->uid != process_uid()) return -EACCES;
+    if (s->uid != process_ipc_owner()) return -EACCES;
     if (nr == 66) { /* semctl */
         n &= ~0x100UL; /* IPC_64 */
         if (!n) { s->id = 0; return 0; }

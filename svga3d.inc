@@ -58,9 +58,9 @@
  * FIFO, private offscreen VRAM, and kernel-constructed packets. */
 #include "fb3d.h"
 #include "runtime.h"
+#include "rtl8139.h"  /* monotonic net_millis() while interrupts are masked */
 #include "string.h"
 
-#define SVGA_CAP_3D 0x00004000
 #define SVGA_CAP_GBOBJECTS 0x08000000
 #define SVGA_REG_DEV_CAP 52
 #define SVGA_GMR_FRAMEBUFFER ((uint32_t)-2)
@@ -68,16 +68,15 @@
 #define SVGA_FIFO_3D_HWVERSION 7
 #define SVGA_FIFO_3D_HWVERSION_REVISED 17
 #define SVGA_FIFO_3D_CAPS 32
-#define SVGA_FIFO_GUEST_3D_HWVERSION 288
 #define SVGA3D_FIFO_CAPS_RECORD_DEVCAPS 0x100
 #define SVGA_FIFO_CAP_FENCE (1 << 0)
 #define SVGA_FIFO_CAP_3D_HWVERSION_REVISED (1 << 8)
-#define SVGA3D_HWVERSION_WS8_B1 0x00020001
 #define SVGA3D_DEVCAP_3D 0
 #define SVGA3D_DEVCAP_VERTEX_SHADER_VERSION 4
 #define SVGA3D_DEVCAP_FRAGMENT_SHADER_VERSION 6
 #define SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8 33
 #define SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8 44
+#define SVGA3D_DEVCAP_SURFACEFMT_Z_D24X8 45
 #define SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT 81
 #define SVGA3DFORMAT_OP_TEXTURE 0x01
 #define SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET 0x08
@@ -106,7 +105,7 @@ enum {
     SVGA_3D_CMD_DRAW_PRIMITIVES = 1063,
 
     SVGA3D_A8R8G8B8 = 2, SVGA3D_Z_D24S8 = 9, SVGA3D_BUFFER = 37,
-    SVGA3D_Z_D24S8_INT = 120,
+    SVGA3D_Z_D24S8_INT = 120, SVGA3D_Z_D24X8 = 38,
     SVGA3D_SURFACE_HINT_VERTEXBUFFER = 1 << 4,
     SVGA3D_SURFACE_HINT_TEXTURE = 1 << 5,
     SVGA3D_SURFACE_HINT_RENDERTARGET = 1 << 6,
@@ -130,6 +129,7 @@ enum {
 
 enum {
     CTX3D = 1, COLOR3D = 1, DEPTH3D = 2, VB3D = 3, VS3D = 1, PS3D = 2,
+    TEX_VS3D = 3, TEX_PS3D = 4, PLAIN_PAIR = 1, TEX_PAIR = 2,
     TEXTURE3D = 4, PROBE3D = 5, TEX_VERTEX_BYTES = 28,
     TEXTURE_OFFSET = FB_WINDOW - FB3D_TEX_BYTES,
     PROBE_OFFSET = TEXTURE_OFFSET - PAGE,
@@ -147,8 +147,13 @@ _Static_assert(((FB_MAX_BYTES + PAGE - 1) & ~(PAGE - 1u)) <= VERTEX_OFFSET &&
                PIXEL_OFFSET + MAX_WORDS * 4 <= PROBE_OFFSET, "3D VRAM layout");
 
 struct formats3d {
-    uint32_t vs, ps, color, depth, depth_int;
+    uint32_t vs, ps, color, depth, depth_int, depth_x8;
 };
+
+static int supports_depth(uint32_t value)
+{
+    return value != UINT32_MAX && (value & SVGA3DFORMAT_OP_ZSTENCIL);
+}
 
 /* On pre-GBOBJECTS devices capabilities are variable-length FIFO records
  * in dwords. Check the entire record before accessing a pair. Register 16
@@ -173,6 +178,7 @@ static int legacy_3d_enabled(struct formats3d *fmt)
                 case SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8: fmt->color = value; break;
                 case SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8: fmt->depth = value; break;
                 case SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT: fmt->depth_int = value; break;
+                case SVGA3D_DEVCAP_SURFACEFMT_Z_D24X8: fmt->depth_x8 = value; break;
                 }
             }
             return enabled;
@@ -204,7 +210,7 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured,
     info->reason = FB3D_NO_3D;
     if (!(frame->caps & SVGA_CAP_3D)) return -95;
     info->reason = FB3D_NO_RESERVE;
-    if (!reserve) return -95;
+    if (!reserve || !(frame->fifo_caps & CAP_RESERVE)) return -95;
     info->reason = FB3D_NO_FENCE;
     if (!(frame->fifo_caps & SVGA_FIFO_CAP_FENCE)) return -95;
     info->reason = FB3D_LOW_VRAM;
@@ -227,8 +233,11 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured,
         fmt.ps = read_devcap3d(SVGA3D_DEVCAP_FRAGMENT_SHADER_VERSION);
         fmt.color = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_A8R8G8B8);
         fmt.depth = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8);
-        if (fmt.depth == UINT32_MAX || !(fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
+        if (!supports_depth(fmt.depth)) {
             fmt.depth_int = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24S8_INT);
+            if (!supports_depth(fmt.depth_int))
+                fmt.depth_x8 = read_devcap3d(SVGA3D_DEVCAP_SURFACEFMT_Z_D24X8);
+        }
         frame->hw_version = SVGA3D_HWVERSION_WS8_B1;
     } else {
         unsigned index = (frame->fifo_caps & SVGA_FIFO_CAP_3D_HWVERSION_REVISED)
@@ -251,10 +260,11 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured,
     if (fmt.color == UINT32_MAX || !(fmt.color & SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET))
         return -95;
     info->reason = FB3D_NO_DEPTH;
-    if (fmt.depth != UINT32_MAX && (fmt.depth & SVGA3DFORMAT_OP_ZSTENCIL))
-        *depth = SVGA3D_Z_D24S8;
-    else if (fmt.depth_int != UINT32_MAX && (fmt.depth_int & SVGA3DFORMAT_OP_ZSTENCIL))
-        *depth = SVGA3D_Z_D24S8_INT;
+    /* No command uses stencil. D24X8 preserves the EGL adapter's 24-bit
+       depth contract when the host explicitly supports depth use. */
+    if (supports_depth(fmt.depth)) *depth = SVGA3D_Z_D24S8;
+    else if (supports_depth(fmt.depth_int)) *depth = SVGA3D_Z_D24S8_INT;
+    else if (supports_depth(fmt.depth_x8)) *depth = SVGA3D_Z_D24X8;
     else return -95;
     info->reason = FB3D_NO_TEXTURE;
     if (textured && !(fmt.color & SVGA3DFORMAT_OP_TEXTURE)) return -95;
@@ -323,6 +333,70 @@ static void vertex3d(volatile uint32_t *v, int x, int y, int z, uint32_t rgb)
     size += sizeof part; \
 } while (0)
 
+/* The display owns a single kernel context. Only constant, kernel-defined
+ * programs survive a frame. Never cache client surfaces or their bindings. */
+static unsigned programs3d;
+
+static uint32_t next_fence_3d(void)
+{
+    uint32_t value = queue[SVGA_FIFO_FENCE] + 1;
+    return value ? value : 1;
+}
+
+static int issue_3d(const uint32_t *batch, unsigned bytes, uint32_t sequence)
+{
+    unsigned required = CAP_RESERVE | SVGA_FIFO_CAP_FENCE;
+    if (!reserve || (queue[Q_CAPS] & required) != required ||
+        !empty() || bytes >= device.fifo_bytes - first) return -5;
+    publish(batch, bytes / sizeof batch[0]);
+
+    /* VMware's SVGA_REG_BUSY read causes synchronous host work. Check
+       shared memory first and periodically drive older hosts through BUSY.
+       The fence follows all DMA and destruction commands. STOP alone can
+       advance before DMA completes, and BUSY is not a completion token. */
+    unsigned long start = net_millis();
+    out32(port, BUSY);  /* index is stable in the serialized driver */
+    for (unsigned i = 0; i < (1u << 22); ++i) {
+        if (queue[SVGA_FIFO_FENCE] == sequence && empty()) {
+            __asm__ volatile ("mfence" ::: "memory");
+            pending = 0;
+            return 0;
+        }
+        if (!(i & 63u)) {
+            if (net_millis() - start >= 250) break;
+            (void)in32(port + 1);
+        }
+        __asm__ volatile ("pause");
+    }
+    return -110; /* Leave pending set. The 2D path can drain independently. */
+}
+
+#define DROP_PAIR3D(vs, ps) \
+    PACKET3D(SHADER_DESTROY, CTX3D,ps,SVGA3D_SHADERTYPE_PS), \
+    PACKET3D(SHADER_DESTROY, CTX3D,vs,SVGA3D_SHADERTYPE_VS)
+
+static int destroy_context_3d(void)
+{
+    uint32_t batch[32];
+    unsigned size = 0;
+    uint32_t sequence = next_fence_3d();
+    if (programs3d & TEX_PAIR) APPEND3D(DROP_PAIR3D(TEX_VS3D, TEX_PS3D));
+    if (programs3d & PLAIN_PAIR) APPEND3D(DROP_PAIR3D(VS3D, PS3D));
+    APPEND3D(PACKET3D(CONTEXT_DESTROY, CTX3D), SVGA_CMD_FENCE, sequence);
+    return issue_3d(batch, size, sequence);
+}
+
+#undef DROP_PAIR3D
+
+static void release_3d(void)
+{
+    if (!programs3d) return;
+    /* Never append commands behind a timed-out batch or to a broken ring.
+       Quarantine persists across VGA and display mode changes. */
+    if (!running || pending || failed3d || destroy_context_3d()) failed3d = 1;
+    programs3d = 0;
+}
+
 static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
                      unsigned width, unsigned height, unsigned depth, int textured)
 {
@@ -332,8 +406,9 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
     unsigned total_bytes = vertex_bytes + 6 * stride;
     uint32_t batch[512];
     unsigned size = 0;
+    unsigned pair = textured ? TEX_PAIR : PLAIN_PAIR;
+    if (!programs3d) APPEND3D(PACKET3D(CONTEXT_DEFINE, CTX3D));
     APPEND3D(
-        PACKET3D(CONTEXT_DEFINE, CTX3D),
         SURFACE3D(COLOR3D, SVGA3D_SURFACE_HINT_RENDERTARGET, SVGA3D_A8R8G8B8,
                   width,rows),
         SURFACE3D(DEPTH3D, SVGA3D_SURFACE_HINT_DEPTHSTENCIL, depth,
@@ -360,15 +435,17 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
             SURFACE3D(PROBE3D, SVGA3D_SURFACE_HINT_TEXTURE, SVGA3D_A8R8G8B8,2,2),
             DMA3D(TEXTURE_OFFSET, FB3D_TEX_EDGE * 4, TEXTURE3D,
                   SVGA3D_WRITE_HOST_VRAM, FB3D_TEX_EDGE,FB3D_TEX_EDGE),
-            DMA3D(PROBE_OFFSET, 8, PROBE3D, SVGA3D_WRITE_HOST_VRAM,2,2),
-            PACKET3D(SHADER_DEFINE, CTX3D,VS3D,SVGA3D_SHADERTYPE_VS,
+            DMA3D(PROBE_OFFSET, 8, PROBE3D, SVGA3D_WRITE_HOST_VRAM,2,2)
+        );
+        if (!(programs3d & pair)) APPEND3D(
+            PACKET3D(SHADER_DEFINE, CTX3D,TEX_VS3D,SVGA3D_SHADERTYPE_VS,
                      0xfffe0200, 0x0200001f,0x80000000,0x900f0000,
                      0x0200001f,0x8000000a,0x900f0001,
                      0x0200001f,0x80000005,0x900f0002,
                      0x02000001,0xc00f0000,0x90e40000,
                      0x02000001,0xd00f0000,0x90e40001,
                      0x02000001,0xe0030000,0x90e40002, 0x0000ffff),
-            PACKET3D(SHADER_DEFINE, CTX3D,PS3D,SVGA3D_SHADERTYPE_PS,
+            PACKET3D(SHADER_DEFINE, CTX3D,TEX_PS3D,SVGA3D_SHADERTYPE_PS,
                      0xffff0200, 0x0200001f,0x80000000,0x900f0000,
                      0x0200001f,0x80000000,0xb0030000,
                      0x0200001f,0x90000000,0xa00f0800,
@@ -376,7 +453,7 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
                      0x03000005,0x800f0000,0x80e40000,0x90e40000,
                      0x02000001,0x800f0800,0x80e40000, 0x0000ffff)
         );
-    } else {
+    } else if (!(programs3d & pair)) {
         APPEND3D(
             /* vs_2_0: dcl_position v0, dcl_color v1, mov oPos,v0, mov oD0,v1 */
             PACKET3D(SHADER_DEFINE, CTX3D,VS3D,SVGA3D_SHADERTYPE_VS,
@@ -391,8 +468,8 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
         );
     }
     APPEND3D(
-        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,VS3D),
-        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,PS3D),
+        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,textured ? TEX_VS3D : VS3D),
+        PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,textured ? TEX_PS3D : PS3D),
         PACKET3D(SETVIEWPORT, CTX3D,0,0,width,rows),
         PACKET3D(CLEAR, CTX3D,SVGA3D_CLEAR_COLOR | SVGA3D_CLEAR_DEPTH,
                  background,ONE_3D,0, 0,0,width,rows),
@@ -425,9 +502,8 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
               width,rows),
         PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_PS,UINT32_MAX),
         PACKET3D(SET_SHADER, CTX3D,SVGA3D_SHADERTYPE_VS,UINT32_MAX),
-        PACKET3D(SHADER_DESTROY, CTX3D,PS3D,SVGA3D_SHADERTYPE_PS),
-        PACKET3D(SHADER_DESTROY, CTX3D,VS3D,SVGA3D_SHADERTYPE_VS),
-        PACKET3D(CONTEXT_DESTROY, CTX3D)
+        PACKET3D(SETRENDERTARGET, CTX3D,SVGA3D_RT_DEPTH,UINT32_MAX,0,0),
+        PACKET3D(SETRENDERTARGET, CTX3D,SVGA3D_RT_COLOR0,UINT32_MAX,0,0)
     );
     if (textured) {
         APPEND3D(PACKET3D(SURFACE_DESTROY, PROBE3D),
@@ -440,21 +516,9 @@ static int submit_3d(unsigned count, uint32_t background, uint32_t sequence,
         SVGA_CMD_FENCE, sequence
     );
     _Static_assert(sizeof batch < MIN_RING, "SVGA3D batch must fit an empty ring");
-    if (!empty() || size >= device.fifo_bytes - first) return -5;
-    queue[SVGA_FIFO_GUEST_3D_HWVERSION] = SVGA3D_HWVERSION_WS8_B1;
-    publish(batch, size / sizeof batch[0]);
-
-    /* The FIFO can drain before GPU work completes. A completed fence
-       alone also does not establish that the readback produced pixels. */
-    for (unsigned i = 0; i < 65536; ++i) {
-        if (!reg(BUSY) && queue[SVGA_FIFO_FENCE] == sequence && empty()) {
-            __asm__ volatile ("mfence" ::: "memory");
-            pending = 0;
-            return 0;
-        }
-        __asm__ volatile ("pause");
-    }
-    return -110; /* ETIMEDOUT. Leave pending set for the normal 2D drain. */
+    int rc = issue_3d(batch, size, sequence);
+    if (!rc) programs3d |= pair;
+    return rc;
 }
 
 #undef APPEND3D
@@ -472,6 +536,20 @@ static int render_memory(unsigned long addr, unsigned long bytes, int writing)
         (addr < FB_USER + FB_WINDOW && addr + bytes > FB_USER) ||
         (addr < FB_KERNEL + FB_WINDOW && addr + bytes > FB_KERNEL)) return 0;
     return writing ? user_writable(addr, bytes) : user_ok(addr, bytes);
+}
+
+/* The VRAM mapping is uncached. Check both alpha bytes with a single
+ * naturally aligned x86-64 load. No vector or floating-point state is used. */
+typedef uint64_t pixel_pair3d __attribute__((__may_alias__));
+_Static_assert(!(PIXEL_OFFSET & 7), "aligned SVGA readback");
+
+static int complete_pixels_3d(const volatile uint32_t *pixels, unsigned count)
+{
+    const volatile pixel_pair3d *pairs = (const volatile pixel_pair3d *)pixels;
+    const uint64_t alpha = 0xff000000ff000000ULL;
+    for (unsigned i = 0; i < count / 2; ++i)
+        if ((pairs[i] & alpha) != alpha) return 0;
+    return !(count & 1) || (pixels[count - 1] >> 24) == 255;
 }
 
 static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned height,
@@ -529,8 +607,7 @@ static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned heigh
             vertex3d(dst, v.x, v.y, v.z, v.rgb);
         }
     }
-    uint32_t sequence = queue[SVGA_FIFO_FENCE] + 1;
-    if (!sequence) sequence = 1;
+    uint32_t sequence = next_fence_3d();
     uint32_t background = frame->background | 0xff000000u;
     /* Draw near, then far, into the private eight-row viewport. A clear,
        a stale buffer, or an implementation ignoring depth must all fail. */
@@ -576,11 +653,11 @@ static int render_frame(struct fb3d_frame *frame, unsigned width, unsigned heigh
        it through and blending is disabled. A zero left by the pre-DMA wipe
        proves an incomplete copy, even if the hidden depth probe passed.
        Validate the whole visible image before touching caller memory. */
-    for (unsigned i = 0; !rc && i < pixels; ++i)
-        if ((output[i] >> 24) != 255) rc = -5;
+    if (!rc && !complete_pixels_3d(output, pixels)) rc = -5;
     if (rc) {
-        /* Quarantine the scratch area after a failed transaction. The 2D
-           path never depends on it and can drain independently. */
+        /* A bad readback with a completed fence permits orderly teardown.
+           On timeout release_3d submits nothing. Never retry failed work. */
+        release_3d();
         failed3d = 1;
         return rc;
     }

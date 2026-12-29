@@ -18,8 +18,10 @@ static int posix_lookup(const char *p)
     if (!*leaf || strchr(leaf, '/')) return -ENOENT;
     for (unsigned i = 0; i < SHM_COUNT; ++i) {
         struct posix_key *n = &table->names[i];
-        if (n->name[0] && EQ(n->name, leaf))
-            return n->uid == process_uid() ? (int)i : -EACCES;
+        if (n->name[0] && EQ(n->name, leaf)) {
+            if ((n->uid == STEAM_IPC_OWNER) != process_steam()) continue;
+            return n->uid == process_ipc_owner() ? (int)i : -EACCES;
+        }
     }
     return -ENOENT;
 }
@@ -50,7 +52,7 @@ static int posix_open(const char *p, unsigned flags, unsigned mode, int fd, stru
             if (!ipc->shared[id].open && !ipc->shared[id].maps) break;
         if (id == SHM_COUNT) return -ENOSPC;
         struct posix_key *n = &table->names[id];
-        n->uid = process_uid();
+        n->uid = process_ipc_owner();
         n->mode = mode & ~runtime_umask() & 0666;
         n->ino = ++next_generation;
         strcpy(n->name, leaf);

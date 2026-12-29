@@ -209,6 +209,9 @@ def collect():
     already_present = loader in volume.files
     volume.add(loader)
     add_client(volume)
+    if "/usr/bin/wineserver" in volume.files:
+        from proton_runtime import add_compat_tool
+        add_compat_tool(volume)
     if os.getenv("USHERB_SRT_AUDIT") == "1":
         volume.add(BUILD / "steam-window", "/usr/bin/steam-window")
     if not already_present:

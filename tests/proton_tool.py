@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host-side policy tests. No Wine, Proton or target executables are run."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "host"), str(ROOT / "examples")]
+import proton_runtime
+import proton_steam as tool
+import valve_wine
+
+
+class Archive:
+    """Collect actual build outputs without invoking ldd or the guest binaries."""
+
+    def __init__(self):
+        self.files = {}
+
+    def add(self, path, dest=None):
+        data = Path(path).read_bytes()
+        self.files[dest or str(path)] = data
+        return data
+
+    def dependencies(self, binary):
+        pass
+
+
+class CompatibilityTool(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        volume = Archive()
+        valve_wine.add_runtime(volume, ROOT / "build/valve-wine")
+        volume.add(ROOT / "vendor/valve-proton/proton", str(tool.VALVE / "proton"))
+        proton_runtime.add_compat_tool(volume)
+        cls.files = volume.files
+        cls.system = tool.TOOL
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        home = Path(work.name) / "steam"
+        home.mkdir()
+        client = home / ".local/share/Steam"
+        system = Path(work.name) / "tool"
+        system.mkdir()
+        for name in ("approved-pe64", "toolmanifest.vdf"):
+            (system / name).write_bytes(self.files[str(self.system / name)])
+        self.enterContext(patch.multiple(tool, UID=os.getuid(), HOME=home, CLIENT=client,
+                                         TOOL=system, COMMON=client / "steamapps/common",
+                                         COMPAT=client / "steamapps/compatdata"))
+        self.enterContext(patch.dict(os.environ, {
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(client),
+            "STEAM_COMPAT_DATA_PATH": str(tool.COMPAT / "0")
+        }, clear=True))
+
+    def test_registration(self):
+        vdf = self.files[str(self.system / "compatibilitytool.vdf")]
+        self.assertIn(b'"install_path" "' + bytes(self.system) + b'"', vdf)
+        self.assertIn(b'"from_oslist" "windows"', vdf)
+        self.assertIn(b'"to_oslist" "linux"', vdf)
+        # Rebase only the test descriptor. The real binaries are never run.
+        (tool.TOOL / "compatibilitytool.vdf").write_bytes(vdf.replace(bytes(self.system), bytes(tool.TOOL)))
+        entry = tool.TOOL / "proton"
+        entry.write_bytes(self.files[str(self.system / "proton")])
+        entry.chmod(0o700)
+        self.assertEqual(tool.install(), entry)
+        self.assertEqual(tool.install(), entry)
+        descriptor = tool.CLIENT / "compatibilitytools.d/usherb-pe64.vdf"
+        descriptor.write_bytes(b"other tool")
+        with self.assertRaises(ValueError):
+            tool.install()
+        self.assertEqual(descriptor.read_bytes(), b"other tool")
+
+    def test_canonical_pe(self):
+        folder = tool.owned_dir(tool.COMMON / "With spaces", create=True)
+        sample = folder / "Other name.exe"
+        for name in ("hello.exe", "beacon.exe", "argv.exe"):
+            expected = tool.WINDOWS / name
+            data = self.files[str(expected)]
+            sample.write_bytes(data)
+            chosen = tool.verified_program(sample)
+            sample.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            self.assertEqual(chosen, expected)
+            with self.assertRaises(ValueError):
+                tool.verified_program(sample)
+        sample.unlink()
+        sample.symlink_to(ROOT / "build/valve-wine/argv.exe")
+        with self.assertRaises(OSError):
+            tool.verified_program(sample)
+        sample.unlink()
+        os.mkfifo(sample)
+        with self.assertRaises(ValueError):
+            tool.verified_program(sample)
+
+    def test_compatdata(self):
+        self.assertEqual(tool.compat_path(), tool.COMPAT / "0/usherb-pe64")
+        for bad in ("/tmp", "relative", tool.COMPAT / "../0", tool.COMPAT / "0/group"):
+            os.environ["STEAM_COMPAT_DATA_PATH"] = str(bad)
+            with self.assertRaises(ValueError):
+                tool.compat_path()
+        os.environ["STEAM_COMPAT_DATA_PATH"] = str(tool.COMPAT / "1")
+        os.environ["SteamAppId"] = "2"
+        with self.assertRaises(ValueError):
+            tool.compat_path()
+        tool.owned_dir(tool.COMPAT, create=True)
+        (tool.COMPAT / "2").symlink_to(tool.HOME)
+        with self.assertRaises(ValueError):
+            tool.owned_dir(tool.COMPAT / "2", create=True)
+
+    def test_lock_and_cleanup(self):
+        directory = tool.owned_dir(tool.compat_path(), create=True)
+        other = tool.HOME / "unrelated"
+        other.write_bytes(b"preserve")
+        lock = directory / "pfx.lock"
+        os.link(other, lock)
+        with self.assertRaises(ValueError):
+            with tool.session_lock(directory, False):
+                self.fail("hardlinked lock was accepted")
+        lock.unlink()
+        with tool.session_lock(directory, False):
+            with self.assertRaises(ValueError):
+                with tool.session_lock(directory, False):
+                    self.fail("parallel use of the same prefix")
+        prefix = directory / "pfx"
+        (prefix / "drive_c/windows/system32").mkdir(parents=True)
+        (prefix / "dosdevices").mkdir()
+        (prefix / "dosdevices/c:").symlink_to("../drive_c")
+        (prefix / "dosdevices/z:").symlink_to(tool.HOME)
+        tool.retire(prefix)
+        self.assertFalse(prefix.exists())
+        self.assertEqual(other.read_bytes(), b"preserve")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -89,7 +89,7 @@ PATCH
 cat >result/SOURCE <<EOF
 Components: Valve Wine 11.0 from the Proton 11 gitlink (partial build)
 Linux x86_64: wineserver, wine, ntdll.so
-Windows x86_64: ntdll, kernelbase, kernel32, apisetschema
+Windows x86_64: ntdll, kernelbase, kernel32, apisetschema, msvcrt
 Wine NLS data and notices included. This is not a full Proton distribution.
 License: GNU LGPL 2.1 or later (see LICENSE, COPYING.LIB and AUTHORS)
 Proton: https://github.com/ValveSoftware/Proton/tree/$proton
@@ -100,9 +100,11 @@ EOF
 
 # Preserve the exact corresponding source, notices and build instructions
 # before Autoconf emits any generated files. Never copy .git or credentials.
-mkdir source/host source/tests
-cp "$here/host/"{valve_wineserver.sh,valve_wine.py} source/host/
-cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c} source/tests/
+mkdir -p source/host source/tests source/examples source/vendor/valve-proton
+cp "$here/host/"{valve_wineserver.sh,valve_wine.py,proton_runtime.py} source/host/
+cp "$here/tests/"{valve_wineserver.c,valve_wine_event.c,valve_wine_pe.c,wine_hello.c,wine_beacon.c,wine_argv.c,proton_tool.py} source/tests/
+cp "$here/examples/"{proton_entry.c,proton_steam.py,proton_check.py} source/examples/
+cp "$here/vendor/valve-proton/"{proton,filelock.py,LICENSE,LICENSE.proton,ORIGIN} source/vendor/valve-proton/
 cp "$here/desktop.h" source/
 cp result/SOURCE source/
 tar --exclude=wine/.git -cf - wine source | gzip -1 >source.tar.gz
@@ -128,7 +130,7 @@ CC=gcc CFLAGS="-O2 -g1 -ffile-prefix-map=$PWD=/usr/src/valve-wine" x86_64_CC=x86
     --enable-archs=x86_64 --disable-tests --without-x --without-freetype \
     --without-vulkan --without-hwloc --without-unwind \
     > ../configure.log 2>&1 || { tail -100 ../configure.log >&2; exit 1; }
-dlls=(ntdll kernelbase kernel32 apisetschema)
+dlls=(ntdll kernelbase kernel32 apisetschema msvcrt)
 targets=(server/wineserver loader/wine dlls/ntdll/ntdll.so)
 for name in "${dlls[@]}"; do
     targets+=("dlls/$name/x86_64-windows/$name.dll")
@@ -145,7 +147,7 @@ for name in "${dlls[@]}"; do
 done
 install -m 0644 nls/{locale,normnfc,c_1252,c_437,sortdefault}.nls ../result/
 
-# Both original console programs are freestanding, with only kernel32 imports.
+# The two freestanding console programs import only kernel32.
 for sample in hello beacon; do
     x86_64-w64-mingw32-gcc -Os -Wall -Wextra -ffreestanding -nostdlib -mconsole \
         -Wl,--no-insert-timestamp,--entry="${sample}_main",--nxcompat,--dynamicbase \
@@ -153,7 +155,14 @@ for sample in hello beacon; do
     x86_64-w64-mingw32-objdump -p "../result/$sample.exe" > "../$sample.imports"
     test "$(awk '/DLL Name:/ {print toupper($3)}' "../$sample.imports")" = KERNEL32.DLL
 done
-for module in ../result/*.dll ../result/hello.exe ../result/beacon.exe; do
+# Exercise a real MinGW CRT entry point, in addition to the freestanding
+# programs. The test must import Wine's msvcrt and no outside runtime.
+x86_64-w64-mingw32-gcc -Os -Wall -Wextra -Werror -municode -mconsole -static \
+    -Wl,--no-insert-timestamp,--nxcompat,--dynamicbase \
+    "$here/tests/wine_argv.c" -o ../result/argv.exe
+x86_64-w64-mingw32-objdump -p ../result/argv.exe > ../argv.imports
+test "$(awk '/DLL Name:/ {print toupper($3)}' ../argv.imports | sort -u)" = $'KERNEL32.DLL\nMSVCRT.DLL'
+for module in ../result/*.dll ../result/*.exe; do
     x86_64-w64-mingw32-objdump -f "$module" | grep -q 'file format pei-x86-64'
 done
 
@@ -169,10 +178,14 @@ gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
     -o ../result/wineservertest
 gcc -std=gnu11 -O2 -Wall -Wextra -fno-pie -no-pie -Wl,--build-id=none \
     "$here/tests/valve_wine_pe.c" -o ../result/winepetest
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--build-id=none \
+    "$here/examples/proton_entry.c" -o ../result/steamproton
 cd ../result
-sha256sum wine wineserver winepetest wineservertest ntdll.so *.dll *.nls hello.exe beacon.exe >> SOURCE
+sha256sum wine wineserver winepetest wineservertest steamproton ntdll.so *.dll *.nls *.exe >> SOURCE
 cat SOURCE
 mkdir -p "$target"
-install -m 0644 LICENSE COPYING.LIB AUTHORS SOURCE *.nls *.dll hello.exe beacon.exe "$target/"
-install -m 0755 wine wineserver winepetest wineservertest ntdll.so "$target/"
+install -m 0644 LICENSE COPYING.LIB AUTHORS SOURCE *.nls *.dll *.exe "$target/"
+install -m 0755 wine wineserver winepetest wineservertest steamproton ntdll.so "$target/"
 install -m 0644 ../source.tar.gz "$sources"
+cd "$here"
+python3 -B tests/proton_tool.py

@@ -18,6 +18,8 @@ struct native_window {
     const char *status;
     struct input_event pending[96];
     int count, withdrawn, pending_close;
+    uint32_t input_epoch;
+    int x_closing;
 };
 static struct native_window native[LINUX_APPS];
 
@@ -141,8 +143,36 @@ static void native_flush(struct native_window *w)
     if (!w->count) return;
     size_t bytes = w->count * sizeof w->pending[0];
     ssize_t n = write(w->tx, w->pending, bytes);
-    if (n == (ssize_t)bytes || (n < 0 && errno != EINTR && errno != EAGAIN))
+    if (n == (ssize_t)bytes || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+        explicit_bzero(w->pending, bytes);
         w->count = 0;
+    }
+}
+
+static void native_reset_input(struct native_window *w)
+{
+    explicit_bzero(w->pending, sizeof w->pending);
+    w->count = 2;
+    w->pending[0] = (struct input_event){
+        .type = EV_SYN, .code = SYN_DROPPED, .value = (int)w->input_epoch
+    };
+    w->pending[1] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
+}
+
+/* YDE is the sole input producer. Invalidate the records already in
+ * the pipe before discarding our unsent batch. The X bridge releases
+ * just the keys/buttons it actually delivered. It resumes only after
+ * the reset for this generation, even across a rapid switch back. */
+static void native_focus_lost(void)
+{
+    for (int i = 0; i < LINUX_APPS; ++i) {
+        struct native_window *w = &native[i];
+        if (!native_xwindow(i) || !w->surface || w->x_closing) continue;
+        ++w->input_epoch;
+        __atomic_store_n(&w->surface->input_epoch, w->input_epoch, __ATOMIC_RELEASE);
+        native_reset_input(w);
+        native_flush(w);
+    }
 }
 
 /* Leave room for an absolute position, SYN_REPORT and a button. */
@@ -151,9 +181,7 @@ static void native_reserve(struct native_window *w)
     if (w->count > 92) native_flush(w);
     if (w->count > 92) {
         /* Recover the modifier and button state on sustained overload. */
-        w->count = 2;
-        w->pending[0] = (struct input_event){ .type = EV_SYN, .code = SYN_DROPPED };
-        w->pending[1] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
+        native_reset_input(w);
     }
 }
 
@@ -162,6 +190,7 @@ static void native_reserve(struct native_window *w)
 static void native_key(int i, const struct input_event *event)
 {
     struct native_window *w = &native[i];
+    if (native_xwindow(i) && (!w->sequence || w->x_closing)) return;
     native_reserve(w);
     w->pending[w->count++] = *event;
 }
@@ -170,6 +199,7 @@ static void linux_input(int i, int type, int code, int value, int x, int y)
 {
     struct native_window *w = &native[i];
     if (!w->surface) return;
+    if (native_xwindow(i) && (w->x_closing || (!w->sequence && type != EV_SYN))) return;
     int move = type == EV_REL && code == REL_X;
     native_reserve(w);
     int start = w->count;
@@ -200,6 +230,8 @@ static void native_request_close(int i)
     /* X11 has a close target in the supervisor before the client maps. */
     w->pending_close = w->status != NULL && !native_xwindow(i);
     if (!w->pending_close) linux_input(i, EV_SYN, SYN_CONFIG, 1, 0, 0);
+    /* Preserve a queued close across subsequent focus losses. */
+    if (native_xwindow(i)) w->x_closing = 1;
 }
 
 enum { NATIVE_VISIBILITY = 3 };
@@ -254,7 +286,8 @@ static int linux_tick(int i)
         return -1;
     }
     native_flush(w);
-    int withdrawn = __atomic_load_n(&w->surface->withdrawn, __ATOMIC_ACQUIRE) == 1;
+    int withdrawn = !native_xwindow(i) &&
+                    __atomic_load_n(&w->surface->withdrawn, __ATOMIC_ACQUIRE) == 1;
     if (withdrawn != w->withdrawn) {
         w->withdrawn = withdrawn;
         fprintf(stderr, "native window %s /usr/bin/%s\n",
