@@ -19,7 +19,8 @@ struct native_window {
     struct input_event pending[96];
     int count, withdrawn, pending_close;
     uint32_t input_epoch;
-    int x_closing;
+    int x_closing, reaped;
+    uint32_t appid;
 };
 static struct native_window native[LINUX_APPS];
 
@@ -104,6 +105,7 @@ static int linux_open(int i)
         const char *name = linux_names[i];
         snprintf(path, sizeof path, "/usr/bin/%.*s", LINUX_NAME, name);
         if (guest) {
+            if (i == NATIVE_PLAY && play_export_ticket(play_preview)) _exit(US_PLAY_UNAVAILABLE);
             execl("/usr/bin/xsession", "xsession", "--window", name, (char *)NULL);
             perror("/usr/bin/xsession");
             _exit(127);
@@ -131,6 +133,7 @@ static int linux_open(int i)
     close(fd);
     close(input[0]);
     *w = (struct native_window){ .pid = pid, .tx = input[1], .surface = surface,
+                                 .appid = i == NATIVE_PLAY ? (uint32_t)play_preview : 0,
                                  .status = "Starting application..." };
     return 0;
 fail:
@@ -147,9 +150,16 @@ static void linux_close(int i)
 {
     struct native_window *w = &native[i];
     if (!w->surface) return;
+    size_t bytes = native_window_bytes(i);
+    struct desktop_surface *surface = w->surface;
+    int clear = native_xwindow(i) && w->reaped;
     close(w->tx);
-    munmap(w->surface, native_window_bytes(i));
-    *w = (struct native_window){0};
+    /* Unpublish the mapping and discard the entire queue, including any
+     * unsent keys. A hidden or slow client can still be writing. Scrub
+     * the frame and cursor only after its supervisor has been reaped. */
+    explicit_bzero(w, sizeof *w);
+    if (clear) explicit_bzero(surface, bytes);
+    munmap(surface, bytes);
 }
 
 /* With writes <= PIPE_BUF an entire batch is accepted or none of it.
@@ -175,15 +185,29 @@ static void native_reset_input(struct native_window *w)
     w->pending[1] = (struct input_event){ .type = EV_SYN, .code = SYN_REPORT };
 }
 
+/* The input device can generate repeats long after an application loses
+ * focus. Only a fresh press in the same window or menu authorizes one.
+ * An up event still follows the desktop's ordinary release path. */
+static unsigned native_repeat_owner[BTN_MISC];
+
+static int native_key_current(unsigned code, int value, unsigned focus)
+{
+    if (code >= BTN_MISC) return 1;
+    if (value == 2) return focus && native_repeat_owner[code] == focus;
+    native_repeat_owner[code] = value == 1 ? focus : 0;
+    return 1;
+}
+
 /* YDE is the sole input producer. Invalidate the records already in
  * the pipe before discarding our unsent batch. The X bridge releases
  * just the keys/buttons it actually delivered. It resumes only after
  * the reset for this generation, even across a rapid switch back. */
 static void native_focus_lost(void)
 {
+    explicit_bzero(native_repeat_owner, sizeof native_repeat_owner);
     for (int i = 0; i < LINUX_APPS; ++i) {
         struct native_window *w = &native[i];
-        if (!native_xwindow(i) || !w->surface || w->x_closing) continue;
+        if (!native_xwindow(i) || !w->surface || w->x_closing || w->reaped) continue;
         ++w->input_epoch;
         __atomic_store_n(&w->surface->input_epoch, w->input_epoch, __ATOMIC_RELEASE);
         native_reset_input(w);
@@ -259,7 +283,8 @@ static int linux_tick(int i)
     struct native_window *w = &native[i];
     int status;
     pid_t done = waitpid(w->pid, &status, WNOHANG);
-    if (done == w->pid) {
+    if (done > 0 && done == w->pid) {
+        w->reaped = 1;
         w->pending_close = 0;
         fprintf(stderr, "native exit /usr/bin/%s status=%d\n", linux_names[i], status);
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return 2;

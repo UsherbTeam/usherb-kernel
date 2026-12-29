@@ -49,6 +49,10 @@ static struct {
     int state, installed;
     char error[128];
 } guest[LINUX_APPS];
+#ifdef NATIVE_DESKTOP
+static long play_presented;
+static int steam_on_canvas;
+#endif
 
 static int top_win(void);
 static void raise_win(int id);
@@ -394,6 +398,12 @@ static int term_submit(void)
         if (remote && len) {
             refresh_linux();
             int i = linux_find(name);
+#ifdef NATIVE_DESKTOP
+            /* The terminal shortcut can open the catalog but cannot
+             * accept an offer the user has not seen. */
+            if (i == NATIVE_PLAY) linux_menu();
+            else
+#endif
             if (i >= 0 && (i < LINUX_BUILTINS || guest[i].installed)) action = open_linux(i);
             else launch_error("Неизвестное приложение. Нажмите F3 для выбора.");
         } else if (remote) linux_menu();
@@ -884,6 +894,11 @@ static int open_linux(int i)
 {
     int id = LOCAL_APPS + i;
 #ifdef NATIVE_DESKTOP
+    if (i == NATIVE_PLAY && guest[i].state != YDE_CONNECTED &&
+        (!play_valid_ticket(play_presented) || play_presented != play_preview)) {
+        launch_error("Откройте F3 и проверьте игру перед запуском.");
+        return ACT_NONE;
+    }
     if (native[i].withdrawn) {
         launch_error("Приложение ещё завершает работу.");
         return ACT_NONE;
@@ -973,9 +988,9 @@ static int update_linux(int *visible)
             if (top_win() == id) release_input();
             if (changed < 0) connection_lost(i);
             else {
-                linux_close(i);
-                guest[i].state = YDE_STOPPED;
                 win[id].open = 0;
+                guest[i].state = YDE_STOPPED;
+                linux_close(i);
             }
             dirty_id = -1;
         } else if (changed == NATIVE_VISIBILITY) {
@@ -1041,6 +1056,11 @@ static void draw_linux(int i, int focused)
     else letter(x+16, y+8, 0xf2d2, focused ? ACCENT : MUTED, 0);
     utf(x+44, y+8, linux_names[i], 32, focused ? TEXT : MUTED, 1);
 #ifdef NATIVE_DESKTOP
+    if (i == NATIVE_PLAY && native[i].appid) {
+        char label[24];
+        snprintf(label, sizeof label, "AppID %u", native[i].appid);
+        utf(x+152, y+8, label, 16, focused ? 0xf0c685 : MUTED, 0);
+    }
     /* Keep this warning in the shell decoration, outside Valve's pixels. */
     if (i == NATIVE_STEAM)
         utf(x+118, y+8, "Тест. Не вводите пароль и не сканируйте QR", (w->w-188)/CELL,
@@ -1055,6 +1075,9 @@ static void draw_linux(int i, int focused)
     y += TITLE + 1;
     const char *status = guest[i].state == YDE_CONNECTED ? linux_status(i) : guest[i].error;
     const uint32_t *pixels = status ? NULL : linux_pixels(i);
+#ifdef NATIVE_DESKTOP
+    if (pixels && i == NATIVE_STEAM) steam_on_canvas = 1;
+#endif
     for (int row = 0; row < APP_HEIGHT; ++row) {
         uint32_t *dst = pix + (y + row)*W + x;
         dst[-1] = dst[APP_WIDTH] = edge;
@@ -1136,6 +1159,13 @@ static int linux_ids[LINUX_APPS], linux_count;
 
 static void refresh_linux(void)
 {
+#ifdef NATIVE_DESKTOP
+    /* Capture the offer once for both the label and the eventual claim.
+     * A redraw or keypress must not retarget an already visible card. */
+    long ticket = syscall(USHERB_PLAY_PREVIEW);
+    play_preview = play_valid_ticket(ticket) ? ticket : 0;
+    play_presented = 0;
+#endif
     for (int i = 0; i < LINUX_APPS; ++i) {
         guest[i].installed = guest[i].state == YDE_CONNECTED || linux_installed(i);
         if (i >= LINUX_BUILTINS && !guest[i].installed && !win[LOCAL_APPS+i].open) {
@@ -1153,7 +1183,8 @@ static void refresh_linux(void)
     linux_ids[linux_count++] = NATIVE_GAME;
     if (guest[NATIVE_BEACON].installed) linux_ids[linux_count++] = NATIVE_BEACON;
     /* Consumption removes the entry. A running game remains on the Windows tab. */
-    if (linux_installed(NATIVE_PLAY)) linux_ids[linux_count++] = NATIVE_PLAY;
+    if (guest[NATIVE_PLAY].state != YDE_CONNECTED && guest[NATIVE_PLAY].installed)
+        linux_ids[linux_count++] = NATIVE_PLAY;
 #else
     DIR *dir = opendir("/usr/bin");
     if (dir) {
@@ -1200,6 +1231,18 @@ static void draw_linux_menu(void)
         if (i == selected) box(menu_x + 8, y, MENU_W - 16, ROW - 4, 10, ACCENT, 56);
         letter(x, y+10, 0xf2d2, i == selected ? ACCENT : MUTED, 0);
         utf(x+30, y+10, linux_names[i], LINUX_NAME, TEXT, 0);
+#ifdef NATIVE_DESKTOP
+        if (i == NATIVE_PLAY) {
+            play_presented = play_preview;
+            unsigned app = (uint32_t)play_preview;
+            if (app) {
+                char label[24];
+                snprintf(label, sizeof label, "AppID %u", app);
+                utf(x+129, y+10, label, 16, 0xf0c685, 0);
+                continue;
+            }
+        }
+#endif
         int wide = strlen(linux_names[i]) > 16;
         const wchar_t *label = !guest[i].installed ? L"Нет" :
             guest[i].state != YDE_CONNECTED ? L"Запуск" :
@@ -1210,6 +1253,10 @@ static void draw_linux_menu(void)
         text(x + (wide ? 218 : 184), y+10, label, guest[i].installed ? ACCENT : MUTED, 0);
     }
     char hint[64];
+#ifdef NATIVE_DESKTOP
+    if (selected == NATIVE_PLAY) snprintf(hint, sizeof hint, "Enter — запустить игру");
+    else
+#endif
     snprintf(hint, sizeof hint, "%s %.*s",
              guest[selected].installed ? "linux" : "pacman -S", LINUX_NAME, linux_names[selected]);
     utf(x, menu_y+322, hint, 28, ACCENT, 0);
@@ -1580,7 +1627,11 @@ static int ui_key(const struct input_event *event)
     unsigned code = event->code;
     int value = event->value;
     if (code >= KEY_CNT) return ACT_NONE;
+    int top = top_win();
 #ifdef NATIVE_DESKTOP
+    /* One token for the desktop, one per window and one per menu. */
+    unsigned focus = menu ? APPS + 2 + menu : top + 2;
+    if (!native_key_current(code, value, focus)) return ACT_NONE;
     if (value == 1 && logout_window >= 0) {
         native[logout_window - LOCAL_APPS].pending_close = 0;
         logout_window = -1;
@@ -1608,7 +1659,6 @@ static int ui_key(const struct input_event *event)
     if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE)
         return value == 1 ? click(code) : ACT_NONE;
 
-    int top = top_win();
     if (u2) u2_next = 0;
     if (code == KEY_F8) {
         if (value == 1) switch_theme();
@@ -1658,12 +1708,31 @@ static int presented, cursor_x, cursor_y;
 static int dropped[2];
 static struct { int pending, x, y; } motion;
 static int keyboard = -1, mouse = -1;
+#ifdef NATIVE_DESKTOP
+static struct x_pointer_image x_pointer, next_pointer;
+static pid_t cursor_pid;
+static uint32_t cursor_seq;
+#endif
 
 static void release(void)
 {
     if (keyboard >= 0) close(keyboard);
     if (mouse >= 0) close(mouse);
     if (front) munmap(front, front_bytes);
+#ifdef NATIVE_DESKTOP
+    /* Both cached backgrounds will be recomposed on reacquisition. Never
+     * carry a private frame into a standalone desktop or final teardown. */
+    if (steam_on_canvas) {
+        size_t bytes = (size_t)W * H * sizeof *pix;
+        explicit_bzero(previous, bytes);
+        explicit_bzero(pix, bytes);
+        steam_on_canvas = 0;
+    }
+    explicit_bzero(&x_pointer, sizeof x_pointer);
+    explicit_bzero(&next_pointer, sizeof next_pointer);
+    cursor_pid = cursor_seq = 0;
+    play_presented = 0;
+#endif
     keyboard = mouse = -1;
     front = NULL;
 }
@@ -1764,11 +1833,8 @@ static void present_row(int x, int y, int width, int keep)
 #ifdef NATIVE_DESKTOP
 /* Only a focused X client may supply an image, never coordinates. Copy
  * into fixed local storage and validate once, outside the paint loop. */
-static struct x_pointer_image x_pointer, next_pointer;
 static int pointer_changed(void)
 {
-    static pid_t last_pid;
-    static uint32_t last_seq;
     int id = top_win();
     pid_t pid = 0;
     uint32_t seq = 0;
@@ -1783,12 +1849,15 @@ static int pointer_changed(void)
             seq = __atomic_load_n(&client->cursor_sequence, __ATOMIC_ACQUIRE);
         }
     }
-    if (last_pid == pid && last_seq == seq) return 0;
-    next_pointer.width = 0;
+    if (cursor_pid == pid && cursor_seq == seq) return 0;
+    explicit_bzero(&next_pointer, sizeof next_pointer);
     if (client && seq && !(seq & 1)) {
         memcpy(&next_pointer, &client->cursor, sizeof next_pointer);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&client->cursor_sequence, __ATOMIC_RELAXED) != seq) return 0;
+        if (__atomic_load_n(&client->cursor_sequence, __ATOMIC_RELAXED) != seq) {
+            explicit_bzero(&next_pointer, sizeof next_pointer);
+            return 0;
+        }
         int visible = 0;
         if (next_pointer.width <= X_POINTER_MAX && next_pointer.height <= X_POINTER_MAX &&
             next_pointer.hot_x < next_pointer.width && next_pointer.hot_y < next_pointer.height) {
@@ -1797,8 +1866,8 @@ static int pointer_changed(void)
         }
         if (!visible) next_pointer.width = 0;
     }
-    last_pid = pid;
-    last_seq = seq;
+    cursor_pid = pid;
+    cursor_seq = seq;
     return 1;
 }
 
@@ -1904,12 +1973,24 @@ static void show_steam_frame(void)
 
 static void show(void)
 {
+#ifdef NATIVE_DESKTOP
+    int had_steam = steam_on_canvas;
+    steam_on_canvas = 0;
+    play_presented = 0;
+#endif
     ui_draw();
     for (int y = 0; y < H; ++y) present_row(0, y, W, 0);
     uint32_t *tmp = previous;
     previous = pix;
     pix = tmp;
     presented = 1;
+#ifdef NATIVE_DESKTOP
+    /* After minimization or a workspace switch, previous holds the new
+     * scene. Only the now-inactive canvas may contain an old Steam frame.
+     * The client continues painting its own surface until it exits. */
+    if (had_steam && !steam_on_canvas)
+        explicit_bzero(pix, (size_t)W * H * sizeof *pix);
+#endif
 #if defined(NATIVE_DESKTOP) && defined(NATIVE_DIAGNOSTICS)
     show_steam_frame();
     show_runtime_game();
@@ -1926,6 +2007,7 @@ static void show_client(int id)
     int i = id - LOCAL_APPS;
     int base = (w->y + TITLE + 1) * W + w->x + 1;
     const uint32_t *src = linux_pixels(i);
+    if (i == NATIVE_STEAM) steam_on_canvas = 1;
     for (int row = 0; row < APP_HEIGHT; ++row)
         native_row(pix + base + row * W, src, row);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -2042,11 +2124,19 @@ static int drain(int fd)
                     int action = ui_key(&e[i]);
                     if (action == ACT_FORWARDED) forwarded = 1;
                     else if (action == ACT_NONE) desktop_changed = 1;
-                    else return action;
+                    else {
+#ifdef NATIVE_DESKTOP
+                        explicit_bzero(e, sizeof e);
+#endif
+                        return action;
+                    }
                 }
             }
         }
     }
+#ifdef NATIVE_DESKTOP
+    explicit_bzero(e, sizeof e);
+#endif
     return (pointer || forwarded) && !desktop_changed ? ACT_FORWARDED : ACT_NONE;
 }
 

@@ -12,6 +12,9 @@ CFLAGS := -std=c11 -Os -Wall -Wextra -m64 -mno-red-zone -mgeneral-regs-only \
           -I. -MMD -MP
 ifeq ($(NATIVE_DESKTOP),1)
 CPPFLAGS += -DNATIVE_DESKTOP
+ifeq ($(SVGA3_EXPERIMENTAL),1)
+CPPFLAGS += -DUSHERB_SVGA3_EXPERIMENTAL
+endif
 ifeq ($(NATIVE_DIAGNOSTICS),1)
 CPPFLAGS += -DNATIVE_DIAGNOSTICS -g1
 endif
@@ -39,7 +42,7 @@ build/usherb_version.h: VERSION host/version.py | build
 
 # Switching build modes must rebuild the login policy, kernel and disk.
 # Only keep the current stamp so switching back invalidates prior outputs.
-MODE_STAMP := build/.mode-$(if $(filter 1,$(NATIVE_DESKTOP)),native,console)-$(if $(filter 1,$(NATIVE_DIAGNOSTICS)),debug,release)
+MODE_STAMP := build/.mode-$(if $(filter 1,$(NATIVE_DESKTOP)),native,console)-$(if $(filter 1,$(NATIVE_DIAGNOSTICS)),debug,release)$(if $(filter 1,$(SVGA3_EXPERIMENTAL)),-svga3,)
 $(MODE_STAMP): | build
 	rm -f build/.mode-*
 	touch $@
@@ -163,6 +166,7 @@ test-display: | build
 	./build/display-test-native
 	$(CC) -std=c11 -O2 -Wall -Wextra tests/svga3d.c -o build/svga3d-test
 	./build/svga3d-test
+	bash host/test_svga3.sh
 $(CHECKS): test-%: build/usherb.iso
 	python3 tests/$*.py
 

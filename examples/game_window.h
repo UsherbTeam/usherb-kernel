@@ -3,7 +3,11 @@
 #define USHERB_GAME_WINDOW_H
 
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/magic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
@@ -16,7 +20,38 @@
 #define BEACON_LAUNCHER "/usr/bin/winegditest"
 #define PLAY_APP "steam-play"
 #define PLAY_LAUNCHER "/usr/lib/usherb/steam-pe64/proton"
+#define PLAY_TICKET_ENV "USHERB_PLAY_TICKET"
 enum { US_WINDOW_BUSY = 206, US_PLAY_UNAVAILABLE = 207 };
+
+/* The low word identifies the application. The high word identifies
+ * this particular offer, including for the offline sample (AppID 0).
+ * A stale selection must never silently claim a replacement offer. */
+static inline int play_valid_ticket(long ticket)
+{
+    return ticket > (long)UINT32_MAX && (uint32_t)ticket != UINT32_MAX;
+}
+
+static inline int play_export_ticket(long ticket)
+{
+    char text[24];
+    if (!play_valid_ticket(ticket)) return -1;
+    int n = snprintf(text, sizeof text, "%ld", ticket);
+    if (n <= 0 || (size_t)n >= sizeof text) return -1;
+    return setenv(PLAY_TICKET_ENV, text, 1);
+}
+
+static inline long play_read_ticket(void)
+{
+    const char *s = getenv(PLAY_TICKET_ENV);
+    if (!s || *s == '0') return 0;
+    long value = 0;
+    for (; *s; ++s) {
+        unsigned digit = (unsigned)(*s - '0');
+        if (digit > 9 || value > (LONG_MAX - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    return play_valid_ticket(value) ? value : 0;
+}
 
 static inline int game_launcher_installed(const char *path)
 {
@@ -39,6 +74,6 @@ static inline int play_image_ready(int fd)
            fcntl(fd, F_GETFD) == FD_CLOEXEC && seals >= 0 && (seals & required) == required &&
            !fstatfs(fd, &fs) && fs.f_type == TMPFS_MAGIC && (fs.f_flags & ST_NOEXEC) &&
            !fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_nlink &&
-           st.st_size > 0 && st.st_size <= USHERB_PLAY_MAX;
+           st.st_size >= 256 && st.st_size <= USHERB_PLAY_MAX;
 }
 #endif

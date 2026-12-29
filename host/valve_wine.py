@@ -50,6 +50,15 @@ def add_runtime(volume, root):
         if (data[:2] != b"MZ" or pe < 64 or data[pe:pe + 6] != b"PE\0\0\x64\x86"
                 or data[pe + 24:pe + 26] != b"\x0b\x02"):
             raise ValueError(f"Expected x86-64 PE32+ component {name}")
+        # A confined prefix may not link Z: to /. The Wine Unix device
+        # uses exact names even for case-insensitive Windows imports.
+        # Publish aliases only for verified PE DLLs in this read-only
+        # tree. The volume stores identical bytes just once.
+        if name.endswith(".dll"):
+            for alias in (name[:-4].upper() + ".dll", name.upper()):
+                path = target.removesuffix(name) + alias
+                if volume.files.setdefault(path, data) != data:
+                    raise ValueError(f"Conflicting Wine DLL alias {path}")
 
     for name in unix + programs:
         dest = "/usr/lib/wine/x86_64-unix/" if name in unix else "/usr/bin/"

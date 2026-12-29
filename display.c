@@ -144,6 +144,10 @@ static uint64_t *table(uint64_t entry) {
     return (uint64_t *)addr;
 }
 
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+#include "svga3_map.inc"
+#endif
+
 int display_init(void) {
     if (physical) return 0;
     struct svga_info info = {0};
@@ -186,6 +190,10 @@ int display_init(void) {
             fifo_pt[i] = (info.fifo + 4096UL * i) | nx | 0x1b;
         dir[FIFO_WINDOW / LARGE_PAGE] = (uintptr_t)fifo_pt | 3;
         __asm__ volatile ("invlpg (%0)" :: "r"((uintptr_t)FIFO_WINDOW) : "memory");
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+        if (!cb_mapping_ok(fifo, &dir[FIFO_WINDOW / LARGE_PAGE],
+                           fifo_pt, info.fifo_bytes / 4096)) return -1;
+#endif
         vmware = 1;
     }
 #ifdef NATIVE_DESKTOP

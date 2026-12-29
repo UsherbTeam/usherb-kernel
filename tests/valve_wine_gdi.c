@@ -175,6 +175,8 @@ static int launch(enum mode mode, Display *display, const char *scratch)
             setenv("STEAM_COMPAT_CLIENT_INSTALL_PATH", GAME_HOME, 1) ||
             setenv("HOST_LC_ALL", "en_US.UTF-8", 1) ||
             setenv("LD_LIBRARY_PATH", WINE_DIR, 1) ||
+            setenv("WINEPATH", "\\\\?\\unix\\usr\\lib\\wine\\x86_64-windows", 1) ||
+            setenv("WINEBOOTSTRAPMODE", "1", 1) ||
             setenv("WINEDEBUG", mode == PLAY ? "-all" : "-all,err+all,trace+loaddll", 1)) _exit(125);
         /* The absolute script directory contains the pinned filelock.py.
          * Ignore Python environment overrides and all site packages. */

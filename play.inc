@@ -6,6 +6,7 @@
 
 struct play_approval { unsigned app; SHA256_HASH digest; };
 static struct play_approval play_allow[16];
+static unsigned play_generation;
 static struct {
     unsigned sender, viewer, app, result;
 } play_request;
@@ -60,6 +61,7 @@ static long play_offer(word app, word fd)
         active != current.leader || credentials[active].ns || pid_ns[active] ||
         process_netns() || process_mntns()) return -1;
     if (play_request.sender) return -16;
+    if (play_generation >= 0x7fffffffu) return -75;
     if (fd >= VFS_FD_LIMIT || app >= 0xffffffffUL) return -22;
     const unsigned char *p;
     unsigned long size;
@@ -88,6 +90,7 @@ static long play_offer(word app, word fd)
     }
     rc = vfs_play_pin(fd);
     if (rc < 0) return rc;
+    ++play_generation;
     play_request.sender = active;
     play_request.app = app;
     return 0;
@@ -98,10 +101,17 @@ static int play_ready(void)
     return play_request.sender && !play_request.viewer && !play_request.result;
 }
 
-static long play_claim(word surface, word events)
+static long play_preview(void)
 {
     if (!play_seat()) return -1;
-    if (!play_ready()) return -2;
+    return play_ready() ? (long)(((word)play_generation << 32) | play_request.app) : 0;
+}
+
+static long play_claim(word surface, word events, word ticket)
+{
+    long shown = play_preview();
+    if (shown < 0) return shown;
+    if (!shown || (word)shown != ticket) return -2;
     if (surface < 3 || surface >= VFS_FD_LIMIT || events < 3 || events >= VFS_FD_LIMIT) return -9;
     int rc = enter_desktop((int)surface, (int)events, 0, DOMAIN_GAME);
     if (rc < 0) return rc;

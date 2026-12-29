@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -96,14 +97,100 @@ static void check_window(int i)
     close(p[0]);
 }
 
+static void check_retirement(int code)
+{
+    /* A second mapping observes the final state after linux_close.
+     * A child blocked on its pipe models a live, hidden compositor. */
+    const int i = NATIVE_X;
+    struct native_window *w = &native[i];
+    int image = memfd_create("retire", MFD_CLOEXEC);
+    size_t bytes = native_window_bytes(i);
+    assert(image >= 0 && !ftruncate(image, (off_t)bytes));
+    unsigned char *view = mmap(NULL, bytes, PROT_READ, MAP_SHARED, image, 0);
+    w->surface = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, image, 0);
+    assert(view != MAP_FAILED && w->surface != MAP_FAILED);
+    close(image);
+    memset(w->surface, 0x5a, bytes);
+    int p[2];
+    assert(!pipe2(p, O_CLOEXEC));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(p[1]);
+        if (code >= 0) _exit(code);
+        char c;
+        _exit(read(p[0], &c, 1) == 0 ? 0 : 1);
+    }
+    close(p[0]);
+    w->tx = p[1];
+    w->pid = pid;
+    if (code >= 0) {
+        siginfo_t info;
+        assert(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT));
+        assert(linux_tick(i) == (code ? -1 : 2) && w->reaped);
+    } else {
+        assert(waitpid(pid, NULL, WNOHANG) == 0 && !w->reaped);
+    }
+    memset(w->pending, 0x35, sizeof w->pending);
+    w->count = 1;
+    assert(view[0] == 0x5a && view[bytes-1] == 0x5a);
+    linux_close(i);
+    assert(!linux_pixels(i) && !w->count);
+    for (size_t j = 0; j < sizeof w->pending; ++j)
+        assert(((unsigned char *)w->pending)[j] == 0);
+    for (size_t j = 0; j < bytes; ++j) assert(view[j] == (code < 0 ? 0x5a : 0));
+    assert(!munmap(view, bytes));
+    if (code < 0) {
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && status == 0);
+    }
+}
+
+static void check_repeat(void)
+{
+    enum { CLIENT = 6, MENU = 41 };
+    assert(!native_key_current(KEY_A, 2, CLIENT));
+    assert(native_key_current(KEY_A, 1, CLIENT));
+    assert(native_key_current(KEY_A, 2, CLIENT));
+    native_focus_lost();
+    assert(!native_key_current(KEY_A, 2, MENU));
+    assert(!native_key_current(KEY_A, 2, CLIENT));
+    assert(native_key_current(KEY_A, 0, MENU));
+    assert(native_key_current(KEY_A, 1, MENU));
+    assert(native_key_current(KEY_A, 2, MENU));
+    assert(!native_key_current(KEY_A, 2, CLIENT));
+    assert(native_key_current(KEY_A, 0, CLIENT));
+    assert(!native_key_current(KEY_A, 2, MENU));
+}
+
+static void check_ticket(void)
+{
+    long sample = 1L << 32;
+    assert(!play_export_ticket(sample) && play_read_ticket() == sample);
+    assert(!play_export_ticket(sample + 42) && play_read_ticket() == sample + 42);
+    assert(!play_export_ticket(LONG_MAX-1) && play_read_ticket() == LONG_MAX-1);
+    assert(play_export_ticket(-1) && play_export_ticket(42) && play_export_ticket(LONG_MAX));
+    static const char *const invalid[] = {
+        "", "0", "42", "4294967295", "04294967296", "+4294967296",
+        "-4294967296", "4294967296x", "9223372036854775807", "9223372036854775808"
+    };
+    for (size_t j = 0; j < sizeof invalid / sizeof *invalid; ++j)
+        assert(!setenv(PLAY_TICKET_ENV, invalid[j], 1) && !play_read_ticket());
+    assert(!unsetenv(PLAY_TICKET_ENV) && !play_read_ticket());
+}
+
 int main(void)
 {
-    /* The host test bypasses process creation, app discovery and waitpid. */
+    /* No application discovery or graphical client is needed. */
     (void)linux_open;
     (void)linux_status;
     (void)linux_installed;
     (void)linux_find;
-    (void)linux_tick;
+    check_repeat();
+    check_ticket();
+    check_retirement(-1);
+    check_retirement(0);
+    check_retirement(7);
     static struct desktop_surface other = {.withdrawn = 1};
     native[NATIVE_SVGA].surface = &other;
     check_window(NATIVE_X);

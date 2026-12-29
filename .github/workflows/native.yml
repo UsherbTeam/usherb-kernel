@@ -170,6 +170,7 @@ jobs:
       - name: Boot the disposable image and verify Wine server IPC as UID 1000
         run: |
           NATIVE_DIAGNOSTICS=1 USHERB_WINE_TEST=1 bash host/build_native.sh
+          python3 -u tests/native.py prepare-seed
           python3 -u tests/native.py valve-wine
       - name: Diagnose Windows console PE startup in a separate guest
         if: always() && !cancelled()
@@ -188,18 +189,11 @@ jobs:
           if [ -f build/native/Usherb-flat.vmdk ]; then
             python3 -u tests/native.py wine-game
           fi
-      - name: Exercise Win32 memory DC and GDI on an isolated X11 server
+      - name: Exercise Win32, Steam Play, WGL and Direct3D in private guest snapshots
         if: always() && !cancelled()
         run: |
           if [ -f build/native/Usherb-flat.vmdk ]; then
-            failed=0
-            python3 -u tests/native.py wine-memory || failed=1
-            python3 -u tests/native.py wine-window || failed=1
-            python3 -u tests/native.py wine-desktop || failed=1
-            python3 -u tests/native.py wine-play || failed=1
-            python3 -u tests/native.py wine-wgl || failed=1
-            python3 -u tests/native.py wine-d3d9 || failed=1
-            exit "$failed"
+            python3 tests/native_batch.py wine-memory wine-window wine-desktop wine-play wine-wgl wine-d3d9
           fi
 
   steam-installer-audit:

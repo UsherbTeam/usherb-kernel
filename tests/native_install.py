@@ -61,6 +61,13 @@ def check_bundle():
         settings = config(name)
         assert settings["bios.bootOrder"] == order and settings["firmware"] == "bios"
         assert settings["memsize"] == memory
+        if name == "Usherb.vmx":
+            assert settings["mks.enable3d"] == "TRUE"
+            assert int(settings["svga.vramSize"]) >= 128 << 20
+            assert settings["ethernet0.virtualDev"].lower() == "e1000"
+            assert settings["ethernet0.connectionType"].lower() == "nat"
+            assert settings["ethernet0.startConnected"] == "TRUE"
+            assert (SETUP / "docs/proton-pe64.md").read_bytes() == (DIRECT / "docs/proton-pe64.md").read_bytes()
         # Workstation gets the absolute optical path from its own file picker.
         # Neither VMX has a stale path, a physical CD, or an extra target.
         files = {k: v for k, v in settings.items() if k.endswith(".fileName")}

@@ -135,7 +135,7 @@ static void release_pressed(Display *d, struct x_input_state *state)
         XTestFakeKeyEvent(d, j, False, CurrentTime);
         state->down[j] = 0;
     }
-    state->axes = state->skip_left = 0;
+    state->x = state->y = state->axes = state->skip_left = 0;
     state->dropped = 1;
 }
 
@@ -796,7 +796,7 @@ static void cursor_changed(Display *d, struct desktop_surface *s, unsigned long 
     XFixesCursorImage *src = XFixesGetCursorImage(d);
     struct x_pointer_image *dst = &window->cursor;
     __atomic_add_fetch(&window->cursor_sequence, 1, __ATOMIC_ACQ_REL);
-    dst->width = dst->height = 0;
+    explicit_bzero(dst, sizeof *dst);
     if (src && src->cursor_serial != initial && src->width <= X_POINTER_MAX &&
         src->height <= X_POINTER_MAX && src->xhot < src->width && src->yhot < src->height) {
         dst->width = src->width;
@@ -834,7 +834,7 @@ static void isolated_game(enum game_mode game, int input_fd, int x_fd, long appi
         fcntl(input_fd, F_GETFD) != -1 || errno != EBADF ||
         fcntl(x_fd, F_GETFD) != -1 || errno != EBADF ||
         getenv(DESKTOP_INPUT_FD) || getenv(DESKTOP_SURFACE_FD) ||
-        getenv("DBUS_SESSION_BUS_ADDRESS") || !access(STEAM_HOME, F_OK) ||
+        getenv(PLAY_TICKET_ENV) || getenv("DBUS_SESSION_BUS_ADDRESS") || !access(STEAM_HOME, F_OK) ||
         !access(DESKTOP_HOME, F_OK) || x_authority_environment(env) ||
         strcmp(env + sizeof X_AUTH_KEY - 1, auth_path)) _exit(125);
     fputs("X11 isolated game handoff OK\n", stderr);
@@ -983,7 +983,10 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
 #ifdef NATIVE_DIAGNOSTICS
                 if (steam && s->sequence) observe_steam_windows(d, s, image);
 #endif
-                if (image != capture.image) XDestroyImage(image);
+                if (image != capture.image) {
+                    if (steam) explicit_bzero(image->data, DESKTOP_W * DESKTOP_H * 4);
+                    XDestroyImage(image);
+                }
             }
         }
         if (close_deadline) {
@@ -1018,12 +1021,15 @@ static int application(Display *d, struct desktop_surface *s, int fd, int steam,
             fputs("X11 close delivered\n", stderr);
             struct timespec now;
             if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = 1; break; }
-            int wine = game == WIN32_GAME || game == PLAY_GAME;
-            close_deadline = now.tv_sec + (steam ? 60 : wine ? 20 : 8);
+            /* The compatibility tool allows 30s for wineserver -w plus
+             * 10s for its socket and remaining children to disappear. */
+            close_deadline = now.tv_sec + (steam ? 60 : game == PLAY_GAME ? 45 :
+                                           game == WIN32_GAME ? 20 : 8);
         }
     }
     stop_group(pid);
 finished:
+    explicit_bzero(&held, sizeof held);
     capture_close(d, &capture);
     if (damage) XDamageDestroy(d, damage);
     return result;
@@ -1124,9 +1130,10 @@ int main(int argc, char **argv)
                     game_session ? USHERB_ENTER_GAME_WINDOW :
                     steam_session ? USHERB_ENTER_STEAM_WINDOW : USHERB_ENTER_WINDOW;
         if (image < 3 || pipefd < 3 || image == pipefd) return 1;
-        if (game == PLAY_GAME && !game_launcher_installed(PLAY_LAUNCHER))
+        long ticket = game == PLAY_GAME ? play_read_ticket() : 0;
+        if (game == PLAY_GAME && (!ticket || !game_launcher_installed(PLAY_LAUNCHER)))
             return US_PLAY_UNAVAILABLE;
-        long granted = syscall(enter, image, pipefd);
+        long granted = ticket ? syscall(enter, image, pipefd, ticket) : syscall(enter, image, pipefd);
         if (granted < 0) {
             if ((game_session || steam_session) && errno == EBUSY) return US_WINDOW_BUSY;
             if (game == PLAY_GAME && errno == ENOENT) return US_PLAY_UNAVAILABLE;
@@ -1136,7 +1143,7 @@ int main(int argc, char **argv)
         if (game == PLAY_GAME) {
             /* The kernel consumes one request, switches profiles and
              * supplies a sealed, initially close-on-exec PE descriptor. */
-            if (granted > UINT32_MAX || !play_image_ready(USHERB_PLAY_PAYLOAD)) return 1;
+            if (granted != (uint32_t)ticket || !play_image_ready(USHERB_PLAY_PAYLOAD)) return 1;
             appid = granted;
         } else if (granted) return 1;
         /* Drop the privileged launch environment too. */

@@ -1363,7 +1363,8 @@ static long invoke(struct regs *r)
     case USHERB_PLAY_APPROVE: return play_approve(a, b);
     case USHERB_PLAY_OFFER: return play_offer(a, b);
     case USHERB_PLAY_PENDING: return play_seat() ? play_ready() : -1;
-    case USHERB_ENTER_PLAY_WINDOW: return play_claim(a, b);
+    case USHERB_PLAY_PREVIEW: return play_preview();
+    case USHERB_ENTER_PLAY_WINDOW: return play_claim(a, b, c);
     case USHERB_PLAY_STATUS: return play_status();
     case USHERB_ENTER_GAME: return enter_desktop(-1, -1, 0, DOMAIN_GAME);
     case USHERB_STEAMRT_INSTALLED: {

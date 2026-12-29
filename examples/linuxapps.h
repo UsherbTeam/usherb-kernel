@@ -12,6 +12,8 @@ enum { NATIVE_STEAM = 4, NATIVE_X = 5, NATIVE_PLOT = 6, NATIVE_SVGA = 7, NATIVE_
        NATIVE_SHIFT = 9, NATIVE_SHIFT_RT = 10, NATIVE_BEACON = 11,
        NATIVE_PLAY = 12, LINUX_BUILTINS = NATIVE_PLAY + 1,
        LINUX_APPS = 32, LINUX_NAME = 24 };
+/* Snapshot once per catalog refresh. Never replace the selection on Enter. */
+static long play_preview;
 static int qt_available(const char *name);
 static char linux_names[LINUX_APPS][LINUX_NAME + 1] = {
     "dolphin", "kate", "konsole", "firefox", "steam", "xclock", "qtplot", "svga-window", "svga-game",
@@ -69,7 +71,7 @@ static int linux_installed(int i)
     if (i >= LINUX_BUILTINS) return qt_available(linux_names[i]);
     if (i == NATIVE_BEACON) return game_launcher_installed(BEACON_LAUNCHER);
     if (i == NATIVE_PLAY)
-        return syscall(USHERB_PLAY_PENDING) > 0 && game_launcher_installed(PLAY_LAUNCHER);
+        return play_valid_ticket(play_preview) && game_launcher_installed(PLAY_LAUNCHER);
     if (i == NATIVE_SHIFT_RT) {
         /* Only the entry point is in Home. The game itself must always
            come from the read-only Desktop disk. */

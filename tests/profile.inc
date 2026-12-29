@@ -170,12 +170,15 @@ static int profile_game_window(int client_frame, int client_events, pid_t owner)
     int input[2];
     CHECK(frame >= 0 && !ftruncate(frame, USHERB_XWINDOW_BYTES));
     CHECK(!pipe2(input, O_NONBLOCK | O_CLOEXEC));
-    CHECK(syscall(USHERB_ENTER_GAME_WINDOW, frame, input[0]) < 0 && errno == EACCES);
-    CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+    /* A seat process with an existing child cannot itself change
+       domain. Check channel validation separately in a fresh child. */
+    CHECK(syscall(USHERB_ENTER_GAME_WINDOW, frame, input[0]) < 0 && errno == EBUSY);
     CHECK(write(input[1], "I", 1) == 1);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        CHECK(syscall(USHERB_ENTER_GAME_WINDOW, frame, input[0]) < 0 && errno == EACCES);
+        CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
         CHECK(!syscall(USHERB_ENTER_GAME_WINDOW, frame, input[0]));
         CHECK(identity() && syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
         CHECK(!syscall(USHERB_PRIVATE_TMP) && DENIED(kill(owner, 0)));

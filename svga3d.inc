@@ -54,8 +54,9 @@
 /* Adapted from Linux v6.8, drivers/gpu/drm/vmwgfx/:
  * vmwgfx_cmd.c (vmw_supports_3d), vmwgfx_devcaps.c (vmw_devcaps_create),
  * vmwgfx_surface.c (vmw_surface_dma_encode), device_include/svga_reg.h
- * and svga3d_{cmd,types,devcaps}.h. Usherb uses only the legacy SVGA II
- * FIFO, private offscreen VRAM, and kernel-constructed packets. */
+ * and svga3d_{cmd,types,devcaps}.h. Usherb uses private offscreen VRAM
+ * and kernel-constructed packets. The optional SVGA 3 transport submits
+ * the same restricted packets through a separate command page. */
 #include "fb3d.h"
 #include "runtime.h"
 #include "rtl8139.h"  /* monotonic net_millis() while interrupts are masked */
@@ -201,18 +202,34 @@ static int render_caps(struct fb3d_frame *frame, unsigned *depth, int textured,
 {
     frame->caps = frame->fifo_caps = frame->hw_version = frame->fence = 0;
     info->reason = FB3D_NO_DEVICE;
-    if (!running || !queue) return -95; /* EOPNOTSUPP */
+    int using_cb = 0;
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    using_cb = cb_regs && cb_live && cb_started && !cb_dead;
+#endif
+    if (!running || (!queue && !using_cb)) return -95; /* EOPNOTSUPP */
     info->vram_bytes = device.vram_bytes;
     frame->caps = reg(CAPS);
-    info->reason = FB3D_NO_EXTENDED_FIFO;
-    if (!extended || first <= 4 * SVGA_FIFO_GUEST_3D_HWVERSION) return -95;
-    frame->fifo_caps = queue[Q_CAPS];
-    info->reason = FB3D_NO_3D;
-    if (!(frame->caps & SVGA_CAP_3D)) return -95;
-    info->reason = FB3D_NO_RESERVE;
-    if (!reserve || !(frame->fifo_caps & CAP_RESERVE)) return -95;
-    info->reason = FB3D_NO_FENCE;
-    if (!(frame->fifo_caps & SVGA_FIFO_CAP_FENCE)) return -95;
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (using_cb) {
+        /* No FIFO on SVGA 3. Report the real device capabilities and zero
+           FIFO bits. A fence round trip was mandatory on entry. */
+        info->reason = FB3D_NO_FENCE;
+        if (reg(ID) != CB_ID_3 || !cb_capable(frame->caps)) return -95;
+        info->reason = FB3D_NO_3D;
+        if (!(frame->caps & SVGA_CAP_3D)) return -95;
+    } else
+#endif
+    {
+        info->reason = FB3D_NO_EXTENDED_FIFO;
+        if (!extended || first <= 4 * SVGA_FIFO_GUEST_3D_HWVERSION) return -95;
+        frame->fifo_caps = queue[Q_CAPS];
+        info->reason = FB3D_NO_3D;
+        if (!(frame->caps & SVGA_CAP_3D)) return -95;
+        info->reason = FB3D_NO_RESERVE;
+        if (!reserve || !(frame->fifo_caps & CAP_RESERVE)) return -95;
+        info->reason = FB3D_NO_FENCE;
+        if (!(frame->fifo_caps & SVGA_FIFO_CAP_FENCE)) return -95;
+    }
     info->reason = FB3D_LOW_VRAM;
     if (device.vram_bytes < FB_WINDOW) return -95;
     info->reason = FB3D_QUARANTINED;
@@ -339,12 +356,18 @@ static unsigned programs3d;
 
 static uint32_t next_fence_3d(void)
 {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_next_fence();
+#endif
     uint32_t value = queue[SVGA_FIFO_FENCE] + 1;
     return value ? value : 1;
 }
 
 static int issue_3d(const uint32_t *batch, unsigned bytes, uint32_t sequence)
 {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_issue(batch, bytes, sequence);
+#endif
     unsigned required = CAP_RESERVE | SVGA_FIFO_CAP_FENCE;
     if (!reserve || (queue[Q_CAPS] & required) != required ||
         !empty() || bytes >= device.fifo_bytes - first) return -5;

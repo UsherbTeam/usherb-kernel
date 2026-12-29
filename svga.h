@@ -23,6 +23,12 @@ struct svga_info {
    uncached. Only the pixel pages may be exposed to a user process. */
 int svga_probe(struct svga_info *out);
 
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+/* On SVGA 3 only, the FIFO window holds one page of BAR0 registers.
+   Confirm the firmware layout before installing any VRAM mappings. */
+int svga_verify_registers(volatile uint32_t *mapping);
+#endif
+
 /* One CPU, serialized by the caller. Save VGA text before entering,
    publish a frame after clearing the pixels and restore text on exit. */
 int svga_supports(unsigned width, unsigned height);

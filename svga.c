@@ -45,13 +45,30 @@ static inline void out32(uint16_t p, uint32_t v) {
 
 #endif
 
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+static volatile uint32_t *cb_regs;
+#ifdef USHERB_SVGA_TEST
+static uint32_t cb_read(unsigned index);
+static void cb_write(unsigned index, uint32_t value);
+#else
+static uint32_t cb_read(unsigned index) { return cb_regs[index]; }
+static void cb_write(unsigned index, uint32_t value) { cb_regs[index] = value; }
+#endif
+#endif
+
 /* SVGA II uses adjacent 32-bit I/O ports at BAR0 and BAR0 + 1. */
 static uint32_t reg(unsigned index) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_read(index);
+#endif
     out32(port, index);
     return in32(port + 1);
 }
 
 static void set(unsigned index, uint32_t value) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) { cb_write(index, value); return; }
+#endif
     out32(port, index);
     out32(port + 1, value);
 }
@@ -74,6 +91,10 @@ static void pci_command(unsigned address, uint16_t command) {
     __asm__ volatile ("outw %0,%1" :: "a"(command), "Nd"((uint16_t)PCI_DATA)
                       : "memory");
 }
+#endif
+
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+#include "svga3_cb.inc"
 #endif
 
 static int discover(unsigned address) {
@@ -123,16 +144,24 @@ fail:
 
 int svga_probe(struct svga_info *out) {
     if (!out) return -1;
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_candidate) { *out = device; return 0; }
+    unsigned cb_address = 0;
+#endif
     if (!port) {
         uint32_t saved = in32(PCI_ADDRESS);
         int saw_svga2 = 0, saw_svga3 = 0;
         /* Both QEMU PC and Workstation place the primary VGA on bus zero.
            Linux v6.8 vmwgfx_drv.h and vmwgfx_drv.c use separate PCI layouts.
-           SVGA 3 uses MMIO in BAR0 and VRAM in BAR2. Only read its PCI ID. */
+           SVGA 3 uses MMIO in BAR0 and VRAM in BAR2. The normal build
+           only reads its PCI ID. Always prefer a usable SVGA II. */
         for (unsigned fn = 0; fn < 32 * 8; ++fn) {
             unsigned address = 0x80000000u | (fn << 8);
             uint32_t id = pci_read(address, 0);
             if (id == 0x040615adu) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+                if (!saw_svga3) cb_address = address;
+#endif
                 saw_svga3 = 1;
                 continue;
             }
@@ -141,9 +170,22 @@ int svga_probe(struct svga_info *out) {
             if ((pci_read(address, 8) >> 16) != 0x0300) continue;
             if (discover(address) == 0) break;
         }
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+        if (!port && saw_svga3) (void)cb_discover(cb_address);
+#endif
         out32(PCI_ADDRESS, saved);
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+        if (cb_candidate) {
+            console_write("PCI 15ad:0406 VMware SVGA 3 experimental candidate. Checking MMIO.\n");
+            *out = device;
+            return 0;
+        }
+        if (saw_svga3 && !port)
+            console_write("PCI 15ad:0406 VMware SVGA 3 rejected. Check PCI layout and permissions.\n");
+#else
         if (saw_svga3)
             console_write("PCI 15ad:0406 VMware SVGA 3 detected. This adapter is unsupported.\n");
+#endif
         if (saw_svga2)
             console_write("PCI 15ad:0405 VMware SVGA II detected. 3D has not been tested.\n");
     }
@@ -155,12 +197,18 @@ int svga_probe(struct svga_info *out) {
 /* At most one batch is outstanding. Both offsets must equal our own
    cursor between frames. Host-written offsets never index guest memory. */
 static int empty(void) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_live && cb_poll() == 1;
+#endif
     return !(next & 3) && next >= first && next < device.fifo_bytes &&
            queue[Q_MIN] == first && queue[Q_MAX] == device.fifo_bytes &&
            queue[Q_NEXT] == next && queue[Q_STOP] == next;
 }
 
 static int sync_fifo(void) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_live && !cb_wait();
+#endif
     __asm__ volatile ("mfence" ::: "memory");
     set(SYNC, 1);
     out32(port, BUSY);
@@ -174,6 +222,16 @@ static int sync_fifo(void) {
 static void release_3d(void);
 
 void svga_leave(void) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) {
+        if (cb_live) {
+            if (pending) (void)cb_wait();
+            release_3d();
+            cb_disable();
+        }
+        return;
+    }
+#endif
     if (!queue) return;
     if (pending && sync_fifo()) pending = 0;
     release_3d();  /* retire kernel shaders before disabling this FIFO */
@@ -184,7 +242,11 @@ void svga_leave(void) {
 }
 
 int svga_supports(unsigned width, unsigned height) {
-    return port && width && height && width <= reg(MAX_WIDTH) &&
+    int present = !!port;
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) present = !cb_dead;
+#endif
+    return present && width && height && width <= reg(MAX_WIDTH) &&
            height <= reg(MAX_HEIGHT) && height <= device.vram_bytes / 4 / width;
 }
 
@@ -198,6 +260,9 @@ static int valid_mode(unsigned width, unsigned height) {
 }
 
 int svga_enter(volatile uint32_t *fifo, unsigned width, unsigned height) {
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_enter(fifo, width, height);
+#endif
     if (!svga_supports(width, height) || queue || !fifo ||
         ((uintptr_t)fifo & (PAGE - 1)) ||
         (uintptr_t)fifo > UINTPTR_MAX - device.fifo_bytes ||
@@ -279,6 +344,9 @@ int svga_update_many(const struct damage_box *boxes, unsigned count) {
         cmd[3] = b->right - b->left;
         cmd[4] = b->bottom - b->top;
     }
+#ifdef USHERB_SVGA3_EXPERIMENTAL
+    if (cb_regs) return cb_update(update, 5 * count);
+#endif
     /* The VMware renderer can consume commands asynchronously. Never wait
        in the scheduler or submit twice when a frame is still in flight. */
     if (pending && reg(BUSY)) return 0;

@@ -56,7 +56,12 @@ static void capture_close(Display *d, struct x_capture *c)
         c->image->data = NULL;
         XDestroyImage(c->image);
     }
-    if (c->info.shmaddr && c->info.shmaddr != (void *)-1) shmdt(c->info.shmaddr);
+    if (c->info.shmaddr && c->info.shmaddr != (void *)-1) {
+        /* XShmGetImage is synchronous, and the server has detached.
+         * This buffer is private scratch space, never YDE's live surface. */
+        explicit_bzero(c->info.shmaddr, DESKTOP_W * DESKTOP_H * 4);
+        shmdt(c->info.shmaddr);
+    }
     if (!c->marked && c->info.shmid >= 0) shmctl(c->info.shmid, IPC_RMID, NULL);
     *c = (struct x_capture){.info.shmid = -1};
 }

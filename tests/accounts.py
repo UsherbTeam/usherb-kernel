@@ -106,6 +106,13 @@ def test(session, machine):
                 (b"echo saved > note && cat note", "saved")):
             send(vm, cmd)
             assert expected in vm.expect(prompt, timeout=40).splitlines()[1:-1]
+        # On QEMU the VMware PCI device has no SVGA3D. A status of zero
+        # would give a false indication this guest verified acceleration.
+        send(vm, b"svga-guest --report; echo report-rc=$?")
+        lines = vm.expect(prompt, timeout=70).splitlines()
+        assert "report-rc=77" in lines and "svga-guest SVGA3D unavailable, no verified device frames" in lines
+        assert any(line.startswith("svga-guest caps=") for line in lines)
+        assert not any("two frames, fresh fences" in line for line in lines)
         # Run the compositor as the authenticated, non-root seat owner.
         from yde import READY, key
         from ushell2 import open_terminal

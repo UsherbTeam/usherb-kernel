@@ -23,7 +23,8 @@ static int test_offer(int expected)
     CHECK(!syscall(USHERB_ENTER_STEAM) && !syscall(USHERB_PRIVATE_TMP));
     CHECK(DENIED(syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL)));
     CHECK(DENIED(syscall(USHERB_PLAY_PENDING)));
-    CHECK(DENIED(syscall(USHERB_ENTER_PLAY_WINDOW, 3, 4)));
+    CHECK(DENIED(syscall(USHERB_PLAY_PREVIEW)));
+    CHECK(DENIED(syscall(USHERB_ENTER_PLAY_WINDOW, 3, 4, 0UL)));
     unsigned char *data;
     unsigned size;
     CHECK(!test_pe(&data, &size));
@@ -65,6 +66,8 @@ static int play_test(void)
     Sha256Calculate(data, size, &digest);
     CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, digest.bytes));
     CHECK(DENIED(syscall(USHERB_PLAY_OFFER, TEST_APP, 5)));
+    long previous = 0;
+    CHECK(syscall(USHERB_PLAY_PREVIEW) == 0);
     for (unsigned round = 0; round < 4; ++round) {
         int code = round < 2 ? PLAY_OK : round == 2 ? 126 : -1;
         pid_t source = fork();
@@ -76,6 +79,8 @@ static int play_test(void)
         }
         for (int i = 0; i < 1000 && !syscall(USHERB_PLAY_PENDING); ++i) usleep(10000);
         CHECK(syscall(USHERB_PLAY_PENDING) == 1);
+        long shown = syscall(USHERB_PLAY_PREVIEW);
+        CHECK(shown > 0 && (unsigned)shown == TEST_APP && shown != previous);
         if (!round) {
             int status;
             CHECK(!kill(source, SIGKILL) && waitpid(source, &status, 0) == source &&
@@ -88,9 +93,11 @@ static int play_test(void)
                 int events[2];
                 CHECK(frame >= 0 && !ftruncate(frame, USHERB_XWINDOW_BYTES));
                 CHECK(!pipe2(events, O_NONBLOCK));
-                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0]) < 0 && errno == EACCES);
+                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0], shown) < 0 && errno == EACCES);
                 CHECK(!fcntl(frame, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
-                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0]) == (long)TEST_APP);
+                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0], previous) < 0 && errno == ENOENT);
+                CHECK(syscall(USHERB_PLAY_PREVIEW) == shown);
+                CHECK(syscall(USHERB_ENTER_PLAY_WINDOW, frame, events[0], shown) == (long)TEST_APP);
                 CHECK(syscall(USHERB_IS_GAME) == 1 && !syscall(USHERB_IS_STEAM));
                 CHECK(open(STEAM_HOME, O_RDONLY) < 0 && open(DESKTOP_HOME, O_RDONLY) < 0);
                 CHECK(DENIED(syscall(USHERB_PLAY_STATUS)));
@@ -110,7 +117,8 @@ static int play_test(void)
             CHECK(!syscall(USHERB_PLAY_APPROVE, TEST_APP, NULL));
             CHECK(!profile_wait(source));
         }
-        CHECK(!syscall(USHERB_PLAY_PENDING));
+        CHECK(!syscall(USHERB_PLAY_PENDING) && !syscall(USHERB_PLAY_PREVIEW));
+        previous = shown;
     }
     free(data);
     puts("Play approval, transfer, sender exit and revoke OK");

@@ -31,6 +31,9 @@
 #define USHERB_PLAY_PENDING       0x55534463
 #define USHERB_ENTER_PLAY_WINDOW  0x55534464
 #define USHERB_PLAY_STATUS        0x55534465
+/* Positive generation:AppID value. Accept that same 64-bit ticket as
+   argument three to ENTER_PLAY_WINDOW to avoid a stale confirmation. */
+#define USHERB_PLAY_PREVIEW       0x55534466
 #define USHERB_PLAY_MAX           (16u * 1024u * 1024u)
 #define USHERB_PLAY_PAYLOAD       5
 #define USHERB_PLAY_DONE          256

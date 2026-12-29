@@ -247,6 +247,24 @@ static void u2_draw_menu(void)
             end -= 2*cell;
             u2_label(end+cell/2, cy, L"+", 1, cell, 0x9197aa);
         }
+#ifdef NATIVE_DESKTOP
+        if (item->scope == MENU_LINUX && item->icon == LOCAL_APPS + NATIVE_PLAY) {
+            unsigned app = u2_windows ? native[NATIVE_PLAY].appid : (uint32_t)play_preview;
+            if (app) {
+                /* No game-supplied title or icon. Keep all ten possible
+                 * digits visible, including in the smallest window list. */
+                wchar_t subtitle[24];
+                int n = swprintf(subtitle, COUNT(subtitle), L"AppID %u", app);
+                int small = cell - 2;
+                if (16 * small > end-start) small = (end-start)/16;
+                if (small < 6 || n <= 0 || n > 16) continue;
+                u2_label(start, cy+(FONT_H*cell/CELL+2)/2, subtitle, 16, small,
+                         i == sel ? 0xf0c685 : U2_INK);
+                cy -= (FONT_H*small/CELL+2)/2;
+            }
+            if (!u2_windows) play_presented = play_preview;
+        }
+#endif
         u2_label(start, cy, item->label, (end-start)/cell, cell, i == sel ? 0xdce1f1 : U2_INK);
     }
     int pages = (u2_count+U2_PAGE-1)/U2_PAGE;
