@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Collect the X server, clients and multiarch runtime from signed Ubuntu packages."""
+import json
 from pathlib import Path
 import subprocess as sp
 
@@ -47,6 +48,38 @@ def libraries(volume, arch, roots, ident):
     print("Native Linux shared libraries", arch, len(seen))
 
 
+def add_lavapipe(volume, arch, ident):
+    """Use only the software ICD supplied by each signed Ubuntu package."""
+    abi = "amd64" if ident == 2 else "i386"
+    package = "mesa-vulkan-drivers:" + abi
+    files = set(sp.check_output(["dpkg-query", "-L", package], text=True).splitlines())
+    driver = Path("/usr/lib") / arch / "libvulkan_lvp.so"
+    if str(driver) not in files:
+        raise FileNotFoundError(f"{package} has no {driver}")
+    data = volume.add(driver)
+    machine = 62 if ident == 2 else 3
+    if (len(data) < 52 or data[:6] != b"\x7fELF" + bytes((ident, 1)) or
+            int.from_bytes(data[18:20], "little") != machine):
+        raise ValueError(f"{driver}: wrong Vulkan architecture")
+    # Mesa ships either one SONAME-based manifest shared across both ABIs,
+    # or a separate JSON naming the absolute library of each architecture.
+    accepted = []
+    for path in sorted(map(Path, files)):
+        if path.parent != Path("/usr/share/vulkan/icd.d") or not path.match("lvp_icd*.json"):
+            continue
+        icd = json.loads(path.read_text(encoding="utf-8"))["ICD"]
+        if icd["library_path"] not in (str(driver), driver.name):
+            continue
+        if str(icd.get("library_arch", 32 * ident)) != str(32 * ident):
+            continue
+        volume.add(path)
+        accepted.append(path.name)
+    if not accepted:
+        raise ValueError(f"{package}: missing compatible lavapipe ICD manifest")
+    print("Vulkan software ICD", abi, *accepted)
+    return driver.name
+
+
 def add_x11(volume):
     for name in ("Xvfb", "xkbcomp", "xclock", "glxinfo"):
         exe = Path("/usr/bin") / name
@@ -74,6 +107,9 @@ def add_x11(volume):
         dynamic = sp.check_output(["readelf", "-Wd", driver], text=True,
                                   env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
         roots = LIBS + (WEB if ident == 2 else [])
+        # This also places the correct SONAME in ld.so.cache and follows
+        # the driver's own LLVM and XCB dependencies for the selected ABI.
+        roots.append(add_lavapipe(volume, arch, ident))
         roots.extend(line.split("[", 1)[1].split("]", 1)[0]
                      for line in dynamic.splitlines() if "(NEEDED)" in line)
         for lib in ("libnm.so.0", "libpipewire-0.3.so.0"):

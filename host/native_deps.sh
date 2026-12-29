@@ -34,7 +34,7 @@ runtime=(libstdc++6 libgcc-s1 libatomic1 zlib1g libx11-6 libxext6 libxfixes3
          libxxf86vm1 libxcb1 libdbus-1-3 libgl1 libegl1 libasound2t64 libpulse0
          libfontconfig1 libfreetype6 libudev1 libcurl4t64 libvulkan1 libsdl2-2.0-0
          libice6 libsm6 libx11-xcb1 libxcb-res0 libopenal1 libgtk2.0-0t64
-         libglx-mesa0 libegl-mesa0 libgl1-mesa-dri)
+         libglx-mesa0 libegl-mesa0 libgl1-mesa-dri mesa-vulkan-drivers)
 # Some i386 packages are no longer published for every Ubuntu release.
 # Never substitute a package from another distribution or ELF class.
 media=(libnm0 libpipewire-0.3-0t64)
@@ -49,7 +49,7 @@ done
 bash host/ci_apt_install.sh \
   gcc-mingw-w64-x86-64 git autoconf flex bison perl coreutils util-linux dbus-bin dbus-daemon libcrypt-dev python3.12 libpython3.12-stdlib bubblewrap findutils diffutils sed grep tar xz-utils gzip bzip2 mesa-utils \
   libxft2 libcap2 libseccomp2 libelf1t64 debianutils file "${media[@]}" \
-  libibus-1.0-5 xvfb x11-apps xfonts-base libegl-dev libgles-dev x11-xkb-utils libx11-dev libxext-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \
+  libibus-1.0-5 xvfb x11-apps xfonts-base libegl-dev libgles-dev libvulkan-dev x11-xkb-utils libx11-dev libxext-dev libxtst-dev libxdamage-dev libnss3 libnspr4 libgbm1 libdrm2 \
   libcups2t64 libxcomposite1 libxdamage1 libatspi2.0-0t64 libatk-bridge2.0-0t64 \
   "${runtime[@]}" "${runtime[@]/%/:i386}"
 test -x /usr/lib/firefox/firefox

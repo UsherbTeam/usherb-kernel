@@ -36,18 +36,22 @@ static int layout_tests(void)
     for (int i = 0; i < 180; ++i) row[i] = 0x0e141b;
     if (login_strip(row, 180) != ROW_FIELD) return 0;
     for (int i = 0; i < 180; ++i) row[i] = 0x212328;
-    if (login_strip(row, 180) != ROW_OTHER) return 0;
+    if (login_strip(row, 180) != ROW_FLAT) return 0;
+    for (int i = 0; i < 180; ++i) row[i] = 0x32353c;
+    if (login_strip(row, 180) != ROW_LIGHT) return 0;
     for (int i = 0; i < 180; ++i)
         row[i] = 0x140094 + ((113 - i / 5) << 8);
     if (login_strip(row, 180) != ROW_BUTTON) return 0;
     memset(runs + 230, ROW_BUTTON, 45);
-    if (login_geometry(runs, 360, 630)) return 0;
+    if (login_geometry(runs, 360, 630, NULL)) return 0;
     memset(runs + 80, ROW_FIELD, 40);
-    if (login_geometry(runs, 360, 630)) return 0;
+    if (login_geometry(runs, 360, 630, NULL)) return 0;
     memset(runs + 147, ROW_FIELD, 40);
-    if (!login_geometry(runs, 360, 630)) return 0;
+    struct login_pair pair;
+    if (!login_geometry(runs, 360, 630, &pair) ||
+        pair.y[0] != 100 || pair.y[1] != 167 || pair.palette != ROW_FIELD) return 0;
     memset(runs + 230, ROW_OTHER, 45);
-    return !login_geometry(runs, 360, 630);
+    return !login_geometry(runs, 360, 630, NULL);
 }
 #endif
 

@@ -22,6 +22,21 @@
 #define HELLO PROGRAMS "hello.exe"
 #define GAME PROGRAMS "beacon.exe"
 
+/* The detached Wine server can remove its socket before ld.so writes
+ * its final trace. Reap only descendants of this single-use launcher,
+ * so their diagnostics finish before Bash displays its next prompt. */
+static int wait_helpers(void)
+{
+    for (int tick = 0; tick < 300; ++tick) {
+        pid_t pid = waitpid(-1, NULL, WNOHANG);
+        if (pid < 0 && errno == ECHILD) return 0;
+        if (pid < 0 && errno != EINTR) return -1;
+        if (!pid) usleep(20000);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
 static void cleanup(const char *prefix)
 {
     /* A freshly started Wine server may still be saving its registry.
@@ -125,6 +140,10 @@ int main(int argc, char **args)
     if (console && (errno != EPERM || !play || !isatty(STDIN_FILENO))) return 1;
     if (play && !console) {
         fputs("Run winepetest --play directly from your user console.\n", stderr);
+        return 1;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
+        perror("Wine PE subreaper");
         return 1;
     }
     if (!mkdtemp(prefix)) return 1;
@@ -256,6 +275,10 @@ int main(int argc, char **args)
 done:
     if (input >= 0) close(input);
     if (output[0] >= 0) close(output[0]);
+    if (wait_helpers()) {
+        perror("Wine PE descendants still running, retaining prefix");
+        return 1;
+    }
     cleanup(prefix);
     return rc;
 }

@@ -196,6 +196,26 @@ def resources():
                "High RAM readback and sparse 6 GiB mapping passed.", timeout=150)
 
 
+def vulkan():
+    """Submit render passes on both Mesa CPU ICDs and check all RGBA bytes."""
+    failed = []
+    for bits, flags, name in ((64, "", "vkcheck"), (32, "--lib32 ", "vkcheck32")):
+        try:
+            with session() as vm:
+                result = vm.run(f"desktopuser {flags}/usr/bin/{name}; echo vk-rc=$?",
+                                f"Vulkan {bits}-bit CPU render pass and 1024 pixels OK",
+                                timeout=120)
+                if ("vk-rc=0" not in result.splitlines() or
+                        f"Vulkan {bits}-bit device: llvmpipe" not in result):
+                    raise AssertionError("Unexpected Vulkan driver or program exit")
+                (MACHINE.parent / f"vk{bits}-ok").touch()
+        except (RuntimeError, TimeoutError, AssertionError) as error:
+            print(f"Vulkan {bits}-bit failure", repr(error), flush=True)
+            failed.append(bits)
+    if failed:
+        raise AssertionError(f"Vulkan CPU readback not confirmed on {failed}")
+
+
 def multilib():
     """Run real dynamic i386 binaries with Valve's bootstrap dependencies."""
     errors = []
@@ -1373,11 +1393,17 @@ if __name__ == "__main__":
                 (MACHINE.parent / "valve-wine-ok").touch()
         elif sys.argv[1:] == ["wine-pe"]:
             with session() as vm:
-                vm.run("desktopuser /usr/bin/winepetest --trace", "Valve Wine PE console OK", timeout=120)
+                out = vm.run("desktopuser /usr/bin/winepetest --trace; echo pe-rc=$?",
+                             "Valve Wine PE console OK", timeout=120)
+                if "pe-rc=0" not in out.splitlines():
+                    raise AssertionError("Wine did not finish PE console teardown")
                 (MACHINE.parent / "valve-pe-ok").touch()
         elif sys.argv[1:] == ["wine-game"]:
             with session() as vm:
-                vm.run("desktopuser /usr/bin/winepetest --game-test", "Valve Wine PE game OK", timeout=140)
+                out = vm.run("desktopuser /usr/bin/winepetest --game-test; echo game-rc=$?",
+                             "Valve Wine PE game OK", timeout=140)
+                if "game-rc=0" not in out.splitlines():
+                    raise AssertionError("Wine did not finish PE game teardown")
             with session(as_user=True) as vm:
                 vm.process.stdin.write(b"/usr/bin/winepetest --play; echo play-rc=$?\n")
                 vm.process.stdin.flush()
@@ -1557,6 +1583,9 @@ if __name__ == "__main__":
                 if "OpenGL renderer string:" not in out:
                     raise AssertionError("GLX could not create an OpenGL context")
                 (MACHINE.parent / "glx-ok").touch()
+            vulkan()
+        elif sys.argv[1:] == ["vulkan"]:
+            vulkan()
         elif sys.argv[1:] == ["x11"]:
             with session() as vm:
                 try:

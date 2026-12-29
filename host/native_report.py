@@ -87,6 +87,10 @@ def report():
               + ("PASS" if (BUILD / "window-exit-ok").is_file() else "UNCONFIRMED"),
               "Software Mesa GLX context (CPU)        "
               + ("PASS" if (BUILD / "glx-ok").is_file() else "UNCONFIRMED"),
+              "Mesa CPU Vulkan amd64 render + readback "
+              + ("PASS" if (BUILD / "vk64-ok").is_file() else "UNCONFIRMED"),
+              "Mesa CPU Vulkan i386 render + readback  "
+              + ("PASS" if (BUILD / "vk32-ok").is_file() else "UNCONFIRMED"),
               "Ubuntu X clock in a desktop window     "
               + ("PASS" if (BUILD / "xwindow-ok").is_file() else "UNCONFIRMED"),
               "Steam package download and sealed ELF   "
